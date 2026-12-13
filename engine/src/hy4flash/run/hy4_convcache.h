@@ -31,14 +31,16 @@
 namespace hy4 {
 
 struct CcHeader {
-    char magic[8];          // "H4CC0001"
+    char magic[8];          // "H4CC0002" (0002: row_bytes added; 0001 assumed f16 K/V rows)
     uint32_t hdr_bytes;     // 512
     int32_t n_layers, ring, window, ntok, nring;
+    int32_t row_bytes;      // bytes per K/V row as stored (f16 1152, q8 per mla_cache_bytes(1, true))
+    int32_t reserved0;      // keeps swa_mask 8-byte aligned (no implicit padding)
     int32_t ring_pos[2];    // position each ring set was taken at (set 0 = ntok)
     uint64_t swa_mask;      // bit l = layer l is a sliding-window layer
     uint64_t model_bytes;   // model file size (with model[]: model identity)
     char model[256];
-    uint8_t pad[512 - 8 - 4 - 4 * 5 - 4 * 2 - 8 - 8 - 256];
+    uint8_t pad[512 - 8 - 4 - 4 * 5 - 4 - 4 - 4 * 2 - 8 - 8 - 256];
 };
 static_assert(sizeof(CcHeader) == 512, "CcHeader is 512 bytes");
 
@@ -58,7 +60,8 @@ public:
     int min_tokens = 1024;
     int ck_pos = -1;  // prompt-end ring copy of the resident sequence
 
-    static constexpr size_t ROW_B = (size_t)576 * 2, IVG_B = (size_t)256 * 2, POOL_B = (size_t)128 * 2;
+    static constexpr size_t IVG_B = (size_t)256 * 2, POOL_B = (size_t)128 * 2;
+    size_t ROW_B = (size_t)576 * 2;  // K/V row bytes of the runner's cache, set in init(): f16 1152, smaller with --kv q8
 
     ConvCache() = default;
     ConvCache(const ConvCache&) = delete;
@@ -85,6 +88,7 @@ public:
         model_ = base.substr(0, 255);
         nl_ = r.c.n_layers;
         if (nl_ > 64) return false;
+        ROW_B = mla_cache_bytes(1, r.kv_q8);
         ring_ = r.ring;
         window_ = r.c.window;
         swa_mask_ = 0;
@@ -169,8 +173,9 @@ public:
         CcEntry e;
         CcHeader& h = e.h;
         memset(&h, 0, sizeof h);
-        memcpy(h.magic, "H4CC0001", 8);
+        memcpy(h.magic, "H4CC0002", 8);
         h.hdr_bytes = sizeof(CcHeader);
+        h.row_bytes = (int32_t)ROW_B;
         h.n_layers = nl_;
         h.ring = ring_;
         h.window = window_;
@@ -431,7 +436,7 @@ private:
             if (fd < 0) continue;
             bool ok = rd(fd, 0, &e.h, sizeof e.h);
             const CcHeader& h = e.h;
-            ok = ok && memcmp(h.magic, "H4CC0001", 8) == 0 && h.hdr_bytes == sizeof(CcHeader) && h.n_layers == nl_ && h.ring == ring_ && h.window == window_ &&
+            ok = ok && memcmp(h.magic, "H4CC0002", 8) == 0 && h.hdr_bytes == sizeof(CcHeader) && h.row_bytes == (int32_t)ROW_B && h.n_layers == nl_ && h.ring == ring_ && h.window == window_ &&
                  h.swa_mask == swa_mask_ && h.model_bytes == model_bytes_ && strncmp(h.model, model_.c_str(), sizeof h.model) == 0 && h.ntok > 0 && h.nring >= 1 && h.nring <= 2;
             const auto fsz = std::filesystem::file_size(de.path(), ec);
             ok = ok && !ec && (uint64_t)fsz == file_bytes(h);
