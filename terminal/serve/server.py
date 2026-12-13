@@ -317,6 +317,11 @@ from serve.server_parts.http_api import (  # noqa: F401  (moved unchanged, file 
     vision_policy,
     with_history_tools,
 )
+from serve.frontend import RENDER_CALLS
+from serve.server_parts.measurement import (
+    ACTIVE_REQUEST, REQUEST_ID_HEADER, Measurement, conversation_cache_args as measurement_cache_args,
+    native_dispatch, note_native_image_count, note_picture,
+)
 from serve.server_parts.openai_api import (  # noqa: F401  (moved unchanged, file split)
     LPLines,
     LogprobEntries,
@@ -885,6 +890,10 @@ class StrataEngine:
         # retry_args: the arguments to start again with, once, when this start ends before the engine is ready (an Auto start that picked DFlash2: mtp_retry_args)
         # retry_vram_args: the same start with no drafter (nodraft_retry_args), used instead when the engine ended because a card ran out of memory: swapping DFlash2 for
         # the MTP takes MORE memory from a card that is already short, so that direction is never taken then
+        measurement_run = os.environ.get("STRATA_MEASUREMENT_RUN_DIR")
+        if measurement_run:
+            args = measurement_cache_args(measurement_run, args,
+                                          lambda flag: engine_has_text(exe, flag.encode()) is True)
         self.spawn = (exe, list(args), cwd, log, env, False, cpus)   # to start it again after it died (issue #27)
         # the all-cards split engine (sFNX, strata-split-N[-arch]): its GEN parser accepts fewer keys than Strata's engine (tests/split/test_split_gen_keys.py pins them)
         self.split_engine = os.path.basename(str(exe)).startswith("strata-split")
@@ -953,8 +962,9 @@ class StrataEngine:
             pin["preexec_fn"] = lambda: (say_nice() if say_nice else None, os.nice(nice))[0]
             print(f"[strata] engine priority: nice +{nice} (this PC has built-in Radeon graphics that usually draw the desktop; "
                   "STRATA_ENGINE_NICE=0 turns it off)", flush=True)
-        end_leftover_engines(exe)                        # one an earlier run lost still holds the GPU and the memory
-        oomd_pacer.make_room(args)                       # Linux desktop: the file cache an earlier start left is dropped first, so the engine's RAM is free (serve/oomd_pacer.py)
+        if not measurement_run:
+            end_leftover_engines(exe)                    # one an earlier run lost still holds the GPU and the memory
+        self.file_cache_freed_bytes = oomd_pacer.make_room(args)
         spawned_at = time.monotonic()
         try:
             self.proc = popen("the Strata engine", [exe, "--serve", *args], cwd=cwd, stdin=subprocess.PIPE,
@@ -1755,7 +1765,8 @@ class StrataEngine:
                     self.slot_cv.notify_all()
         threading.Thread(target=run, daemon=True).start()
 
-    def _control(self, cancel, on_token, stop_when=None, on_quiet=None, want_lp=False, lines_q=None):
+    def _control(self, cancel, on_token, stop_when=None, on_quiet=None, want_lp=False, lines_q=None,
+                 measurement_leg=None):
         """Reads the control lines of the request on them (GEN / BGEN), yielding None heartbeats.  Calls on_token(id)
         for each `T`; returns ("done", None) at DONE, or ("badm", continues) at BADM (after DONE).  `stop_when()`
         true sends STOP once (the request is then read to its DONE).  `on_quiet()` runs whenever the engine has been
@@ -1826,6 +1837,8 @@ class StrataEngine:
                     send_stop()
                     stopped = True
                 yield None
+            elif measurement_leg is not None and line.startswith("IMG "):
+                note_native_image_count(cancel, line, *measurement_leg)
             elif line.startswith("RESUME "):          # #4636: the reused prefix (the Monitor's Context gauge); read only there
                 try:
                     self.reused = int(line.split()[1])
@@ -2175,9 +2188,10 @@ class StrataEngine:
                 rq._strata_preslot = slot
                 rq._strata_co = True
                 total += len(prompt)
-                picked.append((slot, prompt))
-        for slot, prompt in picked:
+                picked.append((slot, prompt, rq))
+        for slot, prompt, request_cancel in picked:
             self._send(f"BCO {slot} {','.join(str(int(t)) for t in prompt)}")
+            native_dispatch(request_cancel, prompt, None, self.gen, slot, "BCO")
         if picked:
             print(f"[strata] coalesce: {len(picked)} waiting prompt(s) ({total - len(lead_prompt)} tokens) read with this "
                   f"request's {len(lead_prompt)}", flush=True)
@@ -2403,6 +2417,7 @@ class StrataEngine:
                     phase = "solo"
                     self._ctl_mode, self._ctl_result, self._yielded = "solo", None, None
                     self._ctl_erred = False
+                    native_dispatch(cancel, prompt, left, born, 0, head, sampling)
                     def others():
                         with self.slot_cv:
                             return self.waiting > 0
@@ -2419,7 +2434,7 @@ class StrataEngine:
                             if reserved is not None:
                                 self._send_for(born, f"BYIELD {reserved}")
                     for x in self._control(cancel, arrived, stop_when=others, on_quiet=give_way,
-                                           want_lp=want_lp, lines_q=lines_q):
+                                           want_lp=want_lp, lines_q=lines_q, measurement_leg=(born, 0)):
                         while pending:
                             t = pending.pop(0)
                             out.append(t)
@@ -2552,6 +2567,7 @@ class StrataEngine:
                     phase = "admit"
                     self._ctl_mode, self._ctl_result, self._yielded = "batch", None, None
                     self._ctl_erred = False
+                    native_dispatch(cancel, prompt, left, born, slot, head, sampling)
                     asked = False
 
                     def ask():        # as give_way above, for the slot this admission reads into
@@ -2567,7 +2583,7 @@ class StrataEngine:
                             live["prompt_read"] = self.progress[0]
                     try:
                         for x in self._control(cancel, arrived, on_quiet=lambda: (ask(), note_progress()),
-                                               want_lp=want_lp, lines_q=lines_q):
+                                               want_lp=want_lp, lines_q=lines_q, measurement_leg=(born, slot)):
                             while pending:
                                 t = pending.pop(0)
                                 out.append(t)
@@ -2927,6 +2943,7 @@ class StrataEngine:
         self.stat = {}                   # Ling-3.2-Air: this request's STAT line (before its DONE)
         lines_q, stop_line = self.lines, "STOP\n"
         proc0 = self.proc                # the engine this request runs on (#5573: its STOP goes to it, never to a successor)
+        born = getattr(self, "gen", None)
         # logprobs: the engine writes "LP <logprob> [id:logprob ...]" right after each "T <id>" (the same
         # flush), read here before the token is yielded, so whoever takes the token finds its line in
         # lp_lines.  Not asked for = the deque stays empty and nothing on this path changes.
@@ -2961,6 +2978,7 @@ class StrataEngine:
         stall_s = ENGINE_STALL_S or 0.0
         stall_state: dict = {}
         try:
+            native_dispatch(cancel, ids, int(max_new), born, 0, head, sampling)
             while True:
                 wait = 10.0
                 if allow > 0:
@@ -3025,6 +3043,8 @@ class StrataEngine:
                     if cancel.is_set():                   # lines reset the 10 s wait, so without this a long prompt
                         return                            # would send no keep-alives at all)
                     yield None
+                elif line.startswith("IMG "):
+                    note_native_image_count(cancel, line, born, 0)
                 elif line.startswith("RESUME "):          # the reused tokens: the first chunk starts after them
                     try:
                         read_to = self.reused = int(line.split()[1])
@@ -3773,14 +3793,18 @@ class Vision:
     def encode(self, source: str | bytes, keep=()) -> tuple[Path, int]:
         """-> (embeddings file, number of image tokens).  `source`: what load() reads, or the image's bytes.
         `keep`: files the caller still needs (never evicted by this call)."""
-        data = self.normalize(source if isinstance(source, bytes) else self.load(source))
+        original = source if isinstance(source, bytes) else self.load(source)
+        data = self.normalize(original)
         key = hashlib.sha256(data).hexdigest()[:32]
+        converted = None
         with self.lock:
             if self._ensure_dir() and self.alive():
                 self.restart()              # #5755: that reader's cwd is the removed folder, so the file written below is
                                             # invisible to it and every picture would fail until the server is restarted
             if key in self.cache:
                 self.cache[key] = self.cache.pop(key)                  # most recently used last
+                note_picture(original, data, normalization="Vision.normalize", cached=True,
+                             normalized_role="cache_key_input")
                 return self.cache[key]
             if self.proc is None or self.proc.stdin is None:           # an elastic encoder not started yet, or one that was unloaded
                 raise ValueError("the picture reader is not running")
@@ -3807,6 +3831,9 @@ class Vision:
                 raise ValueError("the image could not be read: " + (line[4:] if line.startswith("ERR") else
                                                                      "the vision encoder stopped"))
             self.cache[key] = (out, int(line.split()[1]))
+            note_picture(original, converted if converted is not None and converted != data else data,
+                         normalization="Vision.normalize", forced_conversion=converted is not None and converted != data,
+                         token_count=self.cache[key][1])
             self.warn_if_over_limit(self.cache[key][1])
             if not self.cache_batches:
                 held = {str(p) for p in keep} | {str(out)}
@@ -4593,6 +4620,11 @@ class Service:
                  vision: Vision | None = None, sampling_defaults: dict | None = None,
                  fit_max_tokens: bool = True):
         self.engine, self.tok, self.template, self.model, self.vision = engine, tokenizer, template, model_name, vision
+        self.measurement = Measurement.from_environment()
+        if self.measurement is not None:
+            self.measurement.record("file_cache_startup", {
+                "oomd_make_room_freed_bytes": getattr(engine, "file_cache_freed_bytes", None),
+            })
         self.literals = literal_tags(getattr(tokenizer, "control_tokens", ()))   # texts that stay text inside a message
         self.fit_max_tokens = fit_max_tokens          # default: clamp the output cap to the room left; False (--no-fit-max-tokens) = 400
         self.aliases: list[str] = []                  # #297: other names of the model (the config's `aliases`)
@@ -5978,14 +6010,27 @@ class Service:
         the control tokens the template writes are control tokens.  `store=False` (a token count) reuses the kept
         prompts without adding or replacing one."""
         marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals)
-        prompt = self.render_prompt(marked, marked_tools, kwargs)
+        observed = ACTIVE_REQUEST.get() if store else None
+        if observed is None:
+            prompt = self.render_prompt(marked, marked_tools, kwargs)
+        else:
+            calls = []
+            scope = RENDER_CALLS.set(calls)
+            try:
+                prompt = self.render_prompt(marked, marked_tools, kwargs)
+            finally:
+                RENDER_CALLS.reset(scope)
         plain = ()
         if changed:
             prompt, plain = unmark_think_literals(prompt, self.literals)
         if self.prompts is not None:            # #567: only what follows the last special shared with a recent prompt
-            return self.prompts.encode(prompt, plain, store)
-        return self.tok.encode(prompt, parse_special=True, plain=plain) if plain else \
-            self.tok.encode(prompt, parse_special=True)
+            ids = self.prompts.encode(prompt, plain, store)
+        else:
+            ids = self.tok.encode(prompt, parse_special=True, plain=plain) if plain else \
+                self.tok.encode(prompt, parse_special=True)
+        if observed is not None:
+            observed.rendered(self.template, prompt, ids, kwargs, calls, plain)
+        return ids
 
     @contextlib.contextmanager
     def _turn(self, cancel=None):
@@ -6071,9 +6116,13 @@ class Service:
                         part["source"] = str(image)
         if getattr(self, "ling32", False):   # the thinking switch is always explicit (the template's own default is ON): the request's, else the config's `thinking`
             kwargs = {**kwargs, "enable_thinking": ling32_dialect.wants_thinking(kwargs)}
+        observed = ACTIVE_REQUEST.get()
         fetched = self._note_unreadable_tool_images(messages, cancel)
+        if observed is not None:
+            observed.images.clear()     # Tool-image probes above are separate from prompt preparation.
         ids = encoded_ids = self.encode_prompt(messages, tools, kwargs)
-        if force and (not thinking_enabled(kwargs) or self.inkling):   # Inkling: the call opens the reply (no thinking pass to wait for)
+        force_in_prompt = bool(force and (not thinking_enabled(kwargs) or self.inkling))
+        if force_in_prompt:    # Inkling: the call opens the reply (no thinking pass to wait for)
             ids = ids + self.tok.encode(force, parse_special=True)
         self.embeddings.path = None
         self.embeddings.keys = None
@@ -6104,6 +6153,7 @@ class Service:
                     pass
 
             def picture(data, _cap=ink_cap if self.inkling else 0):     # #7043: the CPU picture reader gets a bounded picture
+                original = data
                 data = Vision.normalize(data)
                 if _cap:
                     data, note = inkling_kind.cap_picture(data, _cap)
@@ -6111,6 +6161,7 @@ class Service:
                         print(f"[strata] {note}", flush=True)
                 if self.inkling:
                     sizes.append(inkling_kind.picture_pixels(data))
+                note_picture(original, data, normalization="Vision.normalize", max_pixels=_cap or None)
                 return data
             written = kind_mod.write_images(
                 images, lambda s: fetched[s] if s in fetched else Vision.load(s), picture, cancel)
@@ -6268,8 +6319,16 @@ class Service:
             word, level = inkling_dialect.effort_of(kwargs)
             if isinstance(req, dict):
                 req["strata_effort"] = word      # (the default budget of this level: reasoning_budget)
-            return ids, level > 0.0 and not force, max_new
-        return ids, thinking_enabled(kwargs), max_new
+            thinking = level > 0.0 and not force
+        else:
+            thinking = thinking_enabled(kwargs)
+        if observed is not None:
+            native_images = bool(getattr(self.embeddings, "hy4", None) or getattr(self.embeddings, "inkling", None))
+            image_mode = "native_expansion" if native_images else "server_expanded" if had_images else None
+            observed.prepared(ids, forced={"text": force, "appended_to_prompt": force_in_prompt},
+                              thinking=thinking, max_new=max_new, image_mode=image_mode,
+                              image_settings={"vision_max_tokens": getattr(self.vision, "max_tokens", None)})
+        return ids, thinking, max_new
 
     PREFIX_END = "\u0001strata-prefix-end\u0001"          # marks where a message's shared part ends in the rendered prompt
 
@@ -6605,6 +6664,7 @@ class Service:
         rate = collections.deque(maxlen=32) if par else self.rate
         request_id = uuid.uuid4().hex[:12]
         setattr(cancel, "_strata_request_id", request_id)
+        observed = getattr(cancel, "_strata_measurement", None)
         deadline = time.monotonic() + self.queue_timeout_s if self.queue_timeout_s is not None else None
         if deadline is not None:
             setattr(cancel, "_strata_queue_deadline", deadline)
@@ -6722,6 +6782,8 @@ class Service:
                         pass_n += 1
                         if emb and self.inkling:
                             self.engine.picture_allow_s = float(getattr(self.embeddings, "inkling_allow", 0.0) or 0.0)   # #7043 (read once by generate)
+                        if observed is not None:
+                            observed.generation(prompt, max_new - n, request_id)
                         gen = self.engine.generate(prompt, max_new - n, pass_sampling, cancel, embeddings=emb) if emb \
                             else self.engine.generate(prompt, max_new - n, pass_sampling, cancel)
                         recover_prompt = None
@@ -7225,6 +7287,10 @@ class Service:
             # the held tail was not a stop string after all
             for ev in hold.push([Event("content", stops.flush())]):
                 yield "event", ev
+        if observed is not None and image_prompt_tokens > 0:
+            observed.record("native_expansion_reported", {
+                "expanded_ids": None, "expanded_token_count": image_prompt_tokens,
+            }, engine_request_id=request_id)
         if image_prompt_tokens > len(ids):
             prompt_total = image_prompt_tokens
         else:
@@ -8432,7 +8498,8 @@ def make_handler(svc: Service):
                             if path == "/v1/responses" else {"error": error}
                         self._json(429, body, retry_after=1)
                         return
-                req = json.loads(self._body() or b"{}")
+                raw_body = self._body()
+                req = json.loads(raw_body or b"{}")
                 if not isinstance(req, dict):
                     raise ValueError("send a JSON object")
                 if path.startswith("/v1/responses/"):        # retrieve/delete/cancel/compact: nothing is stored
@@ -8506,7 +8573,17 @@ def make_handler(svc: Service):
                 elif path == "/completion":
                     self._hy4_flash_completion(req)
                 elif path == "/v1/chat/completions":
-                    self._openai(req)
+                    measurement = getattr(svc, "measurement", None)
+                    observed = measurement.request(self.headers.get(REQUEST_ID_HEADER)) if measurement else None
+                    if observed is None:
+                        self._openai(req)
+                    else:
+                        observed.received(raw_body, path, self.headers)
+                        token = ACTIVE_REQUEST.set(observed)
+                        try:
+                            self._openai(req)
+                        finally:
+                            ACTIVE_REQUEST.reset(token)
                 elif path == "/v1/messages":
                     self._anthropic(req)
                 elif path == "/v1/messages/count_tokens":
@@ -8930,6 +9007,9 @@ def make_handler(svc: Service):
             check_request_sampling(req)                       # ... and a sampling field of the wrong type
             svc.validate_loop_request(req)                    # ... and an unsupported loop_passes value
             cancel = threading.Event()
+            observed = ACTIVE_REQUEST.get()
+            if observed is not None:
+                cancel._strata_measurement = observed
             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, req=req, cancel=cancel)
             _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))

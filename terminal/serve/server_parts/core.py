@@ -3,11 +3,41 @@ so every caller and test still reaches them as `serve.server.<name>`."""
 from __future__ import annotations
 
 import codecs
+import hashlib
+import json
 import os
 import re
 from serve.frontend import CALL_END, CALL_START, FUNC_END, FUNC_START, Event
 
 from serve.server_parts.base import RATE_MIN_SPAN_S
+
+
+def input_record(*, client_request=None, rendered_prompt=None, prepared_ids=None,
+                 dispatched_ids=None, expanded_ids=None, expanded_count=None):
+    """Describe supplied input boundaries, including for non-Strata adapters.
+
+    A count supplied without IDs describes length only. The ID hash is over the
+    UTF-8 bytes of a compact JSON array, with its original order.
+    """
+    def raw(data):
+        if data is None:
+            return None
+        return {"sha256": hashlib.sha256(data).hexdigest(), "size_bytes": len(data)}
+
+    def tokens(ids):
+        if ids is None:
+            return None
+        if not all(type(token) is int and token >= 0 for token in ids):
+            raise ValueError("expected nonnegative integer token IDs")
+        wire = json.dumps(list(ids), separators=(",", ":")).encode("utf-8")
+        return {**raw(wire), "count": len(ids)}
+
+    expanded = tokens(expanded_ids)
+    if expanded is None and expanded_count is not None:
+        expanded = {"count": expanded_count, "sha256": None, "size_bytes": None}
+    return {"client_request": raw(client_request), "rendered_prompt": raw(rendered_prompt),
+            "prepared_ids": tokens(prepared_ids), "dispatched_ids": tokens(dispatched_ids),
+            "expanded_ids": expanded}
 
 
 class Detokenizer:
