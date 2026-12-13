@@ -23,6 +23,7 @@ import re
 import threading
 import uuid
 from collections import OrderedDict
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -31,6 +32,7 @@ import jinja2.ext
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
 LOGGER = logging.getLogger(__name__)
+RENDER_CALLS = ContextVar("measurement_render_calls", default=None)
 
 
 # ------------------------------------------------------------------------------------------------ template
@@ -51,6 +53,8 @@ class TemplateRequestError(jinja2.exceptions.TemplateError, ValueError):
 class ChatTemplate:
     """The model's chat template, rendered with the same Jinja settings as transformers' apply_chat_template."""
 
+    renderer_version = f"jinja2/{jinja2.__version__}"
+
     def __init__(self, path: str | Path):
         def raise_exception(message):
             raise TemplateRequestError(message)
@@ -62,7 +66,8 @@ class ChatTemplate:
                                             extensions=["jinja2.ext.loopcontrols", _GenerationExtension])
         env.filters["tojson"] = tojson
         env.globals["raise_exception"] = raise_exception
-        self.source = Path(path).read_text(encoding="utf-8")
+        self.source_bytes = Path(path).read_bytes()
+        self.source = self.source_bytes.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
         self._is_hy4 = "<tool_calls{}>" in self.source or "<\uff5creasoning_mode" in self.source
         self._is_inkling2 = "<|content_invoke_tool_json|>" in self.source or "tool_declare<|content_xml|>" in self.source
         from serve import toolformat as _toolformat
@@ -90,6 +95,9 @@ class ChatTemplate:
         elif self._is_ling32:                                    # the template thinks when `enable_thinking` is missing: it is always passed
             from serve import ling32_dialect
             kwargs = ling32_dialect.template_kwargs(kwargs)
+        calls = RENDER_CALLS.get()
+        if calls is not None:
+            calls.append({"add_generation_prompt": add_generation_prompt, **kwargs})
         return self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
                                     **kwargs)
 

@@ -6,6 +6,8 @@ import struct
 import tempfile
 from pathlib import Path
 
+from serve.server_parts.measurement import note_picture
+
 
 class Hy4FlashPictures:
     def __init__(self, tmp_dir=None):
@@ -67,6 +69,7 @@ class Hy4FlashPictures:
         last = 0
         for pos, data in zip(marks, pictures):
             w, h, rgb = self.prepare(data)
+            note_picture(data, rgb, normalization="rgb_bicubic", width=w, height=h, token_count=self.span(w, h))
             out += ids[last:pos]
             entries.append((len(out), w, h, rgb))
             out += [self.image_token] * self.span(w, h)
