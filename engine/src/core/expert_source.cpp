@@ -1179,7 +1179,32 @@ uint64_t FileExpertSource::cached_bytes(int64_t layer, int64_t expert, uint64_t&
 #endif
 }
 
-FileExpertSource::IoCounters FileExpertSource::io_counters() const {
+FileExpertSource::IoCounters FileExpertSource::IoCounters::since(const IoCounters& start) const {
+    IoCounters c;
+    c.cached_bytes = cached_bytes - start.cached_bytes;
+    c.uncached_bytes = uncached_bytes - start.uncached_bytes;
+    c.pread_bytes = pread_bytes - start.pread_bytes;
+    c.pread_us = pread_us - start.pread_us;
+    c.pread_n = pread_n - start.pread_n;
+    c.pf_demand = pf_demand - start.pf_demand;
+    c.pf_jobs = pf_jobs - start.pf_jobs;
+    c.pf_read_blobs = pf_read_blobs - start.pf_read_blobs;
+    c.pf_resident_skips = pf_resident_skips - start.pf_resident_skips;
+    c.pf_dropped = pf_dropped - start.pf_dropped;
+    c.pf_used = pf_used - start.pf_used;
+    c.pf_unused = pf_unused - start.pf_unused;
+    c.crit_us = crit_us - start.crit_us;
+    c.crit_n = crit_n - start.crit_n;
+    c.pf_bytes = pf_bytes - start.pf_bytes;
+    c.pf_used_bytes = pf_used_bytes - start.pf_used_bytes;
+    c.pf_late = pf_late - start.pf_late;
+    c.pf_rej_conf = pf_rej_conf - start.pf_rej_conf;
+    c.pf_rej_budget = pf_rej_budget - start.pf_rej_budget;
+    c.pf_budget_bytes = pf_budget_bytes;
+    return c;
+}
+
+FileExpertSource::IoCounters FileExpertSource::io_counters(bool with_budget) const {
     IoCounters c;
     c.cached_bytes = io_cached_.load(std::memory_order_relaxed);
     c.uncached_bytes = io_uncached_.load(std::memory_order_relaxed);
@@ -1200,7 +1225,7 @@ FileExpertSource::IoCounters FileExpertSource::io_counters() const {
     c.pf_late = io_pf_late_.load(std::memory_order_relaxed);
     c.pf_rej_conf = io_pf_rej_conf_.load(std::memory_order_relaxed);
     c.pf_rej_budget = io_pf_rej_budget_.load(std::memory_order_relaxed);
-    if (io_sched_) {
+    if (with_budget && io_sched_) {
         std::lock_guard<std::mutex> lk(const_cast<std::mutex&>(io_mu_));
         c.pf_budget_bytes = io_budget_now();
     }
