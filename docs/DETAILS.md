@@ -372,8 +372,8 @@ new token shows no number.
 Profiling: start the server with `STRATA_DECODE_TIMING=1` (and `STRATA_VERIFY_PROFILE=1` for the GPU side). After each request
 the engine log has a `strata decode timing:` line and a `strata decode GPU stages (ms/window):` line. The GPU profile slows
 decoding a little: use it to compare, not to measure speed. `STRATA_LOOKAHEAD_STATS=1` scores the next-layer expert
-prediction every 100 windows and costs CPU. `terminal/tools/replay_cache_policy.py` replays a `--dump-routing` trace through the
-adaptive tier's swap policy offline.
+prediction every 100 windows and costs CPU. The [offline replay tool](CACHE_REPLAY.md) compares expert-cache policies
+using a routing trace or a detailed placement and movement record.
 
 In the serial serve loop the timing line lists the wall-time parts in the order they run: `adapt wait + verify +
 commit/emit + draft + adapt join + other`. `other` is the decode time minus the named parts, not a step of its own.
