@@ -35,21 +35,63 @@ def named_settings(args, cfg=None, env=None):
     }
 
 
+# Each match supplies an engine ordinal and a count, including explicit zeros.
+EXPERT_PLACEMENT_LINES = (
+    ("strata generate: layer split: ", r"CUDA(\d+) runs layers \d+-\d+, expert cache (\d+) slots \("),
+    ("strata generate: CUDA", r"CUDA(\d+): (\d+) additional experts, .* results return through pinned host rows$"),
+    ("strata generate: peer GPU ", r"peer GPU (\d+): (\d+) experts, .*; with the primary's "),
+    ("[load] multi-GPU experts ", r"\bGPU(\d+)=(\d+)/"),
+    ("[InkCUDA] Loaded ", r" GPU(\d+)\(L\d+\.\.\d+,(\d+)exp\)"),
+    ("strata-q36: CUDA", r"CUDA(\d+): (\d+) experts, .* GiB on the second card \("),
+    ("strata-q36: expert split: ", r", \d+ on card (\d+) \((\d+) pairs,"),
+    ("strata-q36: tier: ", r", card (\d+) \d+ per layer \([^,]*, (\d+) pairs\); P2P "),
+)
+
+
+def _expert_placement(line: str, primary: str) -> list[tuple[str, int]]:
+    for prefix, pattern in EXPERT_PLACEMENT_LINES:
+        if line.startswith(prefix) and (pairs := re.findall(pattern, line)):
+            return [(gpu, int(count)) for gpu, count in pairs]
+    if match := re.fullmatch(r"strata generate: expert cache (\d+) slots, .* GiB of VRAM; policy is", line):
+        return [(primary, int(match[1]))]
+    if match := re.match(r"\[load\] experts 4-tier: (\d+) static VRAM \([^)]*\) \+ (\d+) adaptive VRAM slots ", line):
+        return [(primary, int(match[1]) + int(match[2]))]
+    if line.startswith("[InkCUDA] Loaded ") and (match := re.search(
+            r", experts=(\d+) GPU(\d+) \+ (\d+) GPU(-?\d+) / \d+ host \(", line)):
+        count, gpu, peer_count, peer_gpu = match.groups()
+        # A one-card load through this path uses GPU-1 for the absent peer.
+        counts = [(gpu, int(count))]
+        if peer_gpu != "-1":
+            counts.append((peer_gpu, int(peer_count)))
+        return counts
+    if match := re.fullmatch(r"strata-q36: CUDA(\d+): card 0 holds every expert, nothing to place on the second card", line):
+        return [(match[1], 0)]
+    if match := re.fullmatch(r"\[load\] peer GPU(\d+) free .*; placing 0 experts on GPU\1", line):
+        return [(match[1], 0)]
+    if re.fullmatch(r"\[load\] low-VRAM GPU .*: trunk .* in pinned mapped host RAM -> 0 VRAM expert slots", line):
+        return [(primary, 0)]
+    return []
+
+
 def observe_settings(info, ready, native, log_text, protocol, log_path, protocol_path, native_path):
     from serve.server_parts.engines import parse_engine_stage_line
 
     values, allocations = {}, []
-    info_refs, ready_ref = {}, protocol_path
+    info_refs, ready_ref, q36_slots = {}, protocol_path, None
     for lineno, line in enumerate(protocol, 1):
         ref = f"{protocol_path}:{lineno}"
         if line.startswith("INFO "):
             info_refs.update((pair.partition("=")[0], ref) for pair in line.split()[1:])
+            if match := re.fullmatch(r"INFO expert_slots=(\d+) experts=\d+ expert_cache_mib=\d+", line.strip()):
+                # Qwen3.6 reports the primary's main-layer slots in this exact INFO line.
+                q36_slots = (int(match[1]), ref)
         elif line.startswith("READY"):
             ready_ref = ref
 
     def put(feature, value, evidence, reason="native_reported", *, eligible=None, detail=None):
         values[feature] = {"effective": value, "eligible": eligible, "executed": None,
-                           "reason_code": reason, "detail": detail, "evidence": [evidence]}
+                           "reason_code": reason, "detail": detail,
+                           "evidence": evidence if isinstance(evidence, list) else [evidence]}
 
     def reported(feature, *keys):
         for key in keys:
@@ -96,6 +138,10 @@ def observe_settings(info, ready, native, log_text, protocol, log_path, protocol
     elif info.get("vision_reader") in ("gpu", "cpu"):
         reported("vision.device", "vision_reader")
 
+    engine_info = {**info, **(native or {}).get("engine", {})}
+    primary = next((match[1] for key, stage in engine_info.items() if stage in (0, "0")
+                    and (match := re.fullmatch(r"device_stage_(\d+)", key))), "0")
+    experts = {}
     retry = placement = None
     for lineno, line in enumerate(log_text.splitlines(), 1):
         evidence = f"{log_path}:{lineno}"
@@ -108,10 +154,10 @@ def observe_settings(info, ready, native, log_text, protocol, log_path, protocol
                 put("prefill.cublas", True, evidence, eligible=True)
             elif "disabled" in line:
                 put("prefill.cublas", False, evidence, eligible=False)
-        if line.startswith("[load] multi-GPU experts"):
-            per_device = {f"CUDA{gpu}": int(count) for gpu, count in re.findall(r"GPU(\d+)=(\d+)/", line)}
-            if per_device:
-                put("placement.expert_counts", per_device, evidence)
+        if match := re.fullmatch(r"strata generate: primary device from STRATA_PRIMARY_DEVICE: CUDA(\d+)", line):
+            primary = match[1]
+        for gpu, count in _expert_placement(line, primary):
+            experts[f"CUDA{gpu}"] = (count, evidence)
         stage_plan = parse_engine_stage_line(line.removesuffix(" (overlapped: STRATA_SPLIT_OVERLAP=1)"))
         if stage_plan:
             put("placement.stages", stage_plan, evidence)
@@ -140,6 +186,21 @@ def observe_settings(info, ready, native, log_text, protocol, log_path, protocol
                   and values.get("drafting", {}).get("effective") not in ("dflash2", "dfly", "dfly2")):
                 put("drafting", "mtp", evidence, eligible=True)
 
+    if not vision:
+        # The startup manifest's total combines multiple caches and omits the peer tier.
+        # The primary count also covers an empty cache, which emits no allocation line.
+        primary_slots = (native or {}).get("budgets", {}).get("expert_slots_primary")
+        if type(primary_slots) is int and primary_slots >= 0:
+            experts.setdefault(f"CUDA{primary}", (primary_slots, native_path))
+        elif type(info.get("expert_slots_primary")) is int and info["expert_slots_primary"] >= 0:
+            experts.setdefault(f"CUDA{primary}", (info["expert_slots_primary"],
+                                                   info_refs.get("expert_slots_primary", protocol_path)))
+        elif q36_slots is not None:
+            experts.setdefault("CUDA0", q36_slots)
+    if experts:
+        counts = {gpu: count for gpu, (count, _) in experts.items()}
+        evidence = list(dict.fromkeys(ref for _, ref in experts.values()))
+        put("placement.expert_counts", counts, evidence)
     if retry and "prefill.chunk_tokens" in values:
         values["prefill.chunk_tokens"]["reason_code"] = "workspace_allocation_retry"
         values["prefill.chunk_tokens"]["evidence"].append(retry)
