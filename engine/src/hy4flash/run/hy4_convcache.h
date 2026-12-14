@@ -93,7 +93,7 @@ public:
     CcPick best(const std::vector<int32_t>& ids) const { return store_.best(ids); }
     int parked() const { return store_.parked(); }
 
-    bool park(Runner& r, const std::vector<int32_t>& tok, int fwd) {
+    bool park(Runner& r, const std::vector<int32_t>& tok, int fwd, const CcPick& keep = {}) {
         if (!on || fwd < min_tokens || !CcLayout::copy_fits(fwd, r.max_ctx, r.slots_sparse, r.kv_alloc_pos)) return false;
         return store_.park(tok, fwd, ck_pos, [&](int fd, const CcHeader& h) {
             const CcLayout layout{h};
@@ -108,7 +108,7 @@ public:
                     !d2f(fd, r.pooled[l], layout.pool_bytes(fwd))) return false;
             }
             return true;
-        });
+        }, keep);
     }
 
     CcRestore restore(Runner& r, const CcPick& pick, const std::vector<int32_t>& ids, std::string& err) {

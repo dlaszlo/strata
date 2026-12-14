@@ -98,9 +98,58 @@ static void selection(const fs::path& dir) {
     CHECK(store.restore(cp, cq, err, expect_no_copy) == CcRestore::unavailable);
     const auto cp2 = store.best(cq);
     CHECK(cp2 && cp.id != cp2.id);
-    CHECK(store.park(ids(65, 3), 65, -1, payload));  // subsumes C at a new path
-    CHECK(store.restore(cp2, cq, err, expect_no_copy) == CcRestore::unavailable);
+    // The new snapshot keeps C's ring position as a checkpoint and can safely subsume it.
+    CcStore subsumption;
+    CHECK(subsumption.init((dir / "subsumption").string(), 10 * CcLayout{snapshot(64)}.file_bytes(), geometry(), 256));
+    CHECK(subsumption.park(c, 64, -1, payload));
+    const auto old = subsumption.best(cq);
+    CHECK(subsumption.park(ids(65, 3), 65, 64, payload));
+    CHECK(subsumption.parked() == 1 && subsumption.best(cq).id != old.id);
+    CHECK(subsumption.restore(old, cq, err, expect_no_copy) == CcRestore::unavailable);
     std::puts("selection across eviction, reindexing, replacement and subsumption: checked");
+}
+
+static void park_before_restore(const fs::path& dir) {
+    // Reviewer P3: X[0,128) cannot serve a branch at 64; X[0,64) can.
+    std::vector<int32_t> x(128);
+    for (int i = 0; i < 128; ++i) x[i] = 1000 + i;
+    const std::vector<int32_t> prefix(x.begin(), x.begin() + 64);
+    auto query = prefix;
+    query.insert(query.end(), {7, 8});
+    const uint64_t one = CcLayout{snapshot(64)}.file_bytes();
+    const uint64_t two = CcLayout{snapshot(128)}.file_bytes();
+    CHECK(cc_start_for(64, 128, (int)query.size(), 96, 32) == -1);
+    for (bool fits_both : {true, false}) {
+        CcStore store;
+        const auto limit = one + (fits_both ? two : CcLayout{snapshot(32)}.file_bytes());
+        CHECK(store.init((dir / (fits_both ? "room" : "tight")).string(), limit, geometry(), 256));
+        CHECK(store.park(prefix, 64, -1, payload));
+        const CcPick pick = store.best(query);
+        CHECK(pick && pick.start == 64);
+        CHECK(store.park(ids(32, 99), 32, -1, payload));  // unrelated entry is evictable
+        CHECK(store.park(x, 128, -1, payload, pick) == fits_both);
+        if (fits_both) {
+            CHECK(store.total() == limit && !store.best(ids(33, 99)));
+            CHECK(store.best(x).start == 127);
+        } else {
+            CHECK(store.total() <= limit && store.parked() == 2 && store.best(x).start == 64);
+        }
+        const auto selected_again = store.best(query);
+        CHECK(selected_again.id == pick.id && selected_again.start == pick.start);
+        const auto should_not_replace = [](int, const CcHeader&) { CHECK(false); return false; };
+        CHECK(!store.park(prefix, 64, -1, should_not_replace, pick));
+        std::string err;
+        CHECK(store.restore(selected_again, query, err, [](int, const CcHeader&) {
+            return CcRestore::restored;
+        }) == CcRestore::restored);
+    }
+    // Even outside the protected-park path an unreachable prefix is still independently usable.
+    CcStore unprotected;
+    CHECK(unprotected.init((dir / "coverage").string(), one + two, geometry(), 256));
+    CHECK(unprotected.park(prefix, 64, -1, payload));
+    CHECK(unprotected.park(x, 128, -1, payload));
+    CHECK(unprotected.best(query).start == 64 && unprotected.parked() == 2);
+    std::puts("review P3: selected snapshot survives park, eviction and a tight budget: checked");
 }
 
 static void abandoned_temp_files(const fs::path& dir) {
@@ -281,6 +330,7 @@ int main() {
     const fs::path dir = fs::current_path() / ("hy4-convcache-test-" + std::to_string(stamp));
     layout_and_boundary();
     selection(dir / "selection");
+    park_before_restore(dir / "protected");
     abandoned_temp_files(dir / "temporary");
     budget(dir / "budget");
     compatibility(dir / "compatibility");

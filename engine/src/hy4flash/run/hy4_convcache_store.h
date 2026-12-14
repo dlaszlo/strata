@@ -336,7 +336,8 @@ public:
 
     // The writer supplies only the K/V and IndexPool payload. Publish before removing an older entry.
     template<class WritePayload>
-    bool park(const std::vector<int32_t>& toks, int fwd, int checkpoint, WritePayload write_payload) {
+    bool park(const std::vector<int32_t>& toks, int fwd, int checkpoint, WritePayload write_payload,
+              const CcPick& keep = {}) {
         if (fwd <= 0 || fwd > max_ctx_ || (size_t)fwd > toks.size()) return false;
         const auto started = std::chrono::steady_clock::now();
         Entry e;
@@ -357,6 +358,10 @@ public:
         std::snprintf(name, sizeof name, "%016llx-%016llx.h4cc",
                       (unsigned long long)e.h.token_hash, (unsigned long long)fingerprint_hash_);
         e.path = (std::filesystem::path(dir_) / name).string();
+        const auto protected_entry = std::find_if(entries_.begin(), entries_.end(),
+                                                  [&](const Entry& old) { return old.id == keep.id; });
+        if (protected_entry != entries_.end() &&
+            (protected_entry->path == e.path || protected_entry->bytes > budget_ - e.bytes)) return false;
 #ifdef _WIN32
         const auto pid = ::_getpid();
 #else
@@ -384,9 +389,12 @@ public:
         e.id = ++last_id_;
         e.used = FileTime::clock::now();
         for (auto it = entries_.begin(); it != entries_.end();) {
-            if (it->path == e.path) {
+            if (it->id == keep.id) {
+                ++it;
+            } else if (it->path == e.path) {
                 it = entries_.erase(it);
-            } else if (it->h.ntok <= fwd && cc_common(it->toks.data(), it->h.ntok, e.toks) == it->h.ntok) {
+            } else if (it->h.ntok <= fwd && cc_common(it->toks.data(), it->h.ntok, e.toks) == it->h.ntok &&
+                       covers_rings(e.h, it->h)) {
                 remove_file(it->path);
                 it = entries_.erase(it);
             } else {
@@ -395,8 +403,9 @@ public:
         }
         const auto bytes = e.bytes;
         const int ck = e.h.ring_pos[1];
+        const uint64_t published = e.id;
         entries_.push_back(std::move(e));
-        evict();
+        evict(keep.id, published);
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
         const std::string extra = ck > 0 ? " and " + std::to_string(ck) : "";
         std::fprintf(stderr, "[convcache] parked %d tokens (%s, %.2f GB, ring sets at %d%s) in %.0f ms\n",
@@ -474,6 +483,22 @@ private:
                cc_token_hash(e.toks) == e.h.token_hash ? FileState::valid : FileState::invalid;
     }
 
+    static bool covers_rings(const CcHeader& newer, const CcHeader& older) {
+        const int limit = cc_rewind_limit(older.ring, older.window);
+        if (limit < 0) return true;
+        for (int i = 0; i < older.nring; ++i) {
+            const int pos = older.ring_pos[i];
+            const int earliest = std::max(1, pos - limit);
+            bool covered = earliest > pos;
+            for (int j = 0; j < newer.nring; ++j) {
+                const int candidate = newer.ring_pos[j];
+                if (candidate >= pos && candidate - earliest <= limit) covered = true;
+            }
+            if (!covered) return false;
+        }
+        return true;
+    }
+
     static void remove_file(const std::string& path) {
         std::error_code ec;
         std::filesystem::remove(path, ec);
@@ -486,9 +511,13 @@ private:
         entries_.erase(it);
     }
 
-    void evict() {
+    void evict(uint64_t keep = 0, uint64_t published = 0) {
         for (uint64_t bytes = total(); bytes > budget_;) {
-            const auto it = std::min_element(entries_.begin(), entries_.end(), [](const Entry& a, const Entry& b) { return a.used < b.used; });
+            auto it = entries_.end();
+            for (auto e = entries_.begin(); e != entries_.end(); ++e) {
+                if (e->id != keep && e->id != published && (it == entries_.end() || e->used < it->used)) it = e;
+            }
+            if (it == entries_.end()) break;  // admission ensures the protected entries fit together
             bytes -= it->bytes;
             drop(it);
         }
