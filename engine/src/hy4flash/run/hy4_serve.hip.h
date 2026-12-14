@@ -11,9 +11,8 @@
 //                            the resident K/V then ends at the last emitted token or just before it (as after STOP or at the token limit), so with --session-reuse 1
 //                            a continuation that extends prompt + generated tokens reads only its new part
 //
-// Only protocol lines go to stdout; everything else goes to stderr. v1 keeps no session between requests (each GEN reads its whole prompt) unless --session-reuse 1: then a
-// prompt that extends the tokens whose KV is resident exactly (no rollback) reads only the rest and says RESUME n. Rollback to a shorter common prefix is not attempted (the SWA ring
-// and the IndexPool's pooled groups would need the care the design note describes); that case resets and reads everything.
+// Only protocol lines go to stdout. With session reuse, text prompts can resume an extension or a shared prefix
+// still covered by the resident SWA ring. A disk cache additionally enables prompt-end checkpoints and parking.
 //
 // Written against Runner's committed API (init, forward_chunk, head, logits, d_argmax, prefetch_engram, eio); no kernel is touched.
 #pragma once
@@ -392,7 +391,7 @@ inline int hy4_serve_main(const ServeOpts& o) {
         else fprintf(stderr, "[vision] disabled: %s\n", verr.c_str());
     }
     ConvCache cc;
-    if (!o.cc_dir.empty() && !cc.init(r, o.cc_dir, o.cc_gib, o.cc_min, o.model)) fprintf(stderr, "[convcache] off: cannot use %s\n", o.cc_dir.c_str());
+    if (!o.cc_dir.empty() && !cc.init(r, o.cc_dir, o.cc_gib, o.cc_min)) fprintf(stderr, "[convcache] off: cannot use %s\n", o.cc_dir.c_str());
     const bool reuse = o.session_reuse || cc.on;
     bool dirty = false;
     proto("INFO engine=hy4-serve-0 arch=hy4flash backend=hip model=%s layers=%d vocab=%d chunk=%d session_reuse=%d drafter=%s images=%d conversation_cache=%d", base.c_str(), r.c.n_layers, V, r.Tc,
@@ -504,14 +503,14 @@ inline int hy4_serve_main(const ServeOpts& o) {
         int start = 0;
         bool from_ck = false;
         if (!has_images && reuse && fwd > 0 && (int)tok.size() >= fwd) {
-            const int n = ConvCache::common(tok.data(), fwd, q.ids);
+            const int n = cc_common(tok.data(), fwd, q.ids);
             if (n == fwd && fwd < T0) start = fwd;
             // the prompt is exactly the resident tokens (a DFly2 window stopped inside its accepted rows by STOP, the token limit or a hold, and the
             // request continues from there): its last token is read again for the logits, as a verify step rewrites a position, instead of everything
             else if (n == fwd && fwd == T0 && fwd > 1) start = fwd - 1;
             else if (cc.on && n > 0) {
-                const int s_live = cc.start_for(n, fwd, T0);
-                const int s_ck = (cc.ck_pos > 0 && cc.ck_pos <= fwd) ? cc.start_for(n, cc.ck_pos, T0) : -1;
+                const int s_live = cc_start_for(n, fwd, T0, r.ring, r.c.window);
+                const int s_ck = cc.ck_pos <= fwd ? cc_start_for(n, cc.ck_pos, T0, r.ring, r.c.window) : -1;
                 if (s_live > 0 && s_live >= s_ck) start = s_live;
                 else if (s_ck > 0) {
                     start = s_ck;
@@ -519,31 +518,36 @@ inline int hy4_serve_main(const ServeOpts& o) {
                 }
             }
         }
-        ConvCache::Pick pk;
+        CcPick pk;
         if (cc.on && !has_images) {
             pk = cc.best(q.ids);
-            if (pk.ent < 0 || pk.start <= start + 256) pk = ConvCache::Pick();
+            if (pk.start - start <= 256) pk = {};
         }
         const bool same_conv = start > 0 && (cc.ck_pos > 0 ? start >= cc.ck_pos - 64 : fwd - start <= 512);
-        if (cc.on && dirty && fwd >= cc.min_tokens && (pk.ent >= 0 || !same_conv)) {
+        if (cc.on && dirty && fwd >= cc.min_tokens && (pk || !same_conv)) {
             cc.park(r, tok, fwd);
             dirty = false;
         }
-        if (pk.ent >= 0) {
+        if (pk) {
             std::string cerr;
-            if (cc.restore(r, pk, cerr)) {
+            const CcRestore result = cc.restore(r, pk, q.ids, cerr);
+            if (result == CcRestore::restored) {
                 start = pk.start;
                 from_ck = false;
                 dirty = false;
             } else {
-                fprintf(stderr, "[convcache] %s: reading the prompt instead\n", cerr.c_str());
-                start = 0;
-                from_ck = false;
+                if (result == CcRestore::partial) {
+                    // A payload read may already have overwritten the resident ring or sparse rows.
+                    // Forward from zero so each attended row and completed pool group is rebuilt.
+                    start = 0;
+                    from_ck = false;
+                    dirty = false;
+                }
+                fprintf(stderr, "[convcache] %s: %s\n", cerr.c_str(), start > 0 ? "using resident state" : "reading the prompt instead");
             }
-        } else if (from_ck) {
-            cc.restore_checkpoint(r);
         }
-        if (start == 0 || pk.ent >= 0) cc.ck_pos = -1;
+        if (from_ck) cc.restore_checkpoint(r);
+        if (start == 0) cc.ck_pos = -1;
         tok.assign(q.ids.begin(), q.ids.end());
         fwd = 0;
         if (start > 0) proto("RESUME %d", start);

@@ -451,8 +451,7 @@ bool EngramIO::open(const std::string& shard, const uint8_t* sec2, size_t sec2_b
     if (!hdr.open(shard, err)) return false;
     if (hdr.header().profile != strata::artifact::StrataProfile::EngramShard) { err = "not an EngramShard profile: " + shard; return false; }
     sec4_off_ = hdr.header().sections[4].file_offset;
-    uint8_t sha[32];
-    std::memcpy(sha, hdr.header().sections[4].sha256, 32);
+    std::memcpy(section_digest_, hdr.header().sections[4].sha256, sizeof section_digest_);
     hdr.close();
     if (!pf_.open(shard, err)) return false;
     if (sec4_off_ % ENGRAM_PAGE) { err = "section 4 offset not 4 KiB aligned"; return false; }
@@ -468,7 +467,7 @@ bool EngramIO::open(const std::string& shard, const uint8_t* sec2, size_t sec2_b
         const size_t idx_bytes = (size_t)n * 12;
         const size_t data_off = ((64 + idx_bytes + 63) / 64) * 64;
         const size_t data_bytes = (size_t)n * ENGRAM_ROW_BYTES;
-        if (fmt == 8 && rb == ENGRAM_ROW_BYTES && std::memcmp(sec2 + 16, sha, 32) == 0 && data_off + data_bytes <= sec2_bytes && n > 0) {
+        if (fmt == 8 && rb == ENGRAM_ROW_BYTES && std::memcmp(sec2 + 16, section_digest_, sizeof section_digest_) == 0 && data_off + data_bytes <= sec2_bytes && n > 0) {
             seed_n_ = n;
             seed_ids_.resize(n);
             seed_data_.assign(sec2 + data_off, sec2 + data_off + data_bytes);
