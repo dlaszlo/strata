@@ -3,6 +3,7 @@ from contextvars import ContextVar
 from functools import wraps
 import hashlib
 import json
+import mmap
 import os
 from pathlib import Path
 import re
@@ -105,6 +106,17 @@ def run_path(run_dir):
     if plan.exists() and json.loads(plan.read_bytes()).get("dry_run") is True:
         raise ValueError("cannot launch a measurement server in a dry-run directory")
     return root
+
+
+def inkling_rid_supported(pid, *, proc=Path("/proc")):
+    """Recognize the running Inkling binary with the expert recorder and GEN/BGEN rid parser."""
+    # Both strings were introduced by the recorder change. Inspect the running executable so replacing the
+    # configured file cannot change the capability of a process that has already started.
+    try:
+        with (proc / str(pid) / "exe").open("rb") as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as data:
+            return data.find(b"STRATA_EXPERT_RECORD\0") >= 0 and data.find(b"bad rid\0") >= 0
+    except (OSError, ValueError):
+        return False
 
 
 def conversation_cache_args(run_dir, args, supports):

@@ -319,8 +319,8 @@ from serve.server_parts.http_api import (  # noqa: F401  (moved unchanged, file 
 )
 from serve.frontend import RENDER_CALLS
 from serve.server_parts.measurement import (
-    ACTIVE_REQUEST, REQUEST_ID_HEADER, Measurement, conversation_cache_args as measurement_cache_args,
-    native_dispatch, note_native_image_count, note_native_result, note_picture,
+    ACTIVE_REQUEST, REQUEST_ID, REQUEST_ID_HEADER, Measurement, conversation_cache_args as measurement_cache_args,
+    inkling_rid_supported, native_dispatch, note_native_image_count, note_native_result, note_picture,
 )
 from serve.server_parts.openai_api import (  # noqa: F401  (moved unchanged, file split)
     LPLines,
@@ -893,6 +893,7 @@ class StrataEngine:
         measurement = measurement if measurement is not None else getattr(self, "_measurement", None)
         self._measurement = measurement
         self._measurement_role = engine_role or getattr(self, "_measurement_role", "main")
+        self._measurement_rid_proc = None
         normalized_args = args
         measurement_run = os.environ.get("STRATA_MEASUREMENT_RUN_DIR")
         if measurement_run:
@@ -1187,6 +1188,8 @@ class StrataEngine:
                 if log:
                     self.log.close()
                 raise
+            if self.inkling_engine and inkling_rid_supported(proc.pid):
+                self._measurement_rid_proc = proc
         self._measurement_generation = (self.gen, observed_launch.id) if observed_launch is not None else (None, None)
         self._measurement_attempt = observed_launch
         # pipelined groups (the engine says how many it runs: INFO batch_groups; older engines: the args).  A pipelined
@@ -1243,6 +1246,17 @@ class StrataEngine:
     def _launch_id_for(self, generation):
         born, launch_id = getattr(self, "_measurement_generation", (None, None))
         return launch_id if born == generation else None
+
+    def _inkling_rid_key(self, cancel, proc, embeddings):
+        if (embeddings or proc is None or proc is not getattr(self, "_measurement_rid_proc", None)
+                or getattr(cancel, "_strata_measurement", None) is None):
+            return ""
+        rid = getattr(cancel, "_strata_request_id", None)
+        if rid is None:
+            return ""
+        if type(rid) is not str or not REQUEST_ID.fullmatch(rid):
+            raise ValueError("invalid Inkling measurement request ID")
+        return f" rid={rid}"
 
     def _pump(self):
         proc, lines = self.proc, self.lines             # this process's: a restart replaces both (#344)
@@ -1779,12 +1793,14 @@ class StrataEngine:
         on = sampling.get("experimental_speed_projection")
         return f" cvec={int(on)}" if isinstance(on, bool) else ""
 
-    def _send(self, text: str):
+    def _send(self, text: str, *, proc=None):
+        # A tagged head must go to the process whose parser was checked, even across a restart.
         btrace("send>", text[:60])
         try:
             with self.wlock:
-                self.proc.stdin.write(text + "\n")
-                self.proc.stdin.flush()
+                target = self.proc if proc is None else proc
+                target.stdin.write(text + "\n")
+                target.stdin.flush()
         except (OSError, AttributeError, ValueError):    # the pipe is gone (or a restart's close() took the process;
             # #6055: close() closed stdin - a write then raises ValueError, which reached the client as a 400 "malformed")
             if getattr(self, "closing", False):
@@ -2463,6 +2479,8 @@ class StrataEngine:
                     pic_solo = getattr(self, "q4s", False) and bool((sampling or {}).get("strata_hy4_images"))   # Qwen4 pictures (strata-q4-lite): the engine reads them as the single request (GEN, image= keys) while nothing else runs
                     solo = alone and (left > 1 or pic_solo) and (pic_solo or not (not embeddings and self._turn_in_slot(prompt)))
                 if solo:
+                    proc = self.proc
+                    rid_key = self._inkling_rid_key(cancel, proc, embeddings)
                     if getattr(self, "inkling_engine", False) and self.batch:
                         if (self.batch == 1 and not self._side_note_said and len(self.slot_held[0]) >= self.SIDE_REQUEST_MIN
                                 and len(prompt) < self.SIDE_REQUEST_MIN and self._slot_prefix(0, prompt, {}) < self.INKLING_ROUTE_MIN):
@@ -2476,11 +2494,17 @@ class StrataEngine:
                         solo_leg = (list(prompt), len(out), self.gen)
                     pf = self.pen_from_key(orig_len, len(prompt))
                     head = f"GENI {left}{leg_keys()}{pf} {embeddings}" if embeddings else f"GEN {left}{leg_keys()}{pf}"
+                    head += rid_key
                     self._last_done = None                  # (#879: this request's DONE decides below)
                     deadline = getattr(cancel, "_strata_queue_deadline", None)
                     if deadline is not None and time.monotonic() >= deadline:
                         raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
-                    self._send(f"{head} {','.join(str(int(t)) for t in prompt)}")
+                    launch_id = self._launch_id_for(born)
+                    line = f"{head} {','.join(str(int(t)) for t in prompt)}"
+                    if rid_key:
+                        self._send(line, proc=proc)
+                    else:
+                        self._send(line)
                     if deadline is not None:
                         cancel._strata_queue_deadline = None
                     started = getattr(cancel, "_strata_queue_started", None)
@@ -2489,7 +2513,6 @@ class StrataEngine:
                     phase = "solo"
                     self._ctl_mode, self._ctl_result, self._yielded = "solo", None, None
                     self._ctl_erred = False
-                    launch_id = self._launch_id_for(born)
                     native_dispatch(cancel, prompt, left, born, 0, head, sampling, launch_id)
                     def others():
                         with self.slot_cv:
@@ -2616,6 +2639,9 @@ class StrataEngine:
                     sr = " slot_read=1" if self.slot_read else ""    # (the engine may answer without a token: adm_from)
                     head = (f"BGENI {slot} {left}{leg_keys()}{pf} {embeddings}" if embeddings
                             else f"BGEN {slot} {left}{leg_keys()}{pf}{sr}")
+                    proc = self.proc
+                    rid_key = self._inkling_rid_key(cancel, proc, embeddings)
+                    head += rid_key
                     live = {"slot": slot, "request_id": getattr(cancel, "_strata_request_id", None),
                             "state": "reading", "prompt_tokens": len(prompt), "prompt_read": 0, "generated": 0,
                             "started": began, "first_token": None}
@@ -2626,7 +2652,12 @@ class StrataEngine:
                     self._last_done = None                  # (#879: this admission's DONE decides below)
                     if COALESCE_PREFILL > 1 and not embeddings:
                         self._coalesce(cancel, prompt)
-                    self._send(f"{head} {','.join(str(int(t)) for t in prompt)}")
+                    launch_id = self._launch_id_for(born)
+                    line = f"{head} {','.join(str(int(t)) for t in prompt)}"
+                    if rid_key:
+                        self._send(line, proc=proc)
+                    else:
+                        self._send(line)
                     if deadline is not None:
                         cancel._strata_queue_deadline = None
                     started = getattr(cancel, "_strata_queue_started", None)
@@ -2640,7 +2671,6 @@ class StrataEngine:
                     phase = "admit"
                     self._ctl_mode, self._ctl_result, self._yielded = "batch", None, None
                     self._ctl_erred = False
-                    launch_id = self._launch_id_for(born)
                     native_dispatch(cancel, prompt, left, born, slot, head, sampling, launch_id)
                     asked = False
 
@@ -3033,10 +3063,12 @@ class StrataEngine:
             if embeddings or int(max_new) != 0:
                 raise ValueError("prefill_only is a text prompt and max_new 0")
             head = "GEN 0 prefill=1"
+        head += self._inkling_rid_key(cancel, proc0, embeddings)
+        launch_id = self._launch_id_for(born)
         line = f"{head} {','.join(str(int(t)) for t in ids)}\n"   # (a bad id stays the request's own ValueError)
         try:
-            self.proc.stdin.write(line)
-            self.proc.stdin.flush()
+            proc0.stdin.write(line)
+            proc0.stdin.flush()
         except (OSError, ValueError, AttributeError, EngineDied):   # the pipe is gone: the engine died (not the client)
             if getattr(self, "closing", False):         # #6055: or close() closed it (a write then raises ValueError)
                 raise EngineClosing("this instance is draining; retry against the next instance") from None
@@ -3054,7 +3086,6 @@ class StrataEngine:
         stall_s = ENGINE_STALL_S or 0.0
         stall_state: dict = {}
         try:
-            launch_id = self._launch_id_for(born)
             native_dispatch(cancel, ids, int(max_new), born, 0, head, sampling, launch_id)
             while True:
                 wait = 10.0
