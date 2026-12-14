@@ -1,5 +1,6 @@
 // hy4_cpu_experts.cpp - see hy4_cpu_experts.h
 #include "hy4_cpu_experts.h"
+#include "hy4_expert_record.h"
 #include "hy4_cpu_k512.h"
 
 #include <algorithm>
@@ -284,6 +285,7 @@ struct Job {
     const float* w = nullptr;
     const uint8_t* use = nullptr;
     float* zout = nullptr;
+    uint16_t* skipped_rows = nullptr;
     bool accum = false;
     bool hi = false;
     double t_post = 0;
@@ -1313,6 +1315,23 @@ struct ColdStore {
 #endif
     int io_mode = 0;  // 0 = direct (O_DIRECT / FILE_FLAG_NO_BUFFERING), 1 = buffered, 2 = buffered + POSIX_FADV_DONTNEED
     uint64_t file_size = 0;  // size of the file when it was opened: a read may come back short only past this point
+    struct ReadObservation {
+        ColdUse io;
+        uint64_t gate_use = 0;
+    };
+    std::unique_ptr<ReadObservation[]> observations;
+    ColdTrace* trace = nullptr;
+
+    void bind_trace(int slot, int64_t key, int64_t evicted, bool prefetch) {
+        auto& o = observations[slot];
+        o = {};
+        o.io.key = static_cast<int>(key);
+        o.io.slot = slot;
+        o.io.evicted = static_cast<int>(evicted);
+        o.io.prefetch = prefetch;
+        o.io.queued = now_ns();
+    }
+
     size_t slot_bytes = 0;
     size_t sector_align = 4096;
     int nslots = 0;
@@ -1376,7 +1395,7 @@ struct ColdStore {
     // not read must never reach the computation as zeros. Only a tail past the end of the file may be missing: a request is
     // rounded up to the I/O alignment, so the last body of a file that is not padded to it ends before the request does; that
     // tail is padding and is set to zero. set_cold checks that every cold body ends inside the file.
-    bool read_chunk(uint64_t off, uint8_t* dst, size_t len, bool job_read) {
+    bool read_chunk(uint64_t off, uint8_t* dst, size_t len, bool job_read, uint64_t* actual = nullptr) {
         if (injected_failure(job_read)) return false;
         const size_t need = off >= file_size ? 0 : (size_t)std::min<uint64_t>((uint64_t)len, file_size - off);
         const size_t lim = injected_short(job_read) ? (len / 2) & ~(std::max<size_t>(4096u, sector_align) - 1u) : len;
@@ -1412,12 +1431,13 @@ struct ColdStore {
             got += (size_t)n;
         }
         if (ev) CloseHandle(ev);
-        if (!ok) return false;
+        if (!ok) { if (actual) *actual = got; return false; }
 #else
         while (got < lim) {
             const ssize_t n = ::pread(fd, dst + got, lim - got, (off_t)(off + got));
             if (n < 0) {
                 if (errno == EINTR) continue;
+                if (actual) *actual = got;
                 return false;
             }
             if (n == 0) break;
@@ -1425,6 +1445,7 @@ struct ColdStore {
         }
         if (io_mode == 2) posix_fadvise(fd, (off_t)off, (off_t)len, POSIX_FADV_DONTNEED);
 #endif
+        if (actual) *actual = got;
         if (got < need) {
             short_reads.fetch_add(1, std::memory_order_relaxed);
             std::fprintf(stderr, "[cpuexp] cold: short read of the .strata file at offset %llu: wanted %zu bytes, got %zu\n",
@@ -1493,7 +1514,15 @@ struct ColdStore {
         sched.start(
             std::max(1, nreaders), nslots,
             [this](int /*file_idx*/, uint64_t off, uint8_t* dst, size_t len) -> bool {
-                return read_chunk(off, dst, len, true);
+                if (!observations) return read_chunk(off, dst, len, true);
+                auto& io = observations[(dst - mem) / slot_bytes].io;
+                ColdRead read{off, 0, len, static_cast<uint64_t>(now_ns())};
+                const bool ok = read_chunk(off, dst, len, true, &read.bytes);
+                read.ok = ok;
+                read.completed = now_ns();
+                if (io.count < static_cast<int>(io.reads.size())) io.reads[io.count++] = read;
+                else io.count = static_cast<int>(io.reads.size()) + 1;
+                return ok;
             },
             [this](const strata::core::StreamExpertReq& req, int& out_slot, uint8_t*& out_dst) -> bool {
                 std::lock_guard<std::mutex> lk(slot_mu);
@@ -1506,6 +1535,7 @@ struct ColdStore {
                     if (slots[s].tick < bt) { bt = slots[s].tick; best = s; }
                 }
                 if (best < 0) return false;
+                if (observations) bind_trace(best, req.key, slots[best].key, true);
                 if (slots[best].key >= 0) where.erase(slots[best].key);
                 slots[best].key = req.key;
                 slots[best].tick = ++tick;
@@ -2341,7 +2371,11 @@ void CpuExperts::Impl::plan(const Job& J, int t0, int Tc) {
             const bool want = J.use ? J.use[q] != 0 : true;
             if (!want) continue;
             const int32_t e = J.idx[q];
-            if (e < 0 || e >= E || !(lr[e].body || lr[e].cold)) { ++skipped; continue; }
+            if (e < 0 || e >= E || !(lr[e].body || lr[e].cold)) {
+                ++skipped;
+                if (J.skipped_rows) J.skipped_rows[t0 + t] |= uint16_t(1u << s);
+                continue;
+            }
             ++cnt[e];
             tok_used[t] = 1;
         }
@@ -2657,6 +2691,7 @@ void CpuExperts::Impl::cold_issue() {
             if (best < 0) break;  // everything pinned by the wave being computed
             const int a = next_miss;
             ColdStore::Slot& sl = cs->slots[best];
+            if (cs->observations) cs->bind_trace(best, (int64_t)cold_layer * E + act_e[a], sl.key, false);
             if (sl.key >= 0) cs->where.erase(sl.key);
             sl.key = (int64_t)cold_layer * E + act_e[a];
             sl.tick = ++cs->tick;
@@ -2690,8 +2725,14 @@ void CpuExperts::Impl::cold_wait() {
     for (int a = nxt_a0; a < nxt_a1; ++a) {
         const int sl = act_slot[a];
         if (sl >= 0) {
-            if (auto* stp = cs->sched.slot_state(sl))
+            if (auto* stp = cs->sched.slot_state(sl)) {
+                if (cs->trace) {
+                    cs->observations[sl].io.gate_late =
+                        stp->proj_ready[0].load(std::memory_order_acquire) == strata::core::kProjPending ||
+                        stp->proj_ready[1].load(std::memory_order_acquire) == strata::core::kProjPending;
+                }
                 if (!stp->wait_gate_up()) cold_read_failed(sl);
+            }
         }
     }
     st.cold_wait_s += now_s() - t0;
@@ -2790,7 +2831,21 @@ void CpuExperts::Impl::run_job(int tid) {
         if (cold_job) {
             // waves: [resident + cache hits] then the cold misses as their reads complete; combine once at the end
             for (int w = 0;; ++w) {
-                if (tid == 0) cold_advance(w);
+                if (tid == 0) {
+                    cold_advance(w);
+                    if (cs->trace && !wave_finished) {
+                        const uint64_t gate_use = ColdStore::now_ns();
+                        for (int a = cur_a0; a < cur_a1; ++a) {
+                            const int sl = act_slot[a];
+                            if (sl < 0) continue;
+                            const auto* state = cs->sched.slot_state(sl);
+                            cs->trace->observe_gate(
+                                state->proj_ready[0].load(std::memory_order_acquire) == strata::core::kProjReady,
+                                state->proj_ready[1].load(std::memory_order_acquire) == strata::core::kProjReady);
+                            cs->observations[sl].gate_use = gate_use;
+                        }
+                    }
+                }
                 bar.wait(sense);
                 if (wave_finished) break;
                 const int a0 = cur_a0, na = cur_a1 - cur_a0;
@@ -2805,8 +2860,35 @@ void CpuExperts::Impl::run_job(int tid) {
                     for (int a = cur_a0; a < cur_a1; ++a) {
                         const int sl = act_slot[a];
                         if (sl >= 0) {
-                            if (auto* stp = cs->sched.slot_state(sl))
+                            if (auto* stp = cs->sched.slot_state(sl)) {
+                                if (cs->trace)
+                                    cs->observations[sl].io.down_late = stp->proj_ready[2].load(std::memory_order_acquire)
+                                        == strata::core::kProjPending;
                                 if (!stp->wait_down()) cold_read_failed(sl);
+                            }
+                            if (cs->trace) {
+                                auto& o = cs->observations[sl];
+                                ColdUse use = o.io;
+                                use.hit = w == 0;
+                                if (use.hit) {
+                                    // Reads belong to the wave which filled this slot.
+                                    use.count = 0;
+                                    use.evicted = -1;
+                                    use.queued = 0;
+                                }
+                                const Rec& r = cold_lr[act_e[a]];
+                                const size_t align = std::max<size_t>(4096, cs->sector_align);
+                                use.body_bytes = r.body_bytes;
+                                use.aligned_bytes = (r.body_bytes + align - 1) & ~(align - 1);
+                                use.gate_up_bytes = std::min(use.aligned_bytes, (r.dn_off + align - 1) & ~(align - 1));
+                                use.subblock = t0;
+                                use.wave = w;
+                                use.gate_use = o.gate_use;
+                                use.down_use = ColdStore::now_ns();
+                                if (use.key != cold_layer * E + act_e[a] || use.count > (int)use.reads.size())
+                                    ++cs->trace->drops;
+                                else cs->trace->add(use);
+                            }
                         }
                     }
                 }
@@ -3296,7 +3378,8 @@ bool CpuExperts::arena_locked() const { return p_->locked; }
 double CpuExperts::load_seconds() const { return p_->t_load; }
 int CpuExperts::n_threads() const { return p_->nth; }
 
-void CpuExperts::submit(int layer, int T, const float* z, const int32_t* idx, const float* w, const uint8_t* use, float* zout, bool accumulate) {
+void CpuExperts::submit(int layer, int T, const float* z, const int32_t* idx, const float* w,
+                        const uint8_t* use, float* zout, bool accumulate, uint16_t* skipped_rows) {
     Impl& I = *p_;
     wait();
     if (T <= 0 || layer < 0 || layer >= I.nlayers) return;
@@ -3326,6 +3409,7 @@ void CpuExperts::submit(int layer, int T, const float* z, const int32_t* idx, co
     j.w = w;
     j.use = use;
     j.zout = zout;
+    j.skipped_rows = skipped_rows;
     j.accum = accumulate;
     j.hi = I.hi;
     j.t_post = now_s();
@@ -3383,6 +3467,15 @@ bool CpuExperts::hi_activations() const { return p_->hi; }
 
 CpuExpertStats CpuExperts::stats() const { return p_->st; }
 void CpuExperts::reset_stats() { p_->st = CpuExpertStats(); }
+void CpuExperts::record_cold(ColdTrace* trace) {
+    if (!p_->cs) return;
+    if (trace && !p_->cs->observations)
+        p_->cs->observations.reset(new ColdStore::ReadObservation[p_->cs->nslots]);
+    p_->cs->trace = trace;
+}
+size_t CpuExperts::cold_slot_bytes() const { return p_->cs ? p_->cs->slot_bytes : 0; }
+int CpuExperts::cold_slots() const { return p_->cs ? p_->cs->nslots : 0; }
+
 
 void CpuExperts::prefetch_cold(int layer, const int32_t* experts, int n) {
     Impl& I = *p_;

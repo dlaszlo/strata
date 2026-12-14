@@ -33,6 +33,7 @@ struct SpecCfg {
 struct SpecStats {
     long chk_rows = 0, chk_bad = 0;
     long spec_iters = 0, plain_iters = 0, plain_after_draft = 0, tokens = 0, accepted = 0, verified_slots = 0, drafted = 0, probes = 0, backoffs = 0;
+    long discarded = 0;
     long tree_steps = 0, tree_branch_hits = 0, prob_iters = 0;
     long hist[9] = {};  // accepted drafts per verify step
     double t_draft = 0, t_verify = 0, t_plain = 0, t_spec_total = 0;
@@ -249,6 +250,8 @@ public:
         std::mt19937_64 local_rng(samp && samp->seed ? samp->seed : 0x57A7A123456789ABull);
         if (prob_mode && !rng) rng = &local_rng;
         int fwd = (int)tok.size();
+        const auto before = r.expert_trace ? S : SpecStats{};
+        const auto rows_before = r.forward_rows;
         auto push_emit = [&](int t) -> bool {
             tok.push_back(t);
             ++made;
@@ -313,6 +316,10 @@ public:
                 break;
             }
             const double tdraft = (now_s() - td0) * 1000.0;
+            if (!cfg.nodraft) {
+                S.drafted += tr.M - 1;
+                if (r.expert_trace) r.expert_trace->draft(a + 1, tr.M - 1);
+            }
             if (cfg.sabotage) {
                 static uint64_t xs = 88172645463325252ull;
                 tr.M = Kd + 1;
@@ -332,7 +339,6 @@ public:
                 tr.build_anc();
             }
             S.t_draft += tdraft;
-            S.drafted += (tr.M - 1);
             int T = choose_m(tr);
             if (T > tr.M) T = tr.M;
             tr.M = T;
@@ -364,12 +370,12 @@ public:
                 r.vcache_frozen = true;
             }
             const double tv0 = now_s();
-            if (!is_branched) {
+            if (r.expert_trace) r.trace_tree = &tr;
+            if (!is_branched)
                 for (int i = 1; i < T; ++i) tok.push_back(tr.tok[i]);
-                if (!r.forward_step(tok.data(), a, T, err, nullptr)) { r.vcache_frozen = chk_fr_was; finish = "error"; break; }
-            } else {
-                if (!r.forward_step(tok.data(), a, T, err, &tr)) { r.vcache_frozen = chk_fr_was; finish = "error"; break; }
-            }
+            const bool verified = r.forward_step(tok.data(), a, T, err, is_branched ? &tr : nullptr);
+            if (r.expert_trace) r.trace_tree = nullptr;
+            if (!verified) { r.vcache_frozen = chk_fr_was; finish = "error"; break; }
             r.head(T, 0);
             int path[9] = {};
             int n = 0;
@@ -501,10 +507,30 @@ public:
             for (int i = 1; i <= n && alive; ++i) alive = push_emit(tr.tok[path[i]]);
             if (alive) alive = push_emit(nxt);
             fwd = std::min(fwd, (int)tok.size());
+            S.discarded += (a + 1 + n) - fwd;
+            if (r.expert_trace) r.expert_trace->finish_verify(path, fwd - a, n + 1, T);
             const double itms = (now_s() - ti0) * 1000.0;
             S.t_spec_total += itms;
             note_iter(itms, n + 1, true);
             if (!alive) break;
+        }
+        if (r.expert_trace) {
+            const auto steps = (S.spec_iters - before.spec_iters) - (S.plain_after_draft - before.plain_after_draft);
+            const auto offered = S.verified_slots - before.verified_slots;
+            const auto accepted = S.accepted - before.accepted;
+            const auto discarded = S.discarded - before.discarded;
+            auto& work = r.trace_spec_work;
+            work[er::Hy4Work::decode] += (S.plain_iters - before.plain_iters) +
+                                         (S.plain_after_draft - before.plain_after_draft) + (S.chk_rows - before.chk_rows);
+            work[er::Hy4Work::verify] += offered + steps;
+            work[er::Hy4Work::drafts] += S.drafted - before.drafted;
+            work[er::Hy4Work::kept] += steps + accepted - discarded;
+            work[er::Hy4Work::rejected] += offered - accepted;
+            work[er::Hy4Work::discarded] += discarded;
+            work[er::Hy4Work::verify_steps] += steps;
+            work[er::Hy4Work::offered] += offered;
+            work[er::Hy4Work::accepted] += accepted;
+            r.trace_spec_rows += r.forward_rows - rows_before;
         }
         made_out = made;
         return std::min(fwd, (int)tok.size());

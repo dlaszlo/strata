@@ -64,6 +64,7 @@
 #define hipEventDestroy cudaEventDestroy
 #define hipEventQuery cudaEventQuery
 #define hipEventDisableTiming cudaEventDisableTiming
+#define hipEventBlockingSync cudaEventBlockingSync
 #define hipEventRecord cudaEventRecord
 #define hipEventSynchronize cudaEventSynchronize
 #define hipEventElapsedTime cudaEventElapsedTime
