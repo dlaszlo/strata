@@ -38,6 +38,7 @@
 #include "strata/qwen35/context_fit.hpp"
 #include "strata/qwen35/engine.hpp"
 #include "strata/qwen35/sampling.hpp"
+#include "strata/qwen35/speculation.hpp"
 #include "strata/qwen35/expert_info.hpp"
 #include "strata/qwen35/hybrid_fit.hpp"
 #include "q36_kernels.cuh"
@@ -3955,14 +3956,15 @@ struct Engine {
     /// One speculative step with D MTP drafts (greedy): `x` is the next token (decided, not processed); `fix` the
     /// tokens of the rows the block must redo first (the drafts the last window accepted, seeded by hmain rows
     /// 0 .. fix.size() - 1 of that window).  Drafts d1 .. dD, then the window [x, d1 .. dD] through the main model;
-    /// returns the accepted count a and writes the picks of rows 0 .. a (row a's pick is the token after them).
+    /// returns the drafts offered and accepted, and writes the picks of rows 0 .. a (row a's pick follows them).
     /// `cancel`: a stop asked for before the state moves keeps only x (the caller then emits no draft), so that a request
     /// stopped mid-answer leaves the state at the tokens it has shown: a conversation that continues from them (the server's
     /// hand-over of a stopped request to a batch slot) reuses it instead of reading them again.
-    int spec_step(int x_tok, const std::vector<int32_t>& fix, int D, std::vector<int32_t>& drafts, int32_t* picks,
-                  const std::atomic<bool>* cancel = nullptr) {
+    strata::qwen35::SpecStep spec_step(int x_tok, const std::vector<int32_t>& fix, int D,
+                                      std::vector<int32_t>& drafts, int32_t* picks,
+                                      const std::atomic<bool>* cancel = nullptr) {
         const int N = (int) m->g.n_embd;
-        if (main_hybrid) D = std::min<int>(D, (int) (kRebalanceEvery - pos % kRebalanceEvery) - 1);
+        D = strata::qwen35::spec_draft_limit(D, pos, main_hybrid ? kRebalanceEvery : 0);
         const int T0 = (int) fix.size() + 1;   // the redo rows and the row of x
         CK(cudaStreamSynchronize(st));
         // rows of the first MTP call: (hmain row i, fix[i]) at positions pos - fix.size() + i, then (hlast, x) at pos
@@ -4018,7 +4020,7 @@ struct Engine {
         pos += a + 1;
         after_rows(a + 1);
         ckpt_maybe();   // (a speculative step crossed a multiple of the checkpoint interval)
-        return a;
+        return {D, a};
     }
 
     /// The first prompt after load ran at about half speed (pp4096 rep 0: ~1770 tok/s against ~3290): the GPU's code
@@ -5224,7 +5226,8 @@ struct Serve {
         static const bool pen_prompt = strata::kernels::penalty_counts_prompt(std::getenv("STRATA_PENALTY_PROMPT"));
         std::vector<int32_t> hist = strata::qwen35::penalty_history_start(ids, pen_prompt);
         const auto d0 = Clock::now();
-        long long produced = 0, offered = 0, accepted = 0;
+        long long produced = 0;
+        strata::qwen35::SpecCounts spec_counts;
         const char* finish = "length";
         // greedy requests alone with the MTP block: speculative steps of mtp_d drafts (verified, so the text is the greedy
         // text); sampled ones, and requests beside others, one token at a time
@@ -5288,9 +5291,7 @@ struct Serve {
             if (!emit(nx)) break;
             if (n_active > 0) window();
             if (spec && n_active == 0 && E.pos + E.mtp_d + 1 <= E.ctx) {
-                const int a = E.spec_step(nx, fix, E.mtp_d, drafts, picks, &stop);
-                offered += E.mtp_d;
-                accepted += a;
+                const int a = spec_counts.add(E.spec_step(nx, fix, E.mtp_d, drafts, picks, &stop));
                 // the state now holds x and every accepted draft, whether or not the answer ends inside them (an end of
                 // answer, max_new): the held tokens say so, so a later request that continues this conversation matches them
                 // (a prompt that has the same tokens next reuses the state, any other reads from the start) and never reads
@@ -5316,13 +5317,13 @@ struct Serve {
         E.sess[(size_t) E.cur].pos = E.pos;
         const double decode_ms = ms_since(d0);
         std::printf("DONE %lld %zu %.1f %.1f %s %lld %lld %zu 0 0 0 0 0.0 %lld 0\n", produced, ids.size(), prompt_ms,
-                    decode_ms, finish, accepted, offered, reuse, (long long) fresh);
+                    decode_ms, finish, spec_counts.accepted, spec_counts.offered, reuse, (long long) fresh);
         std::fflush(stdout);
         std::fprintf(stderr, "strata serve: session %d: prompt %zu tokens = %zu reused + %lld read in %.0f ms (%.1f tok/s), "
                      "%lld generated in %.0f ms (%.1f tok/s), drafts accepted %lld of %lld (%s), %d ckpt\n", s, ids.size(), reuse,
                      (long long) fresh, prompt_ms, prompt_ms > 0 ? 1000.0 * (double) fresh / prompt_ms : 0.0, produced,
-                     decode_ms, decode_ms > 0 ? 1000.0 * (double) produced / decode_ms : 0.0, accepted, offered, finish,
-                     E.ckpt_count(ss));
+                     decode_ms, decode_ms > 0 ? 1000.0 * (double) produced / decode_ms : 0.0,
+                     spec_counts.accepted, spec_counts.offered, finish, E.ckpt_count(ss));
         if (E.peer.comp != nullptr) {   // S7: the same request's tier counters (the DONE line above is the launcher's)
             char where[32];
             std::snprintf(where, sizeof where, " session %d", s);
@@ -5665,16 +5666,14 @@ int strata::qwen35::run(int argc, char** argv) {
     const double pp_ms = ms_since(t0);
     const auto t1 = Clock::now();
     if (E.mtp_d > 0 && forced.empty() && !ff) {
-        long long offered = 0, accepted = 0;
+        strata::qwen35::SpecCounts spec_counts;
         std::vector<int32_t> fix, drafts;
         int32_t picks[16];
         int nx = E.greedy();
         while ((int) gen.size() < n_gen) {
             gen.push_back(nx);
             if ((int) gen.size() >= n_gen) break;
-            const int a = E.spec_step(nx, fix, E.mtp_d, drafts, picks);
-            offered += E.mtp_d;
-            accepted += a;
+            const int a = spec_counts.add(E.spec_step(nx, fix, E.mtp_d, drafts, picks));
             fix.assign(drafts.begin(), drafts.begin() + a);
             for (int i = 0; i < a && (int) gen.size() < n_gen; ++i) gen.push_back(drafts[(size_t) i]);
             nx = picks[a];
@@ -5685,8 +5684,8 @@ int strata::qwen35::run(int argc, char** argv) {
         std::printf("\n");
         std::fprintf(stderr, "strata-q36: prompt %zu tokens in %.1f ms, %zu generated in %.1f ms (%.1f tok/s), MTP %d drafts: "
                      "%lld of %lld accepted (%.0f%%)\n", prompt.size(), pp_ms, gen.size(), ms_since(t1),
-                     gen.size() / (ms_since(t1) / 1000.0), E.mtp_d, accepted, offered,
-                     offered ? 100.0 * accepted / offered : 0.0);
+                     gen.size() / (ms_since(t1) / 1000.0), E.mtp_d, spec_counts.accepted, spec_counts.offered,
+                     spec_counts.offered ? 100.0 * spec_counts.accepted / spec_counts.offered : 0.0);
         return 0;
     }
     for (int i = 0; i < n_gen; ++i) {
