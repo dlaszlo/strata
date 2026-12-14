@@ -553,6 +553,120 @@ Detailed replay validates recorded placement and byte traffic. Choosing
 a new Hy4 replacement or cold-wave policy requires separate validation
 against real captures.
 
+## Native Ornith captures
+
+`strata-q36` writes expert-use version 3 with `engine: "ornith"`. Set
+`STRATA_EXPERT_RECORD` to a JSONL path. The default `STRATA_EXPERT_RECORD_MODE` is
+`counters`. Use `detailed` to keep ordered picks and copy events. The recorder takes
+the primary and peer owners from the loader's final slot tables. Each pool names
+its layer. The RAM pools list every backing body of each hybrid layer. A full
+Ornith target row has 40 visits and 320 picks. The optional MTP layer has its own
+visit. Its prompt K/V fill, catch-up passes and proposals are routed draft rows.
+
+Q36 reads IDs after the final top-k operation. GPU-only forwards preserve the IDs
+on the execution stream, including during CUDA Graph replay. Hybrid dispatch
+records the executor from the CPU planner's final decision, after the peer has
+claimed its entries. A CPU skip means that the peer executes the pick without a
+CPU reference computation. The optional diagnostic reference work has its own
+`cpu_shadow` count. Speculation commits the prefix the engine kept in the session.
+It can include accepted inputs beyond the returned answer when solo generation
+ends inside a window. The actual offered count reflects any window shortened at a
+rebalance boundary.
+
+Detailed route rows use the shared lanes. The route adds `q36_path` with
+`resident`, `prompt`, `streamed` or `hybrid`. The booleans
+`q36_peer_planned`, `q36_peer_compare` and `q36_cpu_reference` identify a peer
+planner run, the optional comparison of duplicate card entries, and whether the
+CPU ran a reference computation. A streamed prompt executes on the primary GPU.
+A pick copied from its primary slot uses the `card` lane. A pick copied from host
+RAM uses `staged_ram`, even if the primary or peer also holds a copy. Every staging
+transfer reports its source, bytes including stride padding, first body and
+`body_count` contiguous expert IDs. `unused` describes the whole transfer run.
+The host records when the stream dependency was queued and an upper bound on
+completion. The actual time at which the compute stream needed a staged body
+requires GPU measurement.
+
+The hybrid dispatch records peer input tables and activation bytes, peer output
+rows, the additional activation download when the peer copy goes through RAM,
+and the merged output and mask upload. `tier_in` follows the engine's logical
+input ledger and counts the activation image once. Primary replacements publish
+`install`; peer replacements publish `pending` and then `ready` from a private
+event appended to the peer stream. Replacement records include the previous body
+and the actual body bytes copied into the existing physical slot.
+
+In both modes, `request_end.ornith_work` comes from Q36's dispatch, DMA and
+verification counters. Those counters run with recording on or off. Solo
+offered and accepted counts come from the same request totals as `DONE`. Batch
+requests use the slot totals reported on stderr. The rejected count is the
+difference between offered and accepted. The engine's run totals count the
+proposals and kept rows at commit.
+
+`ornith_evidence` comes from executor picks, transfer observations, comparisons,
+and recorded verdicts. For each hybrid visit with CPU or peer picks, the primary
+uploads one float output vector and one 32-bit mask entry per pick in the visit.
+The recorder verifies those bytes against the observed uploads in both modes.
+Detailed checks also derive that total from the route rows and the header's
+`geometry.n_embd`. Older captures without `n_embd` can still be checked using
+their original evidence. CPU reference rows match peer check rows when Q36's
+card-to-card comparison is disabled. Counters and detailed recordings both
+reject overlapping staging copies.
+
+`ornith_prompt_rows` is the input loop's count of fresh rows actually processed,
+including a prompt interrupted at a chunk boundary. For batched dispatches the
+first row's request owns shared work and traffic once. Each pick still belongs
+to its own request and phase. A request can therefore report shared engine work
+for another slot while retaining the per-expert counts for its own rows. The
+trailer contains the run's ledger after subtracting the startup sample, so
+warmup rows and work do not enter the capture. The checker reconciles the
+request and run totals. In detailed mode it also rebuilds the two card inventories
+and checks every execution lane against the dispatch path and ready copies.
+The detailed simulator checks those lanes again against its own evolving pools.
+A RAM-staged pick can also have a card slot, and only the hybrid peer planner
+can assign a pick to the second card.
+
+Recording uses a bounded ring. The writer thread waits for private transfer
+events and writes the trace. Dispatch only queues observations. Ring exhaustion
+counts drops and invalidates the capture. Startup prints the device and pinned
+host route buffers, pageable packet buffers, and per-packet movement capacity.
+The device allocation is in addition to the placement plan. Detailed replay
+can check observed placement, traffic and demand at the captured capacity. Comparing replacement
+policies requires further policy inputs and a held-out workload.
+
+Q36 advertises `rid` on `READY` in both modes. It accepts
+`rid=<engine_request_id>` on `GEN`, `BGEN`, `GENI` and `BGENI`. A malformed
+value or a repeated `rid=` key is a request error in either mode. Send an image
+request's ID before its embedding path. The trace uses the selected Q36 session
+for solo requests and the explicit slot for batch requests. A missing ID gets a
+launch-local ID. The harness must recognize the process's `READY … rid`
+capability and emit the key on its measured dispatch heads. Its legacy
+Inkling-only capability probe cannot detect Q36.
+
+Use [the Ornith qualification runner](../engine/tests/core/qualify_ornith_expert_record.py)
+with explicit `--engine`, `--model`, `--gpus` and `--output` paths. It uses engine
+stdin and EOF. `primary` and `mixed-stage` exercise streamed primary-only
+execution, `cpu` adds CPU hybrid decode, `peer` exercises all three executors,
+`rebalance` requires replacements on both cards. `verify` exercises batch MTP
+rejection at the output limit, and `verify-accepted` requires a kept batch
+proposal. Run `solo-verify` with `--chunk 255` to check a zero-draft window at
+the rebalance boundary against `DONE`. `multi-chunk` checks four consecutive
+target/MTP prompt pairs. `multi-chunk-interleaved` also requires a decode window
+from slot 1 between each pair of slot 0's chunks. Both multi-chunk cases use
+detailed recording. `resident` needs a primary card with enough space for the
+whole model with its packed weights. The streamed cases use 64 slots per layer,
+one quarter of Ornith's experts. `mixed-stage` opts in to copying both primary
+slots and RAM at that budget. Other streamed cases use full-layer RAM copies.
+The runner keeps prompt staging enabled and checks the engine's placement
+announcement before submitting any requests. The peer cases require all 64
+requested peer slots and live peer execution. The measured placement must leave
+at least 256 MiB beyond the engine's placement allowances on each participating
+card. The base binary is checked using its placement announcement alone.
+The runner records the effective child environment in `launch.json` and the final
+receipt, which also includes the measured headroom. Use `--mode off` and
+`--compare` for protocol parity.
+Add `--baseline-protocol` for a base binary that predates Q36's `rid` capability.
+Record timings separately for overhead qualification.
+
+
 ## Detailed input
 
 `strata-cache-replay` version 1 remains the replay adapter's JSON Lines format for policy verification and fixtures.
@@ -612,7 +726,7 @@ capacity from the following publication points.
 | Strata and Strata fill-only | In `generate.cpp`, after the [primary profile fill](../engine/src/program/generate.cpp#L10604), [stage fills](../engine/src/program/generate.cpp#L10796) and [peer and remote initialization](../engine/src/program/generate.cpp#L11039). When a RAM complement is active, wait for the successful [`pin_cache_complement` call](../engine/src/program/generate.cpp#L12906) or its fallback. [`make_cache_complement_plan`](../engine/src/core/expert_source.cpp#L4054) precedes budget cuts and loan reservations, so capture the final RAM map. With fill-only and an empty start record the constructed empty slots. |
 | Inkling and Tess (CUDA) | After `tier_plan` and `tier_alloc` establish the class owners, the loader copies the bodies and publishes the tables. Take the snapshot after that publication in [`ink_runner.cuh` for the native loader](../engine/src/inkling2/cuda/ink_runner.cuh#L1370) or [the alternate loader](../engine/src/inkling2/cuda/ink_runner.cuh#L2483). Include the actual legacy promotion ring when selected, and any cold-store slots and ticks. |
 | Hy4 | After [`Runner::vcache_init`](../engine/src/hy4flash/run/hy4_graph.hip.h#L717) synchronizes the startup copies and uploads `d_experts`. Capture `vslots`, `vram_flag`, `vscore` and the effective size of the arena, with the live RAM and cold stores. If later startup work releases slots, take the snapshot after that change. |
-| Ornith | At the end of [`place_experts`](../engine/src/qwen35/q36_engine.cu#L4529), after [`open_peer_tier`](../engine/src/qwen35/q36_engine.cu#L4392) and the primary slot-table uploads. Capture each layer's `hy` owners and scores, the peer owners and the host backing. |
+| Ornith | At [recorder startup](../engine/src/qwen35/q36_engine.cu), after placement completes and before warmup. The capture records each layer's primary and peer owners and the live RAM backing. |
 | Comet reference | At the end of `llama_moe_cache::impl::impl` in the reference `src/llama-moe-cache.cpp` (lines 586–608), once the allocated group slot maps have been initialized. A cold capture starts with empty cache slots. A warm capture needs their live owners, class order, clocks and CPU carry. |
 
 - Main Strata reads the actual GPU slot table and RAM complement in the snapshot. Roles `primary` and `peer`

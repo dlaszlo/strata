@@ -3230,11 +3230,13 @@ struct Engine {
         // of consecutive experts from the same source in one copy each.  STRATA_Q36_STREAM_ALL=1: the whole layer from
         // host memory (the first version: PCIe-bound)
         static const bool all = std::getenv("STRATA_Q36_STREAM_ALL") != nullptr;
+        static const bool mixed = std::getenv("STRATA_Q36_STREAM_MIXED") != nullptr;
         const int ne = (int) m->g.n_expert;
         const Hy& H = hy[(size_t) stream_seq[(size_t) i]];
         // fewer than half the experts resident (a 12 GB card): the one whole-layer copy is faster than many small ones
         // (RTX 3060, UD-Q4_K_XL at 37 of 256: pp2048 1970 whole vs 1540 in runs)
-        if (all || 2 * L.n_slots < ne) {
+        // STRATA_Q36_STREAM_MIXED=1 exercises both sources even with a smaller resident set.
+        if (all || (!mixed && 2 * L.n_slots < ne)) {
             const size_t n = L.stride * size_t(ne);
             if (expert_record) expert_stage_copy(stream_seq[i], 0, ne, n, false);
             CK(cudaMemcpyAsync(stage[b], L.hblobs, n, cudaMemcpyHostToDevice, cst));
@@ -4355,6 +4357,8 @@ static bool open_peer_tier(Model& m, Engine& E, int64_t keep0, std::string& err)
     }
     size_t total = tails;
     for (const Layer& L : m.layers) total += L.stride * (size_t) S;
+    if (std::getenv("STRATA_Q36_PLACE_DEBUG"))
+        std::fprintf(stderr, "strata-q36: peer expert placement headroom: %zu MiB\n", (budget - total) >> 20);
     uint8_t* arena = nullptr;
     if (cudaMalloc(&arena, total) != cudaSuccess) {
         const cudaError_t e2 = cudaGetLastError();
@@ -4526,6 +4530,9 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
         }
     }
     if (slots <= 0 && total <= budget2 && total + ((size_t) 256 << 20) <= fr) {
+        if (std::getenv("STRATA_Q36_PLACE_DEBUG"))
+            std::fprintf(stderr, "strata-q36: primary expert placement headroom: %zu MiB\n",
+                         (std::min(budget2, fr - ((size_t) 256 << 20)) - total) >> 20);
         std::vector<uint8_t> blob;
         for (Layer* L : all) {
             CK(cudaMalloc(&L->blobs, L->stride * (size_t) ne + kMmqTail));
@@ -4594,6 +4601,9 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
               (slots > 0 ? ", or fewer --expert-slots" : "");
         return false;
     }
+    if (std::getenv("STRATA_Q36_PLACE_DEBUG"))
+        std::fprintf(stderr, "strata-q36: primary expert placement headroom: %zu MiB\n",
+                     (fr - plan.need - hin.headroom) >> 20);
     // --peer-device: card 0's slots are known now, so the second card takes the ranked experts card 0 does not hold.
     // The tier is a device-1 allocation; card 0's headroom above reserves room for portable pinned mappings.
     // STRATA_Q36_PEER_VS_C0 (a check): the tier is given card 0's OWN experts instead, so both cards compute the same
