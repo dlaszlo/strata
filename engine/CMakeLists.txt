@@ -404,6 +404,15 @@ if(STRATA_BUILD_TESTS)
               "$<TARGET_FILE:main_expert_record_test>" "${CMAKE_CURRENT_BINARY_DIR}/main-expert-record-${mode}" "${mode}")
   endforeach()
 
+  add_executable(ornith_expert_record_test tests/core/ornith_expert_record_test.cpp)
+  target_include_directories(ornith_expert_record_test PRIVATE include)
+  target_link_libraries(ornith_expert_record_test PRIVATE Threads::Threads)
+  foreach(mode counters detailed)
+    add_test(NAME ornith_expert_record_${mode}
+      COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/check_ornith_expert_record.py"
+              "$<TARGET_FILE:ornith_expert_record_test>" "${CMAKE_CURRENT_BINARY_DIR}/ornith-expert-record-${mode}" "${mode}")
+  endforeach()
+
 
   # strata-inkling's hot-expert tier: the Qwen-style adaptive rules over a pool of slots (no GPU)
   add_executable(ink_expert_policy_test tests/core/ink_expert_policy_test.cpp)
