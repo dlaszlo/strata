@@ -203,6 +203,216 @@ completion waits block. The drain uses CPU while decoding packets, aggregating c
 Time detailed capture separately. For numerical parity, run the direct CLI with `INK_LOGITS_HASH=1` and the
 same prompt IDs in both modes. Compare token output and `[logits-hash]` lines.
 
+## Native main Strata captures
+
+Main Strata on CUDA uses `STRATA_EXPERT_RECORD` and `STRATA_EXPERT_RECORD_MODE` as above.
+The header identifies the engine as `strata`. The loader takes the snapshot after profile fills,
+stage and helper placement, prompt-buffer reservations, and the final RAM complement. Each card
+pool has its own slot numbers and physical allocation sizes. The RAM pool lists the live backing
+bodies in address order. The file stage is a snapshot-only RAM scratch pool with the live owners
+and pending reads observed at startup.
+
+Main Strata writes version 3. Readers also accept older v1 and v2 captures. Version 3
+adds `engine_work` to `request_end` and the trailer. The trailer sums the same fields
+across requests. `lookups` includes local card hits and CPU work. `staged` counts
+assignments the GPU reads from mapped RAM or executes from a staged copy. `peer` counts
+resident peer execution. `tail` counts skipped assignments. `copies` counts issued prompt
+staging, verify staging, fetch admissions and fill admissions. Every slot sharing a
+forward gets the dispatch copy count. `drafts` counts executed MTP proposal rows.
+`offered`, `accepted` and `rejected` count the draft branches in recorded target verdicts,
+including provisional branches later discarded. The base token of each window is excluded
+from these three counts. The checker compares engine work with per-expert totals, commits
+and `dispatch_copies`. In detailed mode it also counts the corresponding movement rows.
+For fresh solo text requests that finish at the token limit, `engine_report` also carries
+the independent stdout `DONE` counters. The checker uses them to detect omitted prompt
+or generated rows and to check copied prompt bodies and accepted drafts. The decode pool
+in `DONE` covers a subset of the recorded cache work. Its draft offers exclude discarded
+windows that never reached a verdict.
+
+When MTP runs, `geometry.draft_visit` is the index of the last entry in `geometry.visit_layers`, which points to
+the MTP layer's own expert bodies. Those bodies have their own sizes and card pool. A draft
+forward has `routed_draft_rows` and one executed visit. It contributes routed assignments and
+per-expert draft counters. The checker reports
+`routed_draft_rows` and `partial_target_rows` separately. MTP runs its routed experts during draft generation. Catch-up only updates K/V. Draft generation counts every completed routed launch, including launches whose
+proposals will never reach the verifier.
+
+A draft round and a target verification window are separate executions. For target
+verification, a commit supplies the kept prefix or tree path. An abandoned speculative front
+stage records the prefix of layers that actually ran and keeps zero rows. Explicitly
+tail-skipped assignments count as bypasses. A missing visit or unwritten pick in a scheduled
+layer makes the capture incomplete. Fixed-layout batch padding runs under `batch-padding`.
+Layer-major co-reads use a separate prompt leg. `BCO <slot> rid=<id> <ids>` and the
+later `BGEN <slot> … rid=<id> <ids>` share the same request ID. With a legacy BCO
+command, join `co-read-<slot>` to the next matching BGEN by native slot and order.
+
+Detailed main-engine routes carry `observed_ns`. The replay applies placement events in
+observation order because the drain writes a whole forward together even when its stages
+ran alongside another forward. Card and peer execution lanes are checked against the
+corresponding local and other card pools. A CPU, mapped or staged assignment requires
+that the expert is absent from the executing card's ready pool. A copy on a different
+helper can remain unused. The CPU SSD lane in Main denotes a file-backed
+staging buffer. The explicit direct-read movement records the storage call's returned bytes.
+An mmap access or buffered read alone cannot establish physical disk traffic.
+
+Adaptive uploads and peer refills first emit `pending`. Existing copy fences, including
+layer-local gates, supply `ready`. A RAM exchange reports its copyback and the change of
+backing owner. An exchange that rotates buffers reports the ownership change with zero
+RAM-to-RAM copy bytes. Prompt loans and refills are capacity and installation events.
+Prompt staging reports copied bodies even when routing left the copy unused. Movement
+`sequence` identifies its causing forward when the dispatch owns the movement. A value of
+zero covers request and cache boundaries such as a loan, refill or adaptive round. Prefill
+uses pinned route slabs and private events. The recorder publishes a chunk after its final
+stage submits it. The writer waits for the slabs and copy events before serialization.
+Fills become eligible for the issuing stream at submission because the stream orders the
+hit kernel after the copy. A recorded event supplies the completion upper bound. Ended
+batch slots publish their final draft at the normal MTP poll or settle before `request_end`.
+The bounded ring drops on overflow and marks the capture incomplete. Explicit file
+reads and observed prefetch use, late demand and eviction are recorded separately.
+Page-cache eviction, physical bus bytes and exact GPU consumption times require separate
+measurement.
+
+Native replay reconstructs observed placements at one capacity. Independent Strata policy
+prediction still needs ordered policy inputs, tie decisions and validation checkpoints.
+Custom loop schedules and the optional Foresight swap space still need placement replay qualification. GPU completeness, GPU output parity, and overhead are measured
+separately from the host checker.
+
+### Main Strata request IDs
+
+Main Strata advertises `rid` on its `READY` line. It accepts `rid=<engine_request_id>` among
+the optional keys on `GEN`, `BGEN`, `GENI` and `BGENI`, with the same spelling and validation
+as Inkling. Place the key before the image path on an image command. Session and cancellation
+messages use their usual slot rules. A solo launch uses trace slot 0. A `GEN` in a batch-enabled
+launch uses trace slot 63 and `BGEN` uses its native slot.
+
+The harness should remember the capability on the process that advertised it and extend
+the existing measured-launch ID helper to accept that process. Use
+`cancel._strata_request_id` for the two batch-generator heads and the direct head after
+any prefill override, then pass the same head to `native_dispatch`. Send the same ID
+on a BCO head if the harness schedules a co-read. Keep the older Inkling
+capability probe for builds that do not advertise the key. Join each filename's launch ID,
+request ID and native slot. Map harness slot 0 to trace slot 63 for a solo `GEN` in a
+batch-enabled launch. An image head needs the key inserted before its embedding path.
+
+### Main Strata GPU completeness
+
+These are standalone native stdin sessions. Set the paths to your worktree, local
+q4_lite build and model files. Set `GPU` to the ordered CUDA device list for the K=10
+layer split. After restoring the four original UD-IQ4_XS shards, build the Qwen3.8
+engine with `STRATA_GEOMETRY=flash_next`.
+
+```bash
+set -euo pipefail
+WT=/path/to/strata/worktree
+BUILD=/path/to/q4_lite/build
+MODEL=/path/to/qwen4-trunk.gguf
+PLE=/path/to/qwen4-ple-shard.gguf
+PACK=/path/to/qwen4-native-pack
+PROFILE=/path/to/qwen4-expert-profile.bin
+MTP=/path/to/qwen4-mtp-directory
+GPU='<primary>,<secondary>'
+OUT="$BUILD/qualification"
+Q4_BIN="$BUILD/strata"
+mkdir -p "$OUT"
+
+native_input() {
+    nice -n 19 python3 -c 'import sys; n, gen, rid = sys.argv[1:]; print(f"GEN {gen} rid={rid} " + ",".join(["1"] * int(n))); print("QUIT")' "$@"
+}
+check_trace() {
+    nice -n 19 python3 -IB "$WT/terminal/tools/replay_cache_policy.py" check "$1"
+}
+
+for mode in counters detailed; do
+    trace="$OUT/q4-$mode.jsonl"
+    native_input 257 64 t20-q4 |
+        STRATA_EXPERT_RECORD="$trace" STRATA_EXPERT_RECORD_MODE="$mode" STRATA_ROUTE_TAIL_SKIP=0 \
+        STRATA_NO_ARENA_THP=1 nice -n 19 "$Q4_BIN" --serve --gpu "$GPU" --layer-split 10 --pipeline-windows 0 \
+        --pack "$PACK" --native "$MODEL" --native-dense-gguf "$MODEL" --ple-gguf "$PLE" \
+        --expert-profile "$PROFILE" --expert-cache auto --resident-experts \
+        --prefill 256 --max-context 4096 --kv int8 --vram-reserve-mib 512 --prompt-cache 0 --adapt-every 0 \
+        --spec 2 --suffix-draft 0 --eos-ids 2147483647 > "$OUT/q4-$mode.out" 2> "$OUT/q4-$mode.err"
+    check_trace "$trace"
+done
+```
+
+For Qwen4 expect [E] 256 prompt rows and 64 decode rows. The full row count is 320,
+with 40 × 8 = 320 assignments per row, 102,400 assignments overall and zero drops.
+Check both device ordinals in the detailed routes and the early stage's zero-doorbell
+startup line. A second run with `--mtp "$MTP" --spec 4` appended
+tests v2 and the commit split. Target assignments in that run depend on the accepted
+prefixes and the number of proposals that reached verification.
+
+```bash
+CUDA=/path/to/cuda-toolkit
+NINJA=/path/to/ninja
+CUDA_ARCH='<compute capability without a dot>'
+Q38_BUILD=/path/to/flash_next/build
+Q38=/path/to/qwen38-first-shard.gguf
+Q38_PLE=/path/to/qwen38-ple-shard.gguf
+Q38_PACK=/path/to/qwen38-native-pack
+Q38_PROFILE=/path/to/qwen38-expert-profile.bin
+nice -n 19 cmake -S "$WT/engine" -B "$Q38_BUILD" -G Ninja \
+    -DCMAKE_MAKE_PROGRAM="$NINJA" -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_CUDA_ARCHITECTURES="$CUDA_ARCH" -DCMAKE_CUDA_COMPILER="$CUDA/bin/nvcc" -DCUDAToolkit_ROOT="$CUDA" \
+    -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_INKLING=ON -DSTRATA_GEOMETRY=flash_next -DSTRATA_NATIVE_EXPERTS=ON
+nice -n 19 "$NINJA" -C "$Q38_BUILD" -j4 strata
+Q38_BIN="$Q38_BUILD/strata"
+for mode in counters detailed; do
+    trace="$OUT/q38-$mode.jsonl"
+    native_input 6144 1 t20-q38 |
+        STRATA_EXPERT_RECORD="$trace" STRATA_EXPERT_RECORD_MODE="$mode" STRATA_ROUTE_TAIL_SKIP=0 \
+        nice -n 19 "$Q38_BIN" --serve --gpu "$GPU" --layer-split 10 --pipeline-windows 0 \
+        --pack "$Q38_PACK" --native "$Q38" --ple-gguf "$Q38_PLE" \
+        --expert-profile "$Q38_PROFILE" --expert-cache auto --resident-experts \
+        --prefill 6144 --max-context 8192 --kv int8 --vram-reserve-mib 300 --prompt-cache 0 --adapt-every 0 \
+        --spec 2 --suffix-draft 0 --eos-ids 2147483647 > "$OUT/q38-$mode.out" 2> "$OUT/q38-$mode.err"
+    check_trace "$trace"
+done
+```
+
+For Qwen3.8 expect [E] 6,143 prompt rows and one decode row. The full row count is 6,144,
+with 48 × 10 = 480 assignments per row, 2,949,120 assignments overall and zero drops.
+Both runs use a fresh request and omit speculative proposals. They qualify coverage for
+the paths the device and memory planner actually select. Use the detailed replay command
+above to check the captured placement once the completeness checker passes.
+
+### GPU review qualification
+
+Use the Qwen4 paths above on a CUDA machine. Each case caps the native engine session
+at 118 seconds, including startup. The Python runner uses stdin and stdout. It saves
+the trace, engine output and full-capacity replay under `$BUILD/qualification`.
+Every detailed case checks 320 assignments per full target row, zero drops,
+every recorded assignment against replay, and zero pending
+copies at exit. A path-specific assertion reports when the engine did not reach a path.
+
+```bash
+Q="$WT/engine/tests/core/qualify_main_expert_record.py"
+inputs=(--build "$BUILD" --gpu "$GPU" --model "$MODEL" --ple "$PLE" --pack "$PACK" --profile "$PROFILE")
+timeout 120s nice -n 19 python3 -IB "$Q" default --mode counters "${inputs[@]}" --mtp "$MTP"
+for case in default adapt adapt-overlap peer file batch layer-major pipeline pipeline-stop; do
+    timeout 120s nice -n 19 python3 -IB "$Q" "$case" "${inputs[@]}" --mtp "$MTP"
+done
+# With a locally installed Qwen4 DFlash2 pack
+Q4_DFLASH2_PACK=/path/to/qwen4-dflash2.pack \
+    timeout 120s nice -n 19 python3 -IB "$Q" tree "${inputs[@]}" --mtp "$MTP"
+```
+
+| Case | Expected coverage |
+| --- | --- |
+| `default` | Omit both `--adapt-every` and `--pipeline-windows`. Read 512 prompt rows in multiple chunks and generate 64 tokens with MTP. Automatic pipelined windows resolve to off on CUDA in this build. |
+| `adapt` | Use resident RAM, a single executing card and `--adapt-every 2`. The runner leaves overlap, lag and nowait to the engine defaults. Check `adaptive-swap` and `ram-exchange`. The sm_89 default `STRATA_ADAPT_LAG=2` blocks AdaptGate. Ordinary copy fences still resolve pending swaps for replay. |
+| `adapt-overlap` | Use the same workload with `STRATA_ADAPT_OVERLAP=1`, `STRATA_ADAPT_OVERLAP_RESIDENT=1`, `STRATA_ADAPT_LAG=1` and `STRATA_ADAPT_NOWAIT=0`. The runner also disables incompatible copy and verifier modes. Require both movements, the overlap startup line, decode windows that activated AdaptGate and at least one adaptive swap that became ready before its matching RAM exchange committed. |
+| `peer` | Use the second card as a peer cache. Check peer assignments, a `peer-swap` and readiness. |
+| `file` | Use the file tier and explicitly enable I/O prefetch. Check nonzero returned bytes in file or SSD movement. |
+| `batch` | Feed two `BGEN` slots and reuse the `BCO` request ID. Both slots must finish and record MTP routes. Check the co-read leg and the pipelined batch startup. |
+| `layer-major` | Force layer-major prefill and check the layer-major run and its copied bodies. |
+| `pipeline` / `pipeline-stop` | Force `--pipeline-windows 2` with the K=10 layer split. The second run sends `STOP` after eight tokens and checks for rejected work before close. |
+| `tree` | The single-card CLI uses the local DFlash2 pack. Count the run only if `STRATA_UBTREE=1 active` appears and the captured tree has a non-chain parent. |
+
+For solo stdin sessions the runner compares prompt copy counts and accepted drafts to
+`DONE`. It also prints `DONE`'s narrower host-cache hit, lookup and offload totals. For
+a full Qwen3.8 measurement, restore the four shards and run the separate build and prompt
+command above.
+
 ## Detailed input
 
 `strata-cache-replay` version 1 remains the replay adapter's JSON Lines format for policy verification and fixtures.

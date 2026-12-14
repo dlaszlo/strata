@@ -395,6 +395,15 @@ if(STRATA_BUILD_TESTS)
       COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/check_expert_record.py"
               "$<TARGET_FILE:expert_record_test>" "${CMAKE_CURRENT_BINARY_DIR}/expert-record-${mode}" "${mode}")
   endforeach()
+  add_executable(main_expert_record_test tests/core/main_expert_record_test.cpp)
+  target_include_directories(main_expert_record_test PRIVATE include)
+  target_link_libraries(main_expert_record_test PRIVATE Threads::Threads)
+  foreach(mode counters detailed)
+    add_test(NAME main_expert_record_${mode}
+      COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/check_main_expert_record.py"
+              "$<TARGET_FILE:main_expert_record_test>" "${CMAKE_CURRENT_BINARY_DIR}/main-expert-record-${mode}" "${mode}")
+  endforeach()
+
 
   # strata-inkling's hot-expert tier: the Qwen-style adaptive rules over a pool of slots (no GPU)
   add_executable(ink_expert_policy_test tests/core/ink_expert_policy_test.cpp)
