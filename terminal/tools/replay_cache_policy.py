@@ -14,7 +14,7 @@ if __name__ == "__main__" and (sys.flags.isolated or getattr(sys.flags, "safe_pa
 
 from cache_replay_engine import ENGINES
 from cache_replay_sim import ALTERNATIVES, Replay, exact_pool, future_card_bounds
-from cache_replay_trace import read_legacy, read_profile, read_trace, require
+from cache_replay_trace import check_expert_use, read_legacy, read_profile, read_records, read_trace, require, route_groups
 
 
 def legacy(args):
@@ -87,6 +87,9 @@ def parse_scales(argument):
 
 
 def choose_policies(trace, selection):
+    if trace.observed:
+        require(selection in ("all", "engine"), "observed placement captures support the engine baseline")
+        return ["engine"], {name: "observed placement without comparison boundaries" for name in ALTERNATIVES}
     unavailable = {}
     for name in ("fixed", "learned"):
         if not trace.rankings.get(name):
@@ -117,7 +120,9 @@ def describe_demand(trace):
     groups = defaultdict(Counter)
     for _, event in trace.events:
         if event["type"] == "route":
-            groups[event["phase"], event["layer"], event.get("visit", 0)].update(event["_route"].counts)
+            for _, phases in route_groups(event, event["_route"]):
+                for phase, counts in phases.items():
+                    groups[phase, event["layer"], event.get("visit", 0)].update(counts)
     report = {}
     for (phase, layer, visit), counts in sorted(groups.items()):
         total = counts.total()
@@ -139,6 +144,42 @@ def describe_demand(trace):
             count_ranked_coverage=sizes,
         )
     return report
+
+
+def native_chunk_and_window_demand(trace):
+    """Describe observed prompt chunks and speculative windows using real engine boundaries."""
+    prompt_chunks, verification_windows = [], []
+    previous_prompt, working, windows = {}, {}, {}
+    for _, event in trace.events:
+        kind = event["type"]
+        if kind == "route":
+            for info, picks in zip(event["row_info"], event["_route"].rows):
+                slot, phase = info["slot"], info["phase"]
+                if phase == "prompt" and info.get("chunk"):
+                    working.setdefault((slot, info["request"], info["chunk"]), set()).update(picks)
+                if phase == "verify" and event.get("window"):
+                    windows.setdefault((event["sequence"], slot), (event["window"], set()))[1].update(picks)
+        elif kind == "forward":
+            for (slot, request, chunk), keys in sorted(working.items()):
+                overlap = previous_prompt.get(slot, set()) & keys
+                prompt_chunks.append(dict(slot=slot, request=request, chunk=chunk,
+                                          distinct_bodies=len(keys), body_bytes=sum(trace.bodies[k].size for k in keys),
+                                          overlap_bodies=len(overlap),
+                                          overlap_bytes=sum(trace.bodies[k].size for k in overlap)))
+                previous_prompt[slot] = keys
+            working.clear()
+        elif kind == "commit":
+            observation = windows.pop((event["sequence"], event["slot"]), None)
+            if observation is not None:
+                window, keys = observation
+                verification_windows.append(dict(slot=event["slot"], request=event["request"],
+                                                 sequence=event["sequence"], window=window,
+                                                 committed_rows=event["committed_rows"],
+                                                 rejected_rows=event["rejected_rows"], distinct_bodies=len(keys),
+                                                 body_bytes=sum(trace.bodies[k].size for k in keys)))
+        elif kind == "request_end":
+            previous_prompt.pop(event["slot"], None)
+    return dict(prompt_chunks=prompt_chunks, verification_windows=verification_windows)
 
 
 def svg_curves(path, curves):
@@ -195,7 +236,10 @@ def svg_curves(path, curves):
 def detailed(args):
     trace = read_trace(args.trace)
     require(trace.engine in ENGINES, f"unsupported engine {trace.engine!r}")
-    scales = parse_scales(args.scales)
+    scales = parse_scales(args.scales or ("1" if trace.observed else "0,1/4,1/2,3/4,1"))
+    require(not trace.observed or scales == [Fraction(1)], "native observed placement requires --scales 1")
+    require(not trace.observed or not (args.verify or args.bounds_only or args.independent),
+            "observed placement supports full-capacity replay without independent policy verification or bounds")
     if args.bounds_only:
         require(not args.verify and not args.svg, "--bounds-only produces JSON without replay verification or a plot")
         print(json.dumps(dict(engine=trace.engine, geometry=trace.geometry.experts,
@@ -254,7 +298,7 @@ def detailed(args):
     )
     report = dict(engine=trace.engine, geometry=trace.geometry.experts, verification=verification,
                   skipped=skipped, curves=curves, full_capacity=results,
-                  future_card_bounds=future_card_bounds(trace, scales), demand=describe_demand(trace),
+                  future_card_bounds=[] if trace.observed else future_card_bounds(trace, scales), demand=describe_demand(trace),
                   notes=["Coverage counts ready physical bodies before dispatch. Tier coverage may overlap.",
                          "The combined tier counts each routed assignment once.",
                          "Capacity points scale each physical pool's slot prefix with its overhead retained.",
@@ -262,6 +306,9 @@ def detailed(args):
                          "Future-exact maximizes assignment hits on its named card under the declared comparison caps.",
                          "Future card bounds relax placement and movement caps at comparison boundaries.",
                          "Alternatives use supplied comparison opportunities and movement caps with instant copies."])
+    if trace.expert_use:
+        report["completeness"] = trace.completeness
+        report["native_demand"] = native_chunk_and_window_demand(trace)
     if args.svg:
         svg_curves(args.svg, curves)
     print(json.dumps(report, indent=2, allow_nan=False))
@@ -270,11 +317,19 @@ def detailed(args):
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
-    if argv and argv[0] == "detailed":
+    if argv and argv[0] == "check":
+        parser = argparse.ArgumentParser(prog="replay_cache_policy.py check",
+                                         description="Check expert-use route and counter completeness")
+        parser.add_argument("trace")
+        argv.pop(0)
+        def run(args):
+            print(json.dumps(check_expert_use(*read_records(args.trace)), indent=2))
+            return 0
+    elif argv and argv[0] == "detailed":
         parser = argparse.ArgumentParser(description=__doc__, prog="replay_cache_policy.py detailed")
         parser.add_argument("trace", help="versioned JSONL placement and ordered expert-use records")
         parser.add_argument("--policies", default="all", help="all applicable policies or a comma-separated list")
-        parser.add_argument("--scales", default="0,1/8,1/4,1/2,1", help="fractions of physical slot bytes to replay")
+        parser.add_argument("--scales", help="fractions of physical slot bytes to replay")
         parser.add_argument("--bounds-only", action="store_true", help="compute only per-card future coverage bounds")
         parser.add_argument("--independent", action="store_true", help="sweep each tier while keeping the others full")
         parser.add_argument("--decays", default="0.5,0.7,0.95", help="factors for decayed-frequency")

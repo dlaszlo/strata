@@ -8,7 +8,7 @@ import math
 
 from cache_replay_cold import ColdRings
 from cache_replay_engine import EnginePolicy
-from cache_replay_trace import integer, require
+from cache_replay_trace import EXECUTION, integer, require, route_groups
 
 
 ALTERNATIVES = ("initial", "fixed", "learned", "prompt", "lru", "frequency", "decayed-frequency",
@@ -183,6 +183,7 @@ class Replay:
         self.summary = Counter()
         self.summary.update({key: 0 for key in ("movement_bytes", "modeled_body_bytes", "recorded_movement_bytes")})
         self.by_path = Counter()
+        self.placement_by_tier = defaultdict(Counter)
         self.execution = Counter()
         self.tallies = defaultdict(Counter)
         self.slices = defaultdict(lambda: defaultdict(Counter))
@@ -248,6 +249,8 @@ class Replay:
             field: list(value) if isinstance(value, tuple) else value for field, value in fields.items()
         }))
         self.summary[kind] += 1
+        if self.trace.observed and kind in ("loan", "regrow", "admit", "evict") and "pool" in fields:
+            self.placement_by_tier[self.pools[fields["pool"]].tier][kind] += 1
 
     def movement(self, source, destination, size, reason, key=None, *, recorded=False):
         require(isinstance(source, str) and source and isinstance(destination, str) and destination
@@ -369,30 +372,35 @@ class Replay:
                 self.cold.touch(pool, i)
 
     def observe(self, event, route):
-        name = f'{event["phase"]}/{event["layer"]}/{event.get("visit", 0)}'
-        for key, count in route.counts.items():
-            size = self.trace.bodies[key].size
-            hit_tiers = {tier for tier, pools in self.by_tier.items()
-                         if any(key in pool.resident for pool in pools) or self.staged[tier, key]}
-            if self.name == "dynamic":
-                hit_tiers.update(tier for tier, members in self.policy.dynamic.items() if key in members)
-            if hit_tiers:
-                hit_tiers.add("combined")
-            if "all RAM" in self.report_tiers and any(tier in hit_tiers for tier in self.ram_tiers):
-                hit_tiers.add("all RAM")
-            for tier in self.report_tiers:
-                for tally in (self.tallies[tier], self.slices[name][tier]):
-                    tally["assignments"] += count
-                    tally["assignment_bytes"] += count * size
-                    tally["distinct_invocations"] += 1
-                    tally["distinct_bytes"] += size
-                    if tier in hit_tiers:
-                        tally["hits"] += count
-                        tally["hit_assignment_bytes"] += count * size
-                        tally["distinct_hits"] += 1
-                        tally["hit_distinct_bytes"] += size
+        suffix = f'{event["layer"]}/{event.get("visit", 0)}'
+        for counts, phases in route_groups(event, route):
+            for key, count in counts.items():
+                size = self.trace.bodies[key].size
+                hit_tiers = {tier for tier, pools in self.by_tier.items()
+                             if any(key in pool.resident for pool in pools) or self.staged[tier, key]}
+                if self.name == "dynamic":
+                    hit_tiers.update(tier for tier, members in self.policy.dynamic.items() if key in members)
+                if hit_tiers:
+                    hit_tiers.add("combined")
+                if "all RAM" in self.report_tiers and any(tier in hit_tiers for tier in self.ram_tiers):
+                    hit_tiers.add("all RAM")
+                for tier in self.report_tiers:
+                    tallies = [(self.tallies[tier], count)]
+                    for phase, phase_counts in phases.items():
+                        if key in phase_counts:
+                            tallies.append((self.slices[f"{phase}/{suffix}"][tier], phase_counts[key]))
+                    for tally, assignments in tallies:
+                        tally["assignments"] += assignments
+                        tally["assignment_bytes"] += assignments * size
+                        tally["distinct_invocations"] += 1
+                        tally["distinct_bytes"] += size
+                        if tier in hit_tiers:
+                            tally["hits"] += assignments
+                            tally["hit_assignment_bytes"] += assignments * size
+                            tally["distinct_hits"] += 1
+                            tally["hit_distinct_bytes"] += size
+            self.summary["dispatches"] += 1
         self.summary["assignments"] += route.counts.total()
-        self.summary["dispatches"] += 1
 
     def check(self, expected, actual, label):
         """Compare an exact expected decision list or a subset of named counters."""
@@ -420,8 +428,17 @@ class Replay:
                 if kind == "route":
                     route = event["_route"]
                     self.observe(event, route)
-                    if self.name == "engine":
+                    if self.name == "engine" and not self.trace.observed:
                         self.policy.route(event, route)
+                    if self.name == "engine" and "row_info" in event:
+                        cards = [pool for pool in self.pools.values() if self.trace.tiers[pool.tier] == "card"]
+                        for row, info in zip(route.rows, event["row_info"]):
+                            for key, lane in zip(row, info["lanes"]):
+                                self.execution[EXECUTION[lane]] += 1
+                                if self.trace.observed:
+                                    resident = any(key in pool.resident for pool in cards)
+                                    require(resident == (lane < 2), f"card snapshot disagrees with routed body {key}")
+                                    self.summary["checked_card_assignments"] += 1
                 elif kind == "capacity":
                     self.capacity(event)
                 elif kind == "ready":
@@ -447,7 +464,7 @@ class Replay:
                             self.summary[field] += integer(event[field], field)
                     if self.name == "engine":
                         self.policy.commit(event)
-                elif kind in ("round", "step") and self.name == "engine":
+                elif kind in ("round", "step") and self.name == "engine" and not self.trace.observed:
                     self.policy.control(event)
                 if self.name != "engine":
                     self.policy.event(sequence, event)
@@ -506,6 +523,8 @@ class Replay:
             policy=self.name, tiers=tiers, totals=dict(self.summary),
             movement=[dict(source=s, destination=d, reason=r, bytes=n)
                       for (s, d, r), n in sorted(self.by_path.items())],
+            **({"placement_by_tier": {tier: dict(counts) for tier, counts in self.placement_by_tier.items()}}
+               if self.trace.observed else {}),
             observed_dispatch=[dict(executor=e, source=s, assignments=n)
                                for (e, s), n in sorted(self.execution.items())],
             by_phase_layer_visit={name: {tier: coverage(tally) for tier, tally in result.items()}

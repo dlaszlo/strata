@@ -11,7 +11,7 @@ import unittest
 from xml.etree import ElementTree
 
 from cache_replay_sim import Replay, future_card_bounds
-from cache_replay_trace import Trace, read_legacy, read_profile, read_trace
+from cache_replay_trace import Trace, check_expert_use, read_legacy, read_profile, read_trace
 
 
 TOOLS = Path(__file__).resolve().parent
@@ -614,6 +614,83 @@ class InkExpertPolicyVectors(unittest.TestCase):
                           ("tier", 3, [0, 60])])
         self.assertEqual(result["totals"]["loan"], 1)
         self.assertEqual(replay.pools["tier"].slots[3].body, (0, 60))
+
+
+class ExpertUseTest(unittest.TestCase):
+    @staticmethod
+    def capture(mode="detailed"):
+        header = dict(type="header", format="strata-expert-use", version=1, mode=mode,
+                      placement="observed", engine="inkling", first_seq=1,
+                      geometry=dict(experts=[2], top_k=1, visit_layers=[0]),
+                      bodies=[dict(id=[0, e], bytes=256) for e in range(2)],
+                      tiers=[dict(id="gpu0", kind="card")],
+                      pools=[pool("mutable-card", "gpu0", "adaptive", [[0, 0]], 256)])
+        events = [
+            dict(type="request_begin", request="r", slot=0, prompt_length=1),
+            dict(type="draft", request="r", slot=0, rows=8, assignments=0),
+            route(0, [[0], [1]], "verify", sequence=1, visit=0, row_info=[
+                dict(request="r", slot=0, position=1, branch=0, lanes=[0], phase="verify"),
+                dict(request="r", slot=0, position=2, branch=1, lanes=[4], phase="verify"),
+            ]),
+            dict(type="forward", sequence=1, rows=2, visits=1, full_rows=2, assignments=2, partial=False),
+            dict(type="commit", sequence=1, request="r", slot=0, committed_rows=1, rejected_rows=1, kept_rows=[0]),
+            dict(type="request_end", request="r", slot=0, rows=[0, 0, 8, 2], counters=[
+                ["verify", 0, 0, 0, 1, 1, 1, 0, 256, 0, [1, 0, 0, 0, 0, 0, 0, 0, 0], 1, 0],
+                ["verify", 0, 0, 1, 1, 1, 0, 1, 0, 256, [0, 0, 0, 0, 1, 0, 0, 0, 0], 0, 1],
+            ]),
+        ]
+        if mode == "counters":
+            del events[2]
+        trailer = dict(type="end", complete=True, events=len(events), assignments=2,
+                       dropped_records=0, invalid_rows=0)
+        return header, [(n+1, dict(event, seq=n, timestamp_ns=n)) for n, event in enumerate(events, 1)], trailer
+
+    def test_native_records_feed_replay_and_completeness(self):
+        bundle = self.capture()
+        checked = check_expert_use(*bundle)
+        self.assertEqual((checked["full_row_assignments"], checked["assignments"]), (1, 2))
+        self.assertEqual((checked["committed_rows"], checked["rejected_rows"]), (1, 1))
+        self.assertEqual(checked["rows"]["draft"], 8)
+        sim = Replay(Trace(*bundle), "engine", 1, capture=True, verify=False).run()
+        self.assertEqual(sim["tiers"]["gpu0"]["hits"], 1)
+        self.assertEqual(sim["observed_dispatch"], [
+            dict(executor="cpu", source="ram", assignments=1),
+            dict(executor="gpu", source="vram", assignments=1),
+        ])
+
+    def test_counter_only_completeness_without_replay(self):
+        bundle = self.capture("counters")
+        self.assertEqual(check_expert_use(*bundle)["full_rows"], 2)
+        with self.assertRaisesRegex(ValueError, "requires ordered detailed routes"):
+            Trace(*bundle)
+
+    def test_native_completeness_rejects_bad_totals_and_loss(self):
+        for kind, field, value, message in (
+            ("end", "dropped_records", 1, "incomplete"),
+            ("route", "seq", 12, "sequence gap"),
+            ("route", "visit", 4, "invalid, repeated"),
+            ("forward", "assignments", 1, "differ from geometry"),
+            ("commit", "kept_rows", [2], "invalid kept"),
+        ):
+            with self.subTest(field=field):
+                header, events, trailer = self.capture()
+                target = trailer if kind == "end" else next(e for _, e in events if e["type"] == kind)
+                target[field] = value
+                with self.assertRaisesRegex(ValueError, message):
+                    check_expert_use(header, events, trailer)
+
+    def test_completeness_rejects_missing_commit_and_partial_full_claim(self):
+        header, events, trailer = self.capture()
+        del events[4]
+        for i, (_, event) in enumerate(events, 1):
+            event["seq"] = i
+        trailer["events"] -= 1
+        with self.assertRaisesRegex(ValueError, "totals differ"):
+            check_expert_use(header, events, trailer)
+        header, events, trailer = self.capture()
+        events[3][1]["full_rows"] = 1
+        with self.assertRaisesRegex(ValueError, "ordinary forward is incomplete"):
+            check_expert_use(header, events, trailer)
 
 
 class ReplayCliTest(unittest.TestCase):

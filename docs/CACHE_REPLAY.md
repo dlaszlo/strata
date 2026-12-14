@@ -15,10 +15,198 @@ Engines place experts by layer, stage and available tier space. The legacy comma
 many incomplete windows it discarded. A single-layer dump has no such boundary. Use the detailed format
 for loop visits, partial forwards, speculative work, and actual slot and byte accounting.
 
+## Native Inkling and Tess captures
+
+The CUDA Inkling engine writes the same versioned expert-use stream for Inkling SQ-20 and Tess NVFP4.
+Set `STRATA_EXPERT_RECORD` to an output file. The default mode is `counters`.
+Set `STRATA_EXPERT_RECORD_MODE=detailed` to also keep ordered routes and movement records.
+Leave `STRATA_EXPERT_RECORD` unset for measurement with recording disabled.
+
+```sh
+python3 -I terminal/tools/replay_cache_policy.py check expert-use.jsonl
+python3 -I terminal/tools/replay_cache_policy.py detailed expert-use.jsonl --policies engine --scales 1
+```
+
+The first command checks either mode. The second requires a detailed capture.
+It reconstructs observed card and RAM placement at full capacity by applying recorded publications.
+The native report also gives distinct body counts and bytes per verification window and overlap between
+consecutive prompt chunks of a request.
+
+**Follow-up: native Inkling policy replay qualification.** Capture independently checkable wants and decisions
+at policy rounds, route ledger mode, and the cold ring's ordered submit, completion, use and replacement events.
+Use those records to qualify `--verify`, alternative policies, capacity sweeps, future-informed bounds and
+cross-session comparisons. Applying captured publications tests residency accounting. Independent policy
+qualification requires enough inputs to predict those publications and traffic before comparing them to the trace.
+
+### Expert-use version 1
+
+Each UTF-8 JSON Lines file starts with a `header` carrying `format: "strata-expert-use"`, `version: 1`,
+`mode`, engine and model build, model geometry, effective packed body sizes, initial pools and policy scores.
+The geometry lists each physical layer's expert count, top-k and the physical layer executed at each visit.
+Both model families use the `inkling` adapter. Each event has a file sequence `seq` and a host monotonic
+`timestamp_ns` in nanoseconds. A forward's `sequence` identifies that forward. A route's `chunk` is the first
+input chunk it covers. Each row has its own chunk ID, including micro-chunks in the macro and layer-major
+prefill paths. `window` is present for a macro or layer-major prefill window or a speculative target forward.
+For multi-slot verification, use the window and slot together. The row or movement timestamp and the file
+timestamp can differ because transport and publication are asynchronous.
+
+| Record | Contents |
+| --- | --- |
+| `request_begin`, `request_end` | Native request ID and slot. The end record contains phase row totals in prompt, decode, draft, verify order, partial rows, per-expert counters, and movement totals. CLI benchmarks use `bench-<slot>`. |
+| `forward` | Target rows, executed visits, full rows, assignments and tail-dropped picks. Tail drops and reduced passes explain partial work. |
+| `route` | Physical layer, visit, stage, GPU ordinal and ordered routes. `row_info` gives each row's request, slot, position, phase, branch and parent. Its parallel `lanes` list gives actual executor and source. Positions and indices are zero-based. `dispatch_ends` gives exclusive row ends for separate MoE dispatches. `chunk_ends` gives the micro-chunk boundaries when they share one dispatch. |
+| `draft`, `commit` | Dense drafter rows and zero routed assignments. A commit names the verification window, kept branch indices and committed and rejected target-row counts. A rollback trims the kept path. |
+| `step`, `round` | Observed policy cadence and decision boundaries. The matching movement records carry the selected bodies. |
+| `movement`, `ready`, `capacity` | Source, destination, reason, bytes, optional body, slot and evicted body, and participating requests. `observed_ns` is the host timestamp where available. `pending` and `ready` give stream-ordered publication. Capacity events report the tier and slots changed. SSD demand records include the cold slot. Prefetch records indicate use, lateness or eviction before use. |
+
+Each per-expert counter is an array containing phase, layer, visit, expert, picks, distinct dispatch invocations,
+resident picks, missing picks, resident bytes, missing bytes, an array of lane counts, committed verify picks,
+and rejected verify picks. The lane order is card, peer card, GPU reading mapped RAM, GPU staging RAM,
+CPU reading RAM, GPU staging from the SSD ring, CPU reading from the SSD ring, unavailable, and GPU copying RAM
+inside the graph. Resident means the body was ready on a card when it was selected. Demand bytes are the effective
+body payload size times assignments. Movement bytes report body uploads, actual batched bounce-copy size, or
+successful aligned SSD demand-read bytes as applicable. Shared movement appears once in the detailed stream and
+counts for each request participating in that dispatch.
+
+Request totals for admissions, evictions, loans and refills refer to card pools. RAM backing and the observed
+SSD ring have their own admissions and evictions. Replay also reports placement decisions by tier.
+
+Detailed H2D uploads report `submitted_ns`, `ready_ns` and `completed_ns`. A blocking stream marker or
+an existing synchronization supplies a host-observed upper bound on completion and body readiness. Device
+copies inside a captured graph use the enclosing forward's lower bound on submission and upper bound on
+readiness and completion. These are host observations. The corresponding bound flags identify those fields.
+SSD demand can also report `consumed_ns`.
+
+The last line is an `end` record with `complete`, `events`, `assignments`, `invalid_rows`, and `dropped_records`.
+The dropped count measures producer records, including entire forward packets that could not enter the bounded
+queue, and recorded failures. An incomplete trailer, missing sequence, or unexplained count discrepancy fails the
+checker. One normal full target row has [E] 48 × 8 = 384 picks. The checker reconciles forward totals with the
+per-request histograms. Detailed captures also check the visit schedule, ordered row identities, per-expert kept and rejected picks, distinct dispatch invocations, and movement totals.
+
+The initial snapshot is taken after the loader has published its tables and the startup placement probe has
+finished. It includes the static table owners, actual adaptive or legacy ring slot owners, live RAM copies and
+the SSD ring's owners, pending bodies and LRU ticks where applicable. The cold ring is marked `snapshot_only`
+because background prefetch completion and replacement are outside the causal placement replay. SSD demand and
+prefetch observations appear when demand uses a prefetch, or when demand, another prefetch or a copyback evicts it. The capture records these evictions online. Resident unused prefetches at shutdown, route weights, CPU cache prefetch effectiveness and bus-level traffic remain unmeasured.
+
+### Harness run layout
+
+Give each engine launch a unique path such as `traces/expert-use-<launch_id>.jsonl` in its prepared run directory.
+Keep the stream beside the harness artifacts. For Inkling text commands sent to a recorder-capable engine, append
+` rid=<engine_request_id>` to the `GEN` or `BGEN` head before writing the token list. The accepted form is
+`[A-Za-z0-9][A-Za-z0-9_-]{0,127}`. The command's standard token, completion and cancellation messages retain
+their ordinary ID rules. `GENERATE` continues to use its positional ID.
+
+The harness should use `getattr(cancel, "_strata_request_id", None)`, the value
+`measurement.native_dispatch` writes to `input_dispatched.engine_request_id`. Append the key at both
+head builders in the batch generator and at the final head in the direct generator, after any prefill override.
+Pass the same head to `native_dispatch`. Guard the addition with `self.inkling_engine` and the measured launch's
+recorder capability. Join on native `request`, slot and the launch ID that owns the file. The same request
+can produce several legs through yielding or retries. Use native `request_begin.seq` and harness dispatch
+order within that join when inspecting those legs. The launch-scoped artifact should carry its path, version,
+mode, trailer record count and drop count. Each event writer keeps its own counts.
+
+### GPU qualification
+
+Use local model paths in `SQ20` and `TESS`, the device's CMake CUDA architecture in `CUDA_ARCHS`,
+and a quiet card. These commands start standalone CLI benchmarks.
+
+```sh
+cmake -S engine -B engine/build/t17-cuda -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_TESTS=OFF -DCMAKE_CUDA_ARCHITECTURES="$CUDA_ARCHS"
+cmake --build engine/build/t17-cuda --target strata-inkling
+bin=engine/build/t17-cuda/src/inkling2/strata-inkling
+out=engine/build/t17-qualification
+mkdir -p "$out"
+unset STRATA_INK_TRACE STRATA_EXPERT_RECORD STRATA_EXPERT_RECORD_MODE
+export STRATA_INK_TAIL_SKIP=off STRATA_INK_EXACT=0
+
+for family in sq20 tess; do
+  model=$SQ20
+  if [ "$family" = tess ]; then model=$TESS; fi
+  STRATA_EXPERT_RECORD="$out/$family.jsonl" STRATA_EXPERT_RECORD_MODE=detailed \
+    "$bin" --bench --native "$model" --gpu 0 --parallel 1 --max-context 4096 \
+    --draft off --prompt-len 256 --gen 64
+  python3 -I terminal/tools/replay_cache_policy.py check "$out/$family.jsonl"
+  python3 -I terminal/tools/replay_cache_policy.py detailed "$out/$family.jsonl" \
+    --policies engine --scales 1 > "$out/$family-replay.json"
+done
+```
+
+With a full GPU context and no clamping, each check should report [E] 320 full rows, 0 partial rows,
+122,880 assignments and 0 drops. Replay should check all 122,880 assignment residency observations.
+Repeat with a measured lower `--vram-experts-gb` that causes a RAM spill, then with `STRATA_INK_EXACT=1`
+on a configuration that supports device staging. On a two-card qualification run use the known working
+`--gpus 2 --layer-split` settings for that model. For an SSD run use a model and configuration supporting
+`--ssd-experts`. The latter runs exercise placement and execution paths that the first command may not select.
+
+For speculation use the local compatible drafter in `DRAFTER`. A corpus of token IDs selected for the target
+model can be passed in `STRATA_INK_BENCH_CORPUS`.
+
+```sh
+STRATA_EXPERT_RECORD="$out/spec.jsonl" STRATA_EXPERT_RECORD_MODE=detailed \
+  "$bin" --bench --native "$SQ20" --dspark "$DRAFTER" --gpu 0 --parallel 1 \
+  --max-context 4096 --draft on --prompt-len 256 --gen 128
+python3 -I terminal/tools/replay_cache_policy.py check "$out/spec.jsonl"
+```
+
+Confirm drafting and verification actually ran. Each dense draft block contributes draft rows and zero expert
+assignments. Committed plus rejected verification rows should equal the recorded verification rows.
+Use a corpus that produces at least one rejection to exercise that check.
+
+For overhead, set `BASE_BIN` to an engine built from `927ac779f` with the same CUDA toolkit, architecture
+and release flags. Set `HYBRID_VRAM_GB` to an expert budget that gives the SQ-20 run CPU expert work.
+Use the same model, corpus, effective placement, context, chunk size and lane for all three measured modes.
+Recording allocates a route buffer per stage and eight pinned readback buffers after placement. For a
+48-visit, top-8 stage with capacity 8,704, that is [E] 6,684,672 bytes of device scratch and 53,477,376 bytes of
+pinned payload, plus metadata. Discard a timing group if those allocations shift its effective placement.
+The loop warms the workload once per binary and reverses the order on alternate runs.
+
+```bash
+unset STRATA_EXPERT_RECORD STRATA_EXPERT_RECORD_MODE STRATA_INK_TRACE
+export STRATA_INK_EXACT=0 STRATA_INK_TAIL_SKIP=off
+for config in sq20 tess sq20-hybrid; do
+  model=$SQ20
+  spill=()
+  if [[ $config == tess ]]; then model=$TESS; fi
+  if [[ $config == sq20-hybrid ]]; then spill=(--vram-experts-gb "${HYBRID_VRAM_GB:?}"); fi
+  args=(--bench --native "$model" --gpu 0 --parallel 1 --max-context 4096
+        --draft off --prompt-len 2048 --gen 512 "${spill[@]}")
+  "$BASE_BIN" "${args[@]}" > "$out/$config-base-warm.log" 2>&1
+  "$bin" "${args[@]}" > "$out/$config-new-warm.log" 2>&1
+  for i in {1..8}; do
+    modes=(base off counters)
+    if ((i % 2 == 0)); then modes=(counters off base); fi
+    for mode in "${modes[@]}"; do
+      log="$out/$config-$i-$mode.log"
+      timing=(/usr/bin/time -f 'user_s=%U system_s=%S wall_s=%e')
+      case $mode in
+        base) "${timing[@]}" "$BASE_BIN" "${args[@]}" > "$log" 2>&1 ;;
+        off) "${timing[@]}" "$bin" "${args[@]}" > "$log" 2>&1 ;;
+        counters)
+          capture="$out/$config-$i-counters.jsonl"
+          STRATA_EXPERT_RECORD="$capture" STRATA_EXPERT_RECORD_MODE=counters \
+            "${timing[@]}" "$bin" "${args[@]}" > "$log" 2>&1
+          python3 -I terminal/tools/replay_cache_policy.py check "$capture"
+          ;;
+      esac
+    done
+  done
+done
+```
+
+For each model and each phase, report the median paired time overhead and spread. Use
+`100 × (throughput_base / throughput_off − 1)` for the disabled build and
+`100 × (throughput_off / throughput_counters − 1)` for the recorder. The ordinary-counter target is below 1%
+for both prefill and decode. Report process CPU time with the hybrid pairs. The recorder's packet and CUDA
+completion waits block. The drain uses CPU while decoding packets, aggregating counters and writing files.
+Time detailed capture separately. For numerical parity, run the direct CLI with `INK_LOGITS_HASH=1` and the
+same prompt IDs in both modes. Compare token output and `[logits-hash]` lines.
+
 ## Detailed input
 
-`strata-cache-replay` version 1 is the replay adapter's JSON Lines format. The expert-use recorder can emit this
-envelope or convert its records to it. The envelope carries the initial placement and effective policy settings,
+`strata-cache-replay` version 1 remains the replay adapter's JSON Lines format for policy verification and fixtures.
+This envelope carries the initial placement and effective policy settings,
 ordered route and dispatch records, movement and readiness, and commit and capacity boundaries. Each physical body
 is `[layer, expert]` or `[layer, expert, "representation"]`. Representations have independent identity and can
 have different sizes. Record which representation a dispatch used.
@@ -62,7 +250,7 @@ counts. Envelope validation cannot find a route that the recorder and its totals
 
 ### Engine state
 
-#### Initial snapshot for T17
+#### Initial snapshots for policy verification
 
 Take placement and counters at the same causal boundary, before the first recorded route. For a cold capture,
 take the state after the startup fills have been published. If warm-up ran before recording, take the live state

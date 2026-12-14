@@ -1,7 +1,7 @@
 """Input adapters and physical placement for the offline cache replay."""
 
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 import math
 import struct
@@ -187,16 +187,279 @@ class Route:
     counts: Counter
 
 
+EXPERT_USE = "strata-expert-use"
+PHASES = ("prompt", "decode", "draft", "verify")
+EXECUTION = (
+    ("gpu", "vram"), ("gpu-peer", "peer-vram"), ("gpu", "mapped-ram"),
+    ("gpu", "staged-ram"), ("cpu", "ram"), ("gpu", "ssd-ring"),
+    ("cpu", "ssd-ring"), ("unavailable", "unknown"), ("gpu", "device-staged-ram"),
+)
+RECORDER_EVENTS = ("request_begin", "request_end", "forward", "draft")
+
+
+def route_groups(event, route):
+    """Report one demand group per recorded MoE dispatch within a route window."""
+    default = event["phase"]
+    info = event.get("row_info")
+    ends = event.get("dispatch_ends")
+    if info is None and not ends:
+        yield route.counts, {default: route.counts}
+        return
+    start = 0
+    for end in ends or (len(route.rows),):
+        phases = {}
+        total = Counter()
+        for i in range(start, end):
+            picks = route.rows[i]
+            phase = info[i]["phase"] if info else default
+            phases.setdefault(phase, Counter()).update(picks)
+            total.update(picks)
+        yield total, phases
+        start = end
+
+
+@dataclass
+class RequestCheck:
+    name: str
+    rows: Counter = field(default_factory=Counter)
+    lanes: dict = field(default_factory=dict)
+    invocations: Counter = field(default_factory=Counter)
+    kept: Counter = field(default_factory=Counter)
+    rejected: Counter = field(default_factory=Counter)
+    committed_rows: int = 0
+    rejected_rows: int = 0
+    moves: Counter = field(default_factory=Counter)
+
+
+def check_movement(event, active, pools, tier_kinds):
+    if "request_slots" not in event:
+        return
+    slots = event["request_slots"]
+    require(len(slots) == len(set(slots)) and [active[s].name for s in slots] == event["requests"],
+            "invalid movement request identity")
+    pool = pools.get(event.get("pool"))
+    if pool:
+        tier = "cold" if pool.get("role") == "cold" else tier_kinds[pool["tier"]]
+    else:
+        tier = "cold" if event.get("destination") == "cold" else "none"
+    require(tier == event["tier_kind"], "incorrect movement tier")
+    capacity = event["type"] == "capacity"
+    for slot in slots:
+        moves = active[slot].moves
+        if tier != "none":
+            prefix = "" if tier == "card" else f"{tier}_"
+            moves[prefix + "admissions"] += bool(event.get("admission"))
+            moves[prefix + "evictions"] += "evicted" in event
+        if capacity and tier == "card":
+            moves["refills" if event["active"] else "loans"] += 1
+        moves["promotions"] += tier == "card" and event.get("pending") is not None
+        moves["useful_prefetches"] += event.get("unused") is False
+        moves["movement_bytes"] += 0 if capacity else integer(event["bytes"], "movement bytes")
+
+
+def check_expert_use(header, events, trailer):
+    """Check recorder streams independently of the replay placement model."""
+    require(header.get("format") == EXPERT_USE and header.get("version") == 1,
+            "expected strata-expert-use version 1")
+    require(trailer.get("complete") is True and trailer.get("dropped_records") == 0
+            and trailer.get("invalid_rows") == 0, "expert-use stream is incomplete")
+    mode = header.get("mode")
+    require(mode in ("counters", "detailed"), "invalid recorder mode")
+    detailed = mode == "detailed"
+    top_k = integer(header["geometry"]["top_k"], "top_k", 1)
+    layers = header["geometry"]["visit_layers"]
+    geometry = Geometry(header["geometry"]["experts"])
+    require(layers and all(type(n) is int and 0 <= n < len(geometry.experts) for n in layers),
+            "invalid visit schedule")
+    body_bytes = {geometry.body(body["id"]): integer(body["bytes"], "expert bytes", 1)
+                  for body in header["bodies"]}
+    tier_kinds = {tier["id"]: tier["kind"] for tier in header["tiers"]}
+    pools = {p["id"]: p for p in header["pools"]}
+    movement_fields = ("admissions", "evictions", "ram_admissions", "ram_evictions", "cold_admissions",
+                       "cold_evictions", "loans", "refills", "promotions", "movement_bytes", "useful_prefetches")
+    expected = len(layers) * top_k
+    active, pending, route_visits = {}, {}, {}
+    rows_per_phase = Counter()
+    request_count = forwards = full = rows = assignments = request_picks = committed = rejected = 0
+    count, timestamp, bypassed = 0, -1, 0
+    for line, event in events:
+        try:
+            count += 1
+            require(event["seq"] == count, "sequence gap")
+            stamp = integer(event["timestamp_ns"], "timestamp_ns")
+            require(stamp >= timestamp, "timestamps go backwards")
+            timestamp = stamp
+            kind = event["type"]
+            if kind == "request_begin":
+                slot = integer(event["slot"], "slot")
+                require(slot not in active and event["request"], "invalid or overlapping request")
+                active[slot] = RequestCheck(event["request"])
+            elif kind == "route":
+                require(detailed, "route in counter-only capture")
+                visit = integer(event["visit"], "visit")
+                require(visit < len(layers) and layers[visit] == event["layer"] and visit not in route_visits,
+                        "invalid, repeated or out-of-order visit")
+                require(event["sequence"] == forwards + 1 and len(event["rows"]) == len(event["row_info"]),
+                        "route does not match its forward")
+                ends = event.get("dispatch_ends")
+                chunks = event.get("chunk_ends", ends)
+                for boundaries in (ends, chunks):
+                    if boundaries is not None:
+                        require(boundaries and all(type(n) is int and n > 0 for n in boundaries)
+                                and sorted(set(boundaries)) == boundaries and boundaries[-1] == len(event["rows"]),
+                                "invalid dispatch or chunk row boundaries")
+                ends = set(ends or ())
+                picks, invoked = [], set()
+                for r, (body_ids, info) in enumerate(zip(event["rows"], event["row_info"])):
+                    if r in ends:
+                        invoked.clear()
+                    slot, phase = info["slot"], info["phase"]
+                    branch = info["branch"]
+                    req = active[slot]
+                    tail = integer(info.get("tail_dropped", 0), "tail-dropped picks")
+                    require(req.name == info["request"] and phase in PHASES and phase != "draft",
+                            "unmatched route request or phase")
+                    require(1 <= len(body_ids) and len(body_ids) + tail == top_k
+                            and len(info["lanes"]) == len(body_ids), "unexpected picks or lanes")
+                    for expert, lane in zip(body_ids, info["lanes"]):
+                        geometry.body((layers[visit], expert))
+                        require(integer(lane, "execution lane") < len(EXECUTION) and lane != 7, "invalid execution lane")
+                        key = (phase, visit, expert)
+                        req.lanes.setdefault(key, Counter())[lane] += 1
+                        if (slot, key) not in invoked:
+                            req.invocations[key] += 1
+                            invoked.add((slot, key))
+                        if phase == "verify":
+                            window = pending.setdefault((event["sequence"], slot), {})
+                            window.setdefault(branch, Counter())[key] += 1
+                    picks.append((slot, phase, info["position"], branch, info.get("chunk"), len(body_ids), tail))
+                route_visits[visit] = picks
+            elif kind == "forward":
+                forwards += 1
+                n = integer(event["rows"], "forward rows", 1)
+                f = integer(event["full_rows"], "full rows")
+                a = integer(event["assignments"], "forward assignments")
+                visits = integer(event["visits"], "visit count", 1)
+                p = event["partial"]
+                tail = integer(event.get("tail_dropped", 0), "tail-dropped picks")
+                require(event["sequence"] == forwards and visits <= len(layers) and f <= n
+                        and f * expected <= a and a + tail == n * visits * top_k,
+                        "forward totals differ from geometry")
+                if not p:
+                    require(f == n and visits == len(layers) and a == n * expected,
+                            "ordinary forward is incomplete")
+                if detailed:
+                    require(len(route_visits) == visits and all(len(r) == n for r in route_visits.values()),
+                            "missing detailed routes for forward")
+                    first = next(iter(route_visits.values()))
+                    work = [0] * n
+                    row_tails = [0] * n
+                    for observed in route_visits.values():
+                        for j, (reference, pick) in enumerate(zip(first, observed)):
+                            require(reference[:-2] == pick[:-2], "row identity changed between visits")
+                            work[j] += pick[-2]
+                            row_tails[j] += pick[-1]
+                    require(sum(work) == a and sum(k == expected for k in work) == f and sum(row_tails) == tail,
+                            "detailed picks differ from forward totals")
+                    for (slot, phase, *_), dropped in zip(first, row_tails):
+                        active[slot].rows[phase] += 1
+                        active[slot].moves["tail_dropped"] += dropped
+                    route_visits.clear()
+                full += f
+                rows += n
+                assignments += a
+                bypassed += tail
+            elif kind == "commit":
+                n = integer(event["committed_rows"], "committed rows")
+                r = integer(event["rejected_rows"], "rejected rows")
+                kept = set(event["kept_rows"])
+                require(len(kept) == n and all(type(k) is int and 0 <= k < n+r for k in kept),
+                        "invalid kept verification rows")
+                req = active[event["slot"]]
+                require(req.name == event["request"], "unmatched commit request")
+                if detailed:
+                    branches = pending.pop((event["sequence"], event["slot"]))
+                    require(len(branches) == n + r and kept <= branches.keys(), "commit does not match routed branches")
+                    for branch, picks in branches.items():
+                        (req.kept if branch in kept else req.rejected).update(picks)
+                req.committed_rows += n
+                req.rejected_rows += r
+                committed += n
+                rejected += r
+            elif kind == "draft":
+                req = active[event["slot"]]
+                require(req.name == event["request"] and event["assignments"] == 0, "invalid dense draft")
+                req.rows["draft"] += integer(event["rows"], "draft rows", 1)
+            elif kind == "request_end":
+                slot = event["slot"]
+                require(not any(s == slot for _, s in pending), "request totals differ: unresolved verification")
+                req = active.pop(slot)
+                require(req.name == event["request"], "unmatched request end")
+                counts = dict(zip(PHASES, event["rows"], strict=True))
+                require(all(type(n) is int and n >= 0 for n in counts.values()), "invalid request rows")
+                require(counts["draft"] == req.rows["draft"], "draft rows differ from request")
+                require(event.get("committed_rows", req.committed_rows) == req.committed_rows
+                        and event.get("rejected_rows", req.rejected_rows) == req.rejected_rows,
+                        "request commitment differs from commit events")
+                if detailed:
+                    require(all(counts[p] == req.rows[p] for p in PHASES), "request rows differ from routes")
+                    require(all(event.get(key, 0) == req.moves[key] for key in (*movement_fields, "tail_dropped")),
+                            "request movement or tail totals differ from detailed events")
+                rows_per_phase.update(counts)
+                request_count += 1
+                keys = set()
+                for counter in event["counters"]:
+                    phase, layer, visit, expert, picks, invocations, hit, miss, hit_b, miss_b, lanes, kept, gone = counter
+                    key = (phase, visit, expert)
+                    size = body_bytes[(layer, expert)]
+                    require(phase in PHASES and phase != "draft" and key not in keys
+                            and layers[visit] == layer and 0 < invocations <= picks
+                            and len(lanes) == len(EXECUTION) and sum(lanes) == picks
+                            and sum(lanes[:2]) == hit and hit + miss == picks
+                            and hit_b == hit * size and miss_b == miss * size
+                            and kept >= 0 and gone >= 0 and kept + gone == (picks if phase == "verify" else 0),
+                            "inconsistent per-expert counter")
+                    if detailed:
+                        require(key in req.lanes and [req.lanes[key][lane] for lane in range(len(EXECUTION))] == lanes
+                                and req.invocations[key] == invocations and kept == req.kept[key] and gone == req.rejected[key],
+                                "per-expert counters differ from ordered routes or kept verification branches")
+                    keys.add(key)
+                    request_picks += picks
+                if detailed:
+                    require(keys == req.lanes.keys(), "missing per-expert counter")
+            elif kind in ("movement", "capacity"):
+                check_movement(event, active, pools, tier_kinds)
+            elif kind not in ("ready", "round", "step", "dispatch", "cold_job"):
+                raise ValueError(f"unknown recorder event {kind!r}")
+        except (KeyError, ValueError, TypeError, IndexError) as error:
+            raise ValueError(f"line {line}: {error}") from error
+    require(not (active or pending or route_visits) and rows > 0 and count == trailer["events"]
+            and assignments == request_picks == trailer["assignments"]
+            and committed + rejected == rows_per_phase["verify"]
+            and sum(rows_per_phase[p] for p in ("prompt", "decode", "verify")) == rows,
+            "request, verification or assignment totals differ from trailer")
+    return dict(complete=True, mode=mode, requests=request_count, forwards=forwards,
+                visits=len(layers), top_k=top_k, full_row_assignments=expected, full_rows=full,
+                partial_rows=rows-full, assignments=assignments, tail_dropped=bypassed, rows=dict(rows_per_phase),
+                committed_rows=committed, rejected_rows=rejected, dropped_records=0)
+
+
 class Trace:
     def __init__(self, header, events, trailer):
-        require(header.get("version") == 1 and header.get("format") == "strata-cache-replay",
-                "expected strata-cache-replay version 1 header")
-        require(header.get("dropped_records") == 0 and trailer.get("dropped_records") == 0
-                and trailer.get("complete") is True, "trace must be complete with zero dropped records")
+        self.expert_use = header.get("format") == EXPERT_USE
+        self.observed = self.expert_use and header.get("placement") == "observed"
+        if self.expert_use:
+            require(header.get("mode") == "detailed", "cache replay requires ordered detailed routes")
+            self.completeness = check_expert_use(header, events, trailer)
+        else:
+            require(header.get("version") == 1 and header.get("format") == "strata-cache-replay",
+                    "expected strata-expert-use or strata-cache-replay version 1 header")
+            require(header.get("dropped_records") == 0 and trailer.get("dropped_records") == 0
+                    and trailer.get("complete") is True, "trace must be complete with zero dropped records")
         self.geometry = Geometry(header["geometry"]["experts"])
         self.engine = header["engine"]
         self.settings = header.get("settings", {})
-        self.pool_specs = header["pools"]
+        self.pool_specs = [p for p in header["pools"] if not p.get("snapshot_only", False)]
         self.tiers = {}
         for tier in header["tiers"]:
             kind = tier["kind"]
@@ -255,7 +518,7 @@ class Trace:
             try:
                 kind = event["type"]
                 require(kind in ("route", "dispatch", "round", "step", "ready", "capacity", "movement",
-                                 "commit", "cold_job"),
+                                 "commit", "cold_job", *RECORDER_EVENTS),
                         f"unsupported event type {kind!r}")
                 if first_seq is not None:
                     require(integer(event["seq"], "event sequence") == first_seq + offset,
@@ -289,7 +552,9 @@ class Trace:
     def route(self, event):
         layer = integer(event["layer"], "route layer")
         require(layer < len(self.geometry.experts), "route layer outside geometry")
-        require(event.get("phase") in ("prompt", "decode", "draft", "verify"), "invalid route phase")
+        phase = event.get("phase")
+        require(phase in PHASES or (self.expert_use and phase == "mixed" and event.get("row_info")),
+                "invalid route phase")
         integer(event.get("visit", 0), "visit")
         rows = tuple(tuple(self.key([layer, expert] if type(expert) is int else expert) for expert in row)
                      for row in event["rows"])
@@ -306,8 +571,8 @@ class Trace:
         return {spec["id"]: Pool(spec, self) for spec in self.pool_specs}
 
 
-def read_trace(path):
-    """Read the v1 adapter envelope. The first and last records are header and end."""
+def read_records(path):
+    """Read JSON Lines with line numbers, including the header and trailer."""
     def records(stream):
         for line, text in enumerate(stream, 1):
             if text.strip():
@@ -323,4 +588,8 @@ def read_trace(path):
     require(len(entries) >= 3, "missing header, events or trailer")
     header, trailer = entries[0][1], entries[-1][1]
     require(header.get("type") == "header" and trailer.get("type") == "end", "missing header or end record")
-    return Trace(header, entries[1:-1], trailer)
+    return header, entries[1:-1], trailer
+
+
+def read_trace(path):
+    return Trace(*read_records(path))
