@@ -297,17 +297,23 @@ def test_partial(args, work):
     q = a + tokens(chunk, 302)
     ring = ((512 + chunk + 15) // 16) * 16
     second_swa = 512 + 4 * len(a) + ring * (656 if args.kv == "q8" else 1152)
-    with engine(args, work, "partial", cache=work / "cache", fault_offset=second_swa) as p:
+    # Target a byte inside the second ring of the live set to exercise range matching.
+    fault_offset = second_swa + 1
+    with engine(args, work, "partial", cache=work / "cache", fault_offset=fault_offset) as p:
         p.request(a, count=0)
         p.request(b, count=0)
         parked, _, stored_ring, _, _, _, row, mask = snapshot(work / "cache", len(a))
         assert mask.bit_count() >= 2, mask
         assert second_swa == 512 + 4 * len(a) + stored_ring * row
-        observed = p.request(q)
+        with (work / "partial.log").open("rb") as log:
+            log.seek(0, os.SEEK_END)
+            observed = p.request(q)
+            restore_log = log.read()
+        if b"[test] injected Hy4 cache read failure" not in restore_log:
+            raise AssertionError(f"Hy4 read injector did not fire at byte {fault_offset} in {parked.name} "
+                                 f"with {args.fault_library} preloaded (resumed={observed.resumed})")
+        assert b"reading parked state failed" in restore_log, restore_log
         assert observed.resumed == 0 and not parked.exists(), observed
-    log = (work / "partial.log").read_text()
-    assert "[test] injected Hy4 cache read failure" in log
-    assert "reading parked state failed" in log
     with engine(args, work, "cold", reuse=False) as p:
         cold = p.request(q)
         assert cold.resumed == 0
