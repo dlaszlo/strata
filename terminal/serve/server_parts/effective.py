@@ -103,6 +103,15 @@ def observe_settings(info, ready, native, log_text, protocol, log_path, protocol
             if line.startswith("strata-vision: own tower ") and (match := re.search(r", on the (CPU|GPU)\b", line)):
                 put("vision.device", match[1].lower(), evidence)
             continue
+        if line.startswith("[cublas-pf]"):
+            if " cuBLAS enabled" in line:
+                put("prefill.cublas", True, evidence, eligible=True)
+            elif "disabled" in line:
+                put("prefill.cublas", False, evidence, eligible=False)
+        if line.startswith("[load] multi-GPU experts"):
+            per_device = {f"CUDA{gpu}": int(count) for gpu, count in re.findall(r"GPU(\d+)=(\d+)/", line)}
+            if per_device:
+                put("placement.expert_counts", per_device, evidence)
         stage_plan = parse_engine_stage_line(line.removesuffix(" (overlapped: STRATA_SPLIT_OVERLAP=1)"))
         if stage_plan:
             put("placement.stages", stage_plan, evidence)

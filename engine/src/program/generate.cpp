@@ -17221,6 +17221,23 @@ int main(int argc, char** argv) {
 #endif
             if (strata::core::manifest::enabled()) {   // STRATA_MANIFEST: engine choice and budgets (a diagnostic; off by default)
                 auto& M = strata::core::manifest::instance();
+                int visible_devices = 0;
+                if (cudaGetDeviceCount(&visible_devices) == cudaSuccess) {
+                    for (int ordinal = 0; ordinal < visible_devices; ++ordinal) {
+                        char bdf[32]{};
+                        if (cudaDeviceGetPCIBusId(bdf, (int)sizeof bdf, ordinal) == cudaSuccess)
+                            M.engine("device_pci_" + std::to_string(ordinal), bdf);
+                    }
+                }
+                M.engine("device_stage_" + std::to_string(primary_device), "0");
+                for (size_t stage = 0; stage < stages.size(); ++stage)
+                    M.engine("device_stage_" + std::to_string(stages[stage]->dev), std::to_string(stage + 1));
+#if defined(CUDART_VERSION) && !defined(STRATA_USE_HIP)
+                int runtime_version = 0;
+                M.engine("cuda_compile_version", std::to_string(CUDART_VERSION));
+                if (cudaRuntimeGetVersion(&runtime_version) == cudaSuccess)
+                    M.engine("cuda_runtime_version", std::to_string(runtime_version));
+#endif
                 M.engine("version", STRATA_VERSION);
                 M.engine("engine", stages.empty() ? "native-single-gpu" : "native-layer-split");
                 M.engine("stages", std::to_string(stages.size() + 1));

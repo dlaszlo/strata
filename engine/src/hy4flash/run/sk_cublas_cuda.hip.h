@@ -46,6 +46,10 @@ inline void launch_dequant_sk_to_fp16(cudaStream_t s, int fmt, const void* W, __
     }
 }
 
+inline thread_local uint64_t measured_cublas_prefill_calls = 0;
+inline thread_local uint64_t measured_cublas_captures = 0;
+inline thread_local bool measure_cublas_prefill = false;
+
 inline bool linear_h_cublas(hipStream_t s, int fmt, const void* W, int N, int K, const __half* X, float* Y, int M) {
     if (fmt == FMT_Q8ROW || (K & 255) != 0) return false;
     CublasPfState& st = cublas_pf();
@@ -87,6 +91,13 @@ inline bool linear_h_cublas(hipStream_t s, int fmt, const void* W, int N, int K,
         b_cur = b_next;
     }
     st.cur = b_cur;
+    if (measure_cublas_prefill) {
+        cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(s, &capture) == cudaSuccess) {
+            if (capture == cudaStreamCaptureStatusNone) ++measured_cublas_prefill_calls;
+            else if (capture == cudaStreamCaptureStatusActive) ++measured_cublas_captures;
+        }
+    }
     return true;
 }
 

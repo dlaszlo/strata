@@ -87,6 +87,10 @@ def probe(exe: str | None, args: list, cfg: dict | None = None, timeout: float =
     if dirs:
         var = "PATH" if os.name == "nt" else ("DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH")
         env[var] = os.pathsep.join(dirs + ([env[var]] if env.get(var) else []))
+    if os.environ.get("STRATA_MEASUREMENT_RUN_DIR"):
+        from serve.server_parts.measurement import preflight_probe
+
+        preflight_probe(exe, env)
     try:
         done = subprocess.run([str(exe), "--info", str(model)], capture_output=True, text=True, errors="replace", timeout=timeout, env=env, cwd=str(Path(str(exe)).parent))
         info = parse_info(done.stdout) if done.returncode == 0 else None
