@@ -1164,6 +1164,17 @@ if(STRATA_BUILD_HY4)
   elseif(_strata_hy4_zstd_bundled)
     target_link_libraries(strata-hy4 PRIVATE strata_zstd_dec)
   endif()
+  if(STRATA_BUILD_TESTS)
+    add_executable(hy4_expert_record_test tests/core/hy4_expert_record_test.cpp
+      src/hy4flash/run/hy4_cpu_experts.cpp src/hy4flash/run/hy4_cpu_k512.cpp)
+    target_include_directories(hy4_expert_record_test PRIVATE include src/hy4flash/run)
+    target_link_libraries(hy4_expert_record_test PRIVATE strata_quant Threads::Threads)
+    foreach(mode IN ITEMS counters detailed)
+      add_test(NAME hy4_expert_record_${mode}
+        COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/check_hy4_expert_record.py"
+                "$<TARGET_FILE:hy4_expert_record_test>" "${CMAKE_CURRENT_BINARY_DIR}/hy4-expert-record-${mode}" "${mode}")
+    endforeach()
+  endif()
 endif()
 
 # ---- strata-inkling: standalone Inkling-2-Mini (.strata v1.1) shape-engine binary (CMake component `inkling2`) ----
