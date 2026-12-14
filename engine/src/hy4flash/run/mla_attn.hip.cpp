@@ -2041,10 +2041,6 @@ size_t mla_workspace_bytes(int M, int NH, int max_keys) {
     return (size_t)M * (NH / 16) * S * (16 * MLA_KV_LORA + 32) * sizeof(float);
 }
 
-size_t mla_cache_bytes(int slots, bool kv_q8) {
-    return (size_t)slots * (kv_q8 ? (size_t)MLA_ROW_Q8_BYTES : ((size_t)MLA_ROW * sizeof(__half)));
-}
-
 static int max_keys_of(const MlaAttnArgs& a) {
     if (a.mode == MLA_CAUSAL) {
         if (g_mla_batch_invariant && a.M <= 16) {

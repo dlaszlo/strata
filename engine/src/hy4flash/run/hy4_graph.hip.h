@@ -2991,7 +2991,7 @@ public:
         const double t0 = now_s();
         HCK(hipDeviceSynchronize());
         const size_t os = (size_t)slots_sparse, ns = (size_t)((max_ctx + 8 + 15) / 16) * 16;
-        const size_t row_b = kv_q8 ? (size_t)MLA_ROW_Q8_BYTES : ((size_t)576 * 2);  // MLA_ROW bytes (no Vt)
+        const size_t row_b = mla_cache_bytes(1, kv_q8);
         auto host_alloc = [&](size_t bytes, void** hp) {
             void* dp = nullptr;
             HCK(hipHostMalloc(hp, bytes, hipHostMallocMapped));
@@ -3038,7 +3038,7 @@ public:
         const double t0 = now_s();
         HCK(hipDeviceSynchronize());
         const size_t os = (size_t)slots_sparse, ns = (size_t)((target + 8 + 15) / 16) * 16;
-        const size_t row_b = kv_q8 ? (size_t)MLA_ROW_Q8_BYTES : ((size_t)576 * 2);
+        const size_t row_b = mla_cache_bytes(1, kv_q8);
         const size_t delta_per_layer = (ns - os) * row_b + (size_t)(target - kv_alloc_pos) * 256 * 2 + (size_t)(target / 4 - kv_alloc_pos / 4) * 128 * 2;
         const size_t peak_one = ns * row_b + (size_t)(target + 8) * 256 * 2 + (size_t)(target / 4 + 8) * 128 * 2;
         size_t fr = 0, tot = 0;
