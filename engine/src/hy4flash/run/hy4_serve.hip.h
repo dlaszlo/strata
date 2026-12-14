@@ -368,6 +368,22 @@ inline int hy4_serve_main(const ServeOpts& o) {
     bool dirty = false;
     proto("INFO engine=hy4-serve-0 arch=hy4flash backend=hip model=%s layers=%d vocab=%d chunk=%d session_reuse=%d drafter=%s images=%d conversation_cache=%d", base.c_str(), r.c.n_layers, V, r.Tc,
           reuse ? 1 : 0, use_spec ? "dfly2" : "none", images_ok ? 1 : 0, cc.on ? cc.parked() : -1);
+    const bool measuring = std::getenv("STRATA_MANIFEST") != nullptr;
+    if (measuring) {
+        std::vector<int> selected{o.primary_gpu};
+        selected.insert(selected.end(), o.peer_devs.begin(), o.peer_devs.end());
+        for (size_t stage = 0; stage < selected.size(); ++stage) {
+            const int ordinal = selected[stage];
+            char bdf[32]{};
+            if (hipDeviceGetPCIBusId(bdf, (int)sizeof bdf, ordinal) == hipSuccess)
+                proto("INFO device_pci_%d=%s device_stage_%d=%zu", ordinal, bdf, ordinal, stage);
+        }
+#if HY4_CUDA
+        int runtime_version = 0;
+        if (cudaRuntimeGetVersion(&runtime_version) == cudaSuccess)
+            proto("INFO cuda_compile_version=%d cuda_runtime_version=%d", CUDART_VERSION, runtime_version);
+#endif
+    }
     proto("READY %d stop", max_ctx);
 
     LineInput in;
@@ -498,6 +514,11 @@ inline int hy4_serve_main(const ServeOpts& o) {
         const double t0 = has_images ? t_req : now_s();  // the prompt time of a picture request includes the picture encoding
         int done = start;
         bool cancelled = false, failed = false;
+#if HY4_CUDA
+        skd::measure_cublas_prefill = measuring;
+        skd::measured_cublas_prefill_calls = 0;
+        skd::measured_cublas_captures = 0;
+#endif
         r.prefetch_engram(tok.data(), done, std::min(r.Tc, T0 - done));
         while (done < T0) {
             int T = std::min(r.Tc, T0 - done);
@@ -524,6 +545,9 @@ inline int hy4_serve_main(const ServeOpts& o) {
                 break;
             }
         }
+#if HY4_CUDA
+        skd::measure_cublas_prefill = false;
+#endif
         if (failed) {
             proto("ERR forward: %s", err.c_str());
             return 1;
@@ -602,6 +626,13 @@ inline int hy4_serve_main(const ServeOpts& o) {
         if (!reuse || has_images) fwd = 0;
         r.vis = nullptr;
         const double decode_ms = (now_s() - t1) * 1000.0;
+#if HY4_CUDA
+        if (measuring) {
+            proto("DONE %d %d %.1f %.1f %s 0 0 %d cublas_prefill=%llu:%llu", made, T0, prompt_ms,
+                  decode_ms, finish, start, (unsigned long long)skd::measured_cublas_prefill_calls,
+                  (unsigned long long)skd::measured_cublas_captures);
+        } else
+#endif
         proto("DONE %d %d %.1f %.1f %s 0 0 %d", made, T0, prompt_ms, decode_ms, finish, start);
     }
     if (cc.on && dirty && fwd >= cc.min_tokens) cc.park(r, tok, fwd);

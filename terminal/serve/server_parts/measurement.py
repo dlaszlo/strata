@@ -7,9 +7,11 @@ import os
 from pathlib import Path
 import re
 import sys
+import subprocess
 import threading
 import time
 
+import serve.server_parts.buildcheck as buildcheck
 from serve.server_parts.core import input_record
 from serve.server_parts.effective import named_settings, observe_settings
 from serve.server_parts.http_api import split_joined_args
@@ -56,6 +58,10 @@ def server_options(argv):
     return out
 
 
+class EventWriteError(OSError):
+    pass
+
+
 def observe(method):
     """Keep late evidence failures out of the serving path."""
     @wraps(method)
@@ -63,6 +69,8 @@ def observe(method):
         try:
             return method(self, *args, **kwargs)
         except Exception as error:
+            if not isinstance(error, EventWriteError):
+                self.writer.drop_record()
             try:
                 identity = getattr(self, "request_id", getattr(self, "id", None))
                 print(f"[strata] measurement {method.__name__} failed for {identity}: {error}",
@@ -126,6 +134,34 @@ def conversation_cache_args(run_dir, args, supports):
     return result
 
 
+def preflight_probe(executable, environment):
+    directory = os.environ.get("STRATA_MEASUREMENT_RUN_DIR")
+    if not directory:
+        return
+    run = run_path(directory)
+    context_path = run / "config/build-check.json"
+    if not context_path.is_file():
+        return
+    context = json.loads(context_path.read_bytes())
+    policy = context["policy"]
+    report = buildcheck.check_linkage(executable, policy, toolkit_root=context.get("toolkit_root"),
+                                      env=environment, prepared=context.get("initial"))
+    if policy is None and any(n.startswith(("libcudart.so", "libcublas.so"))
+                              for n in (report["elf"] or {}).get("needed", [])):
+        report["reasons"].append(buildcheck.finding("BUILD_POLICY_MISSING", "CUDA probe needs an approved policy"))
+    if report["reasons"]:
+        refuse_build(run, report["reasons"])
+        raise buildcheck.Refused(report)
+
+
+def refuse_build(run, reasons):
+    try:
+        with (run / "provenance/runtime-refusal.json").open("xb") as stream:
+            stream.write(json_bytes(reasons))
+    except FileExistsError:
+        pass
+
+
 class Measurement:
     def __init__(self, run_dir, attempt_id, *, clock=time.monotonic_ns):
         self.run_dir = run_path(run_dir)
@@ -134,11 +170,15 @@ class Measurement:
         self.attempt_id = attempt_id
         self.clock = clock
         self.lock = threading.Lock()
-        self.sequence = 0
+        self.sequence = self.dropped = 0
+        self.closed = False
         self.capture_sequence = 0
         self.launch_sequence = 0
         self.launches = {}
         self.requested_settings = {}
+        context = self.run_dir / "config/build-check.json"
+        self.build_context = json.loads(context.read_bytes()) if context.is_file() else None
+        self.builds = {}
         self.config_env_keys = set()
         self.seen_requests = set()
         events, traces = self.run_dir / "events", self.run_dir / "traces"
@@ -179,12 +219,31 @@ class Measurement:
 
     def record(self, event, payload, **identity):
         with self.lock:
-            sequence = self.sequence + 1
-            row = event_envelope(event, sequence, self.run_dir.name, "strata-server", payload,
-                                 monotonic_ns=self.clock(), attempt_id=self.attempt_id, **identity)
-            with self.events.open("ab") as stream:
-                stream.write(json_bytes(row) + b"\n")
+            if self.closed:
+                raise EventWriteError("measurement trace already closed")
+            try:
+                sequence = self.sequence + 1
+                row = event_envelope(event, sequence, self.run_dir.name, "strata-server", payload,
+                                     monotonic_ns=self.clock(), attempt_id=self.attempt_id, **identity)
+                wire = json_bytes(row) + b"\n"
+                with self.events.open("ab") as stream:
+                    if stream.write(wire) != len(wire):
+                        raise OSError("short event write")
+            except Exception as error:
+                self.dropped += 1
+                raise EventWriteError(str(error)) from error
             self.sequence = sequence
+
+    def drop_record(self):
+        with self.lock:
+            self.dropped += 1
+
+    def close(self):
+        with self.lock:
+            self.closed = True
+            path = self.run_dir / "traces" / f"{self.events.stem}.summary.json"
+            with path.open("xb") as stream:
+                stream.write(json_bytes({"record_count": self.sequence, "dropped_records": self.dropped}))
 
     def artifact(self, data, media_type):
         digest = hashlib.sha256(data).hexdigest()
@@ -221,6 +280,63 @@ class Measurement:
         self.record("configuration_normalized", {"stage": stage, "config": setting_snapshot(cfg),
                                                  **setting_snapshot(details)})
 
+    def preflight(self, exe, cwd=None, env=None, *, role="main"):
+        if self.build_context is None:
+            return None
+        context = self.build_context
+        path = (Path(cwd or ".") / exe).resolve()
+        policy = context["policy"]
+        prepared = self.builds.get(str(path), context.get("initial"))
+        report = buildcheck.check_linkage(path, policy if role != "vision" else None,
+                                          toolkit_root=context.get("toolkit_root"), env=env, prepared=prepared)
+        if (policy is None or role == "vision") and any(
+                n.startswith(("libcudart.so", "libcublas.so")) for n in (report["elf"] or {}).get("needed", [])):
+            if role == "vision" and policy is not None:
+                report = buildcheck.check_linkage(path, policy, toolkit_root=context.get("toolkit_root"),
+                                                  env=env, prepared=prepared)
+            else:
+                report["reasons"].append(buildcheck.finding("BUILD_POLICY_MISSING", "CUDA engine needs an approved policy"))
+        if report["reasons"]:
+            self.refuse(report["reasons"])
+            raise buildcheck.Refused(report)
+        self.builds[str(path)] = report
+        return report
+
+    def verify_inputs(self, argv, cwd):
+        if self.build_context is None:
+            return []
+        index = json.loads((self.run_dir / "provenance/model-files.json").read_bytes())["files"]
+        options = set(self.build_context.get("model_options", ()))
+        observed = []
+        for i, arg in enumerate(argv):
+            flag, equal, value = arg.partition("=")
+            if flag not in options:
+                continue
+            if not equal and (i + 1 == len(argv) or argv[i + 1].startswith("--")):
+                if flag == "--vision":
+                    continue
+                raise ValueError(f"{flag} is missing its input path")
+            path = (Path(cwd or ".") / (value if equal else argv[i + 1])).resolve()
+            members = ([identity for filename, identity in index.items() if Path(filename).is_relative_to(path)]
+                       if path.is_dir() else [index.get(str(path))])
+            if not members or any(entry is None for entry in members):
+                self.refuse([buildcheck.finding("MODEL_INPUT_UNVERIFIED", f"launch selected an unprepared file: {path}")])
+                raise ValueError(f"unprepared model input: {path}")
+            for item in members:
+                try:
+                    unchanged = list(buildcheck.stamp(Path(item["path"]).stat())) == item["stamp"]
+                except OSError:
+                    unchanged = False
+                if not unchanged:
+                    self.refuse([buildcheck.finding("MODEL_INPUT_UNVERIFIED", f"prepared file changed: {item['path']}")])
+                    raise ValueError(f"prepared model input changed: {item['path']}")
+            observed.append({"option": flag, "path": str(path), "sha256": [item["sha256"] for item in members]})
+        return observed
+
+    def refuse(self, reasons):
+        with self.lock:
+            refuse_build(self.run_dir, reasons)
+
     def launch(self, role, *, reason):
         with self.lock:
             self.launch_sequence += 1
@@ -245,6 +361,11 @@ class LaunchAttempt:
         self.native_stamp = None
         self.snapshot_lock = threading.Lock()
         self.draft_counts = True
+        self.build = None
+        self.loaded = []
+        self.runtime_devices = []
+        self.pid = None
+        self.process_start_id = None
 
     @staticmethod
     def reserve(path):
@@ -263,14 +384,17 @@ class LaunchAttempt:
         self.writer.record(event, {"launch_id": self.id, "role": self.role, **payload})
 
     def starting(self, argv, cwd, env, cpus, nice, log, offset, normalized_args, *, pinned=False):
+        self.build = self.writer.preflight(argv[0], cwd, env, role=self.role)
+        inputs = self.writer.verify_inputs(argv, cwd)
         self.argv, self.log, self.offset, self.env = argv, log, offset, env
         self.normalized_args = normalized_args
         relevant = {key: value for key, value in env.items()
                     if ENGINE_ENV.match(key) or key in self.writer.config_env_keys}
-        self.record("engine_launch", reason_code=self.reason, argv=argv, cwd=os.path.abspath(cwd or "."),
+        self.record("engine_launch", reason_code=self.reason, argv=server_options(argv), cwd=os.path.abspath(cwd or "."),
                     environment=setting_snapshot(relevant), cpu_affinity_requested=cpus,
                     cpu_affinity_pinned=pinned, nice=nice, log=log, log_offset=offset,
-                    normalized_args=normalized_args)
+                    normalized_args=server_options(normalized_args), model_inputs=inputs,
+                    build_report=self.writer.artifact(json_bytes(self.build), "application/json") if self.build else None)
 
     @observe
     def spawned(self, pid):
@@ -280,7 +404,43 @@ class LaunchAttempt:
                 cpus = sorted(os.sched_getaffinity(pid))
             except OSError:
                 pass
-        self.record("engine_spawned", pid=pid, cpu_affinity=cpus)
+        self.pid = pid
+        try:
+            start = (Path("/proc") / str(pid) / "stat").read_text().rsplit(")", 1)[1].split()[19]
+        except (OSError, IndexError):
+            start = None
+        self.process_start_id = start
+        self.record("engine_spawned", pid=pid, cpu_affinity=cpus, process_start_id=start)
+
+    def verify_runtime(self, stage, native=None, info=None, *, proc=Path("/proc")):
+        if self.build is None or self.pid is None:
+            return
+        policy = self.writer.build_context["policy"] if self.build["expected_libraries"] else None
+        engine = {**(info or {}), **(native or {}).get("engine", {})}
+        devices = buildcheck.runtime_devices(engine, self.argv) or self.runtime_devices
+        self.runtime_devices = devices
+        reasons = []
+        try:
+            libraries = buildcheck.loaded_libraries(
+                self.pid, self.build["executable"], policy, expected=self.build["expected_libraries"],
+                previous=self.loaded, process_start_id=self.process_start_id, proc=proc)
+            if policy and policy.get("verify_loaded_libraries"):
+                reasons = buildcheck.check_loaded_libraries(libraries, policy, self.build["expected_libraries"])
+        except (OSError, ValueError, IndexError, subprocess.SubprocessError) as error:
+            libraries = []
+            reasons = [buildcheck.finding("LOADED_LIBRARIES_UNVERIFIED", str(error))]
+        self.record("runtime_verified", stage=stage, libraries=libraries,
+                    devices=devices, status="refused" if reasons else "accepted", reasons=reasons,
+                    cuda_compile_version=engine.get("cuda_compile_version"),
+                    cuda_runtime_version=engine.get("cuda_runtime_version"))
+        self.loaded = libraries
+        if reasons:
+            self.writer.refuse(reasons)
+            raise buildcheck.Refused({"reasons": reasons})
+
+    @observe
+    def exited(self, code):
+        self.record("engine_exited", exit_code=code)
 
     def publish(self, filename, data):
         path = self.logs / filename
@@ -329,6 +489,7 @@ class LaunchAttempt:
                      "launched": launched.get(key), "effective": None, "eligible": None, "executed": None,
                      "reason_code": "native_evidence_missing", "evidence": [], **values.get(key, {}),
                      "attempt": self.id} for key in sorted(launched.keys() | values.keys())]
+        self.ready_native = native
         self.record("engine_effective", status=status, exit_code=exit_code, detail=detail,
                     info=info, ready=ready, stages=values.get("placement.stages", {}).get("effective", stages),
                     startup_log=log_path, startup_log_truncated=truncated,
@@ -457,7 +618,7 @@ class MeasurementRequest:
                     engine_request_id=engine_request_id, pass_index=self.pass_index)
 
     @observe
-    def dispatched(self, ids, max_new, engine_request_id, generation, slot, head, native_images, launch_id):
+    def dispatched(self, ids, max_new, engine_request_id, generation, slot, head, native_images, launch_id, sampling=None):
         command, *args = head.split()
         attempt = self.writer.launches.get(launch_id)
         if attempt is not None:
@@ -466,6 +627,9 @@ class MeasurementRequest:
             "dispatched_ids": self.tokens(ids), "command": command, "engine_generation": generation,
             "launch_id": launch_id, "native_keys": [arg for arg in args if "=" in arg],
             "max_completion_tokens": max_new, "expanded_ids": None,
+            "sampling": {key: value for key, value in (sampling or {}).items() if key in
+                         ("temperature", "top_p", "top_k", "min_p", "seed", "reasoning_effort", "thinking", "stop")}
+            if sampling is not None else None,
             "expanded_status": "unknown" if native_images else "not_applicable",
         }, engine_request_id=engine_request_id, slot=slot, pass_index=self.pass_index,
             segment_index=self.segment_index)
@@ -475,7 +639,7 @@ class MeasurementRequest:
     def native_result(self, line, engine_request_id, generation, slot, launch_id, metrics, outcome):
         attempt = self.writer.launches.get(launch_id)
         if attempt is not None and not attempt.draft_counts:
-            metrics = {key: value for key, value in metrics.items() if key != "drafts_offered"}
+            metrics = {key: value for key, value in metrics.items() if key not in ("drafts_offered", "drafts_accepted")}
         self.record("native_request_result", {"launch_id": launch_id, "engine_generation": generation,
                                              "line": line.rstrip(), "metrics": metrics, "outcome": outcome},
                     engine_request_id=engine_request_id, slot=slot, pass_index=self.pass_index,
@@ -506,7 +670,7 @@ def native_dispatch(cancel, ids, max_new, generation, slot, head, sampling=None,
         sampling = sampling or {}
         observed.dispatched(ids, max_new, getattr(cancel, "_strata_request_id", None), generation,
                             slot, head, bool(sampling.get("strata_hy4_images") or
-                                            sampling.get("strata_inkling_images")), launch_id)
+                                            sampling.get("strata_inkling_images")), launch_id, sampling)
 
 
 def note_native_result(cancel, line, generation, slot, launch_id, last):
@@ -523,8 +687,10 @@ def note_native_result(cancel, line, generation, slot, launch_id, last):
             metrics["generated"] = int(fields[2])
     else:
         outcome = last.get("finish")
-        metrics = {key: last[key] for key in ("generated", "drafts_offered", "prompt_read", "chunk", "experts_streamed")
+        metrics = {key: last[key] for key in ("generated", "drafts_offered", "drafts_accepted", "prompt_read", "prompt_ms", "decode_ms", "chunk", "experts_streamed")
                    if key in last}
+    if match := re.search(r" cublas_prefill=([0-9]+):([0-9]+)(?:\s|$)", line):
+        metrics.update(cublas_prefill_calls=int(match[1]), cublas_prefill_captures=int(match[2]))
     observed.native_result(line, getattr(cancel, "_strata_request_id", None), generation, slot, launch_id, metrics, outcome)
 
 

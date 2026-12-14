@@ -982,8 +982,16 @@ class StrataEngine:
         launch_env = env
         if observed_launch is not None:
             launch_env = observed_launch.environment(env)
-            observed_launch.starting(argv, cwd, launch_env, cpus, nice, log, log_start, normalized_args,
-                                     pinned=bool(cpus and hasattr(os, "sched_setaffinity")))
+            try:
+                observed_launch.starting(argv, cwd, launch_env, cpus, nice, log, log_start, normalized_args,
+                                         pinned=bool(cpus and hasattr(os, "sched_setaffinity")))
+            except (OSError, ValueError):
+                loading.set()
+                if log:
+                    self.log.close()
+                raise
+            if observed_launch.build:
+                argv[0] = observed_launch.build["executable"]["path"]
         spawned_at = time.monotonic()
         try:
             self.proc = popen("the Strata engine", argv, cwd=cwd, stdin=subprocess.PIPE,
@@ -1169,6 +1177,16 @@ class StrataEngine:
                 "batch_groups": groups, "stop": self.can_stop, "hold": self.can_hold, "hold_batch": self.can_hold_batch,
                 "drafting_status": self.info.get("drafting"), "drafting_note": self.info.get("drafting_note"),
             })
+            try:
+                observed_launch.verify_runtime("ready", getattr(observed_launch, "ready_native", None), native_info)
+            except (OSError, ValueError):
+                proc.kill()
+                proc.wait()
+                proc.stdin.close()
+                proc.stdout.close()
+                if log:
+                    self.log.close()
+                raise
         self._measurement_generation = (self.gen, observed_launch.id) if observed_launch is not None else (None, None)
         self._measurement_attempt = observed_launch
         # pipelined groups (the engine says how many it runs: INFO batch_groups; older engines: the args).  A pipelined
@@ -3382,6 +3400,7 @@ class StrataEngine:
                 observed = getattr(self, "_measurement_attempt", None)
                 if observed is not None:
                     observed.snapshot()
+                    observed.exited(self.proc.returncode)
                 if self.pump is not None and self.pump.ident is not None:   # a restart can stop before starting it
                     self.pump.join(timeout=2)
                 try:
@@ -3606,6 +3625,8 @@ class Vision:
             observed = measurement.launch("vision", reason="vision_cpu_fallback" if self.on_cpu else "vision_start")
             observed.starting(args, self.dir, os.environ if env is None else env, None, 0,
                               getattr(log, "name", None), since, self.gpu_spawn[0])
+            if observed.build:
+                args = [observed.build["executable"]["path"], *args[1:]]
         try:
             self.proc = popen("the image encoder", args, role="vision", stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               stderr=log or subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace", bufsize=1,
@@ -4143,6 +4164,7 @@ def measured_engine_args(cfg, exe, measurement, role):
     if measurement is None:
         return engine_args(cfg, exe)
     decisions = []
+    measurement.preflight(exe, cfg.get("cwd"), child_env(cfg), role=role)
     args = engine_args(cfg, exe, decisions=decisions)
     measurement.normalized_config("engine_args", cfg, role=role, executable=exe, args=args, decisions=decisions)
     return args
@@ -9785,6 +9807,8 @@ def start_engine_or_fallback(cfg: dict, exe: str, effort_end: list[str] | None, 
         measurement.normalized_config("split_engine_fallback", cfg2, executable=exe2)
     env2 = child_env(cfg2, offline=offline, measurement=measurement, role="main") if observed else child_env(cfg2, offline=offline)
     configure_batch_telemetry_env(env2, cfg2, batch_telemetry)
+    if measurement is not None:
+        measurement.preflight(exe2, cfg2.get("cwd"), env2)
     effort2 = effort_end_args(cfg2, exe2, tok)
     extra2 = [*(effort2 or []), *loop_think_id_args(cfg2, exe2, tok)]
     engine = StrataEngine(exe2, measured_engine_args(cfg2, exe2, measurement, "main") + extra2, cwd=cfg2.get("cwd"), log=cfg2.get("log"), env=env2, lazy=lazy,
@@ -10038,7 +10062,7 @@ def _autocorrect_shape_config(cfg: dict) -> None:
             cfg["exe"] = inkling_kind.REFERENCE
 
 
-def _ensure_shape_tokenizer(cfg: dict, tpath: Path) -> bool:
+def _ensure_shape_tokenizer(cfg: dict, tpath: Path, measurement=None) -> bool:
     """Auto-generate missing `vocab.json` on the fly locally for Hy4-Flash or Inkling-2-Mini (`.strata`/`.gguf`) models
     before failing with 'the model's tokenizer is missing'. Local-only (zero network calls on the start path)."""
     if (tpath / "vocab.json").exists():
@@ -10116,6 +10140,8 @@ def _ensure_shape_tokenizer(cfg: dict, tpath: Path) -> bool:
                 var = "PATH" if os.name == "nt" else ("DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH")
                 dirs = [str(exe.resolve().parent)] + [str(d) for d in (resolved.get("lib_dirs") or []) if Path(d).is_dir()]
                 env[var] = os.pathsep.join(dirs + ([env[var]] if env.get(var) else []))
+                if measurement is not None:
+                    measurement.preflight(exe, cwd, env)
                 done = subprocess.run([str(exe), "--export-tokenizer", str(model_path), str(raw)],
                                       capture_output=True, text=True, errors="replace", timeout=60, env=env)
                 if done.returncode == 0 and (raw / "tokenizer.hf.json").is_file() and (raw / "chat_template.jinja").is_file():
@@ -10280,6 +10306,11 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         measurement.requested_config(cfg, config_bytes, a.config, launch_args)
     split_joined_args(cfg)
     from strata_control import retired
+    if measurement is not None and a.engine == "strata" and cfg.get("exe"):
+        exe_before_tokenizer = cfg["exe"]
+        if engine_component.is_reference(exe_before_tokenizer):
+            exe_before_tokenizer = _component_exe(exe_before_tokenizer, cfg)
+        measurement.preflight(exe_before_tokenizer, cfg.get("cwd"), child_env(cfg))
     _ds = retired.config_reason(cfg) if a.config else None
     if _ds:                                             # DeepSeek: this Strata no longer runs it; stop before the engine starts (retired.py)
         print(retired.server_line(_ds), flush=True)
@@ -10368,9 +10399,15 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     tcfg = {}
     tpath = Path(a.tokenizer)
     if a.engine == "strata" and not (tpath / "vocab.json").exists():
-        _ensure_shape_tokenizer(cfg, tpath)
+        if measurement is None or measurement.build_context is None:
+            _ensure_shape_tokenizer(cfg, tpath, **observed_launch)
     if a.engine == "strata" and not (tpath / "vocab.json").exists():
         ap.error(f"the model's tokenizer is missing ({tpath / 'vocab.json'}); run setup again")
+    if measurement is not None and a.engine == "strata":
+        selected_template = tpath / "chat_template.jinja"
+        if not selected_template.is_file():
+            selected_template = ROOT / "serve/chat_template.jinja"
+        measurement.verify_inputs(["--tokenizer", str(tpath), "--chat-template-file", str(selected_template)], ".")
     if (tpath / "vocab.json").exists():
         import strata_tokenizer as ST
         vocab = json.loads((tpath / "vocab.json").read_text(encoding="utf-8"))
@@ -10490,6 +10527,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             exe = _component_exe(cfg["exe"], cfg)
         else:
             exe = cfg["exe"] if os.path.isabs(cfg["exe"]) else os.path.abspath(os.path.join(cfg.get("cwd") or ".", cfg["exe"]))
+        if measurement is not None:
+            measurement.preflight(exe, cfg.get("cwd"), env)
         if qwen4_kind.is_qwen4(cfg):                    # a Qwen4 .strata build while the strata-q4-lite engine has no server mode: one plain sentence, not the engine's exit 2
             blocked = qwen4_kind.serve_blocked(cfg, exe)
             if blocked:
@@ -10890,6 +10929,11 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                         except Exception as e:  # noqa: BLE001 - never block the exit
                             print(f"[strata] could not release the model files' cache: {e}", flush=True)
         finally:
+            if measurement is not None and not svc.wait_for_drain(0):
+                try:
+                    measurement.close()
+                except OSError as error:
+                    print(f"[strata] could not close measurement trace: {error}", file=sys.stderr)
             if ready_path is not None:
                 ready_file.remove_if_owned(ready_path, svc.instance_id)
             finished.set()
