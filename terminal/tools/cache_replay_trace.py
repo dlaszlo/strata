@@ -246,6 +246,7 @@ class RequestCheck:
     offered: int = 0
     accepted: int = 0
     moves: Counter = field(default_factory=Counter)
+    ornith: Counter = field(default_factory=Counter)
 
 
 def check_movement(event, active, pools, tier_kinds):
@@ -476,18 +477,223 @@ class Hy4Check:
         self.totals.update(work)
 
 
+ORNITH_FIELDS = frozenset((
+    "hybrid_card", "cpu", "peer", "peer_launches", "tier_hits", "tier_misses", "tier_in", "tier_out",
+    "tier_blob", "primary_swaps", "peer_swaps", "peer_swap_bytes", "prompt_layers",
+    "peer_prompt_refusals", "check_rows", "check_bad", "offered", "accepted", "rejected", "cpu_skips",
+    "cpu_shadow", "stage_card_copies", "stage_ram_copies", "stage_card_bytes", "stage_ram_bytes", "merge_bytes",
+    "peer_activation_download_bytes",
+))
+
+
+class OrnithCheck:
+    def __init__(self, header, geometry, body_bytes):
+        self.body_bytes = body_bytes
+        self.geometry = geometry
+        settings = header["geometry"]
+        self.merge_row_bytes = None
+        if "n_embd" in settings:
+            n_embd = integer(settings["n_embd"], "Ornith embedding width", 1)
+            self.merge_row_bytes = (n_embd + 1) * settings["top_k"] * 4
+        self.pools = {p["id"]: p for p in header["pools"]}
+        self.slots = {}
+        self.owners = {"primary": set(), "peer": set(), "backing": set()}
+        self.primary = {}
+        self.primary_slot = {}
+        for name, pool in self.pools.items():
+            role = pool["role"]
+            layer = integer(pool["layer"], "Ornith pool layer")
+            require(layer < len(geometry.experts) and role in self.owners, "invalid Ornith pool role or layer")
+            if role == "primary":
+                require(layer not in self.primary and pool["tier"].startswith("gpu"), "invalid Ornith primary pool")
+                self.primary[layer] = pool
+            for slot, owner in enumerate(pool["slots"]):
+                key = geometry.body(owner)
+                require(key[0] == layer and key not in self.owners[role], "invalid Ornith slot owner")
+                self.slots[name, slot] = key
+                self.owners[role].add(key)
+                if role == "primary":
+                    self.primary_slot[key] = slot
+        self.pending = {}
+        self.stage = {}
+        self.native = Counter()
+        self.lanes = Counter()
+
+    def movement(self, event, active):
+        reason = event["reason"]
+        slots = event["request_slots"]
+        require(len(slots) == 1, "Ornith movement must have one work owner")
+        work = active[slots[0]].ornith
+        count_bytes = integer(event["bytes"], "Ornith copy bytes")
+        if reason in ("q36-stage-card", "q36-stage-ram"):
+            layer, expert = self.geometry.body(event["body"])
+            count = integer(event["body_count"], "Ornith staged expert count", 1)
+            require(layer == event["visit"] and expert + count <= self.geometry.experts[layer],
+                    "invalid Ornith staging range")
+            keys = {(layer, i) for i in range(expert, expert + count)}
+            is_card = reason == "q36-stage-card"
+            name = "stage_card" if is_card else "stage_ram"
+            work[name + "_copies"] += 1
+            work[name + "_bytes"] += count_bytes
+            require(event["source"] == ("card" if is_card else "ram") and event["destination"] == "card",
+                    "invalid Ornith staging direction")
+            owners = self.owners["primary" if is_card else "backing"]
+            require(keys <= owners and count_bytes == count * self.primary[layer]["slot_bytes"],
+                    "Ornith staging source or bytes differ from placement")
+            if is_card:
+                first_slot = self.primary_slot[layer, expert]
+                require(all(self.primary_slot[layer, expert + i] == first_slot + i for i in range(count)),
+                        "Ornith staging copy crosses noncontiguous primary slots")
+            staged = self.stage.setdefault((event["sequence"], layer), {})
+            require(not (keys & staged.keys()), "Ornith staging range overlaps another copy")
+            staged.update(dict.fromkeys(keys, event))
+        elif reason in ("q36-primary-swap", "q36-peer-swap"):
+            ref = event["pool"], event["slot"]
+            remote = reason == "q36-peer-swap"
+            role = "peer" if remote else "primary"
+            key = self.geometry.body(event["body"])
+            old = self.geometry.body(event["evicted"])
+            require(self.pools[ref[0]]["role"] == role and self.slots[ref] == old
+                    and old[0] == key[0] == event["visit"] and key in self.owners["backing"]
+                    and key not in self.owners[role] and ref not in self.pending
+                    and count_bytes == self.body_bytes[key], "invalid Ornith replacement")
+            require(event.get("pending" if remote else "install") == event["body"],
+                    "Ornith replacement publication disagrees with copy stream")
+            self.owners[role].remove(old)
+            if remote:
+                self.pending[ref] = key
+                work["peer_swaps"] += 1
+                work["peer_swap_bytes"] += count_bytes
+            else:
+                self.slots[ref] = key
+                self.owners[role].add(key)
+                del self.primary_slot[old]
+                self.primary_slot[key] = ref[1]
+                work["primary_swaps"] += 1
+        elif reason in ("q36-peer-input", "q36-peer-output"):
+            work["tier_in" if reason == "q36-peer-input" else "tier_out"] += count_bytes
+        elif reason == "q36-peer-refusal":
+            work["peer_prompt_refusals"] += 1
+        elif reason in ("q36-peer-check", "q36-peer-check-bad"):
+            work["check_rows" if reason == "q36-peer-check" else "check_bad"] += integer(
+                event.get("units", 0), "Ornith peer diagnostic rows")
+        elif reason == "q36-merge-upload":
+            work["merge_bytes"] += count_bytes
+        else:
+            require(reason == "q36-peer-activation-download", "unknown Ornith movement")
+            work["peer_activation_download_bytes"] += count_bytes
+
+    def ready(self, event):
+        ref = event["pool"], event["slot"]
+        key = self.pending.pop(ref)
+        self.slots[ref] = key
+        self.owners["peer"].add(key)
+
+    def route(self, event, active):
+        layer, path = event["layer"], event["q36_path"]
+        require(path in ("resident", "prompt", "streamed", "hybrid"), "invalid Ornith dispatch")
+        planned, compare, reference = (event[name] for name in
+                                      ("q36_peer_planned", "q36_peer_compare", "q36_cpu_reference"))
+        require(all(type(flag) is bool for flag in (planned, compare, reference))
+                and (not planned or path == "hybrid") and (planned or not (compare or reference)),
+                "invalid Ornith peer dispatch")
+        require(event["device"] == int(self.primary[layer]["tier"][3:]), "wrong Ornith primary device")
+        work = active[event["row_info"][0]["slot"]].ornith
+        work["prompt_layers"] += path in ("prompt", "streamed")
+        staged = self.stage.pop((event["sequence"], layer), {})
+        if path == "streamed":
+            require(len(staged) == self.geometry.experts[layer], "missing Ornith prompt staging copies")
+        else:
+            require(not staged, "unexpected Ornith prompt staging copies")
+        peer = set()
+        peers = 0
+        merged = False
+        used = set()
+        for ids, info in zip(event["rows"], event["row_info"]):
+            for expert, lane in zip(ids, info["lanes"]):
+                key = (layer, expert)
+                on_card = key in self.owners["primary"]
+                if path == "streamed":
+                    move = staged[key]
+                    used.add(tuple(move["body"]))
+                    expected = 0 if move["source"] == "card" else 3
+                elif path == "hybrid":
+                    on_peer = key in self.owners["peer"]
+                    expected = 1 if planned and on_peer and (not on_card or compare) else 0 if on_card else 4
+                else:
+                    require(on_card, "resident Ornith dispatch is missing a primary slot")
+                    expected = 0
+                require(lane == expected, f"Ornith placement disagrees with execution lane for {key}")
+                if lane == 1:
+                    peers += 1
+                    peer.add(key)
+                if path == "hybrid":
+                    work["hybrid_card"] += lane == 0
+                    work["cpu"] += lane == 4
+                    work["tier_misses"] += lane == 4 and planned
+                    merged |= lane in (1, 4)
+        if merged and self.merge_row_bytes is not None:
+            work["merge_from_picks"] += len(event["rows"]) * self.merge_row_bytes
+        if compare and peers:
+            work["peer_comparisons"] += 1
+        for move in staged.values():
+            require(move["unused"] == (tuple(move["body"]) not in used), "wrong Ornith staging consumption")
+        work["peer"] += peers
+        work["tier_hits"] += peers
+        work["peer_launches"] += peers > 0
+        work["tier_blob"] += sum(self.body_bytes[key] for key in peer)
+        work["cpu_shadow" if reference else "cpu_skips"] += peers
+
+    def request_end(self, event, req, execution, detailed):
+        work, evidence = event["ornith_work"], event["ornith_evidence"]
+        require(work.keys() == evidence.keys() == ORNITH_FIELDS, "invalid Ornith work counters")
+        for key in sorted(ORNITH_FIELDS):
+            value = integer(work[key], f"Ornith {key}")
+            require(integer(evidence[key], f"Ornith evidence {key}") == value,
+                    f"Ornith work differs from dispatch evidence: {key}")
+            if detailed:
+                require(req.ornith[key] == value, f"Ornith work differs from ordered observations: {key}")
+        if detailed:
+            if self.merge_row_bytes is not None:
+                require(work["merge_bytes"] == req.ornith["merge_from_picks"],
+                        "Ornith merge bytes differ from hybrid picks")
+            if not req.ornith["peer_comparisons"]:
+                require(work["cpu_shadow"] == work["check_rows"],
+                        "Ornith CPU reference rows differ from peer checks")
+        require(work["offered"] == req.offered and work["accepted"] == req.accepted
+                and work["rejected"] == req.rejected_rows,
+                "Ornith work differs from verification verdicts")
+        require(work["primary_swaps"] + work["peer_swaps"] == event["admissions"] == event["evictions"],
+                "Ornith replacements differ from movement counters")
+        self.native.update(work)
+        self.lanes.update(execution)
+
+    def finish(self, trailer):
+        require(not self.pending and not self.stage, "unresolved Ornith copy")
+        require(trailer["ornith_work"] == dict(self.native), "Ornith request work differs from trailer")
+        w = self.native
+        require(w["cpu"] == self.lanes[4] and w["peer"] == w["tier_hits"] == self.lanes[1]
+                and w["cpu_skips"] + w["cpu_shadow"] == self.lanes[1] and w["hybrid_card"] <= self.lanes[0]
+                and w["tier_misses"] <= w["cpu"] and w["check_bad"] <= w["check_rows"]
+                and not (self.lanes.keys() - {0, 1, 3, 4}),
+                "Ornith engine counters differ from execution lanes")
+
+
+
 def check_expert_use(header, events, trailer):
     """Check recorder streams independently of the replay placement model."""
     version = header.get("version")
     require(header.get("format") == EXPERT_USE and version in (1, 2, 3),
             "expected strata-expert-use version 1, 2 or 3")
-    engine_work = version == 3
-    hy4_native = header.get("engine") == "hy4"
+    engine = header.get("engine")
+    engine_work = version == 3 and engine in ("strata", "hy4")
+    hy4_native = engine == "hy4"
     hy4_format = header.get("hy4_format", 1 if hy4_native else None)
     require((type(hy4_format) is int and hy4_format in (1, 2)) if hy4_native
             else "hy4_format" not in header, "unknown Hy4 expert-use format")
-    require(not engine_work or header.get("engine") in ("strata", "hy4"), "unknown version 3 engine")
+    require(version != 3 or engine in ("strata", "hy4", "ornith"), "unknown version 3 engine")
     require(not hy4_native or engine_work, "Hy4 requires version 3")
+    require(engine != "ornith" or version == 3, "Ornith requires version 3")
     require(trailer.get("complete") is True and trailer.get("dropped_records") == 0
             and trailer.get("invalid_rows") == 0, "expert-use stream is incomplete")
     mode = header.get("mode")
@@ -504,12 +710,13 @@ def check_expert_use(header, events, trailer):
     if hy4_native:
         require(top_k == 16 and layers == list(range(41)) and geometry.experts == [512] * 41,
                 "invalid Hy4 routing geometry")
+    ornith = OrnithCheck(header, geometry, body_bytes) if engine == "ornith" else None
     tier_kinds = {tier["id"]: tier["kind"] for tier in header["tiers"]}
     pools = {p["id"]: p for p in header["pools"]}
     movement_fields = ("admissions", "evictions", "ram_admissions", "ram_evictions", "cold_admissions",
                        "cold_evictions", "loans", "refills", "promotions", "movement_bytes", "useful_prefetches")
     draft_visit = header["geometry"].get("draft_visit")
-    if version == 2 or (engine_work and draft_visit is not None):
+    if version == 2 or (version == 3 and draft_visit is not None):
         require(type(draft_visit) is int and draft_visit == len(layers) - 1 and draft_visit > 0,
                 "invalid routed draft visit")
     else:
@@ -568,7 +775,7 @@ def check_expert_use(header, events, trailer):
                             "unmatched route request or phase")
                     require(1 <= len(body_ids) and len(body_ids) + tail == top_k
                             and len(info["lanes"]) == len(body_ids), "unexpected picks or lanes")
-                    if engine_work:
+                    if version == 3:
                         parent = info["parent"]
                         require(len(body_ids) == len(set(body_ids)), "duplicate expert in one row")
                         require(type(branch) is int and type(parent) is int and
@@ -589,6 +796,8 @@ def check_expert_use(header, events, trailer):
                             window.setdefault(branch, Counter())[key] += 1
                     picks.append((slot, phase, info["position"], branch, info.get("parent"),
                                   info.get("chunk"), len(body_ids), tail))
+                if ornith:
+                    ornith.route(event, active)
                 route_visits[visit] = picks
                 if hy4_check:
                     hy4_check.route(event, active)
@@ -606,6 +815,8 @@ def check_expert_use(header, events, trailer):
                 d = integer(event.get("routed_draft_rows", 0), "routed draft rows")
                 require(d == 0 or (draft_visit is not None and d == n and visits == 1 and not f and not tail),
                         "invalid routed draft forward")
+                if ornith:
+                    require(not tail and (d == n or f == n), "Ornith forward lost target picks")
                 routed_drafts += d
                 if hy4_native:
                     require(visits == 41, "Hy4 target forward omitted a routed layer")
@@ -677,6 +888,9 @@ def check_expert_use(header, events, trailer):
                 req.verify_steps += 1
                 req.offered += executed - 1
                 req.accepted += max(0, n + cut - 1)
+                if ornith:
+                    require(n > 0 and kept == set(range(n)), "Ornith must keep the actual verification prefix")
+                    req.ornith.update(offered=n+r-1, accepted=n-1, rejected=r)
                 committed += n
                 rejected += r
                 discarded += cut
@@ -710,6 +924,9 @@ def check_expert_use(header, events, trailer):
                 execution = Counter()
                 decode_execution = Counter()
                 cut_picks = 0
+                ornith_execution = Counter()
+                ornith_picks = Counter()
+                ornith_kept = Counter()
                 for counter in event["counters"]:
                     phase, layer, visit, expert, picks, invocations, hit, miss, hit_b, miss_b, lanes, kept, gone = counter
                     key = (phase, visit, expert)
@@ -731,6 +948,11 @@ def check_expert_use(header, events, trailer):
                                 "per-expert counters differ from ordered routes or kept verification branches")
                     keys.add(key)
                     request_picks += picks
+                    if ornith:
+                        ornith_execution.update({i: lane for i, lane in enumerate(lanes) if lane})
+                        ornith_picks[phase, visit] += picks
+                        if phase == "verify":
+                            ornith_kept[visit] += kept
                     if phase == "draft":
                         draft_picks += picks
                     else:
@@ -772,16 +994,31 @@ def check_expert_use(header, events, trailer):
                                 and report["lookups"] <= sum(decode_execution[i] for i in (0, 4, 6))
                                 and report["offload"] <= sum(decode_execution[i] for i in (1, 2, 3, 5, 8)),
                                 "recorded decode lanes undercount engine DONE")
+                if ornith:
+                    require(integer(event["ornith_prompt_rows"], "Ornith processed prompt rows") == counts["prompt"],
+                            "Ornith recorded prompt differs from engine input receipt")
+                    for phase, n in counts.items():
+                        visits = (() if draft_visit is None else (draft_visit,)) if phase == "draft" else range(target_visits)
+                        require(all(ornith_picks[phase, v] == n * top_k for v in visits),
+                                "Ornith assignment count differs from phase and visit rows")
+                    require(all(ornith_kept[v] == req.committed_rows * top_k for v in range(target_visits)),
+                            "Ornith kept assignment count differs from verdict")
+                    ornith.request_end(event, req, ornith_execution, detailed)
                 if detailed:
                     require(keys == req.lanes.keys(), "missing per-expert counter")
             elif kind in ("movement", "capacity"):
                 check_movement(event, active, pools, tier_kinds)
                 if hy4_check:
                     hy4_check.movement(event, active)
+                if ornith:
+                    require(kind == "movement", "unexpected Ornith capacity event")
+                    ornith.movement(event, active)
                 if engine_work and event.get("pending") is not None:
                     key = (event["pool"], event["slot"])
                     require(key not in pending_moves, "slot has two pending copies")
                     pending_moves.add(key)
+            elif kind == "ready" and ornith:
+                ornith.ready(event)
             elif kind == "ready" and engine_work:
                 if hy4_check:
                     hy4_check.placement.append((event["ready_ns"], event))
@@ -799,6 +1036,8 @@ def check_expert_use(header, events, trailer):
             hy4_check.verify_placement()
     require(not engine_work or trailer.get("engine_work") == dict(engine_totals),
             "engine work differs from trailer")
+    if ornith:
+        ornith.finish(trailer)
     require(draft_picks == routed_drafts * top_k, "draft pick total differs from routed drafts")
     require(not (active or pending or route_visits or pending_moves) and rows > 0 and count == trailer["events"]
             and assignments == request_picks == trailer["assignments"]
@@ -813,7 +1052,8 @@ def check_expert_use(header, events, trailer):
                 committed_rows=committed, rejected_rows=rejected, dropped_records=0,
                 **({"engine_work": dict(engine_totals)} if engine_work else {}),
                 **({"hy4_work": dict(hy4_check.totals)} if hy4_check else {}),
-                **({"discarded_rows": discarded} if hy4_format == 2 else {}))
+                **({"discarded_rows": discarded} if hy4_format == 2 else {}),
+                **({"ornith_work": dict(ornith.native)} if ornith else {}))
 
 
 class Trace:

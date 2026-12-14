@@ -1,6 +1,6 @@
 #pragma once
 
-// Host-side expert-use v1 writer. Engines supply ordered observations and own the
+// Host-side expert-use writer. Engines supply ordered observations and own the
 // bounded transport. A single consumer calls the writer.
 #include <algorithm>
 #include <array>
@@ -17,6 +17,14 @@
 
 namespace strata::expert_record {
 
+inline bool valid_request_id(std::string_view id) {
+    auto alnum = [](char c) {
+        return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
+    };
+    return !id.empty() && id.size() <= 128 && alnum(id.front()) &&
+           std::all_of(id.begin(), id.end(), [&](char c) { return alnum(c) || c == '_' || c == '-'; });
+}
+
 enum Phase { prompt, decode, draft, verify };
 enum Lane { card, peer, mapped, staged_ram, cpu_ram, staged_ssd, cpu_ssd, unavailable, staged_direct, lane_count };
 inline constexpr const char* phases[] = {"prompt", "decode", "draft", "verify"};
@@ -28,14 +36,6 @@ inline constexpr uint16_t skipped = UINT16_MAX;
 inline constexpr uint16_t tail_dropped = UINT16_MAX - 1;
 inline constexpr int expert_mask = 0xfff;
 inline constexpr int lane_shift = 12;
-
-inline bool valid_request_id(std::string_view id) {
-    auto alnum = [](char c) {
-        return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
-    };
-    return !id.empty() && id.size() <= 128 && alnum(id.front()) &&
-           std::all_of(id.begin(), id.end(), [&](char c) { return alnum(c) || c == '_' || c == '-'; });
-}
 
 struct Row {
     int slot = 0;
@@ -59,7 +59,7 @@ struct Pool {
     std::vector<int> pending;
     std::vector<uint64_t> ticks;
     bool snapshot_only = false;
-    int swaps = -1;
+    int swaps = -1, layer = -1;
 };
 
 // Effective Inkling policy state. Other adapters can omit these fields or
@@ -99,6 +99,9 @@ struct Movement {
     const char* projection = nullptr;
     uint64_t file_offset = 0, requested_bytes = 0, aligned_bytes = 0, gate_up_bytes = 0;
     bool defer_ready = false;  // a later host observation supplies the ready event
+    int body_count = 0;        // contiguous expert IDs in a Q36 staging copy
+    uint64_t units = 0;         // optional Q36 dispatch/diagnostic count
+    bool late_known = true;
 };
 
 struct Counts {
@@ -135,6 +138,33 @@ struct Hy4Work {
     }
 };
 
+// Q36 counts worker decisions, including its routed MTP layer. A shared
+// dispatch is charged once, to the request owning its first input row.
+struct OrnithWork {
+    enum Field { hybrid_card, cpu, peer, peer_launches, tier_hits, tier_misses, tier_in, tier_out,
+                 tier_blob, primary_swaps, peer_swaps, peer_swap_bytes, prompt_layers,
+                 peer_prompt_refusals, check_rows, check_bad, offered, accepted, rejected, cpu_skips, cpu_shadow,
+                 stage_card_copies, stage_ram_copies, stage_card_bytes, stage_ram_bytes, merge_bytes,
+                 peer_activation_download_bytes, count };
+    static constexpr const char* names[] = {
+        "hybrid_card", "cpu", "peer", "peer_launches", "tier_hits", "tier_misses", "tier_in", "tier_out",
+        "tier_blob", "primary_swaps", "peer_swaps", "peer_swap_bytes", "prompt_layers",
+        "peer_prompt_refusals", "check_rows", "check_bad", "offered", "accepted", "rejected", "cpu_skips", "cpu_shadow",
+        "stage_card_copies", "stage_ram_copies", "stage_card_bytes", "stage_ram_bytes", "merge_bytes",
+        "peer_activation_download_bytes"
+    };
+    std::array<uint64_t, count> values{};
+    uint64_t& operator[](Field field) { return values[field]; }
+    void add(const OrnithWork& other) {
+        for (size_t i = 0; i < values.size(); ++i) values[i] += other.values[i];
+    }
+    OrnithWork since(const OrnithWork& before) const {
+        OrnithWork delta;
+        for (size_t i = 0; i < values.size(); ++i) delta.values[i] = values[i] - before.values[i];
+        return delta;
+    }
+};
+
 // The same counters printed by DONE for a fresh solo text request.
 struct EngineReceipt {
     int64_t prompt = 0, generated = 0;
@@ -165,13 +195,14 @@ public:
           visits_(std::move(visits)), bytes_(std::move(bytes)), pools_(std::move(pools)), seen_(4 * experts) {}
 
     void header(const char* engine, const char* model_build = "", const InkPolicyState& policy = {},
-                const StrataPolicyState* strata = nullptr) {
+                const StrataPolicyState* strata = nullptr, int ornith_n_embd = 0) {
         hy4_ = std::string_view(engine) == "hy4";
+        ornith_ = ornith_n_embd > 0;
         engine_work_ = strata != nullptr || hy4_;
         print("{\"type\":\"header\",\"format\":\"strata-expert-use\",\"version\":%d,"
               "\"mode\":\"%s\",\"engine\":\"%s\",\"clock\":\"host_monotonic_ns\","
               "\"placement\":\"observed\",\"first_seq\":1,\"model_build\":",
-              engine_work_ ? 3 : draft_visit_ >= 0 ? 2 : 1, detailed_ ? "detailed" : "counters", engine);
+              (engine_work_ || ornith_) ? 3 : draft_visit_ >= 0 ? 2 : 1, detailed_ ? "detailed" : "counters", engine);
         string(model_build);
         if (hy4_) print(",\"hy4_format\":2");
         print(",\"geometry\":{\"top_k\":%d,\"experts\":[", top_k_);
@@ -181,6 +212,7 @@ public:
         for (size_t v = 0; v < visits_.size(); ++v) print("%s%d", v ? "," : "", visits_[v]);
         print("]");
         if (draft_visit_ >= 0) print(",\"draft_visit\":%d", draft_visit_);
+        if (ornith_) print(",\"n_embd\":%d", ornith_n_embd);
         print("},\"tiers\":[");
         std::map<std::string, const char*> tiers{{"gpu0", "card"}};
         for (const auto& p : pools_) tiers.emplace(p.tier, p.tier == "ram" ? "ram" : "card");
@@ -195,6 +227,7 @@ public:
             print("%s{\"id\":", pi ? "," : ""); string(p.id.c_str());
             print(",\"tier\":"); string(p.tier.c_str());
             print(",\"role\":"); string(p.role.c_str());
+            if (p.layer >= 0) print(",\"layer\":%d", p.layer);
             if (p.swaps >= 0) print(",\"swaps\":%d", p.swaps);
             if (p.snapshot_only) print(",\"snapshot_only\":true");
             if (!p.ticks.empty()) {
@@ -268,7 +301,8 @@ public:
                        const std::vector<int>& chunk_ends = {}, int* tail_per_row = nullptr,
                        uint64_t chunk = 0, uint64_t window = 0, bool chunk_dispatch = true, uint64_t observed = 0,
                        int cpu_subblock_rows = 0, const uint16_t* cpu_skips = nullptr,
-                       const uint16_t* peer_tail_skips = nullptr) {
+                       const uint16_t* peer_tail_skips = nullptr,
+                       const char* q36_path = nullptr, bool q36_peer_planned = false, bool q36_peer_compare = false, bool q36_cpu_reference = false) {
         const int layer = visits_[visit];
         std::fill(seen_.begin(), seen_.end(), 0);
         if (cpu_subblock_rows) seen_cpu_.resize(seen_.size());
@@ -330,6 +364,10 @@ public:
         }
         if (!detailed_) return;
         event("route", stamp);
+        if (q36_path)
+            print(",\"q36_path\":\"%s\",\"q36_peer_planned\":%s,\"q36_peer_compare\":%s,\"q36_cpu_reference\":%s",
+                  q36_path, q36_peer_planned ? "true" : "false", q36_peer_compare ? "true" : "false",
+                  q36_cpu_reference ? "true" : "false");
         if (observed) print(",\"observed_ns\":%llu", ull(observed));
         const bool mixed = std::any_of(rows + 1, rows + n, [&](Row row) { return row.phase != rows[0].phase; });
         print(",\"sequence\":%llu,\"chunk\":%llu", ull(sequence), ull(chunk));
@@ -574,7 +612,12 @@ public:
               m.source, m.destination, m.reason, ull(m.bytes));
         if (m.key >= 0) { print(",\"body\":"); body(m.key); }
         if (m.evicted >= 0) { print(",\"evicted\":"); body(m.evicted); }
-        if (m.use >= 0) print(",\"unused\":%s,\"late\":%s", m.use ? "false" : "true", m.late ? "true" : "false");
+        if (m.body_count) print(",\"body_count\":%d", m.body_count);
+        if (m.units) print(",\"units\":%llu", ull(m.units));
+        if (m.use >= 0) {
+            print(",\"unused\":%s", m.use ? "false" : "true");
+            if (m.late_known) print(",\"late\":%s", m.late ? "true" : "false");
+        }
         if (m.use < 0 && m.projection) print(",\"late\":%s", m.late ? "true" : "false");
         if (m.storage_slot >= 0) print(",\"storage_slot\":%d", m.storage_slot);
         if (admission) print(",\"admission\":true");
@@ -583,7 +626,7 @@ public:
             print(",\"slot\":%d,\"%s\":", m.slot, m.pending ? "pending" : "install"); body(m.key);
         }
         print("}\n");
-        if (m.pending && !m.defer_ready) record_ready(m.pool, m.slot, stamp, engine_work_ ? m.ready_ns : 0);
+        if (m.pending && !m.defer_ready) record_ready(m.pool, m.slot, stamp, (engine_work_ || ornith_) ? m.ready_ns : 0);
     }
 
     void record_ready(int pool, int slot, uint64_t stamp, uint64_t observed = 0) {
@@ -611,6 +654,13 @@ public:
         if (it == requests_.end() || it->second.has_receipt) { ++invalid_; return; }
         it->second.receipt = receipt;
         it->second.has_receipt = true;
+    }
+
+    void record_ornith_prompt(int slot, int n) { requests_.at(slot).ornith_prompt = n; }
+
+    void record_ornith_work(int slot, const OrnithWork& native, const OrnithWork& evidence) {
+        requests_.at(slot).ornith_native.add(native);
+        requests_.at(slot).ornith_evidence.add(evidence);
     }
 
     void flush_request(int slot, uint64_t stamp) {
@@ -677,12 +727,19 @@ public:
                 hy4_total_.add(req.hy4);
             }
         }
+        if (ornith_) {
+            print(",\"ornith_prompt_rows\":%d", req.ornith_prompt);
+            print_ornith("ornith_work", req.ornith_native);
+            print_ornith("ornith_evidence", req.ornith_evidence);
+        }
         print("}\n");
         requests_.erase(it);
         std::fflush(file_);
     }
 
-    void end(uint64_t dropped) {
+    void invalidate() { ++invalid_; }
+
+    void end(uint64_t dropped, const OrnithWork& ornith_native = {}) {
         while (!requests_.empty()) flush_request(requests_.begin()->first, now_ns());
         print("{\"type\":\"end\",\"complete\":%s,\"events\":%llu,\"assignments\":%llu,"
               "\"dropped_records\":%llu,\"invalid_rows\":%llu",
@@ -690,13 +747,20 @@ public:
               ull(dropped + failed_), ull(invalid_));
         if (engine_work_) print_work(work_total_);
         if (hy4_) print_hy4_work(hy4_total_);
+        if (ornith_) print_ornith("ornith_work", ornith_native);
         print("}\n");
         std::fflush(file_);
         if (std::ferror(file_)) std::fprintf(stderr, "[expert-use] write failed\n");
     }
 
 private:
-    bool engine_work_ = false;
+    bool engine_work_ = false, ornith_ = false;
+    void print_ornith(const char* key, const OrnithWork& work) {
+        print(",\"%s\":{", key);
+        for (size_t i = 0; i < work.values.size(); ++i)
+            print("%s\"%s\":%llu", i ? "," : "", OrnithWork::names[i], ull(work.values[i]));
+        print("}");
+    }
     EngineWork work_total_;
     bool hy4_ = false;
     Hy4Work hy4_total_;
@@ -730,6 +794,8 @@ private:
         std::string id;
         EngineWork work;
         Hy4Work hy4;
+        OrnithWork ornith_native, ornith_evidence;
+        int ornith_prompt = -1;
         EngineReceipt receipt;
         bool has_receipt = false;
         uint64_t dispatch_copies = 0, prompt_device_copies = 0;

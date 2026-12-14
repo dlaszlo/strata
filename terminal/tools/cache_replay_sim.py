@@ -420,9 +420,28 @@ class Replay:
         else:
             require(expected == actual, f"{label}: expected {expected!r}, predicted {actual!r}")
 
+    def check_ornith_lane(self, event, key, lane, pools):
+        on_primary = any(key in pool.resident for pool in pools["primary"])
+        path = event["q36_path"]
+        if path == "hybrid":
+            on_peer = event["q36_peer_planned"] and any(key in pool.resident for pool in pools["peer"])
+            expected = 1 if on_peer and (not on_primary or event["q36_peer_compare"]) else 0 if on_primary else 4
+            matches = lane == expected
+        elif path == "streamed" and lane == 3:
+            # RAM streaming may also copy an expert that has a primary slot.
+            matches = any(key in pool.resident for pool in pools["backing"])
+        else:
+            matches = lane == 0 and on_primary
+        require(matches, f"Ornith replay placement disagrees with execution lane for routed body {key}")
+
     def run(self):
         events = self.trace.events
         native_main = self.trace.observed and self.trace.engine in ("strata", "hy4")
+        ornith = self.trace.observed and self.trace.engine == "ornith"
+        ornith_pools = defaultdict(lambda: defaultdict(list))
+        if ornith:
+            for pool in self.pools.values():
+                ornith_pools[pool.spec["layer"]][pool.role].append(pool)
         if native_main:
             # Main Strata drains whole forward packets. The placement observation
             # clock preserves the order of per-stage routes and published copies.
@@ -456,6 +475,8 @@ class Replay:
                                         else:
                                             require(on_local == (lane == 0),
                                                     f"local card residency disagrees with execution lane for routed body {key}")
+                                    elif ornith:
+                                        self.check_ornith_lane(event, key, lane, ornith_pools[event["layer"]])
                                     else:
                                         resident = any(key in pool.resident for pool in cards)
                                         require(resident == (lane < 2), f"card snapshot disagrees with routed body {key}")
