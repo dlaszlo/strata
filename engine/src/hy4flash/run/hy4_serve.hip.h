@@ -274,6 +274,28 @@ inline bool finite_row(const float* lg, int V) {
     return true;
 }
 
+// T13 only. Report logits before any generated row can make the two requests diverge.
+inline void convcache_test_logits(Runner& r, std::vector<float>& logits) {
+    HCK(hipMemcpy(logits.data(), r.logits, logits.size() * sizeof(float), hipMemcpyDeviceToHost));
+    if (!std::all_of(logits.begin(), logits.end(), [](float x) { return std::isfinite(x); })) {
+        proto("CC_TEST_TOP nonfinite");
+        return;
+    }
+    std::vector<int> ids(logits.size());
+    std::iota(ids.begin(), ids.end(), 0);
+    const int n = std::min(8, (int)ids.size());
+    std::partial_sort(ids.begin(), ids.begin() + n, ids.end(), [&](int a, int b) {
+        return logits[a] == logits[b] ? a < b : logits[a] > logits[b];
+    });
+    std::string top;
+    for (int i = 0; i < n; ++i) {
+        char item[48];
+        std::snprintf(item, sizeof item, " %d:%.9g", ids[i], logits[ids[i]]);
+        top += item;
+    }
+    proto("CC_TEST_TOP%s", top.c_str());
+}
+
 // ---- the loop --------------------------------------------------------------------------------------------------------------------------------------------------
 inline int hy4_serve_main(const ServeOpts& o) {
     hipDeviceProp_t p;
@@ -366,6 +388,13 @@ inline int hy4_serve_main(const ServeOpts& o) {
             fprintf(stderr, "[serve] HY4_FREEZE_PLACEMENT=1: expert placement frozen after load (%d adaptive VRAM slots keep their experts; no promotions, no PCIe miss lane)\n",
                     r.vcache_nslots);
         }
+    }
+    // HY4_TEST_CONVCACHE=1 (T13 GPU tests only): placement frozen, CC_TEST_* lines on the protocol
+    const char* cc_test_env = std::getenv("HY4_TEST_CONVCACHE");
+    const bool cc_test = cc_test_env && std::string(cc_test_env) == "1";
+    if (cc_test) {
+        r.vcache_frozen = true;
+        proto("CC_TEST_READY");
     }
 #ifdef STRATA_HY4_DISTRIBUTED
     if (o.remote_experts) o.remote_experts->start(r.Tc);
@@ -619,7 +648,8 @@ inline int hy4_serve_main(const ServeOpts& o) {
         const double t1 = now_s();
         if (cancelled) {
             proto("DONE 0 %d %.1f 0.0 cancel", T0, prompt_ms);
-            r.drain_engram();
+            const int discarded = r.drain_engram();
+            if (cc_test) fprintf(stderr, "[convcache-test] STOP drained %d pending Engram slot(s)\n", discarded);
             fwd = 0;
             continue;
         }
@@ -630,6 +660,7 @@ inline int hy4_serve_main(const ServeOpts& o) {
         const CpuExpertStats st_cpu0 = r.cpu.stats();
         const int room = max_ctx - T0 - 1;
         const int limit = std::min(q.max_new, std::max(0, room));
+        if (cc_test && limit > 0) convcache_test_logits(r, hl);
         bool nonfinite = false;
         // the logits of the last prompt position are on the device now
         const bool greedy_fast = q.s.greedy() && !q.s.penalties();
@@ -718,6 +749,7 @@ inline int hy4_serve_main(const ServeOpts& o) {
         r.drain_engram();
         r.vis = nullptr;
         const double decode_ms = (now_s() - t1) * 1000.0;
+        if (cc_test) proto("CC_TEST_FWD %d", fwd);
 #if HY4_CUDA
         if (measuring) {
             proto("DONE %d %d %.1f %.1f %s 0 0 %d cublas_prefill=%llu:%llu", made, T0, prompt_ms,
