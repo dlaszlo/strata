@@ -236,7 +236,7 @@ def fit_dspark(args: list, info: dict | None, announce: bool = True) -> tuple[li
     return out, {**info, "drafter": "none"}
 
 
-def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> list[str]:
+def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True, decisions=None) -> list[str]:
     """Build start args for `strata-inkling`, preserving `--parallel 1..64`, `--max-context`, `--vision`,
     Main-first `--gpus` + `--layer-split`, and `--draft dflash2|off`."""
     from strata_control import inkling_family, user_args
@@ -260,8 +260,12 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
                 out_args.append(args[i])
                 i += 1
         args = out_args
+        added = []
         if pw_val and pw_val.isdigit() and int(pw_val) > 0 and "--threads" not in args:
-            args += ["--threads", pw_val]
+            added = ["--threads", pw_val]
+            args += added
+        if decisions is not None:
+            decisions.append({"removed": ["--pool-workers"], "added": added, "reason_code": "worker_limit_translation"})
     # Propagate top-level cfg["parallel"] (1..64) into `--parallel <N>` when not explicitly in args
     par = cfg.get("parallel")
     if isinstance(par, int) and 1 <= par <= inkling_family.MAX_PARALLEL and "--parallel" not in args:
@@ -286,10 +290,14 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
         if is_cuda and "--layer-split" not in args and "--ep-split" not in args:
             args += ["--layer-split", str(cfg["layer_split"]) if cfg.get("layer_split") else "auto"]
         # Drop single-GPU expert caps when running multi-GPU unless the user explicitly pinned them in user_args.
-        if "--vram-experts-gb" not in mine_flags:
-            args = _strip_flag(args, "--vram-experts-gb")
-        if "--ram-experts-gb" not in mine_flags:
-            args = _strip_flag(args, "--ram-experts-gb")
+        removed = []
+        for flag in ("--vram-experts-gb", "--ram-experts-gb"):
+            if flag not in mine_flags and flag in args:
+                removed.append(flag)
+                args = _strip_flag(args, flag)
+        if decisions is not None:
+            decisions.append({"local_gpu_order": args[args.index("--gpus") + 1], "removed": removed,
+                              "reason_code": "multi_gpu_placement"})
     # strata-inkling reads --ram-experts-gb 0 as "no RAM tier, GPU + SSD only", but setup used to write 0.00 for a plan with every
     # expert on the card: drop that 0 (unless the person set it, or the plan streams from the SSD) so experts that do not fit go to RAM
     if "--ram-experts-gb" in args and "--ram-experts-gb" not in mine_flags and "--ssd-experts" not in args:
@@ -300,11 +308,18 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
             zero = False
         if zero:
             args = _strip_flag(args, "--ram-experts-gb")
+            if decisions is not None:
+                decisions.append({"removed": ["--ram-experts-gb"], "reason_code": "zero_generated_ram_cap"})
     wants_images = "--vision" in args
     want_draft = wants_drafter(cfg)
     need_draft = "--draft" not in args and want_draft
     info = probe(exe, args, cfg) if (exe and (wants_images or need_draft)) else None
+    if decisions is not None:
+        decisions.append({"user_args": mine, "probe_attempted": bool(exe and (wants_images or need_draft)),
+                          "probe_info": info})
     args, info = fit_dspark(args, info, announce)
+    if decisions is not None and (info or {}).get("drafter"):
+        decisions.append({"drafter_after_fit": info["drafter"]})
     if "--draft" not in args and not want_draft:
         args += ["--draft", "off"]
     elif need_draft:

@@ -11,6 +11,9 @@ import threading
 import time
 
 from serve.server_parts.core import input_record
+from serve.server_parts.effective import named_settings, observe_settings
+from serve.server_parts.http_api import split_joined_args
+from strata_control import user_args
 
 
 REQUEST_ID_HEADER = "X-Strata-Measurement-Request-Id"
@@ -19,21 +22,50 @@ CLOCK = {"origin": "host_monotonic_unspecified_epoch", "unit": "ns"}
 REQUEST_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}")
 RUN_ID = re.compile(r"[0-9]{8}T[0-9]{6}\.[0-9]{6}Z-[0-9a-f]{32}")
 ACTIVE_REQUEST = ContextVar("measurement_request", default=None)
+SECRET = re.compile(r"api.?key|access.?token|password|secret|credential|authorization|cookie|attest.?key", re.I)
+ENGINE_ENV = re.compile(r"^(STRATA_|FNX_|CUDA_|NVIDIA_|HIP_|HSA_|ROCM_|ROCR_|SYCL_|ONEAPI_|ZE_|OMP_|MKL_|OPENBLAS_|"
+                        r"MALLOC_|GGML_|VECLIB_|GOMP_|KMP_|GGUF_|DYLD_|LD_|PATH$|TEMP$|TMP|HF_HUB_OFFLINE$|"
+                        r"TRANSFORMERS_OFFLINE$)")
 
 
 def json_bytes(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
 
 
+def setting_snapshot(value):
+    if isinstance(value, dict):
+        return {key: "<redacted>" if SECRET.search(key) else setting_snapshot(item)
+                for key, item in value.items()}
+    if isinstance(value, list):
+        return [setting_snapshot(item) for item in value]
+    if isinstance(value, float) and not (-float("inf") < value < float("inf")):
+        return str(value)
+    return value
+
+
+def server_options(argv):
+    out, redact_next = [], False
+    for arg in argv:
+        if redact_next:
+            out.append("<redacted>")
+        elif arg.startswith("--api-key="):
+            out.append("--api-key=<redacted>")
+        else:
+            out.append(arg)
+        redact_next = arg == "--api-key"
+    return out
+
+
 def observe(method):
-    """Keep request evidence failures out of the serving path."""
+    """Keep late evidence failures out of the serving path."""
     @wraps(method)
     def attempt(self, *args, **kwargs):
         try:
             return method(self, *args, **kwargs)
         except Exception as error:
             try:
-                print(f"[strata] measurement {method.__name__} failed for {self.request_id}: {error}",
+                identity = getattr(self, "request_id", getattr(self, "id", None))
+                print(f"[strata] measurement {method.__name__} failed for {identity}: {error}",
                       file=sys.stderr, flush=True)
             except OSError:
                 pass
@@ -104,6 +136,10 @@ class Measurement:
         self.lock = threading.Lock()
         self.sequence = 0
         self.capture_sequence = 0
+        self.launch_sequence = 0
+        self.launches = {}
+        self.requested_settings = {}
+        self.config_env_keys = set()
         self.seen_requests = set()
         events, traces = self.run_dir / "events", self.run_dir / "traces"
         if any(path.is_symlink() or not path.is_dir() for path in (events, traces)):
@@ -162,6 +198,162 @@ class Measurement:
                     raise ValueError(f"measurement artifact collision: {digest}") from None
         return {"path": path.relative_to(self.run_dir).as_posix(), "sha256": digest,
                 "size_bytes": len(data), "media_type": media_type}
+
+    def requested_config(self, cfg, config_bytes, path, argv):
+        args, overrides = {"args": cfg.get("args")}, {"args": cfg.get("user_args")}
+        split_joined_args(args, announce=False)
+        split_joined_args(overrides, announce=False)
+        merged = user_args.merge(args["args"], overrides["args"])
+        env = {**os.environ, **(cfg.get("env") or {})}
+        self.requested_settings = named_settings(merged, cfg, env)
+        if isinstance(cfg.get("vision"), dict):
+            self.requested_settings["vision.device"] = "gpu" if cfg["vision"].get("gpu") else "cpu"
+        self.config_env_keys.update(cfg.get("env") or {})
+        plan = self.run_dir / "plan.json"
+        self.record("configuration_requested", {
+            "config": setting_snapshot(cfg), "argv": server_options(argv), "path": path,
+            "sha256": hashlib.sha256(config_bytes).hexdigest() if path else None,
+            "intervention": json.loads(plan.read_bytes()).get("intervention") if plan.is_file() else None,
+        })
+
+    def normalized_config(self, stage, cfg, **details):
+        self.config_env_keys.update(cfg.get("env") or {})
+        self.record("configuration_normalized", {"stage": stage, "config": setting_snapshot(cfg),
+                                                 **setting_snapshot(details)})
+
+    def launch(self, role, *, reason):
+        with self.lock:
+            self.launch_sequence += 1
+            launch_id = f"{self.attempt_id}-{self.launch_sequence:04d}"
+            attempt = LaunchAttempt(self, launch_id, role, reason)
+            self.launches[launch_id] = attempt
+        return attempt
+
+
+class LaunchAttempt:
+    def __init__(self, writer, launch_id, role, reason):
+        self.writer, self.id, self.role, self.reason = writer, launch_id, role, reason
+        self.logs = writer.run_dir / "logs"
+        if self.logs.is_symlink() or not self.logs.is_dir():
+            raise ValueError("measurement requires a private logs directory")
+        self.native = self.logs / f"native-{self.id}.json"
+        self.reserve(self.native)
+        self.raw_stderr = self.logs / f"stderr-{self.id}.log"
+        self.argv = []
+        self.stdout = []
+        self.native_digest = None
+        self.native_stamp = None
+        self.snapshot_lock = threading.Lock()
+        self.draft_counts = True
+
+    @staticmethod
+    def reserve(path):
+        # Native write() uses a sibling temporary file and atomic rename.
+        scratch = path.with_name(path.name + ".tmp")
+        if scratch.exists() or scratch.is_symlink():
+            raise ValueError("native manifest temporary path already exists")
+        with path.open("xb"):
+            pass
+
+    def environment(self, env):
+        return {**(os.environ if env is None else env), "STRATA_MANIFEST": str(self.native)}
+
+    def record(self, event, **payload):
+        self.writer.record(event, {"launch_id": self.id, "role": self.role, **payload})
+
+    def starting(self, argv, cwd, env, cpus, nice, log, offset, normalized_args, *, pinned=False):
+        self.argv, self.log, self.offset, self.env = argv, log, offset, env
+        self.normalized_args = normalized_args
+        relevant = {key: value for key, value in env.items()
+                    if ENGINE_ENV.match(key) or key in self.writer.config_env_keys}
+        self.record("engine_launch", reason_code=self.reason, argv=argv, cwd=os.path.abspath(cwd or "."),
+                    environment=setting_snapshot(relevant), cpu_affinity_requested=cpus,
+                    cpu_affinity_pinned=pinned, nice=nice, log=log, log_offset=offset,
+                    normalized_args=normalized_args)
+
+    @observe
+    def spawned(self, pid):
+        cpus = None
+        if hasattr(os, "sched_getaffinity"):
+            try:
+                cpus = sorted(os.sched_getaffinity(pid))
+            except OSError:
+                pass
+        self.record("engine_spawned", pid=pid, cpu_affinity=cpus)
+
+    def publish(self, filename, data):
+        path = self.logs / filename
+        with path.open("xb") as stream:
+            stream.write(data)
+        return path.relative_to(self.writer.run_dir).as_posix()
+
+    @observe
+    def finish(self, status, *, info=None, ready=None, stages=(), exit_code=None, detail=None):
+        from serve.server_parts.engines import start_log_text
+
+        limit = 2 << 20
+        log_text = start_log_text(self.log, self.offset, limit + 1)
+        truncated = len(log_text.encode("utf-8")) > limit
+        log_path = self.publish(f"engine-{self.id}.log", log_text.encode("utf-8"))
+        protocol_path = self.publish(f"protocol-{self.id}.log", "".join(self.stdout).encode("utf-8"))
+        native, native_path = None, None
+        if self.native.stat().st_size:
+            self.native_stamp = self.manifest_stamp()
+            data = self.native.read_bytes()
+            native_path = self.publish(f"native-{self.id}-startup.json", data)
+            try:
+                document = json.loads(data)
+                if (document.get("manifest_version") == 1 and document.get("stage") == "ready"
+                        and isinstance(document.get("engine"), dict) and isinstance(document.get("budgets"), dict)
+                        and isinstance(document.get("paths"), list)
+                        and all(isinstance(row, dict) and {"area", "name", "selected"} <= row.keys()
+                                and type(row["selected"]) is bool for row in document["paths"])):
+                    native = document
+                    self.native_digest = hashlib.sha256(data).hexdigest()
+            except (ValueError, AttributeError):
+                pass
+        values, allocations = observe_settings(info or {}, ready, native, "" if truncated else log_text,
+                                                self.stdout, log_path, protocol_path, native_path)
+        info = info or {}
+        if info.get("arch") == "hy4flash" and info.get("backend") == "hip":
+            self.draft_counts = False  # This protocol's DONE draft fields are placeholders.
+        requested = self.writer.requested_settings
+        if self.role == "vision":
+            normalized = {"vision.device": "gpu" if "--gpu" in self.normalized_args else "cpu"}
+            launched = {"vision.device": "gpu" if "--gpu" in self.argv else "cpu"}
+        else:
+            normalized = named_settings(self.normalized_args, env=self.env)
+            launched = named_settings(self.argv, env=self.env)
+        features = [{"feature": key, "requested": requested.get(key), "normalized": normalized.get(key),
+                     "launched": launched.get(key), "effective": None, "eligible": None, "executed": None,
+                     "reason_code": "native_evidence_missing", "evidence": [], **values.get(key, {}),
+                     "attempt": self.id} for key in sorted(launched.keys() | values.keys())]
+        self.record("engine_effective", status=status, exit_code=exit_code, detail=detail,
+                    info=info, ready=ready, stages=values.get("placement.stages", {}).get("effective", stages),
+                    startup_log=log_path, startup_log_truncated=truncated,
+                    protocol=protocol_path,
+                    native_manifest=native_path, native_manifest_status="ready" if native else
+                    "unusable" if native_path else "missing", features=features, allocations=allocations)
+
+    @observe
+    def snapshot(self):
+        if self.native_digest is None:
+            return
+        with self.snapshot_lock:
+            stamp = self.manifest_stamp()
+            if stamp == self.native_stamp:
+                return
+            data = self.native.read_bytes()
+            digest = hashlib.sha256(data).hexdigest()
+            if digest != self.native_digest:
+                # The native manifest belongs to the process. Concurrent requests cannot claim these decisions as their own.
+                self.record("native_manifest_changed", artifact=self.writer.artifact(data, "application/json"))
+                self.native_digest = digest
+            self.native_stamp = stamp
+
+    def manifest_stamp(self):
+        stat = self.native.stat()
+        return stat.st_ino, stat.st_mtime_ns, stat.st_size
 
 
 class MeasurementRequest:
@@ -264,14 +456,36 @@ class MeasurementRequest:
                     engine_request_id=engine_request_id, pass_index=self.pass_index)
 
     @observe
-    def dispatched(self, ids, max_new, engine_request_id, generation, slot, command, native_images):
+    def dispatched(self, ids, max_new, engine_request_id, generation, slot, head, native_images, launch_id):
+        command, *args = head.split()
+        attempt = self.writer.launches.get(launch_id)
+        if attempt is not None:
+            attempt.snapshot()
         self.record("input_dispatched", {
             "dispatched_ids": self.tokens(ids), "command": command, "engine_generation": generation,
+            "launch_id": launch_id, "native_keys": [arg for arg in args if "=" in arg],
             "max_completion_tokens": max_new, "expanded_ids": None,
             "expanded_status": "unknown" if native_images else "not_applicable",
         }, engine_request_id=engine_request_id, slot=slot, pass_index=self.pass_index,
             segment_index=self.segment_index)
         self.segment_index += 1
+
+    @observe
+    def native_result(self, line, engine_request_id, generation, slot, launch_id, metrics, outcome):
+        attempt = self.writer.launches.get(launch_id)
+        if attempt is not None and not attempt.draft_counts:
+            metrics = {key: value for key, value in metrics.items() if key != "drafts_offered"}
+        self.record("native_request_result", {"launch_id": launch_id, "engine_generation": generation,
+                                             "line": line.rstrip(), "metrics": metrics, "outcome": outcome},
+                    engine_request_id=engine_request_id, slot=slot, pass_index=self.pass_index,
+                    segment_index=self.segment_index - 1)
+        if attempt is not None:
+            attempt.snapshot()
+
+    @observe
+    def retry(self, engine_request_id, reason, **details):
+        self.record("generation_retry", {"reason_code": reason, **details}, engine_request_id=engine_request_id,
+                    pass_index=self.pass_index)
 
     def native_image_count(self, line, engine_request_id, generation, slot):
         fields = line.rstrip("\n").split(" ")
@@ -285,13 +499,32 @@ class MeasurementRequest:
             segment_index=self.segment_index - 1)
 
 
-def native_dispatch(cancel, ids, max_new, generation, slot, head, sampling=None):
+def native_dispatch(cancel, ids, max_new, generation, slot, head, sampling=None, launch_id=None):
     observed = getattr(cancel, "_strata_measurement", None)
     if observed is not None:
         sampling = sampling or {}
         observed.dispatched(ids, max_new, getattr(cancel, "_strata_request_id", None), generation,
-                            slot, head.split()[0], bool(sampling.get("strata_hy4_images") or
-                                                        sampling.get("strata_inkling_images")))
+                            slot, head, bool(sampling.get("strata_hy4_images") or
+                                            sampling.get("strata_inkling_images")), launch_id)
+
+
+def note_native_result(cancel, line, generation, slot, launch_id, last):
+    observed = getattr(cancel, "_strata_measurement", None)
+    if observed is None:
+        return
+    if line.startswith("BDONE "):
+        fields = line.split()
+        outcome = fields[3] if len(fields) > 3 else None
+        drafts = next((field.partition("=")[2].split(":") for field in fields[5:]
+                       if field.startswith("drafts=")), [])
+        metrics = {"drafts_offered": int(drafts[0])} if len(drafts) == 2 and drafts[0].isdigit() else {}
+        if len(fields) > 2 and fields[2].isdigit():
+            metrics["generated"] = int(fields[2])
+    else:
+        outcome = last.get("finish")
+        metrics = {key: last[key] for key in ("generated", "drafts_offered", "prompt_read", "chunk", "experts_streamed")
+                   if key in last}
+    observed.native_result(line, getattr(cancel, "_strata_request_id", None), generation, slot, launch_id, metrics, outcome)
 
 
 def note_native_image_count(cancel, line, generation, slot):
