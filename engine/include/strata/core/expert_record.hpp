@@ -29,6 +29,14 @@ inline constexpr uint16_t tail_dropped = UINT16_MAX - 1;
 inline constexpr int expert_mask = 0xfff;
 inline constexpr int lane_shift = 12;
 
+inline bool valid_request_id(std::string_view id) {
+    auto alnum = [](char c) {
+        return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
+    };
+    return !id.empty() && id.size() <= 128 && alnum(id.front()) &&
+           std::all_of(id.begin(), id.end(), [&](char c) { return alnum(c) || c == '_' || c == '-'; });
+}
+
 struct Row {
     int slot = 0;
     int position = 0;
@@ -87,6 +95,9 @@ struct Movement {
     bool admission = false;
     uint64_t completed_ns = 0;
     bool completion_upper_bound = false, submission_lower_bound = false;
+    int subblock = -1, wave = -1;
+    const char* projection = nullptr;
+    uint64_t file_offset = 0, requested_bytes = 0, aligned_bytes = 0, gate_up_bytes = 0;
     bool defer_ready = false;  // a later host observation supplies the ready event
 };
 
@@ -103,6 +114,23 @@ struct EngineWork {
     std::array<uint64_t, count> values{};
     uint64_t& operator[](Field field) { return values[field]; }
     void add(const EngineWork& work) {
+        for (size_t i = 0; i < values.size(); ++i) values[i] += work.values[i];
+    }
+};
+
+// Hy4's request-boundary receipts from the forward driver, CPU pool and cache.
+struct Hy4Work {
+    enum Field { prompt, decode, verify, drafts, kept, rejected, cpu_pairs, cpu_skips,
+                 cold_reads, cold_hits, cold_bytes, cold_errors, streamed_bytes,
+                 promotes, tail, generated, prompt_bytes, prompt_copies, decode_copies,
+                 verify_steps, offered, accepted, discarded, count };
+    static constexpr const char* names[] = {"prompt", "decode", "verify", "drafts", "kept",
+        "rejected", "cpu_pairs", "cpu_skips", "cold_reads", "cold_hits", "cold_bytes",
+        "cold_errors", "streamed_bytes", "promotes", "tail", "generated", "prompt_bytes",
+        "prompt_copies", "decode_copies", "verify_steps", "offered", "accepted", "discarded"};
+    std::array<uint64_t, count> values{};
+    uint64_t& operator[](Field field) { return values[field]; }
+    void add(const Hy4Work& work) {
         for (size_t i = 0; i < values.size(); ++i) values[i] += work.values[i];
     }
 };
@@ -138,12 +166,14 @@ public:
 
     void header(const char* engine, const char* model_build = "", const InkPolicyState& policy = {},
                 const StrataPolicyState* strata = nullptr) {
-        engine_work_ = strata != nullptr;
+        hy4_ = std::string_view(engine) == "hy4";
+        engine_work_ = strata != nullptr || hy4_;
         print("{\"type\":\"header\",\"format\":\"strata-expert-use\",\"version\":%d,"
               "\"mode\":\"%s\",\"engine\":\"%s\",\"clock\":\"host_monotonic_ns\","
               "\"placement\":\"observed\",\"first_seq\":1,\"model_build\":",
               engine_work_ ? 3 : draft_visit_ >= 0 ? 2 : 1, detailed_ ? "detailed" : "counters", engine);
         string(model_build);
+        if (hy4_) print(",\"hy4_format\":2");
         print(",\"geometry\":{\"top_k\":%d,\"experts\":[", top_k_);
         for (size_t layer = 0; layer < bytes_.size() / experts_; ++layer)
             print("%s%d", layer ? "," : "", experts_);
@@ -236,11 +266,16 @@ public:
     void record_routes(uint64_t sequence, uint64_t stamp, int visit, int stage, int device,
                        const Row* rows, int n, const uint16_t* picks, int* picks_per_row,
                        const std::vector<int>& chunk_ends = {}, int* tail_per_row = nullptr,
-                       uint64_t chunk = 0, uint64_t window = 0, bool chunk_dispatch = true, uint64_t observed = 0) {
+                       uint64_t chunk = 0, uint64_t window = 0, bool chunk_dispatch = true, uint64_t observed = 0,
+                       int cpu_subblock_rows = 0, const uint16_t* cpu_skips = nullptr,
+                       const uint16_t* peer_tail_skips = nullptr) {
         const int layer = visits_[visit];
         std::fill(seen_.begin(), seen_.end(), 0);
+        if (cpu_subblock_rows) seen_cpu_.resize(seen_.size());
         size_t group = 0;
         for (int r = 0; r < n; ++r) {
+            if (cpu_subblock_rows && r % cpu_subblock_rows == 0)
+                std::fill(seen_cpu_.begin(), seen_cpu_.end(), 0);
             if (chunk_dispatch && group < chunk_ends.size() && chunk_ends[group] == r) {
                 ++group;
                 std::fill(seen_.begin(), seen_.end(), 0);
@@ -260,8 +295,17 @@ public:
             auto& counters = req.counts[row.phase];
             if (counters.empty()) counters.resize(visits_.size() * experts_);
             const int before = picks_per_row[r];
+            const uint16_t unresident = cpu_skips ? cpu_skips[r] : 0;
+            const uint16_t peer_tail = peer_tail_skips ? peer_tail_skips[r] : 0;
             for (int k = 0; k < top_k_; ++k) {
                 const uint16_t pick = picks[r * top_k_ + k];
+                const bool cpu_skip = k < 16 && ((unresident >> k) & 1);
+                const bool peer_tail_skip = k < 16 && ((peer_tail >> k) & 1);
+                if (cpu_skip || peer_tail_skip) {
+                    if ((pick >> lane_shift) != peer || (cpu_skip && peer_tail_skip)) ++invalid_;
+                    req.hy4_cpu_skips += cpu_skip;
+                    req.hy4_peer_tail_skips += peer_tail_skip;
+                }
                 if (pick == skipped) continue;
                 if (pick == tail_dropped) {
                     if (tail_per_row) ++tail_per_row[r];
@@ -277,7 +321,8 @@ public:
                 ++c.picks;
                 ++c.execution[lane];
                 const uint64_t slot_bit = uint64_t{1} << row.slot;
-                auto& seen = seen_[row.phase * experts_ + expert];
+                auto& seen = (cpu_subblock_rows && (lane == cpu_ram || lane == cpu_ssd) ?
+                              seen_cpu_ : seen_)[row.phase * experts_ + expert];
                 if (!(seen & slot_bit)) ++c.invocations;
                 seen |= slot_bit;
             }
@@ -289,6 +334,7 @@ public:
         const bool mixed = std::any_of(rows + 1, rows + n, [&](Row row) { return row.phase != rows[0].phase; });
         print(",\"sequence\":%llu,\"chunk\":%llu", ull(sequence), ull(chunk));
         if (window) print(",\"window\":%llu", ull(window));
+        if (cpu_subblock_rows) print(",\"cpu_subblock_rows\":%d", cpu_subblock_rows);
         print(",\"phase\":\"%s\",\"layer\":%d,\"visit\":%d,\"stage\":%d,\"device\":%d,\"rows\":[",
               mixed ? "mixed" : phases[rows[0].phase], layer, visit, stage, device);
         for (int r = 0; r < n; ++r) {
@@ -325,7 +371,12 @@ public:
                 print("%s%d", comma ? "," : "", pick >> lane_shift);
                 comma = true;
             }
-            print("]}");
+            print("]");
+            if (cpu_skips && cpu_skips[r])
+                print_hy4_skips("cpu_skips", cpu_skips[r], picks + r * top_k_);
+            if (peer_tail_skips && peer_tail_skips[r])
+                print_hy4_skips("peer_tail_skips", peer_tail_skips[r], picks + r * top_k_);
+            print("}");
         }
         print("]}\n");
     }
@@ -391,17 +442,23 @@ public:
     }
 
     void record_commit(int slot, uint64_t sequence, int committed, int rejected, uint64_t stamp,
-                       const int32_t* kept = nullptr) {
+                       const int32_t* path = nullptr, int discarded = 0) {
         auto& req = requests_.at(slot);
         req.committed += committed;
         req.rejected += rejected;
-        const int executed = committed + rejected;
+        req.discarded += discarded;
+        const int accepted = committed + discarded;
+        const int executed = accepted + rejected;
         if (sequence != req.verify_sequence || executed > verify_rows_) {
             ++invalid_;
         } else {
             for (int r = 0; r < executed; ++r) {
-                bool accepted = false;
-                for (int i = 0; i < committed; ++i) accepted |= (kept ? kept[i] : i) == r;
+                bool kept = false, cut = false;
+                for (int i = 0; i < accepted; ++i) {
+                    if ((path ? path[i] : i) != r) continue;
+                    if (i < committed) kept = true;
+                    else cut = true;
+                }
                 for (size_t v = 0; v < visits_.size(); ++v)
                     for (int k = 0; k < top_k_; ++k) {
                         const auto pick = req.verify_picks[(r * visits_.size() + v) * top_k_ + k];
@@ -409,8 +466,8 @@ public:
                         const int expert = pick & expert_mask;
                         if (expert >= experts_) { ++invalid_; continue; }
                         auto& c = req.counts[verify][v * experts_ + expert];
-                        if (accepted) ++c.committed;
-                        else ++c.rejected;
+                        if (kept) ++c.committed;
+                        else if (!cut) ++c.rejected;
                     }
             }
         }
@@ -419,7 +476,11 @@ public:
         print(",\"sequence\":%llu,\"slot\":%d,\"request\":", ull(sequence), slot);
         string(req.id.c_str());
         print(",\"committed_rows\":%d,\"rejected_rows\":%d,\"kept_rows\":[", committed, rejected);
-        for (int i = 0; i < committed; ++i) print("%s%d", i ? "," : "", kept ? kept[i] : i);
+        for (int i = 0; i < committed; ++i) print("%s%d", i ? "," : "", path ? path[i] : i);
+        if (hy4_) {
+            print("],\"accepted_path\":[");
+            for (int i = 0; i < accepted; ++i) print("%s%d", i ? "," : "", path ? path[i] : i);
+        }
         print("]}\n");
     }
 
@@ -452,6 +513,19 @@ public:
             req.refills += card_pool && m.active == 1;
             req.promotions += card_pool && m.key >= 0 && m.pending;
             req.movement_bytes += m.active < 0 ? m.bytes : 0;
+            if (hy4_) {
+                const std::string_view reason(m.reason);
+                req.hy4_reads += reason == "cold-demand";
+                req.hy4_hits += reason == "cold-hit";
+                if (reason == "cold-demand") req.hy4_bytes += bytes_.at(m.key);
+                if (reason == "hy4-decode-stage") {
+                    req.hy4_streamed += m.bytes;
+                    ++req.hy4_decode_copies;
+                }
+                if (prompt_device_copy(m)) req.hy4_prompt_bytes += m.bytes;
+                req.hy4_promotes += reason == "hy4-promote-ready" ||
+                    ((reason == "hy4-prefill-promote" || reason == "hy4-decode-promote") && !m.pending);
+            }
             if (engine_work_) {
                 req.dispatch_copies += dispatch_copy(m);
                 req.prompt_device_copies += prompt_device_copy(m);
@@ -483,6 +557,11 @@ public:
         if (m.completed_ns) print(",\"completed_ns\":%llu,\"completion_upper_bound\":%s",
                                   ull(m.completed_ns), m.completion_upper_bound ? "true" : "false");
         if (m.consumed_ns) print(",\"consumed_ns\":%llu", ull(m.consumed_ns));
+        if (m.subblock >= 0) print(",\"subblock\":%d,\"wave\":%d", m.subblock, m.wave);
+        if (m.projection) print(",\"projection\":\"%s\",\"file_offset\":%llu,\"requested_bytes\":%llu",
+                                m.projection, ull(m.file_offset), ull(m.requested_bytes));
+        if (m.aligned_bytes) print(",\"aligned_bytes\":%llu,\"gate_up_bytes\":%llu",
+                                   ull(m.aligned_bytes), ull(m.gate_up_bytes));
         if (m.visit >= 0) print(",\"visit\":%d", m.visit);
         if (m.active >= 0) {
             print(",\"pool\":"); string(pools_[m.pool].id.c_str());
@@ -496,6 +575,7 @@ public:
         if (m.key >= 0) { print(",\"body\":"); body(m.key); }
         if (m.evicted >= 0) { print(",\"evicted\":"); body(m.evicted); }
         if (m.use >= 0) print(",\"unused\":%s,\"late\":%s", m.use ? "false" : "true", m.late ? "true" : "false");
+        if (m.use < 0 && m.projection) print(",\"late\":%s", m.late ? "true" : "false");
         if (m.storage_slot >= 0) print(",\"storage_slot\":%d", m.storage_slot);
         if (admission) print(",\"admission\":true");
         if (m.pool >= 0) {
@@ -520,6 +600,10 @@ public:
         auto it = requests_.find(slot);
         if (it == requests_.end()) { ++invalid_; return; }
         it->second.work.add(work);
+    }
+
+    void record_hy4_work(int slot, const Hy4Work& work) {
+        requests_.at(slot).hy4 = work;
     }
 
     void record_engine_receipt(int slot, EngineReceipt receipt) {
@@ -579,6 +663,19 @@ public:
                       (long long) r.offload, (long long) r.prompt_copies, (long long) r.offered, (long long) r.accepted);
             }
             work_total_.add(req.work);
+            if (hy4_) {
+                print(",\"discarded_rows\":%llu", ull(req.discarded));
+                print_hy4_work(req.hy4);
+                print(",\"hy4_dispatch\":{\"cold_reads\":%llu,\"cold_hits\":%llu,"
+                      "\"cold_bytes\":%llu,\"streamed_bytes\":%llu,\"promotes\":%llu,"
+                      "\"prompt_bytes\":%llu,\"decode_copies\":%llu,"
+                      "\"cpu_skips\":%llu,\"peer_tail_skips\":%llu}",
+                      ull(req.hy4_reads), ull(req.hy4_hits), ull(req.hy4_bytes),
+                      ull(req.hy4_streamed), ull(req.hy4_promotes),
+                      ull(req.hy4_prompt_bytes), ull(req.hy4_decode_copies),
+                      ull(req.hy4_cpu_skips), ull(req.hy4_peer_tail_skips));
+                hy4_total_.add(req.hy4);
+            }
         }
         print("}\n");
         requests_.erase(it);
@@ -592,6 +689,7 @@ public:
               dropped || invalid_ || failed_ ? "false" : "true", ull(events_), ull(assignments_),
               ull(dropped + failed_), ull(invalid_));
         if (engine_work_) print_work(work_total_);
+        if (hy4_) print_hy4_work(hy4_total_);
         print("}\n");
         std::fflush(file_);
         if (std::ferror(file_)) std::fprintf(stderr, "[expert-use] write failed\n");
@@ -600,6 +698,26 @@ public:
 private:
     bool engine_work_ = false;
     EngineWork work_total_;
+    bool hy4_ = false;
+    Hy4Work hy4_total_;
+
+    void print_hy4_skips(const char* field, uint16_t mask, const uint16_t* picks) {
+        print(",\"%s\":[", field);
+        bool comma = false;
+        for (int k = 0; k < std::min(top_k_, 16); ++k) {
+            if (!((mask >> k) & 1)) continue;
+            print("%s%d", comma ? "," : "", picks[k] & expert_mask);
+            comma = true;
+        }
+        print("]");
+    }
+
+    void print_hy4_work(const Hy4Work& work) {
+        print(",\"hy4_work\":{");
+        for (size_t i = 0; i < work.values.size(); ++i)
+            print("%s\"%s\":%llu", i ? "," : "", Hy4Work::names[i], ull(work.values[i]));
+        print("}");
+    }
 
     void print_work(const EngineWork& work) {
         print(",\"engine_work\":{");
@@ -611,9 +729,13 @@ private:
     struct Request {
         std::string id;
         EngineWork work;
+        Hy4Work hy4;
         EngineReceipt receipt;
         bool has_receipt = false;
         uint64_t dispatch_copies = 0, prompt_device_copies = 0;
+        uint64_t hy4_reads = 0, hy4_hits = 0, hy4_bytes = 0, hy4_streamed = 0, hy4_promotes = 0;
+        uint64_t hy4_prompt_bytes = 0, hy4_decode_copies = 0, discarded = 0;
+        uint64_t hy4_cpu_skips = 0, hy4_peer_tail_skips = 0;
         std::array<std::vector<Counts>, 4> counts;
         std::vector<uint16_t> verify_picks;
         uint64_t verify_sequence = 0;
@@ -658,7 +780,7 @@ private:
     std::vector<size_t> bytes_;
     std::vector<Pool> pools_;
     std::map<int, Request> requests_;
-    std::vector<uint64_t> seen_;
+    std::vector<uint64_t> seen_, seen_cpu_;
     uint64_t events_ = 0, assignments_ = 0, invalid_ = 0, failed_ = 0;
 };
 

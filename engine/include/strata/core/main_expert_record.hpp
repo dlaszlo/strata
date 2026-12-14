@@ -14,13 +14,7 @@ namespace strata::core::expert_trace {
 
 namespace er = strata::expert_record;
 
-inline bool valid_request_id(std::string_view id) {
-    auto alnum = [](char c) {
-        return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
-    };
-    return !id.empty() && id.size() <= 128 && alnum(id.front()) &&
-           std::all_of(id.begin(), id.end(), [&](char c) { return alnum(c) || c == '_' || c == '-'; });
-}
+using er::valid_request_id;
 
 struct Visit {
     int stage = -1, device = -1;

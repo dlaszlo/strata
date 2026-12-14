@@ -422,7 +422,7 @@ class Replay:
 
     def run(self):
         events = self.trace.events
-        native_main = self.trace.observed and self.trace.engine == "strata"
+        native_main = self.trace.observed and self.trace.engine in ("strata", "hy4")
         if native_main:
             # Main Strata drains whole forward packets. The placement observation
             # clock preserves the order of per-stage routes and published copies.
@@ -483,6 +483,8 @@ class Replay:
                     for field in ("committed_rows", "rejected_rows"):
                         if field in event:
                             self.summary[field] += integer(event[field], field)
+                    if "accepted_path" in event:
+                        self.summary["discarded_rows"] += len(event["accepted_path"]) - event["committed_rows"]
                     if self.name == "engine":
                         self.policy.commit(event)
                 elif kind in ("round", "step") and self.name == "engine" and not self.trace.observed:

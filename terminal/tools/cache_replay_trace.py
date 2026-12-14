@@ -1,6 +1,6 @@
 """Input adapters and physical placement for the offline cache replay."""
 
-from collections import Counter
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 import json
 import math
@@ -205,6 +205,19 @@ def route_groups(event, route):
     if info is None and not ends:
         yield route.counts, {default: route.counts}
         return
+    cpu_rows = event.get("cpu_subblock_rows")
+    if cpu_rows:
+        dispatches = defaultdict(dict)
+        for i, (row, meta) in enumerate(zip(route.rows, info)):
+            for key, lane in zip(row, meta["lanes"]):
+                block = i // cpu_rows if lane in (4, 6) else -1
+                dispatches[block].setdefault(meta["phase"], Counter())[key] += 1
+        for phases in dispatches.values():
+            total = Counter()
+            for counts in phases.values():
+                total.update(counts)
+            yield total, phases
+        return
     start = 0
     for end in ends or (len(route.rows),):
         phases = {}
@@ -228,6 +241,8 @@ class RequestCheck:
     rejected: Counter = field(default_factory=Counter)
     committed_rows: int = 0
     rejected_rows: int = 0
+    discarded_rows: int = 0
+    verify_steps: int = 0
     offered: int = 0
     accepted: int = 0
     moves: Counter = field(default_factory=Counter)
@@ -262,13 +277,217 @@ def check_movement(event, active, pools, tier_kinds):
         moves["prompt_device_copies"] += reason.startswith("prompt-stage") and event["destination"] == "card"
 
 
+class Hy4Check:
+    """Reconcile the CPU wave and placement ledger with actual target dispatches."""
+
+    skip_fields = ("cpu_skips", "peer_tail_skips")
+
+    def __init__(self, header, body_bytes, format_version):
+        self.format_version = format_version
+        self.body_bytes = body_bytes
+        self.pools = {p["id"]: p for p in header["pools"]}
+        self.ram = {tuple(b) for b in self.pools["hy4-ram"]["slots"]}
+        self.mapped = {tuple(b) for b in self.pools["hy4-mapped"]["slots"]}
+        local = self.pools["hy4-local"]
+        self.device = int(local["tier"].removeprefix("gpu"))
+        self.static = {tuple(b) for b in local["slots"]}
+        self.peers = {tuple(b) for p in header["pools"] if p["role"] == "peer" for b in p["slots"]}
+        self.adaptive = self.owners("hy4-adaptive")
+        self.cold = self.owners("hy4-cold")
+        self.file = set(body_bytes) - self.ram - self.mapped - self.static - self.peers
+        self.placement = []
+        self.moves = {}
+        self.reads = defaultdict(list)
+        self.staged = defaultdict(set)
+        self.expected = {}
+        self.totals = Counter()
+
+    def owners(self, pool):
+        return [tuple(b) if b is not None else None for b in self.pools[pool]["slots"]]
+
+    def route(self, event, active):
+        require(event["stage"] == 0 and event["device"] == self.device,
+                "Hy4 route has the wrong stage or primary device")
+        self.placement.append((event["observed_ns"], event))
+        for r, (ids, info) in enumerate(zip(event["rows"], event["row_info"], strict=True)):
+            if any(field in info for field in self.skip_fields):
+                peers = {e for e, lane in zip(ids, info["lanes"], strict=True) if lane == 1}
+                for field in self.skip_fields:
+                    skipped = info.get(field, [])
+                    require(isinstance(skipped, list)
+                            and all(type(e) is int and e in peers for e in skipped)
+                            and len(set(skipped)) == len(skipped),
+                            f"invalid Hy4 {field} annotation for peer routes")
+                    peers.difference_update(skipped)
+                    active[info["slot"]].moves[field] += len(skipped)
+            for e, lane in zip(ids, info["lanes"], strict=True):
+                key = event["layer"], e
+                if key in self.file:
+                    index = event["sequence"], r // 512 * 512, key
+                    require(lane in (4, 6) and self.expected.setdefault(index, lane) == lane,
+                            "cold body has conflicting execution lanes in a subblock")
+
+    def movement(self, event, active):
+        reason = event["reason"]
+        slots = event["request_slots"]
+        move_fields = {}
+        if reason.startswith("cold-"):
+            require(len(slots) == 1, "cold work must belong to one request")
+            key = tuple(event["body"])
+            subblock = integer(event["subblock"], "cold subblock")
+            wave = integer(event["wave"], "cold wave")
+            slot = integer(event["storage_slot"], "cold slot")
+            require(subblock % 512 == 0 and key in self.file and event["visit"] == key[0]
+                    and slot < len(self.cold), "invalid Hy4 cold subblock or slot")
+            index = event["sequence"], subblock, key
+            if reason in ("cold-demand", "cold-hit"):
+                require(index not in self.moves and (reason == "cold-hit") == (wave == 0),
+                        "duplicate Hy4 cold use or wrong wave")
+                self.moves[index] = event
+                self.placement.append((event["observed_ns"], event))
+                if reason == "cold-demand":
+                    move_fields = {"cold_reads": 1, "cold_bytes": self.body_bytes[key]}
+                else:
+                    move_fields = {"cold_hits": 1}
+            else:
+                require(reason == "cold-demand-read", "unexpected Hy4 cold read priority")
+                self.reads[index].append(event)
+        elif reason.startswith(("prompt-stage-hy4-", "hy4-decode-stage")):
+            key = tuple(event["body"]) if "body" in event else None
+            self.staged[event["sequence"], event["visit"]].add(key)
+            if reason == "hy4-decode-stage":
+                move_fields = {"streamed_bytes": event["bytes"], "decode_copies": 1}
+            else:
+                move_fields = {"prompt_bytes": event["bytes"]}
+        elif reason in ("hy4-decode-promote", "hy4-prefill-promote", "hy4-reclaim", "hy4-promote-ready"):
+            if reason != "hy4-promote-ready":
+                self.placement.append((event["observed_ns"], event))
+            if reason == "hy4-promote-ready" or ("install" in event and reason != "hy4-reclaim"):
+                move_fields = {"promotes": 1}
+        for slot in slots:
+            active[slot].moves.update(move_fields)
+
+    def verify_io(self):
+        require(self.moves.keys() == self.expected.keys() and self.reads.keys() <= self.moves.keys(),
+                "missing or extra Hy4 cold subblock work")
+        for index, m in self.moves.items():
+            spans = self.reads.get(index, ())
+            hit = m["reason"] == "cold-hit"
+            require(self.expected[index] == (4 if hit else 6), "Hy4 cold source disagrees with lane")
+            total, up = m["aligned_bytes"], m["gate_up_bytes"]
+            require(0 < up <= total and total >= self.body_bytes[index[2]],
+                    "invalid Hy4 cold aligned coverage")
+            sizes = [] if hit else [total] if up == total else [up, total - up]
+            names = [] if hit else ["body"] if up == total else ["gate+up", "down"]
+            require([r["requested_bytes"] for r in spans] == sizes and [r["projection"] for r in spans] == names,
+                    "Hy4 cold projection coverage differs from submitted spans")
+            end_offset = spans[0]["file_offset"] if spans else 0
+            ready = m["observed_ns"]
+            for i, read in enumerate(spans):
+                body_bytes = self.body_bytes[index[2]]
+                minimum = min(up, body_bytes) if i == 0 else body_bytes - up
+                require(minimum <= read["bytes"] <= sizes[i] and read["wave"] == m["wave"] and read["storage_slot"] == m["storage_slot"]
+                        and read["file_offset"] == end_offset
+                        and ready <= read["submitted_ns"] <= read["completed_ns"] <= read["ready_ns"]
+                        <= read["consumed_ns"] and read["readiness_upper_bound"] is True and (i != 0 or read["consumed_ns"] == m["consumed_ns"]),
+                        "Hy4 cold projection offset or timing differs from its wave")
+                end_offset += read["requested_bytes"]
+                ready = read["completed_ns"]
+
+    def verify_placement(self):
+        ready = {b for b in self.adaptive if b is not None}
+        pending = {}
+        for _, event in sorted(self.placement, key=lambda x: x[0]):
+            if event["type"] == "route":
+                staged = self.staged[event["sequence"], event["visit"]]
+                for ids, info in zip(event["rows"], event["row_info"]):
+                    for e, lane in zip(ids, info["lanes"]):
+                        key = event["layer"], e
+                        if key in self.static or key in ready:
+                            allowed = lane == 0
+                        elif key in self.peers:
+                            allowed = lane == 1
+                        elif key in self.mapped:
+                            allowed = lane == 2
+                        elif key in self.ram:
+                            allowed = lane == (3 if key in staged else 4)
+                        else:
+                            allowed = key in self.file and lane in (4, 6)
+                        require(allowed, f"Hy4 placement disagrees with execution lane for routed body {key}")
+            elif event["type"] == "ready":
+                slot = event["slot"]
+                require(slot in pending, "Hy4 placement ready without pending copy")
+                self.adaptive[slot] = pending.pop(slot)
+                ready.add(self.adaptive[slot])
+            elif event["reason"].startswith("cold-"):
+                slot = event["storage_slot"]
+                key = tuple(event["body"])
+                if event["reason"] == "cold-hit":
+                    require(self.cold[slot] == key, "Hy4 cold hit has the wrong slot owner")
+                else:
+                    require(self.cold[slot] == (tuple(event["evicted"]) if "evicted" in event else None),
+                            "Hy4 cold eviction has the wrong slot owner")
+                    self.cold[slot] = key
+            else:
+                slot = event["slots"][0] if event["type"] == "capacity" else event["slot"]
+                old = self.adaptive[slot]
+                require(slot not in pending and old == (tuple(event["evicted"]) if "evicted" in event else None),
+                        "Hy4 adaptive slot mutation disagrees with current owner")
+                ready.discard(old)
+                self.adaptive[slot] = None
+                if "pending" in event:
+                    pending[slot] = tuple(event["pending"])
+                elif "install" in event:
+                    self.adaptive[slot] = tuple(event["install"])
+                    ready.add(self.adaptive[slot])
+        require(not pending, "Hy4 placement ended with pending copies")
+
+    def request(self, event, req, counts, cpu, peer, detailed):
+        observed = event["hy4_dispatch"]
+        fields = {"cold_reads", "cold_hits", "cold_bytes", "streamed_bytes", "promotes"}
+        if self.format_version == 2:
+            fields.update(("prompt_bytes", "decode_copies"))
+            require(observed.keys() == fields.union(self.skip_fields), "missing Hy4 dispatch counters")
+        else:
+            # Early unversioned captures without skip evidence can reconcile only zero skips.
+            require(observed.keys() in (fields, fields.union(self.skip_fields)), "missing Hy4 dispatch counters")
+        cpu_skips, peer_tail_skips = (integer(observed.get(k, 0), f"Hy4 dispatch {k}") for k in self.skip_fields)
+        require(cpu_skips + peer_tail_skips <= peer, "Hy4 CPU skips exceed peer assignments")
+        if detailed:
+            require(all(observed[k] == req.moves[k] for k in fields),
+                    "Hy4 dispatch counters differ from detailed movements")
+            for key, value in zip(self.skip_fields, (cpu_skips, peer_tail_skips)):
+                require(value == req.moves[key], f"Hy4 dispatch differs from detailed routes: {key}")
+        work = event["hy4_work"]
+        expected = dict(counts, kept=req.committed_rows, rejected=req.rejected_rows,
+                        cpu_pairs=cpu, cpu_skips=cpu_skips, cold_errors=0,
+                        tail=event["tail_dropped"] + peer_tail_skips, **{k: observed[k] for k in fields})
+        expected["drafts"] = expected.pop("draft")
+        if self.format_version == 2:
+            expected.update(prompt_copies=event["prompt_device_copies"], offered=req.offered,
+                            accepted=req.accepted, discarded=req.discarded_rows, verify_steps=req.verify_steps)
+        for key, value in expected.items():
+            require(integer(work[key], f"Hy4 {key}") == value,
+                    f"Hy4 engine work differs from recorded work: {key}")
+        generated = integer(work["generated"], "Hy4 generated")
+        require(work.keys() == expected.keys() | {"generated"}
+                and generated <= counts["decode"] + req.committed_rows + 1,
+                "Hy4 generated count differs from target work")
+        self.totals.update(work)
+
+
 def check_expert_use(header, events, trailer):
     """Check recorder streams independently of the replay placement model."""
     version = header.get("version")
     require(header.get("format") == EXPERT_USE and version in (1, 2, 3),
             "expected strata-expert-use version 1, 2 or 3")
     engine_work = version == 3
-    require(not engine_work or header.get("engine") == "strata", "engine work requires main Strata")
+    hy4_native = header.get("engine") == "hy4"
+    hy4_format = header.get("hy4_format", 1 if hy4_native else None)
+    require((type(hy4_format) is int and hy4_format in (1, 2)) if hy4_native
+            else "hy4_format" not in header, "unknown Hy4 expert-use format")
+    require(not engine_work or header.get("engine") in ("strata", "hy4"), "unknown version 3 engine")
+    require(not hy4_native or engine_work, "Hy4 requires version 3")
     require(trailer.get("complete") is True and trailer.get("dropped_records") == 0
             and trailer.get("invalid_rows") == 0, "expert-use stream is incomplete")
     mode = header.get("mode")
@@ -281,6 +500,10 @@ def check_expert_use(header, events, trailer):
             "invalid visit schedule")
     body_bytes = {geometry.body(body["id"]): integer(body["bytes"], "expert bytes", 1)
                   for body in header["bodies"]}
+    hy4_check = Hy4Check(header, body_bytes, hy4_format) if hy4_native else None
+    if hy4_native:
+        require(top_k == 16 and layers == list(range(41)) and geometry.experts == [512] * 41,
+                "invalid Hy4 routing geometry")
     tier_kinds = {tier["id"]: tier["kind"] for tier in header["tiers"]}
     pools = {p["id"]: p for p in header["pools"]}
     movement_fields = ("admissions", "evictions", "ram_admissions", "ram_evictions", "cold_admissions",
@@ -296,9 +519,10 @@ def check_expert_use(header, events, trailer):
     active, pending, route_visits = {}, {}, {}
     pending_moves = set()
     engine_totals = Counter()
+    hy4_parents = {}
     routed_drafts = dense_drafts = draft_picks = 0
     rows_per_phase = Counter()
-    request_count = forwards = full = rows = assignments = request_picks = committed = rejected = 0
+    request_count = forwards = full = rows = assignments = request_picks = committed = rejected = discarded = 0
     count, timestamp, bypassed = 0, -1, 0
     for line, event in events:
         try:
@@ -327,6 +551,11 @@ def check_expert_use(header, events, trailer):
                                 and sorted(set(boundaries)) == boundaries and boundaries[-1] == len(event["rows"]),
                                 "invalid dispatch or chunk row boundaries")
                 ends = set(ends or ())
+                cpu_rows = event.get("cpu_subblock_rows")
+                if hy4_native:
+                    require(cpu_rows == 512 and not ends, "invalid Hy4 CPU subblock geometry")
+                else:
+                    require(cpu_rows is None, "CPU subblock geometry requires Hy4")
                 picks, invoked = [], set()
                 for r, (body_ids, info) in enumerate(zip(event["rows"], event["row_info"])):
                     if r in ends:
@@ -351,15 +580,18 @@ def check_expert_use(header, events, trailer):
                         require(integer(lane, "execution lane") < len(EXECUTION) and lane != 7, "invalid execution lane")
                         key = (phase, visit, expert)
                         req.lanes.setdefault(key, Counter())[lane] += 1
-                        if (slot, key) not in invoked:
+                        dispatch = r // cpu_rows if cpu_rows and lane in (4, 6) else -1
+                        if (slot, key, dispatch) not in invoked:
                             req.invocations[key] += 1
-                            invoked.add((slot, key))
+                            invoked.add((slot, key, dispatch))
                         if phase == "verify":
                             window = pending.setdefault((event["sequence"], slot), {})
                             window.setdefault(branch, Counter())[key] += 1
                     picks.append((slot, phase, info["position"], branch, info.get("parent"),
                                   info.get("chunk"), len(body_ids), tail))
                 route_visits[visit] = picks
+                if hy4_check:
+                    hy4_check.route(event, active)
             elif kind == "forward":
                 forwards += 1
                 n = integer(event["rows"], "forward rows", 1)
@@ -375,6 +607,8 @@ def check_expert_use(header, events, trailer):
                 require(d == 0 or (draft_visit is not None and d == n and visits == 1 and not f and not tail),
                         "invalid routed draft forward")
                 routed_drafts += d
+                if hy4_native:
+                    require(visits == 41, "Hy4 target forward omitted a routed layer")
                 if not p:
                     require(f == n and visits == target_visits and a == n * expected,
                             "ordinary forward is incomplete")
@@ -385,6 +619,8 @@ def check_expert_use(header, events, trailer):
                     require(schedule == {draft_visit} if d else schedule <= set(range(target_visits)),
                             "target and draft visits mixed in one forward")
                     first = next(iter(route_visits.values()))
+                    if hy4_native and first[0][1] == "verify":
+                        hy4_parents[event["sequence"]] = {pick[3]: pick[4] for pick in first}
                     work = [0] * n
                     row_tails = [0] * n
                     for observed in route_visits.values():
@@ -405,22 +641,45 @@ def check_expert_use(header, events, trailer):
             elif kind == "commit":
                 n = integer(event["committed_rows"], "committed rows")
                 r = integer(event["rejected_rows"], "rejected rows")
-                kept = set(event["kept_rows"])
-                require(len(kept) == n and all(type(k) is int and 0 <= k < n+r for k in kept),
+                kept_path = event["kept_rows"]
+                accepted_path = kept_path
+                if hy4_format == 2:
+                    accepted_path = event["accepted_path"]
+                    require(1 <= n <= len(accepted_path) and kept_path == accepted_path[:n],
+                            "Hy4 kept rows must be a nonempty prefix of the accepted path")
+                cut = len(accepted_path) - n
+                executed = n + r + cut
+                accepted_path_ids = set(accepted_path)
+                kept = set(kept_path)
+                require(len(kept_path) == len(kept) == n and len(accepted_path_ids) == len(accepted_path)
+                        and all(type(k) is int and 0 <= k < executed for k in accepted_path),
                         "invalid kept verification rows")
                 req = active[event["slot"]]
                 require(req.name == event["request"], "unmatched commit request")
+                if hy4_native:
+                    require(not accepted_path or accepted_path[0] == 0, "Hy4 verify path must keep its anchor first")
                 if detailed:
+                    if hy4_native:
+                        parents = hy4_parents.pop(event["sequence"])
+                        require(all(parents[child] == parent for parent, child in zip(accepted_path, accepted_path[1:])),
+                                "Hy4 kept rows do not follow verification parents")
                     branches = pending.pop((event["sequence"], event["slot"]))
-                    require(len(branches) == n + r and kept <= branches.keys(), "commit does not match routed branches")
+                    require(len(branches) == executed and accepted_path_ids <= branches.keys(),
+                            "commit does not match routed branches")
                     for branch, picks in branches.items():
-                        (req.kept if branch in kept else req.rejected).update(picks)
+                        if branch in kept:
+                            req.kept.update(picks)
+                        elif branch not in accepted_path_ids:
+                            req.rejected.update(picks)
                 req.committed_rows += n
                 req.rejected_rows += r
-                req.offered += n + r - 1
-                req.accepted += max(0, n - 1)
+                req.discarded_rows += cut
+                req.verify_steps += 1
+                req.offered += executed - 1
+                req.accepted += max(0, n + cut - 1)
                 committed += n
                 rejected += r
+                discarded += cut
             elif kind == "draft":
                 req = active[event["slot"]]
                 require(req.name == event["request"] and event["assignments"] == 0, "invalid dense draft")
@@ -439,6 +698,8 @@ def check_expert_use(header, events, trailer):
                 require(event.get("committed_rows", req.committed_rows) == req.committed_rows
                         and event.get("rejected_rows", req.rejected_rows) == req.rejected_rows,
                         "request commitment differs from commit events")
+                if hy4_format == 2:
+                    require(event["discarded_rows"] == req.discarded_rows, "Hy4 discarded rows differ from commit events")
                 if detailed:
                     require(all(counts[p] == req.rows[p] for p in PHASES), "request rows differ from routes")
                     require(all(event.get(key, 0) == req.moves[key] for key in (*movement_fields, "tail_dropped")),
@@ -448,6 +709,7 @@ def check_expert_use(header, events, trailer):
                 keys = set()
                 execution = Counter()
                 decode_execution = Counter()
+                cut_picks = 0
                 for counter in event["counters"]:
                     phase, layer, visit, expert, picks, invocations, hit, miss, hit_b, miss_b, lanes, kept, gone = counter
                     key = (phase, visit, expert)
@@ -457,8 +719,12 @@ def check_expert_use(header, events, trailer):
                             and len(lanes) == len(EXECUTION) and sum(lanes) == picks
                             and sum(lanes[:2]) == hit and hit + miss == picks
                             and hit_b == hit * size and miss_b == miss * size
-                            and kept >= 0 and gone >= 0 and kept + gone == (picks if phase == "verify" else 0),
+                            and kept >= 0 and gone >= 0
+                            and (kept + gone <= picks if phase == "verify" and hy4_format == 2
+                                 else kept + gone == (picks if phase == "verify" else 0)),
                             "inconsistent per-expert counter")
+                    if phase == "verify":
+                        cut_picks += picks - kept - gone
                     if detailed:
                         require(key in req.lanes and [req.lanes[key][lane] for lane in range(len(EXECUTION))] == lanes
                                 and req.invocations[key] == invocations and kept == req.kept[key] and gone == req.rejected[key],
@@ -472,6 +738,7 @@ def check_expert_use(header, events, trailer):
                         if phase in ("decode", "verify"):
                             decode_execution.update(dict(enumerate(lanes)))
                 if engine_work:
+                    require(cut_picks <= req.discarded_rows * expected, "too many discarded verification picks")
                     copies = integer(event["dispatch_copies"], "dispatch copies")
                     prompt_copies = integer(event["prompt_device_copies"], "prompt device copies")
                     if detailed:
@@ -489,6 +756,8 @@ def check_expert_use(header, events, trailer):
                                 f"engine work differs from recorded rows: {key} ({work[key]} vs {value})")
                     require(work.keys() == want.keys(), "unknown engine work counter")
                     engine_totals.update(work)
+                    if hy4_check:
+                        hy4_check.request(event, req, counts, cpu, execution[1], detailed)
                     if "engine_report" in event:
                         report = event["engine_report"]
                         require(all(type(value) is int and value >= 0 for value in report.values()),
@@ -507,11 +776,15 @@ def check_expert_use(header, events, trailer):
                     require(keys == req.lanes.keys(), "missing per-expert counter")
             elif kind in ("movement", "capacity"):
                 check_movement(event, active, pools, tier_kinds)
-                if header["engine"] == "strata" and event.get("pending") is not None:
+                if hy4_check:
+                    hy4_check.movement(event, active)
+                if engine_work and event.get("pending") is not None:
                     key = (event["pool"], event["slot"])
                     require(key not in pending_moves, "slot has two pending copies")
                     pending_moves.add(key)
-            elif kind == "ready" and header["engine"] == "strata":
+            elif kind == "ready" and engine_work:
+                if hy4_check:
+                    hy4_check.placement.append((event["ready_ns"], event))
                 key = (event["pool"], event["slot"])
                 require(key in pending_moves, "ready without a pending copy")
                 pending_moves.remove(key)
@@ -519,12 +792,17 @@ def check_expert_use(header, events, trailer):
                 raise ValueError(f"unknown recorder event {kind!r}")
         except (KeyError, ValueError, TypeError, IndexError) as error:
             raise ValueError(f"line {line}: {error}") from error
+    if hy4_check:
+        require(trailer.get("hy4_work") == dict(hy4_check.totals), "Hy4 engine work differs from trailer")
+        if detailed:
+            hy4_check.verify_io()
+            hy4_check.verify_placement()
     require(not engine_work or trailer.get("engine_work") == dict(engine_totals),
             "engine work differs from trailer")
     require(draft_picks == routed_drafts * top_k, "draft pick total differs from routed drafts")
     require(not (active or pending or route_visits or pending_moves) and rows > 0 and count == trailer["events"]
             and assignments == request_picks == trailer["assignments"]
-            and committed + rejected == rows_per_phase["verify"]
+            and committed + rejected + discarded == rows_per_phase["verify"]
             and sum(rows_per_phase[p] for p in ("prompt", "decode", "verify")) + routed_drafts == rows
             and rows_per_phase["draft"] == routed_drafts + dense_drafts,
             "request, verification or assignment totals differ from trailer")
@@ -533,7 +811,9 @@ def check_expert_use(header, events, trailer):
                 partial_rows=rows-full, routed_draft_rows=routed_drafts, partial_target_rows=rows-full-routed_drafts,
                 assignments=assignments, tail_dropped=bypassed, rows=dict(rows_per_phase),
                 committed_rows=committed, rejected_rows=rejected, dropped_records=0,
-                **({"engine_work": dict(engine_totals)} if engine_work else {}))
+                **({"engine_work": dict(engine_totals)} if engine_work else {}),
+                **({"hy4_work": dict(hy4_check.totals)} if hy4_check else {}),
+                **({"discarded_rows": discarded} if hy4_format == 2 else {}))
 
 
 class Trace:
