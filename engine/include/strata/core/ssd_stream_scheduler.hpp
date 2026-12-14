@@ -211,6 +211,8 @@ public:
             q_demand_.clear();
             q_prefetch_.clear();
             inflight_.clear();
+            slot_cancellations_.assign(n_slots_, {});
+            cancel_epoch_ = 0;
         }
         const int nt = std::max(1, n_threads);
         workers_.reserve(static_cast<size_t>(nt));
@@ -285,6 +287,13 @@ public:
                 cancel_read(read);
             }
             if (req.slot >= 0 && req.slot < n_slots_) {
+                for (auto& read : inflight_) {
+                    if (read.is_prefetch && read.slot == req.slot) {
+                        // The demand will take this slot once the old writer and its callback retire.
+                        read.superseded = true;
+                        cancel_read(read);
+                    }
+                }
                 slots_[req.slot].reset_for_load(req.key);
             }
             // 2. Remove any unstarted duplicate from q_prefetch (promotion!)
@@ -420,15 +429,20 @@ public:
         return dropped;
     }
 
-    /// Cancel prefetches targeting `slot` and wait for reads already targeting it to finish.
+    /// Cancel prefetches targeting `slot` and wait for its reads and completion callbacks.
+    /// A prefetch already binding can select any slot. Wait until it reports its destination
+    /// and cancel it if it chose this slot. The caller coordinates new reservations of the slot.
     void cancel_slot(int slot) {
         if (slot < 0 || slot >= n_slots_) return;
+        std::vector<StreamExpertReq> dropped_bound;
         std::unique_lock<std::mutex> lk(mu_);
+        auto& cancellation = slot_cancellations_[slot];
+        const uint64_t epoch = cancellation.epoch = ++cancel_epoch_;
         slots_[slot].cancelled.store(true, std::memory_order_release);
         for (auto it = q_prefetch_.begin(); it != q_prefetch_.end(); ) {
             if (it->req.slot == slot) {
+                dropped_bound.push_back(std::move(it->req));
                 it = q_prefetch_.erase(it);
-                pending_prefetch_.fetch_sub(1, std::memory_order_relaxed);
                 stats_.prefetch_dropped++;
             } else {
                 ++it;
@@ -437,10 +451,24 @@ public:
         for (auto& read : inflight_) {
             if (read.slot == slot) cancel_read(read);
         }
-        done_cv_.notify_all();
+        if (!dropped_bound.empty()) {
+            cancellation.reporting += dropped_bound.size();
+            publish_span_ready(slot, 0, 1, false);
+            lk.unlock();
+            for (const auto& req : dropped_bound) {
+                if (complete_fn_) complete_fn_(req, false, true);
+            }
+            lk.lock();
+            cancellation.reporting -= dropped_bound.size();
+            pending_prefetch_.fetch_sub(static_cast<int>(dropped_bound.size()), std::memory_order_release);
+            done_cv_.notify_all();
+        }
         done_cv_.wait(lk, [&]() {
+            if (cancellation.reporting != 0) return false;
             for (const auto& read : inflight_) {
-                if (read.slot == slot) return false;
+                if (read.slot == slot || (read.is_prefetch && read.slot < 0 && read.bind_epoch < epoch)) {
+                    return false;
+                }
             }
             for (const auto& req : q_demand_) {
                 if (req.slot == slot) return false;
@@ -488,7 +516,14 @@ private:
         int      slot;
         bool     is_prefetch;
         bool     promoted_to_demand = false;
+        bool     superseded = false;
+        uint64_t bind_epoch = 0;
         std::atomic<bool> cancelled{false};
+    };
+
+    struct SlotCancellation {
+        uint64_t epoch = 0;
+        size_t reporting = 0;
     };
 
     // Each worker owns a stable iterator until it finishes or requeues its read.
@@ -527,7 +562,12 @@ private:
             {
                 std::unique_lock<std::mutex> lk(mu_);
                 cv_.wait(lk, [&]() {
-                    return stopping_ || !q_demand_.empty() || !q_prefetch_.empty();
+                    if (stopping_) return true;
+                    if (q_demand_.empty()) return !q_prefetch_.empty();
+                    const int slot = q_demand_.front().slot;
+                    return std::none_of(inflight_.begin(), inflight_.end(), [slot](const InflightRead& read) {
+                        return slot >= 0 && read.slot == slot && read.is_prefetch;
+                    });
                 });
                 if (stopping_) return;
 
@@ -543,6 +583,7 @@ private:
                     pitem = std::move(q_prefetch_.front());
                     q_prefetch_.pop_front();
                     ticket = inflight_.emplace(inflight_.end(), pitem.req, true);
+                    ticket->bind_epoch = cancel_epoch_;
                 }
             }
 
@@ -600,11 +641,14 @@ private:
             {
                 std::lock_guard<std::mutex> lk(mu_);
                 ticket->slot = bound_slot;
-                if (bound_slot < n_slots_ &&
-                    slots_[bound_slot].active_key.load(std::memory_order_acquire) != item.req.key) {
-                    slots_[bound_slot].reset_for_load(item.req.key);
+                if (bound_slot < n_slots_) {
+                    if (slots_[bound_slot].active_key.load(std::memory_order_acquire) != item.req.key) {
+                        slots_[bound_slot].reset_for_load(item.req.key);
+                    }
+                    if (slot_cancellations_[bound_slot].epoch > ticket->bind_epoch) cancel_read(*ticket);
                 }
             }
+            done_cv_.notify_all();
         } else {
             item.bound = true;
         }
@@ -638,12 +682,7 @@ private:
                         return;
                     }
                 }
-                if (cancelled) {
-                    publish_span_ready(item.req.slot, s, ns, false);
-                    for (int rem = s + 1; rem < ns; ++rem) publish_span_ready(item.req.slot, rem, ns, false);
-                    finish_prefetch(item.req, ticket, false, bytes, true, chunks);
-                    return;
-                }
+                if (cancelled) break;
 
                 const size_t step = std::min(chunk_bytes_, sp.bytes - off);
                 if (!read_fn_(sp.file_idx, sp.file_off + off, item.req.dst + sp.dst_off + off, step)) {
@@ -655,7 +694,21 @@ private:
                 bytes += step;
                 chunks++;
             }
-            publish_span_ready(item.req.slot, s, ns, sp_ok);
+            bool cancelled;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                cancelled = ticket->cancelled.load(std::memory_order_relaxed);
+                if (!ticket->superseded) {
+                    publish_span_ready(item.req.slot, s, ns, sp_ok && !cancelled);
+                    if (cancelled) {
+                        for (int rem = s + 1; rem < ns; ++rem) publish_span_ready(item.req.slot, rem, ns, false);
+                    }
+                }
+            }
+            if (cancelled) {
+                finish_prefetch(item.req, ticket, false, bytes, true, chunks);
+                return;
+            }
         }
 
         finish_prefetch(item.req, ticket, all_ok, bytes, false, chunks);
@@ -674,6 +727,7 @@ private:
             if (!ok && !dropped) stats_.io_errors++;
             pending_prefetch_.fetch_sub(1, std::memory_order_release);
         }
+        cv_.notify_all();
         done_cv_.notify_all();
     }
 
@@ -691,6 +745,8 @@ private:
     std::deque<StreamExpertReq> q_demand_;
     std::deque<PrefetchItem>    q_prefetch_;
     std::list<InflightRead>    inflight_;
+    std::vector<SlotCancellation> slot_cancellations_;
+    uint64_t cancel_epoch_ = 0;
     std::atomic<int> demand_waiting_{0};
     std::atomic<int> pending_demand_{0};
     std::atomic<int> pending_prefetch_{0};
