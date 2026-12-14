@@ -10,12 +10,15 @@
 #include "strata/core/router_lookahead_v2.hpp"
 #include "strata/core/ssd_stream_scheduler.hpp"
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <future>
+#include <latch>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -174,6 +177,191 @@ void test_promote_to_demand() {
     std::printf("ssd_stream_test: promote_to_demand deduplication PASS\n");
 }
 
+void test_cancelled_prefetch_keeps_demand_inflight() {
+    constexpr size_t kChunk = 4096;
+    constexpr size_t kBlob = 2 * kChunk;
+    std::vector<uint8_t> slots(3 * kBlob);
+    std::latch prefetch_started(1), demand_started(1), next_read_started(1);
+    std::latch finish_prefetch(1), finish_demand(1);
+    std::atomic<bool> demand_completed{false};
+
+    TwoPriorityExpertScheduler sched;
+    sched.start(2, 3, [&](int, uint64_t, uint8_t* dst, size_t) {
+        if (dst == slots.data()) {
+            prefetch_started.count_down();
+            finish_prefetch.wait();
+        } else if (dst == slots.data() + kBlob) {
+            demand_started.count_down();
+            finish_demand.wait();
+        } else {
+            CHECK(dst == slots.data() + 2 * kBlob);
+            next_read_started.count_down();
+        }
+        return true;
+    }, nullptr, [&](const StreamExpertReq& req, bool ok, bool was_prefetch) {
+        if (was_prefetch) CHECK(!ok);
+        if (req.slot == 1) demand_completed.store(true, std::memory_order_release);
+    }, kChunk);
+
+    auto prefetch = StreamExpertReq::make_contiguous_split(1, 0, 1, 0, slots.data(), 0, 0, kBlob, 0);
+    auto demand = prefetch;
+    demand.slot = 1;
+    demand.dst += kBlob;
+    CHECK(sched.enqueue_prefetch(prefetch));
+    prefetch_started.wait();
+    CHECK(sched.enqueue_demand(demand));
+    demand_started.wait();
+
+    // Only the prefetch worker can pick this up, after retiring the cancelled read.
+    auto next = StreamExpertReq::make_contiguous_split(2, 0, 1, 2, slots.data() + 2 * kBlob, 0, kBlob, kBlob, 0);
+    CHECK(sched.enqueue_demand(next));
+    finish_prefetch.count_down();
+    next_read_started.wait();
+    CHECK(sched.stats().prefetch_dropped == 1);
+    auto hint = prefetch;
+    hint.slot = -1;
+    hint.dst = nullptr;
+    CHECK(!sched.enqueue_prefetch(hint));
+
+    // The original slot is quiescent even though the same key is still reading into slot 1.
+    sched.cancel_slot(0);
+    std::thread cancel([&] {
+        sched.cancel_slot(1);
+        CHECK(demand_completed.load(std::memory_order_acquire));
+    });
+    while (!sched.slot_state(1)->cancelled.load(std::memory_order_acquire)) std::this_thread::yield();
+    finish_demand.count_down();
+    cancel.join();
+    sched.wait_all();
+    sched.stop();
+    std::printf("ssd_stream_test: cancelled prefetch keeps same-key demand in flight PASS\n");
+}
+
+void test_demand_cancels_binding_prefetch() {
+    constexpr size_t kChunk = 4096, kBlob = 2 * kChunk;
+    std::vector<uint8_t> slots(2 * kBlob);
+    std::latch binding(1), finish_binding(1);
+    std::atomic<int> prefetch_reads{0};
+    TwoPriorityExpertScheduler sched;
+    sched.start(2, 2, [&](int, uint64_t, uint8_t* dst, size_t) {
+        if (dst < slots.data() + kBlob) ++prefetch_reads;
+        return true;
+    }, [&](const StreamExpertReq&, int& slot, uint8_t*& dst) {
+        binding.count_down();
+        finish_binding.wait();
+        slot = 0;
+        dst = slots.data();
+        return true;
+    }, nullptr, kChunk);
+
+    auto req = StreamExpertReq::make_contiguous_split(7, 0, 1, -1, nullptr, 0, 0, kBlob, 0);
+    CHECK(sched.enqueue_prefetch(req));
+    binding.wait();
+    req.slot = 1;
+    req.dst = slots.data() + kBlob;
+    CHECK(sched.enqueue_demand(req));
+    sched.wait_all_demand();
+    finish_binding.count_down();
+    sched.wait_all();
+    CHECK(prefetch_reads.load() == 0);
+    CHECK(sched.stats().prefetch_dropped == 1);
+    std::printf("ssd_stream_test: demand cancels a binding prefetch PASS\n");
+}
+
+void test_same_slot_promotion_keeps_published_readiness() {
+    constexpr size_t kChunk = 4096, kBlob = 2 * kChunk;
+    std::vector<uint8_t> slot(kBlob);
+    std::latch down_started(1), finish_down(1);
+    int reads = 0;
+    TwoPriorityExpertScheduler sched;
+    sched.start(1, 1, [&](int, uint64_t off, uint8_t*, size_t) {
+        ++reads;
+        if (off == kChunk && reads == 2) {
+            down_started.count_down();
+            finish_down.wait();
+        }
+        return true;
+    }, nullptr, nullptr, kChunk);
+
+    auto req = StreamExpertReq::make_contiguous_split(5, 0, 1, 0, slot.data(), 0, 0, kBlob, kChunk);
+    CHECK(sched.enqueue_prefetch(req));
+    down_started.wait();
+    const bool enqueued = sched.enqueue_demand(req);
+    const bool gate_up_still_ready =
+        sched.slot_state(0)->proj_ready[0].load() == kProjReady &&
+        sched.slot_state(0)->proj_ready[1].load() == kProjReady;
+    finish_down.count_down();
+    sched.wait_all();
+
+    CHECK(!enqueued);
+    CHECK(gate_up_still_ready);
+    CHECK(sched.slot_state(0)->proj_ready[2].load() == kProjReady);
+    CHECK(reads == 2);
+    CHECK(sched.stats().prefetch_promoted == 1);
+    std::printf("ssd_stream_test: same-slot promotion keeps published readiness PASS\n");
+}
+
+void test_cancel_slot_waits_for_queued_demand() {
+    constexpr size_t kBlob = 4096;
+    std::vector<uint8_t> slots(2 * kBlob);
+    std::latch busy(1), release_worker(1);
+    std::promise<void> cancelled;
+    auto returned = cancelled.get_future();
+    TwoPriorityExpertScheduler sched;
+    sched.start(1, 2, [&](int, uint64_t off, uint8_t*, size_t) {
+        if (off == 0) {
+            busy.count_down();
+            release_worker.wait();
+        }
+        return true;
+    });
+
+    auto req = StreamExpertReq::make_contiguous_split(1, 0, 1, 0, slots.data(), 0, 0, kBlob, 0);
+    CHECK(sched.enqueue_demand(req));
+    busy.wait();
+    req = StreamExpertReq::make_contiguous_split(2, 0, 1, 1, slots.data() + kBlob, 0, kBlob, kBlob, 0);
+    CHECK(sched.enqueue_demand(req));
+    std::thread cancel([&] {
+        sched.cancel_slot(1);
+        cancelled.set_value();
+    });
+    while (!sched.slot_state(1)->cancelled.load(std::memory_order_acquire)) std::this_thread::yield();
+    // The only worker is parked, so the target demand must still be queued.
+    CHECK(returned.wait_for(std::chrono::milliseconds(100)) == std::future_status::timeout);
+    release_worker.count_down();
+    cancel.join();
+    CHECK(sched.slot_state(1)->proj_ready[0].load() == kProjReady);
+    std::printf("ssd_stream_test: cancel_slot waits for queued demand PASS\n");
+}
+
+void test_cancel_slot_cancels_inflight_prefetch() {
+    constexpr size_t kChunk = 4096, kBlob = 2 * kChunk;
+    std::vector<uint8_t> slot(kBlob);
+    std::latch reading(1), finish_chunk(1);
+    int reads = 0;
+    TwoPriorityExpertScheduler sched;
+    sched.start(1, 1, [&](int, uint64_t off, uint8_t*, size_t) {
+        ++reads;
+        if (off == 0) {
+            reading.count_down();
+            finish_chunk.wait();
+        }
+        return true;
+    }, nullptr, nullptr, kChunk);
+    CHECK(sched.enqueue_prefetch(StreamExpertReq::make_contiguous_split(1, 0, 1, 0, slot.data(), 0, 0, kBlob, 0)));
+    reading.wait();
+    std::thread cancel([&] { sched.cancel_slot(0); });
+    // stats() takes the scheduler lock, after cancel_slot has set the ticket flag.
+    while (!sched.slot_state(0)->cancelled.load(std::memory_order_acquire)) std::this_thread::yield();
+    (void)sched.stats();
+    finish_chunk.count_down();
+    cancel.join();
+    CHECK(reads == 1);
+    CHECK(sched.stats().prefetch_dropped == 1);
+    CHECK(sched.slot_state(0)->proj_ready[0].load() == kProjError);
+    std::printf("ssd_stream_test: cancel_slot cancels in-flight prefetch PASS\n");
+}
+
 void test_moe_wave_plan_pe128() {
     // Prompt of T=512 tokens, top_k=2, 32 experts; cache S=12 slots, 4 already resident.
     constexpr int T = 512, K = 2, E = 32;
@@ -274,9 +462,14 @@ int main() {
     test_proj_ready_overlap_and_slot_reuse();
     test_demand_preempts_chunked_prefetch_and_drop_stale();
     test_promote_to_demand();
+    test_cancelled_prefetch_keeps_demand_inflight();
+    test_demand_cancels_binding_prefetch();
+    test_same_slot_promotion_keeps_published_readiness();
+    test_cancel_slot_waits_for_queued_demand();
+    test_cancel_slot_cancels_inflight_prefetch();
     test_moe_wave_plan_pe128();
     test_copyback_and_idle_preloader();
     test_router_lookahead_v2();
-    std::printf("ssd_stream_test: ALL 6 SUITES PASSED\n");
+    std::printf("ssd_stream_test: ALL 11 SUITES PASSED\n");
     return 0;
 }
