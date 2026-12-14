@@ -1,10 +1,12 @@
 """Opt-in input evidence for a harness run. Each server owns its event stream."""
 from contextvars import ContextVar
+from functools import wraps
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import sys
 import threading
 import time
 
@@ -21,6 +23,21 @@ ACTIVE_REQUEST = ContextVar("measurement_request", default=None)
 
 def json_bytes(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+
+
+def observe(method):
+    """Keep request evidence failures out of the serving path."""
+    @wraps(method)
+    def attempt(self, *args, **kwargs):
+        try:
+            return method(self, *args, **kwargs)
+        except Exception as error:
+            try:
+                print(f"[strata] measurement {method.__name__} failed for {self.request_id}: {error}",
+                      file=sys.stderr, flush=True)
+            except OSError:
+                pass
+    return attempt
 
 
 def event_envelope(event, sequence, run_id, source, payload, *, monotonic_ns,
@@ -86,6 +103,7 @@ class Measurement:
         self.clock = clock
         self.lock = threading.Lock()
         self.sequence = 0
+        self.capture_sequence = 0
         self.seen_requests = set()
         events, traces = self.run_dir / "events", self.run_dir / "traces"
         if any(path.is_symlink() or not path.is_dir() for path in (events, traces)):
@@ -108,15 +126,20 @@ class Measurement:
         return None
 
     def request(self, request_id):
-        if request_id is None:
-            return None
-        if not REQUEST_ID.fullmatch(request_id):
-            raise ValueError("invalid measurement request ID header")
         with self.lock:
-            if request_id in self.seen_requests:
-                raise ValueError("duplicate measurement request ID header")
+            valid = request_id is not None and REQUEST_ID.fullmatch(request_id) and request_id not in self.seen_requests
+            if not valid:
+                while True:
+                    self.capture_sequence += 1
+                    capture_id = f"capture-{self.capture_sequence:06d}"
+                    if capture_id not in self.seen_requests:
+                        break
+                reason = "missing" if request_id is None else "invalid_or_duplicate"
+                request_id = capture_id
+            else:
+                reason = "client_header"
             self.seen_requests.add(request_id)
-        return MeasurementRequest(self, request_id)
+        return MeasurementRequest(self, request_id, reason)
 
     def record(self, event, payload, **identity):
         with self.lock:
@@ -142,23 +165,39 @@ class Measurement:
 
 
 class MeasurementRequest:
-    def __init__(self, writer, request_id):
+    def __init__(self, writer, request_id, id_source):
         self.writer = writer
         self.request_id = request_id
+        self.id_source = id_source
         self.pass_index = -1
         self.segment_index = 0
         self.images = []
 
+    @observe
     def record(self, event, payload, **identity):
         self.writer.record(event, payload, request_id=self.request_id, **identity)
 
+    @observe
     def received(self, body, path, headers):
         self.record("input_received", {
             "client_request": self.writer.artifact(body, "application/json"),
             "path": path, "method": "POST",
+            "request_id_source": self.id_source,
             "headers": {name.lower(): headers[name] for name in INPUT_HEADERS if name in headers},
         })
 
+    @observe
+    def template_history(self, messages):
+        try:
+            wire = json_bytes(messages)
+        except ValueError as error:
+            self.record("input_history_unrecordable", {"reason": type(error).__name__})
+            return
+        self.record("input_history_normalized", {
+            "messages": self.writer.artifact(wire, "application/json"),
+        })
+
+    @observe
     def external_input(self, *, rendered_prompt=None, renderer=None, template=None, prepared_ids=None,
                        dispatched_ids=None, expanded_ids=None, expanded_count=None):
         """Record only the observations exposed by an external server's adapter."""
@@ -175,6 +214,7 @@ class MeasurementRequest:
                 summary[field] = self.tokens(ids)
         self.record("external_input_observed", {**summary, "renderer": renderer})
 
+    @observe
     def rendered(self, template, prompt, ids, kwargs, calls, plain):
         source = getattr(template, "source", None)
         implementation = type(template)
@@ -196,29 +236,34 @@ class MeasurementRequest:
             return None
         return {**self.writer.artifact(json_bytes(list(ids)), "application/json"), "count": len(ids)}
 
+    @observe
     def picture(self, original, normalized, settings):
         artifact = self.writer.artifact
         self.images.append({"original": artifact(original, "application/octet-stream"),
                             "normalized": artifact(normalized, "application/octet-stream"),
                             "settings": settings})
 
+    @observe
     def prepared(self, ids, *, forced, thinking, max_new, image_mode, image_settings):
+        images = self.images[:]
+        self.images.clear()
         self.record("input_prepared", {
             "prepared_ids": self.tokens(ids), "forced_prefix": forced,
             "thinking": thinking, "max_completion_tokens": max_new,
-            "images": list(self.images), "image_mode": image_mode, "image_settings": image_settings,
+            "images": images, "image_mode": image_mode, "image_settings": image_settings,
             "expanded_ids": self.tokens(ids) if image_mode == "server_expanded" else None,
             "expanded_status": "observed" if image_mode == "server_expanded" else
             "unknown" if image_mode == "native_expansion" else "not_applicable",
         })
-        self.images.clear()
 
+    @observe
     def generation(self, ids, max_new, engine_request_id):
         self.pass_index += 1
         self.segment_index = 0
         self.record("generation_input", {"generation_ids": self.tokens(ids), "max_completion_tokens": max_new},
                     engine_request_id=engine_request_id, pass_index=self.pass_index)
 
+    @observe
     def dispatched(self, ids, max_new, engine_request_id, generation, slot, command, native_images):
         self.record("input_dispatched", {
             "dispatched_ids": self.tokens(ids), "command": command, "engine_generation": generation,

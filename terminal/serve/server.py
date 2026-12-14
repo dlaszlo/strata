@@ -8574,10 +8574,10 @@ def make_handler(svc: Service):
                     self._hy4_flash_completion(req)
                 elif path == "/v1/chat/completions":
                     measurement = getattr(svc, "measurement", None)
-                    observed = measurement.request(self.headers.get(REQUEST_ID_HEADER)) if measurement else None
-                    if observed is None:
+                    if measurement is None:
                         self._openai(req)
                     else:
+                        observed = measurement.request(self.headers.get(REQUEST_ID_HEADER))
                         observed.received(raw_body, path, self.headers)
                         token = ACTIVE_REQUEST.set(observed)
                         try:
@@ -8958,6 +8958,9 @@ def make_handler(svc: Service):
             req = svc.with_shared(req, "openai")
             bias_api.normalize(req.get("logit_bias"), len(getattr(svc.tok, "tokens", ())) or None)
             messages, tools, kw = openai_to_messages(req)
+            observed = ACTIVE_REQUEST.get()
+            if observed is not None:
+                observed.template_history(messages)
             require_messages(messages)                # an empty conversation is a 400, as OpenAI answers it, not a reply to nothing
             self._no_local_images(messages)
             if tool_choice_of(req.get("tool_choice"))[0] == "none":   # as the Responses route: no tools are offered
@@ -9007,7 +9010,6 @@ def make_handler(svc: Service):
             check_request_sampling(req)                       # ... and a sampling field of the wrong type
             svc.validate_loop_request(req)                    # ... and an unsupported loop_passes value
             cancel = threading.Event()
-            observed = ACTIVE_REQUEST.get()
             if observed is not None:
                 cancel._strata_measurement = observed
             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
@@ -9020,7 +9022,10 @@ def make_handler(svc: Service):
                 chunks = structured_chunks(chunks, validator)
             chunks = self._capture(chunks, "openai")
             if not req.get("stream"):
-                return self._json(200, openai_collect(chunks))
+                self._json(200, openai_collect(chunks))
+                if observed is not None:
+                    observed.record("chat_response_completed", {})
+                return
             self._sse()
             # OpenAI's streaming contract: with "stream_options": {"include_usage": true} the usage rides in its own
             # last chunk, "choices": []. Clients and gateways read it there (LiteLLM ignores a usage that sits on the
@@ -9043,6 +9048,8 @@ def make_handler(svc: Service):
                         self.wfile.write(b"data: " + json.dumps(c, ensure_ascii=False).encode() + b"\n\n")
                     self.wfile.flush()
                 self.wfile.write(b"data: [DONE]\n\n")
+                if observed is not None:
+                    observed.record("chat_response_completed", {})
             except OSError:
                 self._note(outcome="disconnected")
                 svc.note_client_disconnect(cancel)           # client went away: stop the engine
