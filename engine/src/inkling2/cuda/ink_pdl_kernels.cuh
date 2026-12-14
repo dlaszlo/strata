@@ -32,6 +32,7 @@ inline void register_all() {
     ADD(k_ink_topk_pass1);
     ADD(k_ink_topk_merge);
     ADD(k_ink_router_select_topk8);
+    ADD(k_ink_router_select_topk8_record);
     ADD(k_ink_moe_bin);
     // old path (BF16 trunk, SF4/MX8 experts, F32 controllers)
     ADD(k_ink_gemv_multi_bf16<1, false>);
@@ -115,6 +116,7 @@ inline void register_all() {
         ADD(rtx5090::k_ink_flash_gqa_merge_h2);
         ADD(rtx5090::k_ink_moe_reduce8_sconv_tree_32);
         ADD(rtx5090::k_ink_router_topk8_bin_fused);
+        ADD(rtx5090::k_ink_router_topk8_bin_record);
         ADD(rtx5090::k_moe_sf4_grouped_reg_gu);
         ADD(rtx5090::k_moe_sf4_grouped_reg_dn);
         ADD(tcattn::k_ink_attn_tc<0, 1, 1>);

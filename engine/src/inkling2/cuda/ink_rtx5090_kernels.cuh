@@ -3698,118 +3698,24 @@ __global__ void __launch_bounds__(256) k_ink_router_topk8_bin_fused(
     int M,
     int tile_rows,
     InkMoeTables tb) {
-    INK_PDL_WAIT();
-    (void)sec4_base;
-    if (blockIdx.x > 0) return;
-    const int tid  = threadIdx.x;
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-    __shared__ int s_tok_e[16][kInkTopK];
-    __shared__ int s_cnt[128], s_off[128], s_act[128], s_tcnt[128], s_fill[128];
-
-    if (tid < 128) { s_cnt[tid] = 0; s_fill[tid] = 0; }
-    __syncthreads();
-
-    for (int tok = warp; tok < M; tok += 8) {
-        const float* lg = r_logits + (size_t)tok * kInkExperts;
-        float sc[4], pr[4];
-        int id[4];
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const int e = lane + 32 * j;
-            const float p = 1.0f / (1.0f + expf(-lg[e]));
-            id[j] = e;
-            pr[j] = p;
-            sc[j] = p + gate_b[e];
-        }
-        int best_id[kInkTopK];
-        float best_p[kInkTopK];
-        float psum = 0.0f;
-#pragma unroll
-        for (int k = 0; k < kInkTopK; ++k) {
-            float mv = -1e30f;
-            int mi = 1000000;
-            float mp = 0.0f;
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                if (sc[j] > mv || (sc[j] == mv && id[j] < mi)) { mv = sc[j]; mi = id[j]; mp = pr[j]; }
-            }
-#pragma unroll
-            for (int o = 16; o >= 1; o >>= 1) {
-                const float ov = __shfl_xor_sync(0xFFFFFFFFu, mv, o);
-                const int   oi = __shfl_xor_sync(0xFFFFFFFFu, mi, o);
-                const float op = __shfl_xor_sync(0xFFFFFFFFu, mp, o);
-                if (ov > mv || (ov == mv && oi < mi)) { mv = ov; mi = oi; mp = op; }
-            }
-            best_id[k] = mi;
-            best_p[k] = mp;
-            psum += mp;
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                if (id[j] == mi) sc[j] = -1e30f;
-            }
-        }
-        if (lane < kInkTopK) {
-            const int e_sel = best_id[lane];
-            s_tok_e[tok][lane] = e_sel;
-            if (ex[e_sel].tier <= 1) atomicAdd(&s_cnt[e_sel], 1);
-            const float inv = route_scale / (psum + 1e-20f);
-            topk_idx[(size_t)tok * kInkTopK + lane] = e_sel;
-            topk_w[(size_t)tok * kInkTopK + lane] = best_p[lane] * inv;
-        }
-    }
-    __syncthreads();
-
-    if (tid < 128) {
-        const int cv = s_cnt[tid];
-        const int is_act = cv > 0 ? 1 : 0;
-        const int nt = (cv + tile_rows - 1) / tile_rows;
-        s_off[tid] = cv; s_act[tid] = is_act; s_tcnt[tid] = nt;
-    }
-    __syncthreads();
-#pragma unroll
-    for (int d = 1; d < 128; d <<= 1) {
-        int a0 = 0, a1 = 0, a2 = 0;
-        if (tid < 128 && tid >= d) { a0 = s_off[tid - d]; a1 = s_act[tid - d]; a2 = s_tcnt[tid - d]; }
-        __syncthreads();
-        if (tid < 128) { s_off[tid] += a0; s_act[tid] += a1; s_tcnt[tid] += a2; }
-        __syncthreads();
-    }
-    if (tid < 128) {
-        const int cv = s_cnt[tid];
-        const int off_e = s_off[tid] - cv;
-        s_fill[tid] = off_e;
-        tb.cnt[tid] = cv;
-        tb.off[tid] = off_e;
-        if (tid == 127) {
-            tb.off[128] = s_off[127];
-            *tb.nact = s_act[127];
-            *tb.n_tiles = s_tcnt[127];
-        }
-        if (cv > 0) tb.active[s_act[tid] - 1] = tid;
-        const int nt = (cv + tile_rows - 1) / tile_rows;
-        if (nt > 0) {
-            const int tbase = s_tcnt[tid] - nt;
-            for (int ti = 0; ti < nt; ++ti) tb.tiles[tbase + ti] = make_int2(tid, off_e + ti * tile_rows);
-        }
-    }
-    __syncthreads();
-
-    // Deterministic token-ordered scatter on CTA 0 (matches single-thread/sequential order!)
-    if (tid == 0) {
-        for (int tok = 0; tok < M; ++tok) {
-            for (int k = 0; k < kInkTopK; ++k) {
-                const int e = s_tok_e[tok][k];
-                if (ex[e].tier <= 1) {
-                    const int pos = s_fill[e]++;
-                    tb.pairs[pos] = tok * kInkTopK + k;
-                    tb.tok_idx[pos] = tok;
-                }
-            }
-        }
-    }
+#include "ink_rtx5090_topk8.inc"
 }
 
+__global__ void __launch_bounds__(256) k_ink_router_topk8_bin_record(
+    const InkExpertDev* __restrict__ ex,
+    const uint8_t* __restrict__ sec4_base,
+    const float* __restrict__ r_logits,   // [M, 128]
+    const float* __restrict__ gate_b,     // [128]
+    int32_t* __restrict__ topk_idx,       // [M, 8]
+    float* __restrict__ topk_w,           // [M, 8]
+    float route_scale,
+    int M,
+    int tile_rows,
+    InkMoeTables tb, InkRouteSink sink) {
+#define INK_RECORD_TOPK
+#include "ink_rtx5090_topk8.inc"
+#undef INK_RECORD_TOPK
+}
 // ============================================================================
 // 6. High-Level RTX 5090 MoE Launcher (Placed NEXT TO launch_ink_moe!)
 // ============================================================================
@@ -3832,7 +3738,8 @@ inline void launch_ink_moe_rtx5090(
     bool run_reduce8,
     bool use_atomic_out = false,
     const __half2* w_router_h2 = nullptr,
-    bool c1_slot = false) {
+    bool c1_slot = false,
+    InkRouteSink sink = {}) {
     const bool dpol_fast = c1_slot && rtx5090::draftpol_on();
     static const bool m1_tc_on = [] {
         const char* e = std::getenv("STRATA_INK_SM120_M1_TC");
@@ -3863,14 +3770,18 @@ inline void launch_ink_moe_rtx5090(
         else             k_ink_router_gemv_fp16<16><<<kInkExperts, 128, 0, st>>>(x_f32, w_router_h2, ws.r_logits, M);
         if (use_fused_rtr_bin) {
             const int fused_tr = use_grp_reg ? 8 : pre_sel.tile_rows;
-            k_ink_router_topk8_bin_fused<<<2, 256, 0, st>>>(
-                experts, sec4_base, ws.r_logits, gate_b, ws.topk_idx, ws.topk_w, route_scale, M, fused_tr, ws.tb);
+            if (sink.out)
+                k_ink_router_topk8_bin_record<<<2, 256, 0, st>>>(
+                    experts, sec4_base, ws.r_logits, gate_b, ws.topk_idx, ws.topk_w, route_scale, M, fused_tr, ws.tb, sink);
+            else
+                k_ink_router_topk8_bin_fused<<<2, 256, 0, st>>>(
+                    experts, sec4_base, ws.r_logits, gate_b, ws.topk_idx, ws.topk_w, route_scale, M, fused_tr, ws.tb);
         } else {
-            k_ink_router_select_topk8<<<M, 32, 0, st>>>(ws.r_logits, gate_b, ws.topk_idx, ws.topk_w, route_scale, M, InkTailArgs{});   // tail skip (opt-in, f-tailskip) is not wired into the 5090 fast router path
+            launch_recorded_topk(st, ws.r_logits, gate_b, ws.topk_idx, ws.topk_w, route_scale, M, {}, sink);   // tail skip (opt-in, f-tailskip) is not wired into the 5090 fast router path
         }
         ink_moe_mark(0);
     } else {
-        launch_ink_moe_router(st, cublas, gate_w, gate_b, x_f32, M, ws, route_scale, force_exact_dec);
+        launch_ink_moe_router(st, cublas, gate_w, gate_b, x_f32, M, ws, route_scale, force_exact_dec, false, nullptr, sink);
     }
 
     // 2a. Dedicated Zero-Bin Zero-Smem M=1 SF4/MX8 L1-Direct Kernel (or optional sm_120 NVFP4 TC via STRATA_INK_SM120_M1_TC=1!)

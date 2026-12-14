@@ -242,6 +242,8 @@ public:
                     std::lock_guard<std::mutex> lk(mu_);
                     auto& sl = slots_[static_cast<size_t>(req.slot)];
                     if (sl.io_active > 0) sl.io_active--;
+                    if (ok && sl.key == req.key && !record_prefetch_.empty() && record_prefetch_[req.slot].submitted)
+                        record_prefetch_[req.slot].ready = storage_time();
                     if (!ok && sl.key == req.key) {
                         where_.erase(sl.key);
                         sl.key = -1;
@@ -259,6 +261,8 @@ public:
             std::lock_guard<std::mutex> lk(mu_);
             where_.clear();
             slots_.clear();
+            record_prefetch_.clear();
+            unused_prefetch_ = {};
             n_slots_ = 0;
         }
         if (pool_raw_) {
@@ -304,11 +308,45 @@ public:
         return pool_ + static_cast<size_t>(s) * slot_stride_ + sl.head_pad;
     }
 
+    struct DemandObservation {
+        int evicted;
+        size_t read_bytes;
+        size_t prefetch_bytes;
+        size_t unused_bytes;
+        uint64_t unused_submitted_ns;
+        uint64_t unused_ready_ns;
+        uint64_t submitted_ns;
+        uint64_t ready_ns;
+        bool late;
+    };
+
+    // Called at the recorder's initial placement boundary, after startup fills.
+    void record_snapshot(std::vector<int>& owners, std::vector<int>& pending, std::vector<uint64_t>& ticks) {
+        std::lock_guard<std::mutex> lk(mu_);
+        record_prefetch_.assign(n_slots_, {});
+        for (int s = 0; s < n_slots_; ++s) {
+            const auto& slot = slots_[s];
+            const bool busy = slot.key >= 0 && slot.io_active > 0;
+            owners.push_back(busy ? -1 : slot.key);
+            pending.push_back(busy ? slot.key : -1);
+            ticks.push_back(slot.tick);
+        }
+    }
+
+    using UnusedPrefetch = std::function<void(int key, int slot, size_t bytes, uint64_t submitted, uint64_t ready)>;
+    void record_unused_prefetch(UnusedPrefetch callback) {
+        std::lock_guard<std::mutex> lk(mu_);
+        unused_prefetch_ = std::move(callback);
+    }
+
+    size_t slot_bytes() const noexcept { return slot_stride_; }
+
     /// Acquire/start a demand read for `key` (returns bound slot + pointer immediately; caller waits on
     /// `slot_state(slot)->wait_gate_up()` / `wait_down()` or `wait_all()`!).
     /// If already resident, marks all projections ready immediately with zero I/O.
     /// If already queued/in-flight as prefetch, promotes it to demand without duplicate I/O!
-    const uint8_t* demand_begin(int key, int layer, uint64_t gen, int& out_slot) {
+    const uint8_t* demand_begin(int key, int layer, uint64_t gen, int& out_slot,
+                                DemandObservation* observation = nullptr) {
         idle_.notify_active();
         if (key < 0 || static_cast<size_t>(key) >= descs_.size()) {
             out_slot = -1;
@@ -331,6 +369,14 @@ public:
                     auto& sl = slots_[static_cast<size_t>(slot)];
                     sl.pin++;
                     sl.tick = ++tick_;
+                    if (observation && !record_prefetch_.empty() && record_prefetch_[slot].submitted) {
+                        auto& prefetch = record_prefetch_[slot];
+                        observation->prefetch_bytes = read_len;
+                        observation->submitted_ns = prefetch.submitted;
+                        observation->ready_ns = prefetch.ready;
+                        observation->late = !observed_ready(slot);
+                        prefetch = {};
+                    }
                     // If it was an in-flight prefetch, promote priority!
                     sched_.promote_to_demand(key, slot, pool_ + static_cast<size_t>(slot) * slot_stride_);
                     hits_.fetch_add(1, std::memory_order_relaxed);
@@ -341,6 +387,19 @@ public:
                 if (slot >= 0) {
                     auto& sl = slots_[static_cast<size_t>(slot)];
                     if (sl.key >= 0) where_.erase(sl.key);
+                    if (observation) {
+                        observation->evicted = sl.key;
+                        observation->read_bytes = read_len;
+                        observation->submitted_ns = storage_time();
+                        if (sl.key >= 0 && !record_prefetch_.empty() && record_prefetch_[slot].submitted) {
+                            const auto& old = descs_[sl.key];
+                            const size_t head = old.file_off & (align - 1u);
+                            observation->unused_bytes = (head + old.body_bytes + align - 1u) & ~(align - 1u);
+                            observation->unused_submitted_ns = record_prefetch_[slot].submitted;
+                            observation->unused_ready_ns = record_prefetch_[slot].ready;
+                        }
+                    }
+                    if (!record_prefetch_.empty()) record_prefetch_[slot] = {};
                     sl.key = key;
                     sl.tick = ++tick_;
                     sl.pin = 1;
@@ -373,8 +432,9 @@ public:
 
     /// Synchronous convenience: demand-load `key`, wait for all projections, return pinned pointer.
     /// Caller MUST call `unpin_slot(out_slot)` after using the bytes!
-    const uint8_t* demand_wait(int key, int layer, uint64_t gen, int& out_slot) {
-        const uint8_t* p = demand_begin(key, layer, gen, out_slot);
+    const uint8_t* demand_wait(int key, int layer, uint64_t gen, int& out_slot,
+                               DemandObservation* observation = nullptr) {
+        const uint8_t* p = demand_begin(key, layer, gen, out_slot, observation);
         if (!p || out_slot < 0) return nullptr;
         if (auto* st = sched_.slot_state(out_slot)) {
             if (!st->wait_all()) {
@@ -387,6 +447,14 @@ public:
     }
 
     /// Wait only for gate+up projections so CPU compute can start while `down` finishes NVMe read!
+    bool observed_ready(int slot) const noexcept {
+        const auto* state = sched_.slot_state(slot);
+        if (!state) return false;
+        for (const auto& part : state->proj_ready)
+            if (part.load(std::memory_order_acquire) != strata::core::kProjReady) return false;
+        return true;
+    }
+
     bool wait_gate_up(int slot) const noexcept {
         if (const auto* st = sched_.slot_state(slot)) return st->wait_gate_up();
         return false;
@@ -432,6 +500,10 @@ public:
         if (slot < 0) return false;
         auto& sl = slots_[static_cast<size_t>(slot)];
         if (sl.key >= 0) where_.erase(sl.key);
+        if (!record_prefetch_.empty()) {
+            report_unused_prefetch(slot);
+            record_prefetch_[slot] = {};
+        }
         sl.key = key;
         sl.tick = ++tick_;
         sl.pin = 0;
@@ -529,6 +601,10 @@ private:
         if (slot < 0) return false;
         auto& sl = slots_[static_cast<size_t>(slot)];
         if (sl.key >= 0) where_.erase(sl.key);
+        if (!record_prefetch_.empty()) {
+            report_unused_prefetch(slot);
+            record_prefetch_[slot] = {storage_time(), 0};
+        }
         sl.key = key;
         sl.tick = ++tick_;
         sl.pin = 0;  // speculative prefetches stay unpinned; io_active prevents eviction while reading!
@@ -622,6 +698,26 @@ private:
     std::vector<InkColdExpertDesc> descs_;
     std::mutex mu_;
     std::vector<Slot> slots_;
+    struct PrefetchTiming { uint64_t submitted, ready; };
+    std::vector<PrefetchTiming> record_prefetch_;
+
+    UnusedPrefetch unused_prefetch_;
+    // Caller holds mu_. A slot in flight cannot be selected by the LRU.
+    void report_unused_prefetch(int slot) {
+        const auto timing = record_prefetch_[slot];
+        const int key = slots_[slot].key;
+        if (!unused_prefetch_ || key < 0 || !timing.ready) return;
+        const auto& d = descs_[key];
+        const size_t align = std::max<size_t>(4096u, sector_align_);
+        const size_t head = d.file_off & (align - 1);
+        const size_t bytes = (head + d.body_bytes + align - 1) & ~(align - 1);
+        unused_prefetch_(key, slot, bytes, timing.submitted, timing.ready);
+    }
+
+    static uint64_t storage_time() {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
     std::unordered_map<int, int> where_;
     uint64_t tick_ = 0;
     strata::core::TwoPriorityExpertScheduler sched_;

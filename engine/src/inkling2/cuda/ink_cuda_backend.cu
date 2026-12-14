@@ -1045,6 +1045,10 @@ public:
         shared_ckpts_.assign(max_slots_, PromptCkpt{});
         slot_hists_.assign(max_slots_, {});
         c64_gov_steps_ = 0; c64_gov_emit_sum_ = 0.0; c64_gov_disabled_ = false;
+        if (!runner_->start_expert_record(mf.m.build.c_str())) {
+            err = "expert-use recorder could not start (check path, mode and available memory)";
+            return false;
+        }
         initialized_ = true;
         {   // the opt-in tail skip (environment): its tables are loaded now, never inside a CUDA graph capture
             const strata::ink::InkTailCfg& tc0 = strata::ink::ink_tail_cfg();
@@ -1535,6 +1539,19 @@ public:
         INK_CK(cudaSetDevice(model_.stage_gpu[runner_->cur_stage]));
     }
 
+    void expert_request_begin(int slot, const char* id, int prompt_len) override {
+        if (runner_ && runner_->expert_record) runner_->expert_record->request(slot, id, prompt_len);
+    }
+
+    void expert_request_end(int slot) override {
+        if (runner_ && runner_->expert_record) runner_->expert_record->end_request(slot);
+    }
+
+    void expert_verify_rollback(int slot, int keep_len) override {
+        if (runner_ && runner_->expert_record && slot >= 0 && slot < max_slots_)
+            runner_->expert_record->rollback(slot, keep_len);
+    }
+
     void snapshot_slot(int slot) override {
         if (!initialized_ || slot < 0 || slot >= max_slots_ || !spec_snap_ok()) return;
         spec_sconv_snap(slot, true);
@@ -1547,6 +1564,7 @@ public:
         if (slot == 0 && keep_len >= 0 && (size_t)keep_len < pld_hist_.size()) {
             pld_hist_.resize((size_t)keep_len);
         }
+        expert_verify_rollback(slot, keep_len);
         if (!initialized_ || slot < 0 || slot >= max_slots_ || !spec_snap_ok()) return;
         if (snap_active_[slot]) {
             const int n_keep = std::max(0, std::min(snap_M_[slot], keep_len - snap_p0_[slot]));
@@ -1974,7 +1992,7 @@ public:
                     snap_p0_[slot] = p0;
                     snap_M_[slot] = M;
                 } else {
-                    runner_->forward_seq(toks.data(), p0, M, slot, want_taps);
+                    runner_->forward_seq(toks.data(), p0, M, slot, want_taps, batch.compatibility_verify);
                 }
                 runner_->has_img_step = false;
 
@@ -2315,6 +2333,7 @@ public:
                 for (int i = 0; i < n_emit - 1; ++i) pld_hist_[(size_t)(anchor_pos + 1 + i)] = out_emitted[i];
             }
 
+            if (runner_->expert_record) runner_->expert_record->choose(slot, n_emit, path);
             // Commit accepted path + direct DFlash 2 gather from runner_->d_taps via path[] (saves 4 k_ink_compact_taps launches!)
             INK_CK(cudaMemcpyAsync(runner_->d_acc_path, path, (size_t)n_emit * 4, cudaMemcpyHostToDevice, runner_->st));
             strata::ink::k_ink_commit_sconv_all48<<<dim3(strata::ink::kInkVisits, 4), 256, 0, runner_->st>>>(
@@ -2686,6 +2705,7 @@ public:
             for (int i = 0; i < n_emit; ++i) slot0_hist_.push_back(out_emitted[i]);
         }
 
+        if (runner_->expert_record) runner_->expert_record->choose(slot, n_emit, path);
         // 5. Commit ONLY the accepted tree path across all 48 visits (2 launches; a layer split: 2 per stage) + compact & ingest DSpark taps!
         spec_commit(path, n_emit, anchor_pos, 0, true);
         for (int t = 0; t < 4; ++t) {
@@ -3057,6 +3077,8 @@ public:
         }
 
         // 6. Commit accepted KV + ShortConv across all 48 visits (2 launches!) + ingest accepted DSpark taps!
+        if (runner_->expert_record)
+            for (int b = 0; b < B; ++b) runner_->expert_record->choose(slots[b], n_acc_b[b]);
         runner_->commit_bspec(slots, anchor_pos, n_acc_b, B, K_slot);
         bspec_->ingest_taps_batched(*dspark_, slots, anchor_pos, n_acc_b, B, K_slot);
         INK_CK(cudaStreamSynchronize(runner_->st));
@@ -3208,6 +3230,8 @@ public:
         }
 
         // 5. Commit exact ShortConv 3-lag state per slot across all 48 visits + ingest accepted taps into multi-slot DSpark!
+        if (runner_->expert_record)
+            for (int b = 0; b < B; ++b) runner_->expert_record->choose(slots[b], n_acc[b]);
         runner_->commit_multichain_sconv(n_acc.data(), B, K);
         if (!tap_rows.empty()) {
             dspark_->ingest_taps_selected(tap_rows.data(), tap_slots.data(), tap_pos.data(), (int)tap_rows.size());

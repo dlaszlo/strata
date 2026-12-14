@@ -841,6 +841,8 @@ struct InkDFlash2 {
         if (!ready || B <= 0 || B > max_slots) return false;
         for (int b = 0; b < B; ++b)
             if (!ensure_slot(slots[b])) return false;
+        if (r.expert_record)
+            for (int b = 0; b < B; ++b) r.expert_record->draft(slots[b], pos0[b], kBlock);
         int32_t* st = h_stage + (size_t)(stage_idx++ % kStageRing) * stage_stride;
         for (int b = 0; b < B; ++b) {
             const int s = slots[b];

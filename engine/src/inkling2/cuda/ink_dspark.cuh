@@ -1822,6 +1822,8 @@ struct InkDSpark {
             return;
         }
         if (!multislot_ready || B <= 0) return;
+        if (r.expert_record)
+            for (int b = 0; b < B; ++b) r.expert_record->draft(h_slots[b], h_apos[b], kInkDsparkBlock);
         const int n_dr = std::max(1, std::min(7, k_draft));
         std::memcpy(h_ms_meta, h_slots, (size_t)B * 4);
         std::memcpy(h_ms_meta + B, h_anchor_toks, (size_t)B * 4);
@@ -2353,6 +2355,7 @@ struct InkDSpark {
             return;
         }
         const int B = kInkDsparkBlock;  // 8
+        if (r.expert_record) r.expert_record->draft(0, pos0, B);
         h_meta_pin[0] = anchor_tok;
         h_meta_pin[1] = ctx_apos;
         for (int i = 0; i < B; ++i) h_meta_pin[2 + i] = pos0 + i;
@@ -2478,6 +2481,7 @@ struct InkDSpark {
         beam_w = std::max(1, std::min(kInkMaxBeam, beam_w));
         max_nodes = std::max(2, std::min(r.tree_cap, max_nodes));
         const int B = kInkDsparkBlock;  // 8
+        if (r.expert_record) r.expert_record->draft(0, apos, B);
         h_meta_pin[0] = anchor_tok;
         h_meta_pin[1] = apos;
         for (int i = 0; i < B; ++i) h_meta_pin[2 + i] = apos + i;

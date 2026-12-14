@@ -384,6 +384,18 @@ if(STRATA_BUILD_TESTS)
   add_executable(mapped_pages_test tests/core/mapped_pages_test.cpp)
   target_include_directories(mapped_pages_test PRIVATE include)
   add_test(NAME mapped_pages_test COMMAND mapped_pages_test)
+  # Host-only producer, transport and independent JSONL checker.
+  find_package(Python3 REQUIRED COMPONENTS Interpreter)
+  find_package(Threads REQUIRED)
+  add_executable(expert_record_test tests/core/expert_record_test.cpp)
+  target_include_directories(expert_record_test PRIVATE include)
+  target_link_libraries(expert_record_test PRIVATE Threads::Threads)
+  foreach(mode IN ITEMS counters detailed)
+    add_test(NAME expert_record_${mode}
+      COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/check_expert_record.py"
+              "$<TARGET_FILE:expert_record_test>" "${CMAKE_CURRENT_BINARY_DIR}/expert-record-${mode}" "${mode}")
+  endforeach()
+
   # strata-inkling's hot-expert tier: the Qwen-style adaptive rules over a pool of slots (no GPU)
   add_executable(ink_expert_policy_test tests/core/ink_expert_policy_test.cpp)
   target_include_directories(ink_expert_policy_test PRIVATE include)

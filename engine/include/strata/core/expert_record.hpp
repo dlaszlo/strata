@@ -1,0 +1,557 @@
+#pragma once
+
+// Host-side expert-use v1 writer. Engines supply ordered observations and own the
+// bounded transport. A single consumer calls the writer.
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstdint>
+#include <cstdarg>
+#include <cstdio>
+#include <map>
+#include <string>
+#include <string_view>
+#include <tuple>
+#include <utility>
+#include <vector>
+
+namespace strata::expert_record {
+
+enum Phase { prompt, decode, draft, verify };
+enum Lane { card, peer, mapped, staged_ram, cpu_ram, staged_ssd, cpu_ssd, unavailable, staged_direct, lane_count };
+inline constexpr const char* phases[] = {"prompt", "decode", "draft", "verify"};
+inline constexpr const char* lanes[] = {
+    "card", "peer", "mapped", "staged_ram", "cpu_ram", "staged_ssd", "cpu_ssd", "unavailable", "staged_direct"
+};
+inline constexpr bool resident(int lane) { return lane <= peer; }
+inline constexpr uint16_t skipped = UINT16_MAX;
+inline constexpr uint16_t tail_dropped = UINT16_MAX - 1;
+inline constexpr int expert_mask = 0xfff;
+inline constexpr int lane_shift = 12;
+
+struct Row {
+    int slot = 0;
+    int position = 0;
+    int branch = -1;
+    Phase phase = prompt;
+    int parent = -1;
+};
+
+struct Pool {
+    Pool(std::string name, std::string tier_name, std::string pool_role, size_t bytes = 0,
+         std::vector<int> initial = {})
+        : id(std::move(name)), tier(std::move(tier_name)), role(std::move(pool_role)),
+          slot_bytes(bytes), owners(std::move(initial)) {}
+
+    std::string id, tier, role;
+    size_t slot_bytes = 0;
+    std::vector<int> owners;
+    std::vector<bool> active;
+    std::vector<size_t> sizes;
+    std::vector<int> pending;
+    std::vector<uint64_t> ticks;
+    bool snapshot_only = false;
+    int swaps = -1;
+};
+
+// Effective Inkling policy state. Other adapters can omit these fields or
+// emit their own engine-specific keys under settings.
+struct InkPolicyState {
+    bool adaptive = false, legacy = false, snapshot_pending = false;
+    int round_rows = 0, rows_since = 0, snapshot_age = 0;
+    uint32_t legacy_step = 0;
+    std::vector<float> scores, device, previous, batch, snapshot;
+};
+
+struct Movement {
+    const char* source = "";
+    const char* destination = "";
+    const char* reason = "";
+    uint64_t bytes = 0;
+    int key = -1, pool = -1, slot = -1, evicted = -1;
+    int active = -1;  // 0/1 for capacity events
+    int visit = -1;
+    int use = -1;     // 0/1 when prefetch consumption is known
+    bool pending = false;
+    bool late = false;
+    int storage_slot = -1;
+    uint64_t observed_ns = 0;
+    uint64_t submitted_ns = 0, ready_ns = 0, consumed_ns = 0;
+    bool readiness_upper_bound = false;
+    bool admission = false;
+    uint64_t completed_ns = 0;
+    bool completion_upper_bound = false, submission_lower_bound = false;
+};
+
+struct Counts {
+    uint64_t picks = 0, invocations = 0, committed = 0, rejected = 0;
+    std::array<uint64_t, lane_count> execution{};
+};
+
+inline uint64_t now_ns() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+class Writer {
+public:
+    Writer(FILE* file, bool detailed, int experts, int top_k, std::vector<int> visits,
+           std::vector<size_t> bytes, std::vector<Pool> pools, int verify_rows = 64)
+        : file_(file), detailed_(detailed), experts_(experts), top_k_(top_k), verify_rows_(verify_rows),
+          visits_(std::move(visits)), bytes_(std::move(bytes)), pools_(std::move(pools)), seen_(4 * experts) {}
+
+    void header(const char* engine, const char* model_build = "", const InkPolicyState& policy = {}) {
+        print("{\"type\":\"header\",\"format\":\"strata-expert-use\",\"version\":1,"
+              "\"mode\":\"%s\",\"engine\":\"%s\",\"clock\":\"host_monotonic_ns\","
+              "\"placement\":\"observed\",\"first_seq\":1,\"model_build\":",
+              detailed_ ? "detailed" : "counters", engine);
+        string(model_build);
+        print(",\"geometry\":{\"top_k\":%d,\"experts\":[", top_k_);
+        for (size_t layer = 0; layer < bytes_.size() / experts_; ++layer)
+            print("%s%d", layer ? "," : "", experts_);
+        print("],\"visit_layers\":[");
+        for (size_t v = 0; v < visits_.size(); ++v) print("%s%d", v ? "," : "", visits_[v]);
+        print("]},\"tiers\":[");
+        std::map<std::string, const char*> tiers{{"gpu0", "card"}};
+        for (const auto& p : pools_) tiers.emplace(p.tier, p.tier == "ram" ? "ram" : "card");
+        bool comma = false;
+        for (const auto& t : tiers) {
+            print("%s{\"id\":", comma ? "," : ""); string(t.first.c_str());
+            print(",\"kind\":\"%s\"}", t.second); comma = true;
+        }
+        print("],\"pools\":[");
+        for (size_t pi = 0; pi < pools_.size(); ++pi) {
+            const Pool& p = pools_[pi];
+            print("%s{\"id\":", pi ? "," : ""); string(p.id.c_str());
+            print(",\"tier\":"); string(p.tier.c_str());
+            print(",\"role\":"); string(p.role.c_str());
+            if (p.swaps >= 0) print(",\"swaps\":%d", p.swaps);
+            if (p.snapshot_only) print(",\"snapshot_only\":true");
+            if (!p.ticks.empty()) {
+                print(",\"ticks\":[");
+                for (size_t i = 0; i < p.ticks.size(); ++i) print("%s%llu", i ? "," : "", ull(p.ticks[i]));
+                print("]");
+            }
+            if (p.slot_bytes) print(",\"slot_bytes\":%zu", p.slot_bytes);
+            print(",\"slots\":[");
+            for (size_t i = 0; i < p.owners.size(); ++i) {
+                if (i) print(",");
+                const bool active = p.active.empty() || p.active[i];
+                if (!p.sizes.empty()) {
+                    print("{\"bytes\":%zu,\"active\":%s,\"body\":", p.sizes[i], active ? "true" : "false");
+                    body(p.owners[i]); print("}");
+                } else if (!p.pending.empty() && p.pending[i] >= 0) {
+                    print("{\"pending\":"); body(p.pending[i]); print("}");
+                } else if (!active) print("{\"active\":false}");
+                else body(p.owners[i]);
+            }
+            print("]}");
+        }
+        print("],\"bodies\":[");
+        for (size_t key = 0; key < bytes_.size(); ++key) {
+            print("%s{\"id\":", key ? "," : ""); body(static_cast<int>(key));
+            print(",\"bytes\":%zu}", bytes_[key]);
+        }
+        print("]");
+        if (policy.adaptive || policy.legacy) {
+            print(",\"settings\":{\"ink_legacy\":%s,\"round_rows\":%d,\"ink_rows_since\":%d,"
+                  "\"ink_snapshot_age\":%d,\"ink_legacy_step\":%u,\"ink_snapshot_pending\":%s",
+                  policy.legacy ? "true" : "false", policy.round_rows, policy.rows_since,
+                  policy.snapshot_age, policy.legacy_step, policy.snapshot_pending ? "true" : "false");
+            const auto scores = [&](const char* name, const std::vector<float>& values) {
+                print(",\"%s\":[", name);
+                bool comma = false;
+                for (size_t key = 0; key < values.size(); ++key) {
+                    if (values[key] == 0) continue;
+                    if (comma) print(",");
+                    print("["); body(static_cast<int>(key)); print(",%.9g]", double(values[key]));
+                    comma = true;
+                }
+                print("]");
+            };
+            scores("scores", policy.scores);
+            scores("ink_device", policy.device);
+            scores("ink_previous_snapshot", policy.previous);
+            scores("ink_batch", policy.batch);
+            if (policy.snapshot_pending) scores("ink_snapshot", policy.snapshot);
+            print("}");
+        }
+        print("}\n");
+    }
+
+    void begin_request(int slot, const char* id, int prompt_length, uint64_t stamp) {
+        auto& req = requests_[slot];
+        req = Request{};
+        req.id = id;
+        event("request_begin", stamp);
+        print(",\"slot\":%d,\"request\":", slot); string(id);
+        print(",\"prompt_length\":%d}\n", prompt_length);
+    }
+
+    // One dispatch at one physical layer/visit, with rows in the dispatch's actual order.
+    void record_routes(uint64_t sequence, uint64_t stamp, int visit, int stage, int device,
+                       const Row* rows, int n, const uint16_t* picks, int* picks_per_row,
+                       const std::vector<int>& chunk_ends = {}, int* tail_per_row = nullptr,
+                       uint64_t chunk = 0, uint64_t window = 0, bool chunk_dispatch = true) {
+        const int layer = visits_[visit];
+        std::fill(seen_.begin(), seen_.end(), 0);
+        size_t group = 0;
+        for (int r = 0; r < n; ++r) {
+            if (chunk_dispatch && group < chunk_ends.size() && chunk_ends[group] == r) {
+                ++group;
+                std::fill(seen_.begin(), seen_.end(), 0);
+            }
+            const Row& row = rows[r];
+            auto& req = requests_.at(row.slot);
+            if (row.phase == verify) {
+                if (row.branch < 0 || row.branch >= verify_rows_) { ++invalid_; continue; }
+                if (!req.verify_sequence) {
+                    req.verify_sequence = sequence;
+                    req.verify_picks.assign(size_t(verify_rows_) * visits_.size() * top_k_, skipped);
+                }
+                if (req.verify_sequence != sequence) { ++invalid_; continue; }
+                const size_t base = (row.branch * visits_.size() + visit) * top_k_;
+                std::copy_n(picks + r * top_k_, top_k_, req.verify_picks.data() + base);
+            }
+            auto& counters = req.counts[row.phase];
+            if (counters.empty()) counters.resize(visits_.size() * experts_);
+            const int before = picks_per_row[r];
+            for (int k = 0; k < top_k_; ++k) {
+                const uint16_t pick = picks[r * top_k_ + k];
+                if (pick == skipped) continue;
+                if (pick == tail_dropped) {
+                    if (tail_per_row) ++tail_per_row[r];
+                    continue;
+                }
+                const int expert = pick & expert_mask;
+                const int lane = pick >> lane_shift;
+                if (expert >= experts_ || lane >= lane_count) { ++invalid_; continue; }
+                if (lane == unavailable) ++invalid_;
+                ++assignments_;
+                ++picks_per_row[r];
+                auto& c = counters[visit * experts_ + expert];
+                ++c.picks;
+                ++c.execution[lane];
+                const uint64_t slot_bit = uint64_t{1} << row.slot;
+                auto& seen = seen_[row.phase * experts_ + expert];
+                if (!(seen & slot_bit)) ++c.invocations;
+                seen |= slot_bit;
+            }
+            if (picks_per_row[r] == before) ++invalid_;
+        }
+        if (!detailed_) return;
+        event("route", stamp);
+        const bool mixed = std::any_of(rows + 1, rows + n, [&](Row row) { return row.phase != rows[0].phase; });
+        print(",\"sequence\":%llu,\"chunk\":%llu", ull(sequence), ull(chunk));
+        if (window) print(",\"window\":%llu", ull(window));
+        print(",\"phase\":\"%s\",\"layer\":%d,\"visit\":%d,\"stage\":%d,\"device\":%d,\"rows\":[",
+              mixed ? "mixed" : phases[rows[0].phase], layer, visit, stage, device);
+        for (int r = 0; r < n; ++r) {
+            print("%s[", r ? "," : "");
+            bool comma = false;
+            for (int k = 0; k < top_k_; ++k) {
+                const auto pick = picks[r * top_k_ + k];
+                if (pick == skipped || pick == tail_dropped) continue;
+                print("%s%d", comma ? "," : "", pick & expert_mask);
+                comma = true;
+            }
+            print("]");
+        }
+        print("]");
+        if (!chunk_ends.empty()) {
+            print(",\"%s\":[", chunk_dispatch ? "dispatch_ends" : "chunk_ends");
+            for (size_t g = 0; g < chunk_ends.size(); ++g) print("%s%d", g ? "," : "", chunk_ends[g]);
+            print("]");
+        }
+        print(",\"row_info\":[");
+        group = 0;
+        for (int r = 0; r < n; ++r) {
+            if (group < chunk_ends.size() && chunk_ends[group] == r) ++group;
+            const Row& row = rows[r];
+            print("%s{\"slot\":%d,\"position\":%d,\"branch\":%d,\"parent\":%d,\"phase\":\"%s\",\"request\":",
+                  r ? "," : "", row.slot, row.position, row.branch, row.parent, phases[row.phase]);
+            string(requests_.at(row.slot).id.c_str());
+            const int tail = std::count(picks + r * top_k_, picks + (r + 1) * top_k_, tail_dropped);
+            print(",\"chunk\":%llu,\"tail_dropped\":%d,\"lanes\":[", ull(chunk + group), tail);
+            bool comma = false;
+            for (int k = 0; k < top_k_; ++k) {
+                const auto pick = picks[r * top_k_ + k];
+                if (pick == skipped || pick == tail_dropped) continue;
+                print("%s%d", comma ? "," : "", pick >> lane_shift);
+                comma = true;
+            }
+            print("]}");
+        }
+        print("]}\n");
+    }
+
+    void record_direct_staging(const Row* rows, int n, int visit, const uint16_t* picks,
+                               uint64_t sequence, uint64_t stamp, uint64_t submitted, uint64_t ready) {
+        for (int r = 0; r < n; ++r)
+            for (int k = 0; k < top_k_; ++k) {
+                const auto pick = picks[r * top_k_ + k];
+                if ((pick >> lane_shift) != staged_direct) continue;
+                const int key = visits_[visit] * experts_ + (pick & expert_mask);
+                Movement movement{"ram", "gpu0-scratch", "device-staging", bytes_[key],
+                                  key, -1, -1, -1, -1, visit};
+                movement.submitted_ns = submitted;
+                movement.ready_ns = movement.completed_ns = ready;
+                movement.submission_lower_bound = movement.readiness_upper_bound = movement.completion_upper_bound = true;
+                record_movement(movement, uint64_t{1} << rows[r].slot, sequence, stamp);
+            }
+    }
+
+    void record_rows(uint64_t sequence, uint64_t stamp, const Row* rows, int n,
+                     const int* counts, int executed_visits, const int* tail = nullptr) {
+        uint64_t assignments = 0, bypassed = 0;
+        int full = 0;
+        const int expected = executed_visits * top_k_;
+        for (int r = 0; r < n; ++r) {
+            auto& req = requests_.at(rows[r].slot);
+            const int dropped = tail ? tail[r] : 0;
+            ++req.rows[rows[r].phase];
+            assignments += counts[r];
+            bypassed += dropped;
+            req.tail_drops += dropped;
+            if (counts[r] != expected) ++req.short_rows;
+            if (counts[r] + dropped != expected) ++invalid_;
+            if (executed_visits == int(visits_.size()) && counts[r] == expected) ++full;
+            else ++req.partial;
+        }
+        event("forward", stamp);
+        print(",\"sequence\":%llu,\"rows\":%d,\"visits\":%d,\"full_rows\":%d,"
+              "\"assignments\":%llu,\"tail_dropped\":%llu,\"partial\":%s}\n",
+              ull(sequence), n, executed_visits, full, ull(assignments), ull(bypassed), full == n ? "false" : "true");
+    }
+
+    void record_policy_step(uint64_t sequence, uint64_t stamp, int rows, bool round) {
+        if (!detailed_ || rows < 0) return;
+        event("step", stamp);
+        print(",\"sequence\":%llu,\"rows\":%d,\"compare\":false}\n", ull(sequence), rows);
+        if (round) {
+            event("round", stamp);
+            print(",\"sequence\":%llu,\"mode\":\"observed\",\"compare\":false}\n", ull(sequence));
+        }
+    }
+
+    void record_commit(int slot, uint64_t sequence, int committed, int rejected, uint64_t stamp,
+                       const int32_t* kept = nullptr) {
+        auto& req = requests_.at(slot);
+        req.committed += committed;
+        req.rejected += rejected;
+        const int executed = committed + rejected;
+        if (sequence != req.verify_sequence || executed > verify_rows_) {
+            ++invalid_;
+        } else {
+            for (int r = 0; r < executed; ++r) {
+                bool accepted = false;
+                for (int i = 0; i < committed; ++i) accepted |= (kept ? kept[i] : i) == r;
+                for (size_t v = 0; v < visits_.size(); ++v)
+                    for (int k = 0; k < top_k_; ++k) {
+                        const auto pick = req.verify_picks[(r * visits_.size() + v) * top_k_ + k];
+                        if (pick == skipped || pick == tail_dropped) continue;
+                        const int expert = pick & expert_mask;
+                        if (expert >= experts_) { ++invalid_; continue; }
+                        auto& c = req.counts[verify][v * experts_ + expert];
+                        if (accepted) ++c.committed;
+                        else ++c.rejected;
+                    }
+            }
+        }
+        req.verify_sequence = 0;
+        event("commit", stamp);
+        print(",\"sequence\":%llu,\"slot\":%d,\"request\":", ull(sequence), slot);
+        string(req.id.c_str());
+        print(",\"committed_rows\":%d,\"rejected_rows\":%d,\"kept_rows\":[", committed, rejected);
+        for (int i = 0; i < committed; ++i) print("%s%d", i ? "," : "", kept ? kept[i] : i);
+        print("]}\n");
+    }
+
+    void record_draft(int slot, int position, int rows, uint64_t stamp) {
+        requests_.at(slot).rows[draft] += rows;
+        event("draft", stamp);
+        print(",\"slot\":%d,\"request\":", slot); string(requests_.at(slot).id.c_str());
+        print(",\"position\":%d,\"rows\":%d,\"assignments\":0}\n", position, rows);
+    }
+
+    void record_movement(const Movement& m, uint64_t participants, uint64_t sequence, uint64_t stamp) {
+        // A shared movement belongs to each participating request. Card,
+        // backing and cold-ring occupancy are distinct even when bytes are shared.
+        const Pool* pool = m.pool >= 0 ? &pools_.at(m.pool) : nullptr;
+        const bool cold = pool ? pool->role == "cold" : std::string_view(m.destination) == "cold";
+        const bool ram = pool && pool->tier == "ram" && !cold;
+        const bool card_pool = pool && !ram && !cold;
+        const bool admission = m.admission || (pool && m.key >= 0 && m.slot >= 0);
+        const bool eviction = m.evicted >= 0;
+        for (auto& [slot, req] : requests_) {
+            if (!(participants & (uint64_t{1} << slot))) continue;
+            req.admissions += card_pool && admission;
+            req.evictions += card_pool && eviction;
+            req.ram_admissions += ram && admission;
+            req.ram_evictions += ram && eviction;
+            req.cold_admissions += cold && admission;
+            req.cold_evictions += cold && eviction;
+            req.useful_prefetch += m.use == 1;
+            req.loans += card_pool && m.active == 0;
+            req.refills += card_pool && m.active == 1;
+            req.promotions += card_pool && m.key >= 0 && m.pending;
+            req.movement_bytes += m.active < 0 ? m.bytes : 0;
+        }
+        if (!detailed_) return;
+        event(m.active >= 0 ? "capacity" : "movement", stamp);
+        print(",\"sequence\":%llu,\"requests\":[", ull(sequence));
+        bool comma = false;
+        for (const auto& [slot, req] : requests_) {
+            if (!(participants & (uint64_t{1} << slot))) continue;
+            if (comma) print(",");
+            string(req.id.c_str());
+            comma = true;
+        }
+        print("],\"request_slots\":[");
+        comma = false;
+        for (const auto& entry : requests_) {
+            if (!(participants & (uint64_t{1} << entry.first))) continue;
+            print("%s%d", comma ? "," : "", entry.first);
+            comma = true;
+        }
+        print("],\"tier_kind\":\"%s\"", card_pool ? "card" : ram ? "ram" : cold ? "cold" : "none");
+        if (m.observed_ns) print(",\"observed_ns\":%llu", ull(m.observed_ns));
+        if (m.submitted_ns) print(",\"submitted_ns\":%llu,\"submission_lower_bound\":%s",
+                                  ull(m.submitted_ns), m.submission_lower_bound ? "true" : "false");
+        if (m.ready_ns) print(",\"ready_ns\":%llu,\"readiness_upper_bound\":%s",
+                              ull(m.ready_ns), m.readiness_upper_bound ? "true" : "false");
+        if (m.completed_ns) print(",\"completed_ns\":%llu,\"completion_upper_bound\":%s",
+                                  ull(m.completed_ns), m.completion_upper_bound ? "true" : "false");
+        if (m.consumed_ns) print(",\"consumed_ns\":%llu", ull(m.consumed_ns));
+        if (m.visit >= 0) print(",\"visit\":%d", m.visit);
+        if (m.active >= 0) {
+            print(",\"pool\":"); string(pools_[m.pool].id.c_str());
+            print(",\"slots\":[%d],\"active\":%s,\"reason\":\"%s\"", m.slot, m.active ? "true" : "false", m.reason);
+            if (m.evicted >= 0) { print(",\"evicted\":"); body(m.evicted); }
+            print("}\n");
+            return;
+        }
+        print(",\"source\":\"%s\",\"destination\":\"%s\",\"reason\":\"%s\",\"bytes\":%llu",
+              m.source, m.destination, m.reason, ull(m.bytes));
+        if (m.key >= 0) { print(",\"body\":"); body(m.key); }
+        if (m.evicted >= 0) { print(",\"evicted\":"); body(m.evicted); }
+        if (m.use >= 0) print(",\"unused\":%s,\"late\":%s", m.use ? "false" : "true", m.late ? "true" : "false");
+        if (m.storage_slot >= 0) print(",\"storage_slot\":%d", m.storage_slot);
+        if (admission) print(",\"admission\":true");
+        if (m.pool >= 0) {
+            print(",\"pool\":"); string(pools_[m.pool].id.c_str());
+            print(",\"slot\":%d,\"%s\":", m.slot, m.pending ? "pending" : "install"); body(m.key);
+        }
+        print("}\n");
+        if (m.pending) {
+            // Ordered publication on the inference stream, before the next dispatch.
+            event("ready", stamp);
+            print(",\"pool\":"); string(pools_[m.pool].id.c_str());
+            print(",\"slot\":%d}\n", m.slot);
+        }
+    }
+
+    void flush_request(int slot, uint64_t stamp) {
+        const auto it = requests_.find(slot);
+        if (it == requests_.end()) return;
+        const Request& req = it->second;
+        if (req.verify_sequence) ++invalid_;
+        event("request_end", stamp);
+        print(",\"slot\":%d,\"request\":", slot); string(req.id.c_str());
+        print(",\"rows\":[%llu,%llu,%llu,%llu],\"partial_rows\":%llu,\"short_rows\":%llu,"
+              "\"committed_rows\":%llu,\"rejected_rows\":%llu,\"admissions\":%llu,\"evictions\":%llu,"
+              "\"useful_prefetches\":%llu,\"loans\":%llu,\"refills\":%llu,\"promotions\":%llu,"
+              "\"movement_bytes\":%llu,\"tail_dropped\":%llu,\"ram_admissions\":%llu,\"ram_evictions\":%llu,"
+              "\"cold_admissions\":%llu,\"cold_evictions\":%llu,\"counters\":[",
+              ull(req.rows[prompt]), ull(req.rows[decode]), ull(req.rows[draft]), ull(req.rows[verify]),
+              ull(req.partial), ull(req.short_rows), ull(req.committed), ull(req.rejected),
+              ull(req.admissions), ull(req.evictions), ull(req.useful_prefetch), ull(req.loans), ull(req.refills),
+              ull(req.promotions), ull(req.movement_bytes), ull(req.tail_drops), ull(req.ram_admissions),
+              ull(req.ram_evictions), ull(req.cold_admissions), ull(req.cold_evictions));
+        bool comma = false;
+        for (int phase = prompt; phase <= verify; ++phase) {
+            const auto& counters = req.counts[phase];
+            for (size_t i = 0; i < counters.size(); ++i) {
+                const auto& c = counters[i];
+                if (!c.picks) continue;
+                const int expert = i % experts_, visit = i / experts_;
+                uint64_t hits = 0;
+                for (int lane = 0; lane < lane_count; ++lane)
+                    if (resident(lane)) hits += c.execution[lane];
+                const uint64_t miss = c.picks - hits, bytes = bytes_[visits_[visit] * experts_ + expert];
+                print("%s[\"%s\",%d,%d,%d,%llu,%llu,%llu,%llu,%llu,%llu,[", comma ? "," : "",
+                      phases[phase], visits_[visit], visit, expert, ull(c.picks), ull(c.invocations),
+                      ull(hits), ull(miss), ull(hits * bytes), ull(miss * bytes));
+                for (int lane = 0; lane < lane_count; ++lane)
+                    print("%s%llu", lane ? "," : "", ull(c.execution[lane]));
+                print("],%llu,%llu]", ull(c.committed), ull(c.rejected));
+                comma = true;
+            }
+        }
+        print("]}\n");
+        requests_.erase(it);
+        std::fflush(file_);
+    }
+
+    void end(uint64_t dropped) {
+        while (!requests_.empty()) flush_request(requests_.begin()->first, now_ns());
+        print("{\"type\":\"end\",\"complete\":%s,\"events\":%llu,\"assignments\":%llu,"
+              "\"dropped_records\":%llu,\"invalid_rows\":%llu}\n",
+              dropped || invalid_ || failed_ ? "false" : "true", ull(events_), ull(assignments_),
+              ull(dropped + failed_), ull(invalid_));
+        std::fflush(file_);
+        if (std::ferror(file_)) std::fprintf(stderr, "[expert-use] write failed\n");
+    }
+
+private:
+    struct Request {
+        std::string id;
+        std::array<std::vector<Counts>, 4> counts;
+        std::vector<uint16_t> verify_picks;
+        uint64_t verify_sequence = 0;
+        uint64_t rows[4]{};
+        uint64_t partial = 0, short_rows = 0, tail_drops = 0, committed = 0, rejected = 0;
+        uint64_t admissions = 0, evictions = 0, useful_prefetch = 0, loans = 0, refills = 0;
+        uint64_t ram_admissions = 0, ram_evictions = 0, cold_admissions = 0, cold_evictions = 0;
+        uint64_t promotions = 0, movement_bytes = 0;
+    };
+
+    static unsigned long long ull(uint64_t n) { return static_cast<unsigned long long>(n); }
+#if defined(__GNUC__)
+    __attribute__((format(printf, 2, 3)))
+#endif
+    void print(const char* format, ...) {
+        va_list args;
+        va_start(args, format);
+        if (std::vfprintf(file_, format, args) < 0) failed_ = 1;
+        va_end(args);
+    }
+    void string(const char* s) {
+        print("\"");
+        for (const unsigned char* p = reinterpret_cast<const unsigned char*>(s); *p; ++p) {
+            if (*p == '"' || *p == '\\') print("\\%c", *p);
+            else if (*p < 32 || *p >= 127) print("\\u%04x", unsigned(*p));
+            else print("%c", *p);
+        }
+        print("\"");
+    }
+    void body(int key) {
+        if (key < 0) print("null");
+        else print("[%d,%d]", key / experts_, key % experts_);
+    }
+    void event(const char* kind, uint64_t stamp) {
+        print("{\"type\":\"%s\",\"seq\":%llu,\"timestamp_ns\":%llu", kind, ull(++events_), ull(stamp));
+    }
+
+    FILE* file_;
+    bool detailed_;
+    int experts_, top_k_, verify_rows_;
+    std::vector<int> visits_;
+    std::vector<size_t> bytes_;
+    std::vector<Pool> pools_;
+    std::map<int, Request> requests_;
+    std::vector<uint64_t> seen_;
+    uint64_t events_ = 0, assignments_ = 0, invalid_ = 0, failed_ = 0;
+};
+
+}  // namespace strata::expert_record
