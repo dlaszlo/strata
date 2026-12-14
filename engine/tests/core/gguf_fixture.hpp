@@ -55,6 +55,14 @@ inline Kv strs(const std::string& k, std::vector<std::string> v) {
 }
 inline Kv str_array(const std::string& k, std::vector<std::string> v) { return strs(k, std::move(v)); }
 
+/// The required qwen4exp shape keys. block_count includes any in-file MTP tail.
+inline std::vector<Kv> qwen4exp_required_keys(const strata::core::ModelGeometry& g, int64_t block_count) {
+    return {str("general.architecture", "qwen4exp"), u32("qwen4exp.block_count", block_count),
+            u32("qwen4exp.embedding_length", g.n_embd), u32("qwen4exp.expert_count", g.n_expert),
+            u32("qwen4exp.expert_used_count", g.n_expert_used), u32("qwen4exp.attention.head_count", g.n_head),
+            u32("qwen4exp.attention.head_count_kv", g.n_head_kv)};
+}
+
 struct Tensor {
     std::string name;
     std::vector<uint64_t> shape;   ///< GGUF order: dim 0 varies fastest
