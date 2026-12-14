@@ -17226,6 +17226,9 @@ int main(int argc, char** argv) {
                 M.engine("stages", std::to_string(stages.size() + 1));
                 M.engine("kv_format", o.kv);
                 M.engine("drafter", !o.mtp.empty() ? "mtp" : "none-or-lookup");
+                const bool use_lookup = o.spec >= 2 && (o.suffix_draft > 0 || o.lookup_chain > 0);
+                M.engine("effective_drafter", use_df2 ? "dflash2" : use_mtp ? "mtp" : use_lookup ? "lookup" : "off");
+                M.path("kv", "grow", kvg.on, kvg.on ? "elastic K/V active" : "elastic K/V inactive");
                 M.engine("spec_window", std::to_string(o.spec));
                 M.engine("pipeline_windows", std::to_string(o.pipeline_windows));
                 M.engine("ple_io", o.ple_io);

@@ -320,7 +320,7 @@ from serve.server_parts.http_api import (  # noqa: F401  (moved unchanged, file 
 from serve.frontend import RENDER_CALLS
 from serve.server_parts.measurement import (
     ACTIVE_REQUEST, REQUEST_ID_HEADER, Measurement, conversation_cache_args as measurement_cache_args,
-    native_dispatch, note_native_image_count, note_picture,
+    native_dispatch, note_native_image_count, note_native_result, note_picture,
 )
 from serve.server_parts.openai_api import (  # noqa: F401  (moved unchanged, file split)
     LPLines,
@@ -883,13 +883,17 @@ class StrataEngine:
     def __init__(self, exe: str, args: list[str], cwd: str | None = None, log: str | None = None,
                  env: dict | None = None, lazy: bool = False, cpus: list[int] | None = None, _attempt: int = 0,
                  retry_args: list[str] | None = None, retry_vram_args: list[str] | None = None,
-                 inkling: bool = False):
+                 inkling: bool = False, *, measurement=None, engine_role=None, launch_reason=None):
         # #6984: the start retries below re-enter this __init__ with ten positional values, and restart() re-enters it
         # from self.spawn: this engine keeps the shape hint it was built with instead of losing it on the way.
         inkling = bool(inkling) or getattr(self, "_shape_inkling", False)
         # retry_args: the arguments to start again with, once, when this start ends before the engine is ready (an Auto start that picked DFlash2: mtp_retry_args)
         # retry_vram_args: the same start with no drafter (nodraft_retry_args), used instead when the engine ended because a card ran out of memory: swapping DFlash2 for
         # the MTP takes MORE memory from a card that is already short, so that direction is never taken then
+        measurement = measurement if measurement is not None else getattr(self, "_measurement", None)
+        self._measurement = measurement
+        self._measurement_role = engine_role or getattr(self, "_measurement_role", "main")
+        normalized_args = args
         measurement_run = os.environ.get("STRATA_MEASUREMENT_RUN_DIR")
         if measurement_run:
             args = measurement_cache_args(measurement_run, args,
@@ -933,6 +937,15 @@ class StrataEngine:
             self.info["version"] = None
         if lazy:
             return
+        observed_launch = None
+        if measurement is not None:
+            observed_launch = measurement.launch(self._measurement_role, reason=launch_reason or
+                                                 ("process_restart" if self.__dict__.get("gen") else "initial_start"))
+            if not log:
+                with observed_launch.raw_stderr.open("xb"):
+                    pass
+                log = str(observed_launch.raw_stderr)
+            self.log_path = log
         self.unloaded = False            # `ended` stays True until READY (below): not alive while starting (#344)
         self.log = appendlog.open_append(log) if log else subprocess.DEVNULL      # #5175: the engine writes through this handle
         loading = threading.Event()                     # set once READY: the narrator below stops
@@ -965,17 +978,27 @@ class StrataEngine:
         if not measurement_run:
             end_leftover_engines(exe)                    # one an earlier run lost still holds the GPU and the memory
         self.file_cache_freed_bytes = oomd_pacer.make_room(args)
+        argv = [exe, "--serve", *args]
+        launch_env = env
+        if observed_launch is not None:
+            launch_env = observed_launch.environment(env)
+            observed_launch.starting(argv, cwd, launch_env, cpus, nice, log, log_start, normalized_args,
+                                     pinned=bool(cpus and hasattr(os, "sched_setaffinity")))
         spawned_at = time.monotonic()
         try:
-            self.proc = popen("the Strata engine", [exe, "--serve", *args], cwd=cwd, stdin=subprocess.PIPE,
+            self.proc = popen("the Strata engine", argv, cwd=cwd, stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE, stderr=self.log, text=True, encoding="utf-8", errors="replace",
-                              bufsize=1, env=env, **pin)    # (#5044: a byte that is not UTF-8 killed the reader thread)
-        except OSError:                                  # nothing started: the narrator stops, the log handle goes back
+                              bufsize=1, env=launch_env, **pin)    # (#5044: a byte that is not UTF-8 killed the reader thread)
+        except OSError as e:                             # nothing started: the narrator stops, the log handle goes back
             loading.set()
             if log:
                 self.log.close()
+            if observed_launch is not None:
+                observed_launch.finish("spawn_failed", detail=str(e))
             raise
         proc = self.proc                                 # THIS start's process: a close() from another thread may set self.proc to None meanwhile (#4792)
+        if observed_launch is not None:
+            observed_launch.spawned(proc.pid)
         oomd_pacer.start(proc, loading, args=args)                # Linux desktop: keeps systemd-oomd from ending the load (serve/oomd_pacer.py); not on other systems
         # the READY read has a timeout (#1317): the lines come from a thread, up to READY, so the rest of the stream
         # stays for _pump (one reader at a time)
@@ -995,6 +1018,8 @@ class StrataEngine:
                 continue
             if line is None:
                 break
+            if observed_launch is not None and line.startswith(("INFO ", "READY", "ERR")):
+                observed_launch.stdout.append(line if line.endswith("\n") else line + "\n")
             if line.startswith("INFO "):
                 self._update_info(line)
             if line.startswith("READY"):
@@ -1033,8 +1058,11 @@ class StrataEngine:
                           f"{' (' + exit_words + ')' if exit_words else ''}; it may be a GPU runtime that was not "
                           f"ready yet: starting it again in {wait_s:.0f} s (try {_attempt + 2} of {START_RETRIES + 1})",
                           flush=True)
+                if observed_launch is not None:
+                    observed_launch.finish("failed", info=self.info, exit_code=proc.returncode, detail="transient_gpu_start")
                 time.sleep(wait_s)
-                StrataEngine.__init__(self, exe, args, cwd, log, env, lazy, cpus, _attempt + 1, retry_args, retry_vram_args)
+                StrataEngine.__init__(self, exe, normalized_args, cwd, self.spawn[3], env, lazy, cpus,
+                                      _attempt + 1, retry_args, retry_vram_args, launch_reason="transient_gpu_retry")
                 return
             short_reason = None if timed_out else vram_fit.engine_stop_reason(start_log_text(log, log_start).splitlines())
             if short_reason and retry_vram_args and retry_vram_args != list(args):
@@ -1047,7 +1075,10 @@ class StrataEngine:
                 except (OSError, TypeError):
                     pass
                 drafting.remember_note(drafting.SHORT_OF_VRAM)
-                StrataEngine.__init__(self, exe, retry_vram_args, cwd, log, env, lazy, cpus, 0, None, None)
+                if observed_launch is not None:
+                    observed_launch.finish("failed", info=self.info, exit_code=proc.returncode, detail=short_reason)
+                StrataEngine.__init__(self, exe, retry_vram_args, cwd, self.spawn[3], env, lazy, cpus,
+                                      launch_reason="retry_without_drafter")
                 return
             if not timed_out and not short_reason and retry_args and retry_args != list(args):
                 # Auto picked DFlash2 and the engine ended before it was ready (an engine that does not take one of its flags, a drafter file it cannot read...):
@@ -1060,7 +1091,9 @@ class StrataEngine:
                 except (OSError, TypeError):
                     pass
                 drafting.remember_note(drafting.DIDNT_START)
-                StrataEngine.__init__(self, exe, retry_args, cwd, log, env, lazy, cpus, 0, None, None)
+                if observed_launch is not None:
+                    observed_launch.finish("failed", info=self.info, exit_code=proc.returncode, detail="dflash2_start_failed")
+                StrataEngine.__init__(self, exe, retry_args, cwd, self.spawn[3], env, lazy, cpus, launch_reason="retry_with_mtp")
                 return
             why = (f"the engine did not report READY within {ready_window:.0f} s" if timed_out else
                    "the engine exited before it was ready")
@@ -1076,6 +1109,9 @@ class StrataEngine:
             lines = [x for x in tail.split("\n")[2:] if x.strip()]
             if tail and lines and all(x.strip().startswith("[strata]") for x in lines):
                 tail += "\n  (those are the launcher's own lines: the engine itself wrote nothing)"
+            if observed_launch is not None:
+                observed_launch.finish("timeout" if timed_out else "failed", info=self.info,
+                                       exit_code=proc.returncode, detail=why)
             raise EngineDied(why + (f" (see {log})" if log else "") + note +
                              start_failure_hint(log, log_start) + tail)
         self.known_ctx = self.max_context   # survives a failed restart: requests keep their limit and restart it
@@ -1084,6 +1120,7 @@ class StrataEngine:
         if self.info.get("engine"):
             self.info["version"] = str(self.info["engine"])
         self.terminal_stages = read_engine_stage_log(log, log_start) if log else []
+        native_info = dict(self.info) if observed_launch is not None else None
         self.info.pop("commit_warning", None)           # this start only: a restart that no longer warns clears it
         try:                                            # #1607: the engine's Windows commit-limit warning, for the Monitor and the app
             warned = commit_limit.commit_warning(start_log_text(log, log_start)) if log else None
@@ -1102,7 +1139,8 @@ class StrataEngine:
                 self.info.update(drafting.engine_info(args, start_log_text(log, log_start), drafting.take_note()))
         except Exception:                               # noqa: BLE001 - a note must never stop a start
             pass
-        self.ended = False                              # READY: alive from here (restart() set it True, #344)
+        if observed_launch is None:
+            self.ended = False                          # READY: alive from here (restart() set it True, #344)
         self.closing = False                            # #6055: close() is ending this engine (set before its STOP)
         # the engine's stdout on a thread, so a request can wait with a timeout (heartbeats, cancel checks)
         self.gen = self.__dict__.get("gen", 0) + 1      # which engine process this is (a request notes its own); first, so
@@ -1125,6 +1163,14 @@ class StrataEngine:
         self.slot_order = [g * gs + t for t in range(gs) for g in range(groups)]
         self.slot_group = [b // gs if gs else 0 for b in range(self.batch)]   # each slot's pipeline group
         self.slot_groups = groups
+        if observed_launch is not None:
+            observed_launch.finish("ready", info=native_info, stages=self.terminal_stages, ready={
+                "max_context": self.max_context, "generation": self.gen, "batch_slots": self.batch,
+                "batch_groups": groups, "stop": self.can_stop, "hold": self.can_hold, "hold_batch": self.can_hold_batch,
+                "drafting_status": self.info.get("drafting"), "drafting_note": self.info.get("drafting_note"),
+            })
+        self._measurement_generation = (self.gen, observed_launch.id) if observed_launch is not None else (None, None)
+        self._measurement_attempt = observed_launch
         # pipelined groups (the engine says how many it runs: INFO batch_groups; older engines: the args).  A pipelined
         # group's window spans its slots up to its last busy one, and the engine keeps no pipelined slot as a
         # conversation cache - see pick_slot.  Not an engine that reads a conversation's next turn in its slot (INFO
@@ -1165,6 +1211,8 @@ class StrataEngine:
         self._yielded = None                            # (slot, tokens read): the last request on them gave way
         self.wlock = threading.Lock()                   # stdin writes from several request threads
         self.pump = threading.Thread(target=self._pump, daemon=True)
+        if observed_launch is not None:
+            self.ended = False                          # Do not publish a live engine while writing its startup evidence.
         self.pump.start()
 
     def _update_info(self, line):
@@ -1173,6 +1221,10 @@ class StrataEngine:
             k, _, v = kv.partition("=")
             fields[k] = int(v) if v.lstrip("-").isdigit() else v
         self.info.update(fields)
+
+    def _launch_id_for(self, generation):
+        born, launch_id = getattr(self, "_measurement_generation", (None, None))
+        return launch_id if born == generation else None
 
     def _pump(self):
         proc, lines = self.proc, self.lines             # this process's: a restart replaces both (#344)
@@ -1838,7 +1890,7 @@ class StrataEngine:
                     stopped = True
                 yield None
             elif measurement_leg is not None and line.startswith("IMG "):
-                note_native_image_count(cancel, line, *measurement_leg)
+                note_native_image_count(cancel, line, *measurement_leg[:2])
             elif line.startswith("RESUME "):          # #4636: the reused prefix (the Monitor's Context gauge); read only there
                 try:
                     self.reused = int(line.split()[1])
@@ -1847,6 +1899,8 @@ class StrataEngine:
             elif line.startswith("DONE"):
                 self._parse_done(line)
                 self._last_done = line
+                if measurement_leg is not None:
+                    note_native_result(cancel, line, *measurement_leg, self.last)
             elif line.startswith("BADM "):
                 f = line.split()
                 self._ctl_result = ("badm", len(f) >= 3 and f[2] == "1")
@@ -2417,7 +2471,8 @@ class StrataEngine:
                     phase = "solo"
                     self._ctl_mode, self._ctl_result, self._yielded = "solo", None, None
                     self._ctl_erred = False
-                    native_dispatch(cancel, prompt, left, born, 0, head, sampling)
+                    launch_id = self._launch_id_for(born)
+                    native_dispatch(cancel, prompt, left, born, 0, head, sampling, launch_id)
                     def others():
                         with self.slot_cv:
                             return self.waiting > 0
@@ -2434,7 +2489,7 @@ class StrataEngine:
                             if reserved is not None:
                                 self._send_for(born, f"BYIELD {reserved}")
                     for x in self._control(cancel, arrived, stop_when=others, on_quiet=give_way,
-                                           want_lp=want_lp, lines_q=lines_q, measurement_leg=(born, 0)):
+                                           want_lp=want_lp, lines_q=lines_q, measurement_leg=(born, 0, launch_id)):
                         while pending:
                             t = pending.pop(0)
                             out.append(t)
@@ -2567,7 +2622,8 @@ class StrataEngine:
                     phase = "admit"
                     self._ctl_mode, self._ctl_result, self._yielded = "batch", None, None
                     self._ctl_erred = False
-                    native_dispatch(cancel, prompt, left, born, slot, head, sampling)
+                    launch_id = self._launch_id_for(born)
+                    native_dispatch(cancel, prompt, left, born, slot, head, sampling, launch_id)
                     asked = False
 
                     def ask():        # as give_way above, for the slot this admission reads into
@@ -2583,7 +2639,7 @@ class StrataEngine:
                             live["prompt_read"] = self.progress[0]
                     try:
                         for x in self._control(cancel, arrived, on_quiet=lambda: (ask(), note_progress()),
-                                               want_lp=want_lp, lines_q=lines_q, measurement_leg=(born, slot)):
+                                               want_lp=want_lp, lines_q=lines_q, measurement_leg=(born, slot, launch_id)):
                             while pending:
                                 t = pending.pop(0)
                                 out.append(t)
@@ -2671,6 +2727,7 @@ class StrataEngine:
                         phase = "none"
                         f = line.split()
                         self._apply_bdone(f)
+                        note_native_result(cancel, line, born, slot, launch_id, self.last)
                         admission_pending = False
                         # what the slot's sessions hold now: the prompt and every token fed (all but the last one)
                         self.slot_held[slot] = list(prompt) + out[gen0:-1] if len(out) > gen0 else []
@@ -2733,6 +2790,7 @@ class StrataEngine:
                 bd = self._bdone_after_eos(slot, q=sq[slot])    # (#1869) the slot's figures, not the admission's
                 if bd is not None:
                     self._apply_bdone(bd.split())
+                    note_native_result(cancel, bd, born, slot, launch_id, self.last)
                     admission_pending = False
                     bdone_in = True
             ended_on_yield = bool(yielded_legs and self.last is yielded_legs[-1])
@@ -2978,7 +3036,8 @@ class StrataEngine:
         stall_s = ENGINE_STALL_S or 0.0
         stall_state: dict = {}
         try:
-            native_dispatch(cancel, ids, int(max_new), born, 0, head, sampling)
+            launch_id = self._launch_id_for(born)
+            native_dispatch(cancel, ids, int(max_new), born, 0, head, sampling, launch_id)
             while True:
                 wait = 10.0
                 if allow > 0:
@@ -3054,6 +3113,7 @@ class StrataEngine:
                     self.stat = ling32_kind.parse_stat(line)
                 elif line.startswith("DONE"):
                     self._parse_done(line)
+                    note_native_result(cancel, line, born, 0, launch_id, self.last)
                     done = True
                     if self.last.get("finish") == "nonfinite":   # #879
                         raise EngineNonFinite("the engine's logits became non-finite (#879)")
@@ -3100,6 +3160,7 @@ class StrataEngine:
                         self.stat = ling32_kind.parse_stat(line)
                     if line.startswith("DONE"):
                         self._parse_done(line)
+                        note_native_result(cancel, line, born, 0, launch_id, self.last)
                         break
                     if not self.can_stop:
                         heard = time.monotonic()
@@ -3318,6 +3379,9 @@ class StrataEngine:
         finally:
             if self.proc.poll() is not None:
                 self._last_exit_code = self.proc.returncode
+                observed = getattr(self, "_measurement_attempt", None)
+                if observed is not None:
+                    observed.snapshot()
                 if self.pump is not None and self.pump.ident is not None:   # a restart can stop before starting it
                     self.pump.join(timeout=2)
                 try:
@@ -3373,8 +3437,11 @@ class Vision:
                 pass
         return Path(tempfile.mkdtemp(prefix="strata-vision-"))
 
-    def __init__(self, cfg: dict, log=None, env: dict | None = None, lazy: bool = False):
+    def __init__(self, cfg: dict, log=None, env: dict | None = None, lazy: bool = False, *, measurement=None):
         args = self.reader_args(cfg)
+        self._measurement = measurement
+        if measurement is not None:
+            measurement.normalized_config("vision_reader", cfg, args=args)
         self.dir = self.work_dir()
         self.spawn = (args, log, env)                   # to start it again after an unload
         # AMD: the GPU reader (strata-vision-hip) has the CPU reader (strata-vision, same program, no GPU runtime) to
@@ -3533,17 +3600,35 @@ class Vision:
         self._ensure_dir()
         # cwd is the encoder's directory: the ENC lines name the files relative to it (#480: no space in the line)
         since = vision_log_size(log)                      # this start's own lines of a log that earlier starts wrote to as well
-        self.proc = popen("the image encoder", args, role="vision", stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                          stderr=log or subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace", bufsize=1,
-                          env=env, cwd=self.dir)
+        measurement = getattr(self, "_measurement", None)
+        observed = None
+        if measurement is not None:
+            observed = measurement.launch("vision", reason="vision_cpu_fallback" if self.on_cpu else "vision_start")
+            observed.starting(args, self.dir, os.environ if env is None else env, None, 0,
+                              getattr(log, "name", None), since, self.gpu_spawn[0])
+        try:
+            self.proc = popen("the image encoder", args, role="vision", stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=log or subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace", bufsize=1,
+                              env=env, cwd=self.dir)
+        except OSError as e:
+            if observed is not None:
+                observed.finish("spawn_failed", detail=str(e))
+            raise
+        if observed is not None:
+            observed.spawned(self.proc.pid)
         strays: list[str] = []
         try:
             line = self._await_ready(VISION_READY_S, strays)
         except RuntimeError as e:                       # silent for VISION_READY_S: it was ended, and it is not left half-started
             self.proc, self.stopped = None, True
+            if observed is not None:
+                observed.stdout.extend(text.rstrip("\n") + "\n" for text in strays)
+                observed.finish("failed", detail=str(e))
             if VISION_READY_S:
                 raise RuntimeError(vision_start_error("", log, waited=VISION_READY_S, strays=strays, since=since)) from None
             raise RuntimeError(str(e)) from None
+        if observed is not None:
+            observed.stdout.extend(text.rstrip("\n") + "\n" for text in [*strays, line] if text)
         if not line.startswith("READY"):
             proc, self.proc = self.proc, None
             self.stopped = True
@@ -3556,6 +3641,8 @@ class Vision:
             if code is None:
                 code = getattr(proc, "returncode", None)
             message = vision_start_error(line, log, code, strays=strays, since=since)
+            if observed is not None:
+                observed.finish("failed", exit_code=code, detail=message)
             room = reader_room.find((line + chr(10) + chr(10).join(strays) + chr(10) + vision_log_tail(log, since=since)).splitlines())
             raise (VisionNoRoom(message, room) if room else RuntimeError(message))
         self.stopped = False
@@ -3563,6 +3650,9 @@ class Vision:
         # Since 0.2.16 strata-vision has no other reader to fall back on: a GPU reader that does not start is replaced by the CPU reader (_start).
         words = line.split()
         self.reader = words[2] if len(words) > 2 else None
+        if observed is not None:
+            observed.finish("ready", ready={"vision_reader": self.reader,
+                                            "reader_mode": "cpu" if self.cpu_only or self.on_cpu else "gpu"})
 
     #: how long a reader that has already ended may still hold its output pipe open (a debugger attached to it, a child it started) before the start is
     #: judged: the pipe's end does not come, the process's end is what counts.
@@ -4049,22 +4139,41 @@ def nodraft_retry_args(cfg: dict, exe: str | None, extra: list[str] | None = Non
     return alt if alt != first + list(extra or []) else None
 
 
-def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> list[str]:
+def measured_engine_args(cfg, exe, measurement, role):
+    if measurement is None:
+        return engine_args(cfg, exe)
+    decisions = []
+    args = engine_args(cfg, exe, decisions=decisions)
+    measurement.normalized_config("engine_args", cfg, role=role, executable=exe, args=args, decisions=decisions)
+    return args
+
+
+def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True, decisions=None) -> list[str]:
     """The engine's arguments: the config's, and with several GPUs the layer split across them ("layer_split" in the
     config: "auto" by default, or the first layer of each later GPU's share, e.g. "18" or "16,32"; see
     layer_split_value). `exe` is the engine program that will start: the drafter's flags follow what that program takes
     (strata_control/drafting.py engine_form). `announce=False` builds the arguments without the "[strata] drafting" lines
     and without leaving a note for the next engine start (the retry arguments of mtp_retry_args)."""
+    def selected(builder):
+        if decisions is not None:
+            decisions.append({"builder": builder})
+
     if qwen4_kind.is_strata_build(cfg) and not cfg.get(qwen4_kind.SPLIT_MARK):        # a .strata build runs on the standalone strata-q4-lite: its own, short flag list (an unknown flag is exit 2)
+        selected("qwen4_strata")
         return qwen4_kind.strata_engine_args(cfg, exe, announce=announce)
     if qwen4_kind.is_qwen4(cfg) and not cfg.get(qwen4_kind.SPLIT_MARK):    # Qwen4-35B-A3B runs on the Strata engine program: the generic start, then its sidecar / Loop / picture flags (serve/qwen4_kind.py)
-        return qwen4_kind.extra_args(cfg, engine_args(qwen4_kind.split_config(cfg), exe, announce=announce), exe, announce=announce)
+        selected("qwen4_gguf")
+        return qwen4_kind.extra_args(cfg, engine_args(qwen4_kind.split_config(cfg), exe, announce=announce, decisions=decisions), exe, announce=announce)
     if hy4_kind.is_hy4(cfg):                     # the Hy4-Flash engine takes none of the Flash-Next flags below (serve/hy4_kind.py)
-        return hy4_kind.engine_args(cfg, exe, announce=announce)
+        selected("hy4")
+        return hy4_kind.engine_args(cfg, exe, announce=announce, **({"decisions": decisions} if decisions is not None else {}))
     if inkling_kind.is_inkling(cfg):             # the Inkling-2-Mini engine takes its own flags (serve/inkling_kind.py)
-        return inkling_kind.engine_args(cfg, exe, announce=announce)
+        selected("inkling")
+        return inkling_kind.engine_args(cfg, exe, announce=announce, **({"decisions": decisions} if decisions is not None else {}))
     if ling32_kind.is_ling32(cfg):               # the Ling-3.2-Air engine takes its own flags (serve/ling32_kind.py)
+        selected("ling32")
         return ling32_kind.engine_args(cfg, exe, announce=announce)
+    selected("strata")
     args = list(cfg["args"])
     # "user_args" (strata_control/user_args.py): the options the person set by hand, over the generated ones at every start,
     # so a setup run or the app rewriting "args" cannot undo them (#3216 #3215 #3270)
@@ -4091,6 +4200,9 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
                               engine=binary,
                               stages=len(gpu_list(cfg)) if layer_split_of(cfg) else 1)
     args = shaped["args"]
+    if decisions is not None:
+        decisions.append({"user_args": mine, "drafter": decision.drafter, "drafting_note": decision.note,
+                          "drafting_flags": decision.flags, "drafting_vocab": decision.vocab})
     if announce:
         drafting.remember_note(decision.note)
         if decision.note:
@@ -4115,6 +4227,8 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
         fit_parallel, fit_note = None, ""
     if fit_note and announce:                                # (announce=False builds the arguments without any line)
         print(f"[strata] {fit_note}", flush=True)
+    if decisions is not None and (fit_note or fit_parallel is not None):
+        decisions.append({"fit_note": fit_note, "fit_parallel": fit_parallel, "fit_args": list(args)})
     if announce:                                             # #5715: Qwen3.6 with a context its card cannot hold: said before the start, nothing changed
         too_big = own_path_context_warning(cfg, args, drafting_vram_mib(cfg, backend, archs))
         if too_big:
@@ -4127,6 +4241,8 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     if draft_layer.is_off(cfg) and not decision.flags:
         args, removed = draft_layer.strip(args)
         if removed:
+            if decisions is not None:
+                decisions.append({"removed": removed, "reason_code": "mtp_disabled_in_config"})
             print(f'[strata] "mtp": false - starting without the draft layer ({" ".join(removed)} left out)', flush=True)
     # #1322: a config with a "vision" section but without --vision in its args (written by an older setup run, or edited by
     # hand) advertised images and then refused every picture ("this engine was started without --vision").  The section
@@ -4157,6 +4273,8 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     # Older engines and the SYCL engine can use the prompt cache but do not understand this checkpoint policy.
     if "--prompt-cache-spread" in args and binary and engine_has_text(binary, b"--prompt-cache-spread") is False:
         args = [arg for arg in args if arg != "--prompt-cache-spread"]
+        if decisions is not None:
+            decisions.append({"removed": ["--prompt-cache-spread"], "reason_code": "engine_flag_unsupported"})
         if announce:
             print("[strata] This engine does not support spreading prompt cache checkpoints, so it uses its usual checkpoint policy.", flush=True)
     args = conversation_cache_min_tokens_args(args, exe or cfg.get("exe"))
@@ -4323,7 +4441,7 @@ def gpu_vram_mib(indices: list[int], hip: bool = False) -> dict[int, int] | None
     return out
 
 
-def ordered_gpus(cfg: dict, scores=None, vrams=None, archs=None) -> list[int]:
+def ordered_gpus(cfg: dict, scores=None, vrams=None, archs=None, *, report=None) -> list[int]:
     """#1352: the cards of a layer split in the order the engine stages them.  With "layer_split": "auto" (the
     default) the faster card goes LAST - the last stage runs the head, the draft layer and the verify, and a prompt
     chunk waits on it (the reporter's 4070 Ti SUPER + 5060 Ti: a 6K prompt took 50 s one way round and 15 s the
@@ -4334,14 +4452,21 @@ def ordered_gpus(cfg: dict, scores=None, vrams=None, archs=None) -> list[int]:
     draft and verify have a floor the smaller card cannot afford.  scores/vrams: {index: value} (tests); None asks
     the driver - injected scores without injected vrams means no VRAM check (a test seam is a test seam)."""
     gl = gpu_list(cfg)
-    if len(gl) < 2 or cfg.get("gpu_order") == "as_given" or gpu_roles_active(cfg):
-        return gl
+    def result(order, reason):
+        if report is not None:
+            report(gl, order, reason)
+        return order
+
+    if len(gl) < 2:
+        return result(gl, "fewer_than_two_cards")
+    if cfg.get("gpu_order") == "as_given" or gpu_roles_active(cfg):
+        return result(gl, "configured_order")
     args = cfg.get("args") or []
     if "--peer-device" in args or "--layer-split" in args or layer_split_value(cfg) != "auto":
-        return gl
+        return result(gl, "explicit_placement")
     hip = cfg.get("backend") == "hip"
     if cfg.get("backend") == "sycl" and scores is None:
-        return gl
+        return result(gl, "sycl_order")
     if hip:
         # An integrated Radeon (Strix Halo beside an R9700) is never the LAST stage: that stage runs the head, the draft layer and the
         # check of the guesses, and the iGPU usually draws the desktop.  Its "VRAM" is the BIOS carve-out (up to 96 GB), which made the
@@ -4359,10 +4484,10 @@ def ordered_gpus(cfg: dict, scores=None, vrams=None, archs=None) -> list[int]:
                 print(f"[strata] layer split: card order {','.join(map(str, out))} (GPU {','.join(str(i) for i in sorted(ig))} is built-in "
                       f"graphics: it takes the first layers, never the last stage; \"gpu_order\": \"as_given\" keeps {','.join(map(str, gl))})",
                       flush=True)
-            return out
+            return result(out, "integrated_graphics_first")
     sc = scores if scores is not None else (hip_speed_scores(gl) if hip else gpu_speed_scores(gl))
     if not sc or any(i not in sc for i in gl):
-        return gl
+        return result(gl, "speed_scores_missing")
     # the decision itself (5% rule #1760, faster card last #1352, VRAM guard #1576) is strata_control/gpu_roles.speed_stage_order, which `strata launch --plan`
     # calls too (gpu_roles.from_legacy), so the plan names the same Main card as this start
     out, why, seen = gpu_roles.speed_stage_order(
@@ -4374,7 +4499,7 @@ def ordered_gpus(cfg: dict, scores=None, vrams=None, archs=None) -> list[int]:
     elif why == "faster-last":
         print(f"[strata] layer split: card order {','.join(map(str, out))} (the faster card last; "
               f'"gpu_order": "as_given" keeps {",".join(map(str, gl))}, #1352)', flush=True)
-    return out
+    return result(out, why)
 
 
 def hip_auto_devices(cfg: dict, env: dict) -> list[int] | None:
@@ -4435,26 +4560,35 @@ def pre26_metal_defaults(env: dict, cfg: dict, *, platform_name: str | None = No
     return added
 
 
-def child_env(cfg: dict, *, offline: bool = False) -> dict:
+def child_env(cfg: dict, *, offline: bool = False, measurement=None, role="main") -> dict:
     """The engine's environment: the CUDA libraries setup installed (pip's nvidia packages, or the toolkit that
     compiled it) first on the library search path."""
+    def report(requested, effective, reason):
+        measurement.record("gpu_order", {"role": role, "requested": requested, "ordered": effective, "reason_code": reason})
+
+    gpu_order_report = {"report": report} if measurement is not None else {}
     env = arena_env(quiet_crash_env(dict(os.environ)))   # no debugger on a user's machine (ggml's abort path forks gdb); glibc arenas capped (strata_control/childenv.py)
     if gpu_all_off(cfg):                             # every card Off: the engine sees none (a CPU engine runs; the others say so at start)
+        if measurement is not None:
+            report(gpu_list(cfg), [], "all_cards_off")
         env["CUDA_VISIBLE_DEVICES"] = ""
         env["HIP_VISIBLE_DEVICES"] = ""
         if cfg.get("backend") == "sycl":
             env["ZE_AFFINITY_MASK"] = ""
             env["ONEAPI_DEVICE_SELECTOR"] = ""
     elif cfg.get("backend") == "sycl":               # Intel Arc (Level Zero / SYCL): expose only selected cards in Helper..Main order
-        sycl_cards = ordered_gpus(cfg)
+        sycl_cards = ordered_gpus(cfg, **gpu_order_report)
         if sycl_cards:
             env["ZE_AFFINITY_MASK"] = ",".join(str(i) for i in sycl_cards)
             env.setdefault("ONEAPI_DEVICE_SELECTOR", "level_zero:gpu")
     elif hip_visible(cfg) and cfg.get("backend") == "hip":   # AMD: numbered as HIP numbers them (hip_visible)
-        env["HIP_VISIBLE_DEVICES"] = ",".join(str(i) for i in hip_visible(cfg))
+        visible = hip_visible(cfg)
+        env["HIP_VISIBLE_DEVICES"] = ",".join(str(i) for i in visible)
+        if measurement is not None:
+            report(gpu_list(cfg), visible, "hip_visible_devices")
     elif gpu_list(cfg):                              # issue #51: the GPU(s) to run on, numbered as nvidia-smi does; CUDA's
         env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"      # own default order (fastest first) can number the cards otherwise
-        env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in ordered_gpus(cfg))
+        env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in ordered_gpus(cfg, **gpu_order_report))
     for k, v in (cfg.get("env") or {}).items():      # engine settings the config carries (AMD: the GEMM tuning table)
         env[str(k)] = str(v)
     qwen4_kind.with_exact_default_env(cfg, env)      # a .strata build on a matched Strix Halo / a gfx1100: the engine's EXACT switches (a name of the person's in the environment or the config wins, =0 too)
@@ -4495,6 +4629,8 @@ def child_env(cfg: dict, *, offline: bool = False) -> dict:
         auto = hip_auto_devices(cfg, env)
         if auto:
             env["HIP_VISIBLE_DEVICES"] = ",".join(str(i) for i in auto)
+            if measurement is not None:
+                report(gpu_list(cfg), auto, "hip_auto_devices")
     return env
 
 
@@ -4618,9 +4754,9 @@ INKLING_ANSWER_OPENER = "<|message_model|><|content_text|>"     # what opens the
 class Service:
     def __init__(self, engine: Engine, tokenizer, template: ChatTemplate, model_name: str = "qwen3.8-flash-next",
                  vision: Vision | None = None, sampling_defaults: dict | None = None,
-                 fit_max_tokens: bool = True):
+                 fit_max_tokens: bool = True, *, measurement=None):
         self.engine, self.tok, self.template, self.model, self.vision = engine, tokenizer, template, model_name, vision
-        self.measurement = Measurement.from_environment()
+        self.measurement = measurement if measurement is not None else Measurement.from_environment()
         if self.measurement is not None:
             self.measurement.record("file_cache_startup", {
                 "oomd_make_room_freed_bytes": getattr(engine, "file_cache_freed_bytes", None),
@@ -6117,6 +6253,7 @@ class Service:
         if getattr(self, "ling32", False):   # the thinking switch is always explicit (the template's own default is ON): the request's, else the config's `thinking`
             kwargs = {**kwargs, "enable_thinking": ling32_dialect.wants_thinking(kwargs)}
         observed = ACTIVE_REQUEST.get()
+        requested_max_new = max_new
         fetched = self._note_unreadable_tool_images(messages, cancel)
         if observed is not None:
             observed.images.clear()     # Tool-image probes above are separate from prompt preparation.
@@ -6233,16 +6370,21 @@ class Service:
                 ids = out
             ctx = self.engine.max_context
             if ctx <= 0:
-                if getattr(self.engine, "starting", False):   # #344: (re)starting, not a prompt that is too long
-                    raise EngineStarting("the engine is starting (a minute or two); try again shortly")
+                starting = getattr(self.engine, "starting", False)
                 # a failed restart leaves max_context 0: check against the last known context, so the request reaches
                 # run() - which starts the engine again - instead of failing with "exceeds the context (0)" forever
-                ctx = getattr(self.engine, "known_ctx", 0)
+                ctx = 0 if starting else getattr(self.engine, "known_ctx", 0)
                 if ctx <= 0:
+                    if observed is not None:
+                        observed.record("completion_limit", {"requested": requested_max_new, "effective": None,
+                                        "context": None, "available": None, "reason_code": "engine_starting"})
                     raise EngineStarting("the engine is starting (a minute or two); try again shortly")
             room = ctx - CTX_SLACK - len(ids)
             if max_new is None or max_new <= 0 or (self.fit_max_tokens and room < 1):
                 if room < 1:
+                    if observed is not None:
+                        observed.record("completion_limit", {"requested": requested_max_new, "effective": None,
+                                        "context": ctx, "available": room, "reason_code": "prompt_exceeds_context"})
                     # A prompt refused for the context is not kept (#567): the client cannot resend it unchanged.  The
                     # other refusals (engine starting, images) keep it: the same prompt comes back and its encode is reused.
                     self.forget_prompt(encoded_ids)
@@ -6256,6 +6398,9 @@ class Service:
                 if isinstance(req_floor, int) and not isinstance(req_floor, bool) and req_floor > 0:
                     floor = max(floor, min(req_floor, max(floor, ctx // 4)))
                 if self.fit_max_tokens and room < floor:
+                    if observed is not None:
+                        observed.record("completion_limit", {"requested": requested_max_new, "effective": None,
+                                        "context": ctx, "available": room, "reason_code": "answer_floor", "floor": floor})
                     # #5924: a clamp to a few hundred tokens left a thinking model no room to answer (or to write a tool
                     # call); agents resent the turn and wrote the same truncated sentence again and again.  The context is
                     # all but full: a 400 that says so makes the client compact (Claude Code reads "prompt is too long").
@@ -6266,6 +6411,9 @@ class Service:
                                           f"requests. Shorten the conversation, or send max_tokens {max(0, room)} or less",
                                           prompt=len(ids), context=ctx, max_new=max_new, min_room=floor)
                 if not self.fit_max_tokens:
+                    if observed is not None:
+                        observed.record("completion_limit", {"requested": requested_max_new, "effective": None,
+                                        "context": ctx, "available": room, "reason_code": "clamp_disabled"})
                     self.forget_prompt(encoded_ids)
                     raise ContextOverflow("request exceeds the context window: "
                                           f"prompt ({len(ids)} tokens) + max tokens ({max_new}) exceeds the context "
@@ -6324,6 +6472,9 @@ class Service:
             thinking = thinking_enabled(kwargs)
         if observed is not None:
             native_images = bool(getattr(self.embeddings, "hy4", None) or getattr(self.embeddings, "inkling", None))
+            observed.record("completion_limit", {"requested": requested_max_new, "effective": max_new,
+                            "context": ctx, "available": None if native_images else room,
+                            "reason_code": "accepted" if requested_max_new == max_new else "adjusted"})
             image_mode = "native_expansion" if native_images else "server_expanded" if had_images else None
             observed.prepared(ids, forced={"text": force, "appended_to_prompt": force_in_prompt},
                               thinking=thinking, max_new=max_new, image_mode=image_mode,
@@ -6910,6 +7061,8 @@ class Service:
                             # from token 0.  Nothing sent yet: the same request once more, unseen by the client
                             if n == 0 and not nf_retried:
                                 nf_retried = True
+                                if observed is not None:
+                                    observed.retry(request_id, "nonfinite_logits", discarded=True, generated_tokens=len(seg))
                                 # the retry reads from token 0: its DONE, not this one's, says what was reused
                                 del segments[segments_before:]
                                 print("[strata] the engine's logits became non-finite before the first token (#879); it "
@@ -6929,6 +7082,8 @@ class Service:
                             break
                         if recover_prompt is not None and not cancel.is_set() and n < max_new:
                             recovery_count += 1
+                            if observed is not None:
+                                observed.retry(request_id, "reasoning_loop", discarded=False, generated_tokens=len(seg))
                             # Only the two settings that keep the same words coming are raised (temperature to at
                             # least 1.0, presence penalty to at least 1.5): a client's top_p and top_k are never
                             # touched, and its own request dict is copied, not changed.
@@ -6957,6 +7112,8 @@ class Service:
                             in_think = getattr(parser, "reasoning_now", False) and parser._dialect.state == "think"
                             extra = self.tok.encode(("<|end_message|>" if in_think else "") + "<|message_model|><|content_text|>", parse_special=True)
                             if max_new - n - len(extra) >= 1:
+                                if observed is not None:
+                                    observed.retry(request_id, "empty_answer", discarded=False, modified_prompt_tokens=len(extra))
                                 print("[strata] the reply ended with no answer" + (" inside its thinking" if in_think else "")
                                       + ": opening the answer and continuing once", flush=True)
                                 for t in extra:
@@ -6979,6 +7136,8 @@ class Service:
                             close_retried = True
                             extra = self.tok.encode(REASONING_CLOSE.replace(THINK_END, self.think_end), parse_special=True)
                             if max_new - n - len(extra) >= 1:
+                                if observed is not None:
+                                    observed.retry(request_id, "reasoning_close", discarded=False, modified_prompt_tokens=len(extra))
                                 print("[strata] the reply ended inside its thinking with no answer: closing the "
                                       "thinking once and continuing (reasoning_close_retry)", flush=True)
                                 for t in extra:
@@ -7033,6 +7192,9 @@ class Service:
                                     dropped = hold.drop()
                                     hold.armed = False          # one retry: its own reply goes out as it is written
                                     markup_retried = {"reason": kind, "chars": len(dropped), "names": names[:3]}
+                                    if observed is not None:
+                                        observed.retry(request_id, "tool_markup", discarded=True, generated_tokens=len(seg),
+                                                       modified_prompt_tokens=len(extra), discarded_chars=len(dropped), detail=kind)
                                     with self.status_lock:
                                         t = self.totals
                                         t["tool_markup_retries"] = t.get("tool_markup_retries", 0) + 1
@@ -9582,16 +9744,17 @@ def serve(svc: Service, host="127.0.0.1", port=8095) -> ThreadingHTTPServer:
 
 
 def start_engine_or_fallback(cfg: dict, exe: str, effort_end: list[str] | None, env: dict, lazy: bool, tok, *, offline: bool = False,
-                             batch_telemetry=None):
+                             batch_telemetry=None, measurement=None):
     """Start the run config's engine. A config written for the all-cards split engine (strata_control/split_engine.py) carries the
     normal layer-split config under "split_fallback": if that engine refuses or fails to come up, say so in one plain line and start the
     normal one instead, so a start never fails because of the option. Any other config starts exactly as before."""
     fb = cfg.get("split_fallback")
     extra = [*(effort_end or []), *loop_think_id_args(cfg, exe, tok)]
+    observed = {"measurement": measurement} if measurement is not None else {}
     try:
-        return StrataEngine(exe, engine_args(cfg, exe) + extra, cwd=cfg.get("cwd"), log=cfg.get("log"), env=env, lazy=lazy,
+        return StrataEngine(exe, measured_engine_args(cfg, exe, measurement, "main") + extra, cwd=cfg.get("cwd"), log=cfg.get("log"), env=env, lazy=lazy,
                             retry_args=mtp_retry_args(cfg, exe, extra or None), retry_vram_args=nodraft_retry_args(cfg, exe, extra or None),
-                            inkling=inkling_kind.is_inkling(cfg))
+                            inkling=inkling_kind.is_inkling(cfg), **observed)
     except Exception as e:
         if not isinstance(fb, dict) or not fb.get("exe"):
             raise
@@ -9601,6 +9764,9 @@ def start_engine_or_fallback(cfg: dict, exe: str, effort_end: list[str] | None, 
         own = next((ln.split("sfnx: failed: ", 1)[1].strip() for ln in reversed(msg.splitlines()) if "sfnx: failed: " in ln), "")
         if own:
             why = own[:300]
+        if measurement is not None:
+            measurement.record("configuration_fallback", {"reason_code": "split_engine_failed", "executable": exe, "detail": why})
+            observed["launch_reason"] = "split_engine_fallback"
         log = cfg.get("log")
         if log:                                     # the normal engine writes the same log file: keep the split engine's
             try:
@@ -9615,19 +9781,21 @@ def start_engine_or_fallback(cfg: dict, exe: str, effort_end: list[str] | None, 
         exe2 = _component_exe(cfg2["exe"], cfg2)
     else:
         exe2 = cfg2["exe"] if os.path.isabs(cfg2["exe"]) else os.path.abspath(os.path.join(cfg2.get("cwd") or ".", cfg2["exe"]))
-    env2 = child_env(cfg2, offline=offline)
+    if measurement is not None:
+        measurement.normalized_config("split_engine_fallback", cfg2, executable=exe2)
+    env2 = child_env(cfg2, offline=offline, measurement=measurement, role="main") if observed else child_env(cfg2, offline=offline)
     configure_batch_telemetry_env(env2, cfg2, batch_telemetry)
     effort2 = effort_end_args(cfg2, exe2, tok)
     extra2 = [*(effort2 or []), *loop_think_id_args(cfg2, exe2, tok)]
-    engine = StrataEngine(exe2, engine_args(cfg2, exe2) + extra2, cwd=cfg2.get("cwd"), log=cfg2.get("log"), env=env2, lazy=lazy,
+    engine = StrataEngine(exe2, measured_engine_args(cfg2, exe2, measurement, "main") + extra2, cwd=cfg2.get("cwd"), log=cfg2.get("log"), env=env2, lazy=lazy,
                           retry_args=mtp_retry_args(cfg2, exe2, extra2 or None), retry_vram_args=nodraft_retry_args(cfg2, exe2, extra2 or None),
-                          inkling=inkling_kind.is_inkling(cfg2))
+                          inkling=inkling_kind.is_inkling(cfg2), **observed)
     engine.info["split_fallback"] = True
     return engine
 
 
 def start_replicas(cfg: dict, groups: list[list[int]], exe: str, effort_end: list[str], lazy: bool,
-                   *, offline: bool = False):
+                   *, offline: bool = False, measurement=None):
     """Opt-in data-parallel replicas (serve/replicas.py): one StrataEngine per card group, each with its own cards, log
     and CPU cores, started together; the ReplicaEngine in front spreads the requests."""
     from serve import replicas as rp
@@ -9642,15 +9810,19 @@ def start_replicas(cfg: dict, groups: list[list[int]], exe: str, effort_end: lis
     if arena_note:
         print(f"[strata] {arena_note}", flush=True)
 
-    def one(i: int):
+    def one(i: int, reason=None):
         rc = rp.replica_cfg(cfg, i, groups[i])
         if arena:
             rc["args"] = list(rc["args"]) + ["--shared-expert-arena", arena]
         try:
-            engines[i] = StrataEngine(exe, engine_args(rc, exe) + effort_end, cwd=rc.get("cwd"), log=rc.get("log"),
-                                      env=child_env(rc, offline=offline), lazy=lazy, cpus=cpus[i] if cpus else None,
+            role = f"replica-{i}"
+            observed = {"measurement": measurement, "engine_role": role, "launch_reason": reason} if measurement is not None else {}
+            args = measured_engine_args(rc, exe, measurement, role)
+            env = child_env(rc, offline=offline, measurement=measurement, role=role) if observed else child_env(rc, offline=offline)
+            engines[i] = StrataEngine(exe, args + effort_end, cwd=rc.get("cwd"), log=rc.get("log"),
+                                      env=env, lazy=lazy, cpus=cpus[i] if cpus else None,
                                       retry_args=mtp_retry_args(rc, exe, effort_end), retry_vram_args=nodraft_retry_args(rc, exe, effort_end),
-                                      inkling=inkling_kind.is_inkling(rc))
+                                      inkling=inkling_kind.is_inkling(rc), **observed)
         except BaseException as e:        # noqa: BLE001
             errors.append((i, e))
     rc0 = rp.replica_cfg(cfg, 0, groups[0])
@@ -9673,7 +9845,7 @@ def start_replicas(cfg: dict, groups: list[list[int]], exe: str, effort_end: lis
         print(f"[strata] replica(s) {', '.join(map(str, failed))} did not start; starting again on the shared expert arena",
               flush=True)
         for i in failed:
-            one(i)
+            one(i, "shared_arena_retry")
     if errors:
         for e in engines:
             if e is not None:
@@ -9686,7 +9858,10 @@ def start_replicas(cfg: dict, groups: list[list[int]], exe: str, effort_end: lis
         if arena:       # a shared arena that could not be made (no room in /dev/shm, a file of another pack): as before
             print(f"[strata] replica {i} did not start with the shared expert arena ({e}); starting every replica with "
                   "its own copy of the experts instead", flush=True)
-            return start_replicas({**cfg, "replica_shared_arena": False}, groups, exe, effort_end, lazy, offline=offline)
+            if measurement is not None:
+                measurement.record("configuration_fallback", {"reason_code": "replicas_without_shared_arena", "failed_replica": i})
+            return start_replicas({**cfg, "replica_shared_arena": False}, groups, exe, effort_end, lazy,
+                                  offline=offline, measurement=measurement)
         raise SystemExit(f"[strata] replica {i} did not start: {e}")
     load = int(cfg.get("replica_load_tokens") or rp.LOAD_TOKENS)
     eng = rp.ReplicaEngine(engines, load_tokens=load)
@@ -9697,7 +9872,7 @@ def start_replicas(cfg: dict, groups: list[list[int]], exe: str, effort_end: lis
     return eng
 
 
-def start_split(cfg: dict, spec: dict, exe: str, effort_end: list[str], lazy: bool, *, offline: bool = False):
+def start_split(cfg: dict, spec: dict, exe: str, effort_end: list[str], lazy: bool, *, offline: bool = False, measurement=None):
     """Opt-in split serving (serve/split.py): a prefill engine and a decode engine, one card each, the same model and the
     same session settings.  Started one after the other, so a shared expert arena is filled once; the SplitEngine in
     front hands a long prompt from the first to the second."""
@@ -9716,9 +9891,12 @@ def start_split(cfg: dict, spec: dict, exe: str, effort_end: list[str], lazy: bo
                 rc["args"] = list(rc["args"]) + ["--shared-expert-arena", arena]
             if role == "prefill":
                 warn_budget_over_ram(engine_args(rc, announce=False) if "args" in rc else [])
-            engines[role] = StrataEngine(exe, engine_args(rc, exe) + effort_end, cwd=rc.get("cwd"), log=rc.get("log"),
-                                         env=child_env(rc, offline=offline), lazy=lazy, retry_args=mtp_retry_args(rc, exe, effort_end),
-                                         retry_vram_args=nodraft_retry_args(rc, exe, effort_end), inkling=inkling_kind.is_inkling(rc))
+            observed = {"measurement": measurement, "engine_role": role} if measurement is not None else {}
+            args = measured_engine_args(rc, exe, measurement, role)
+            env = child_env(rc, offline=offline, measurement=measurement, role=role) if observed else child_env(rc, offline=offline)
+            engines[role] = StrataEngine(exe, args + effort_end, cwd=rc.get("cwd"), log=rc.get("log"),
+                                         env=env, lazy=lazy, retry_args=mtp_retry_args(rc, exe, effort_end),
+                                         retry_vram_args=nodraft_retry_args(rc, exe, effort_end), inkling=inkling_kind.is_inkling(rc), **observed)
     except BaseException:
         for e in engines.values():
             try:
@@ -10096,6 +10274,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         ap.error("--shutdown-timeout must be in 0..300 seconds")
     config_bytes = Path(a.config).read_bytes() if a.config else b""
     cfg = parse_config_text(config_bytes.decode("utf-8-sig"), a.config) if a.config else {}   # Notepad adds a BOM
+    measurement = Measurement.from_environment()
+    observed_launch = {"measurement": measurement} if measurement is not None else {}
+    if measurement is not None:
+        measurement.requested_config(cfg, config_bytes, a.config, launch_args)
     split_joined_args(cfg)
     from strata_control import retired
     _ds = retired.config_reason(cfg) if a.config else None
@@ -10104,6 +10286,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         return 2
     if a.config and a.engine == "strata" and not hy4_kind.is_hy4(cfg) and not inkling_kind.is_inkling(cfg) and not ling32_kind.is_ling32(cfg):     # (custom shape engines have no Flash-Next tuning knobs)
         cfg = apply_saved_tuning(cfg)
+    if measurement is not None:
+        measurement.normalized_config("saved_tuning", cfg)
     attestation_key = os.environ.pop("STRATA_OWNER_ATTEST_KEY", None)
     launch_attestation = None
     if a.owner_fd is not None:
@@ -10152,6 +10336,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                               "prefill_gpu": int(pair[0]), "decode_gpu": int(pair[1])}
     if a.gpu is not None:
         cfg["gpu"] = int(a.gpu) if a.gpu.strip().isdigit() else a.gpu
+    if measurement is not None:
+        measurement.normalized_config("cli_overrides", cfg, batch_telemetry=a.batch_telemetry,
+                                      max_queue=max_queue, queue_timeout=queue_timeout, offline=a.offline)
     a.host = a.host or cfg.get("host") or "127.0.0.1"   # issue #26: the run scripts pass no --host, the config can
     supplied_args = argv if argv is not None else sys.argv[1:]
     if ("STRATA_API_KEY" in os.environ and not os.environ["STRATA_API_KEY"].strip()) or \
@@ -10204,6 +10391,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         cfg["arch"] = arch_from_tokenizer(None, tcfg.get("pre"))
         print(f"[strata] inferred model family {cfg['arch']} from the tokenizer; "
               f"add \"arch\": \"{cfg['arch']}\" to the config to say it outright", flush=True)
+    if measurement is not None:
+        measurement.normalized_config("model_shape", cfg, tokenizer=str(tpath), tokenizer_settings=tcfg)
     hub = hub_from_config(cfg, a.mcp_config)            # before the minutes of loading: a bad entry stops here
     if a.offline and (hub is not None or cfg.get("before_load") or a.before_load):
         ap.error("--offline requires MCP servers and before_load commands to be disabled in this profile")
@@ -10225,13 +10414,15 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         vision = None
         # The engine's own environment. It carries the offline policy too: an engine that fetched a
         # missing shard or a plugin would break the promise the flag makes.
-        env = child_env(cfg, offline=a.offline)
+        env = child_env(cfg, offline=a.offline, **observed_launch)
         configure_batch_telemetry_env(env, cfg, a.batch_telemetry)
         sampling_defaults = sampling_defaults_from_config(cfg)
         if sampling_defaults:
             pretty = ", ".join(f"{k}={v}" for k, v in sampling_defaults.items())
             print(f"[strata] sampling defaults from the config: {pretty}", flush=True)
         lazy = a.lazy or cfg.get("lazy_load") is True
+        if measurement is not None:
+            measurement.normalized_config("vision_policy", cfg, lazy=lazy, sampling_defaults=sampling_defaults)
         for line in card_roles_lines(cfg):             # the card roles: said first; every card Off stops here, before anything touches a card
             print(line, flush=True)
         if cfg.get("vision"):
@@ -10256,10 +10447,12 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                       "encoder's GPU, or the first picture may not get it", flush=True)
             try:
                 vision = Vision(vcfg, log=appendlog.open_append(cfg["log"]) if cfg.get("log") else None,
-                                env=vision_env(cfg, env), lazy=lazy)
+                                env=vision_env(cfg, env), **observed_launch, lazy=lazy)
             except (RuntimeError, OSError) as e:             # #5266: a reader that does not start (GPU, then CPU) never stops the engine: text only, one plain line
                 cfg = text_only_after_reader_failure(cfg, e)
                 vision = None
+                if measurement is not None:
+                    measurement.normalized_config("vision_text_only_fallback", cfg, detail=str(e))
         print("model unloaded; the first request loads it ..." if lazy else
               "loading the model (the first start takes a minute or two) ...", flush=True)
         from serve import replicas as rp
@@ -10319,12 +10512,17 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         except split_mod.SplitConfigError as e:
             raise SystemExit(f"[strata] config {e}")
         extra_args = [*(effort_end or []), *loop_think]
+        if measurement is not None:
+            measurement.normalized_config("engine_selection", cfg, executable=exe, replica_groups=groups,
+                                          split=split, server_options={"host": a.host, "port": a.port},
+                                          extra_args=extra_args, ready_timeout_s=ENGINE_READY_S, silence_s=silence)
         if groups:
-            engine = start_replicas(cfg, groups, exe, extra_args, lazy, offline=a.offline)
+            engine = start_replicas(cfg, groups, exe, extra_args, lazy, offline=a.offline, **observed_launch)
         elif split:
-            engine = start_split(cfg, split, exe, extra_args, lazy, offline=a.offline)
+            engine = start_split(cfg, split, exe, extra_args, lazy, offline=a.offline, **observed_launch)
         else:
-            engine = start_engine_or_fallback(cfg, exe, effort_end, env, lazy, tok, offline=a.offline, batch_telemetry=a.batch_telemetry)
+            engine = start_engine_or_fallback(cfg, exe, effort_end, env, lazy, tok, offline=a.offline,
+                                              batch_telemetry=a.batch_telemetry, **observed_launch)
         engine.silence_s = silence                      # an attribute of its own: restart() keeps it
         warn_tight_ram(engine.info.get("arena_mib"))
         note = desktop_vram_note(cfg.get("backend"), engine.info.get("vram_free_mib"), engine.spawn[1],
@@ -10342,7 +10540,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     svc = Service(engine, tok, ChatTemplate(tpl if tpl.exists() else ROOT / "serve/chat_template.jinja"),
                   model_name=default_model_name(cfg), vision=vision,
                   sampling_defaults=sampling_defaults,
-                  fit_max_tokens=a.fit_max_tokens or (not a.no_fit_max_tokens and cfg.get("fit_max_tokens") is not False))
+                  fit_max_tokens=a.fit_max_tokens or (not a.no_fit_max_tokens and cfg.get("fit_max_tokens") is not False),
+                  **observed_launch)
     svc.launch_attestation = launch_attestation
     if cfg.get("arch") == "hy4-flash" and "--vision-shard" in cfg.get("args", []) and a.engine == "strata":
         svc.vision = Hy4FlashPictures(tmp_dir=Path(cfg["log"]).parent / "hy4-flash-pictures" if cfg.get("log") else None)
