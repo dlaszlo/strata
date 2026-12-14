@@ -48,7 +48,7 @@ static const auto expect_no_copy = [](int, const CcHeader&) {
     return CcRestore::partial;
 };
 
-static void layout_and_boundary() {
+static void layout_and_live() {
     CHECK(mla_cache_bytes(1, true) == 656);
     CHECK(mla_cache_bytes(1, false) == 1152);
     CHECK(mla_cache_bytes(2560, true) == 1679360);
@@ -69,7 +69,15 @@ static void layout_and_boundary() {
     CHECK(!CcLayout::copy_fits(131070, 131072, 131069, 131072));
     CHECK(!CcLayout::copy_fits(131070, 131072, 131088, 131061));
     CHECK(!CcLayout::copy_fits(0, 131072, 131088, 131072));
-    std::puts("row layout and allocation boundary: checked");
+    CHECK(cc_live_start(4096, 4096, 4097, 512, 512) == 4096);
+    CHECK(cc_live_start(4096, 4096, 4096, 2560, 512) == 4095);
+    CHECK(cc_live_start(2081, 4096, 4097, 2560, 512) == 2081);
+    CHECK(cc_live_start(2080, 4096, 4097, 2560, 512) == 2080);
+    CHECK(cc_live_start(2079, 4096, 4097, 2560, 512) == -1);
+    CHECK(cc_live_start(0, 4096, 4097, 2560, 512) == -1);
+    CHECK(cc_live_start(100, 100, 101, 528, 512) == 100);
+    CHECK(cc_live_start(100, 100, 100, 528, 512) == -1);
+    std::puts("row layout, allocation boundary and live rewind: checked");
 }
 
 static void selection(const fs::path& dir) {
@@ -118,7 +126,7 @@ static void park_before_restore(const fs::path& dir) {
     query.insert(query.end(), {7, 8});
     const uint64_t one = CcLayout{snapshot(64)}.file_bytes();
     const uint64_t two = CcLayout{snapshot(128)}.file_bytes();
-    CHECK(cc_start_for(64, 128, (int)query.size(), 96, 32) == -1);
+    CHECK(cc_live_start(64, 128, (int)query.size(), 96, 32) == -1);
     for (bool fits_both : {true, false}) {
         CcStore store;
         const auto limit = one + (fits_both ? two : CcLayout{snapshot(32)}.file_bytes());
@@ -328,7 +336,7 @@ static void failed_io(const fs::path& dir) {
 int main() {
     const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
     const fs::path dir = fs::current_path() / ("hy4-convcache-test-" + std::to_string(stamp));
-    layout_and_boundary();
+    layout_and_live();
     selection(dir / "selection");
     park_before_restore(dir / "protected");
     abandoned_temp_files(dir / "temporary");

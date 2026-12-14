@@ -71,6 +71,11 @@ inline int cc_start_for(int common, int pos, int prompt, int ring, int window) {
     return start > 0 && pos - start <= cc_rewind_limit(ring, window) ? start : -1;
 }
 
+// Exact extension needs no rewind. Leave one prompt row to rebuild the logits on an exact repeat.
+inline int cc_live_start(int common, int fwd, int prompt, int ring, int window) {
+    return common == fwd && fwd < prompt ? fwd : cc_start_for(common, fwd, prompt, ring, window);
+}
+
 struct CcLayout {
     static constexpr size_t IVG_B = 256 * 2, POOL_B = 128 * 2;
     const CcHeader& h;

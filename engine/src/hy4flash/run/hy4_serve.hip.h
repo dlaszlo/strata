@@ -504,15 +504,14 @@ inline int hy4_serve_main(const ServeOpts& o) {
         bool from_ck = false;
         if (!has_images && reuse && fwd > 0 && (int)tok.size() >= fwd) {
             const int n = cc_common(tok.data(), fwd, q.ids);
-            if (n == fwd && fwd < T0) start = fwd;
-            // the prompt is exactly the resident tokens (a DFly2 window stopped inside its accepted rows by STOP, the token limit or a hold, and the
-            // request continues from there): its last token is read again for the logits, as a verify step rewrites a position, instead of everything
-            else if (n == fwd && fwd == T0 && fwd > 1) start = fwd - 1;
-            else if (cc.on && n > 0) {
-                const int s_live = cc_start_for(n, fwd, T0, r.ring, r.c.window);
-                const int s_ck = cc.ck_pos <= fwd ? cc_start_for(n, cc.ck_pos, T0, r.ring, r.c.window) : -1;
-                if (s_live > 0 && s_live >= s_ck) start = s_live;
-                else if (s_ck > 0) {
+            // an exact extension reads only the new tokens; a prompt that is exactly the resident tokens (a DFly2 window stopped inside its
+            // accepted rows by STOP, the token limit or a hold, and the request continues from there) reads its last token again for the
+            // logits, as a verify step rewrites a position; otherwise the live state is rewound to the common prefix, with or without the
+            // disk cache, when the ring still holds it
+            start = std::max(0, cc_live_start(n, fwd, T0, r.ring, r.c.window));
+            if (cc.on && cc.ck_pos <= fwd && start != fwd) {
+                const int s_ck = cc_start_for(n, cc.ck_pos, T0, r.ring, r.c.window);
+                if (s_ck > start) {
                     start = s_ck;
                     from_ck = true;
                 }
