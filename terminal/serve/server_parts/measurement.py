@@ -256,7 +256,8 @@ class LaunchAttempt:
             pass
 
     def environment(self, env):
-        return {**(os.environ if env is None else env), "STRATA_MANIFEST": str(self.native)}
+        return {**(os.environ if env is None else env), "STRATA_MANIFEST": str(self.native),
+                "STRATA_MEASURE_STORAGE": "1"}
 
     def record(self, event, **payload):
         self.writer.record(event, {"launch_id": self.id, "role": self.role, **payload})

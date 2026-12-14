@@ -25199,16 +25199,41 @@ int main(int argc, char** argv) {
             if (fol != nullptr && fol_rows > 0)
                 std::fprintf(stderr, "strata follow: %lld rows on the forced text, %lld of their picks were the forced token (%.2f%%)\n",
                              (long long) fol_rows, (long long) fol_same, 100.0 * (double) fol_same / (double) fol_rows);
+            static strata::platform::ProcIo io_prev;
+            static strata::core::FileExpertSource::IoCounters ic_prev;
+            static uint64_t fb_prev = 0;
+            static const bool measure_storage = std::getenv("STRATA_MEASURE_STORAGE") != nullptr;
+            const bool tag_storage = measure_storage && o.batch <= 0 && srcp == &src;
+            const auto request_io = tag_storage ? strata::platform::proc_io_sample() : strata::platform::ProcIo{};
+            const auto request_ic = tag_storage ? src.io_counters() : strata::core::FileExpertSource::IoCounters{};
+            const uint64_t request_fb = tag_storage ? src.file_read_bytes() : 0;
+            char storage_txt[256] = "";
+            if (request_io.valid) {
+                char os_read[64] = "", faults[64] = "", expert[64] = "", wait[64] = "";
+                if (request_io.read_bytes >= io_prev.read_bytes)
+                    std::snprintf(os_read, sizeof(os_read), " storage_os_bytes=%llu",
+                                  (unsigned long long) (request_io.read_bytes - io_prev.read_bytes));
+                if (request_io.major_faults >= io_prev.major_faults)
+                    std::snprintf(faults, sizeof(faults), " storage_major_faults=%llu",
+                                  (unsigned long long) (request_io.major_faults - io_prev.major_faults));
+                if (request_fb >= fb_prev)
+                    std::snprintf(expert, sizeof(expert), " storage_expert_bytes=%llu",
+                                  (unsigned long long) (request_fb - fb_prev));
+                if (src.io_prefetch() && request_ic.crit_us >= ic_prev.crit_us)
+                    std::snprintf(wait, sizeof(wait), " storage_decode_wait_us=%llu",
+                                  (unsigned long long) (request_ic.crit_us - ic_prev.crit_us));
+                std::snprintf(storage_txt, sizeof(storage_txt), "%s%s%s%s", os_read, faults, expert, wait);
+            }
             if (yielded_at >= 0) std::printf("YIELDED %d %lld\n", yielded_slot, (long long) yielded_at);
             std::printf("DONE %lld %lld %.1f %.1f %s %lld %lld %lld %lld %lld %lld %lld %.1f %lld %lld%s chunk=%lld "
-                        "experts_streamed=%lld\n",
+                        "experts_streamed=%lld%s\n",
                         (long long) produced_n,
                         (long long) n, prompt_ms, decode_ms, finish, (long long) draft_accepted, (long long) draft_offered,
                         (long long) resume, (long long) req_hits, (long long) req_look,
                         (long long) (src.ram_reads() - ram0), (long long) (src.file_reads() - files0),
                         (double) (src.file_read_bytes() - file_bytes0) / 1e6, (long long) read_n,
                         (long long) req_offload, chain_txt, (long long) req_chunk,
-                        (long long) (sp.chain_experts_streamed() - streamed0));
+                        (long long) (sp.chain_experts_streamed() - streamed0), storage_txt);
             std::fflush(stdout);
             if (admit_slot >= 0) {   // --batch: BADM <slot> <1 = continues in the batch windows | 0 = done>
                 bool cont = !cancelled && produced_n == 1 && admit_max_new > 1 && std::strcmp(finish, "length") == 0 &&
@@ -25461,12 +25486,9 @@ int main(int argc, char** argv) {
                              src.gguf_mode() ? " (the GGUF in place)" : "");
                 // what the OS did for this request (since the previous one): the drive's share of the file tier's reads
                 // against the page cache's, and what the I/O path did about it
-                static strata::platform::ProcIo io_prev;
-                static strata::core::FileExpertSource::IoCounters ic_prev;
-                static uint64_t fb_prev = 0;
-                const strata::platform::ProcIo io_now = strata::platform::proc_io_sample();
-                const strata::core::FileExpertSource::IoCounters ic = src.io_counters();
-                const uint64_t fb = src.file_read_bytes();
+                const auto io_now = tag_storage ? request_io : strata::platform::proc_io_sample();
+                const auto ic = tag_storage ? request_ic : src.io_counters();
+                const uint64_t fb = tag_storage ? request_fb : src.file_read_bytes();
                 if (io_now.valid) {
                     std::fprintf(stderr, "strata serve: file tier I/O this request: the OS read %.1f MB from storage (%llu major faults) for "
                                          "%.1f MB of expert reads", (double) (io_now.read_bytes - io_prev.read_bytes) / 1e6,
