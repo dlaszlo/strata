@@ -2,6 +2,7 @@
 #include "strata/core/foresight_swap.hpp"
 #include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
+#include "strata/platform/memory.hpp"
 
 #if defined(STRATA_NATIVE_EXPERTS)
 #include "strata/kernels/cpu/native_expert.hpp"
@@ -826,6 +827,43 @@ void test_host_memory() {
 #endif
 }
 
+void test_request_io_deltas() {
+    using strata::core::FileExpertSource;
+    using strata::platform::ProcIo;
+    const ProcIo startup{true, 31'576'670'208, 500};
+    const ProcIo first_end{true, 31'580'106'752, 502};
+    const ProcIo first = first_end.since(startup);
+    require(first.valid && first.read_bytes == 3'436'544 && first.major_faults == 2, "first request included startup I/O");
+    const ProcIo second_start{true, first_end.read_bytes + 4096, 503};
+    const ProcIo second = second_start.since(second_start);
+    require(second.valid && second.read_bytes == 0 && second.major_faults == 0, "idle I/O leaked into the next request");
+    require(!first_end.since({}).valid && !ProcIo{}.since(startup).valid && !startup.since(first_end).valid,
+            "an unavailable or regressing process sample produced a delta");
+
+    using Io = FileExpertSource::IoCounters;
+    uint64_t Io::* const counters[] = {
+        &Io::cached_bytes, &Io::uncached_bytes, &Io::pread_bytes, &Io::pread_us, &Io::pread_n,
+        &Io::pf_demand, &Io::pf_jobs, &Io::pf_read_blobs, &Io::pf_resident_skips, &Io::pf_dropped,
+        &Io::pf_used, &Io::pf_unused, &Io::crit_us, &Io::crit_n, &Io::pf_bytes, &Io::pf_used_bytes,
+        &Io::pf_late, &Io::pf_rej_conf, &Io::pf_rej_budget,
+    };
+    Io start, end;
+    uint64_t increment = 0;
+    for (auto counter : counters) {
+        start.*counter = 10'000 + increment;
+        end.*counter = start.*counter + increment;
+        ++increment;
+    }
+    start.pf_budget_bytes = 16ull << 20;
+    end.pf_budget_bytes = 32ull << 20;
+    const Io delta = end.since(start);
+    increment = 0;
+    for (auto counter : counters)
+        require(delta.*counter == increment++, "expert I/O counter used the wrong baseline");
+    require(delta.pf_budget_bytes == end.pf_budget_bytes, "the current prefetch budget was treated as a counter");
+    std::cout << "request I/O: first request 3436544 B / 2 major faults; next request 0 B / 0 major faults; expert deltas PASS\n";
+}
+
 // STRATA_IO_PREFETCH: the experts.bin file tier hands out the same bytes with the Linux I/O path on (whole-blob
 // preads, the read-ahead workers, the mapping for cached blobs), however the reads and the predictions interleave.
 void test_io_prefetch() {
@@ -851,6 +889,22 @@ void test_io_prefetch() {
     }
     FileExpertSource source;
     require(source.open(dir.path.string(), layers, experts, err), "could not map the synthetic pack: " + err);
+#if defined(__linux__)
+    source.set_io_stats(true);
+    std::vector<uint8_t> startup_copy((size_t) BLOB);
+    require(source.copy_blob(0, 0, startup_copy.data()), "startup copy failed");
+    const auto file_start = source.file_read_bytes();
+    const auto io_start = source.io_counters(false);
+    const auto proc_start = strata::platform::proc_io_sample();
+    require(file_start == BLOB && io_start.cached_bytes + io_start.uncached_bytes == BLOB, "startup copy was not counted");
+    require(source.copy_blob(0, 1, startup_copy.data()), "request copy failed");
+    const auto io = source.io_counters(false).since(io_start);
+    require(source.file_read_bytes() - file_start == BLOB && io.cached_bytes + io.uncached_bytes == BLOB,
+            "request copy included startup bytes");
+    if (proc_start.valid)
+        require(strata::platform::proc_io_sample().since(proc_start).valid, "live process I/O samples regressed");
+    std::cout << "request I/O: one mapped expert copy after startup PASS\n";
+#endif
     source.set_io_prefetch(true, 3);
 #if defined(__linux__)
     require(source.io_prefetch() && source.warms(), "io prefetch did not turn on");
@@ -1169,6 +1223,11 @@ void test_replace_resident(bool pin) {
 
 int main(int argc, char** argv) {
     try {
+        if (argc == 2 && std::string(argv[1]) == "--request-io") {
+            test_request_io_deltas();
+            test_io_prefetch();
+            return 0;
+        }
         test_complement_plan();
         test_resident_lend_region();
         test_split_lend_regions();
@@ -1181,6 +1240,7 @@ int main(int argc, char** argv) {
         test_host_memory();
         test_canonical_layout();
         test_unbuffered_reads();
+        test_request_io_deltas();
         test_io_prefetch();
 #if defined(STRATA_NATIVE_EXPERTS)
         test_native_variable_layout();

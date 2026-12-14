@@ -13148,7 +13148,6 @@ int main(int argc, char** argv) {
         for (int r = 0; r < drive.d.remote_count; ++r) prefill_helpers.push_back(drive.d.remote[r]);
         std::unique_ptr<strata::core::RemotePrefillSource> prefill_helper_src;
         strata::core::ExpertSource* prefill_src = srcp;
-        uint64_t helper_blobs_before = 0, helper_bytes_before = 0;
         if (const char* hv = std::getenv("STRATA_PREFILL_HELPER_SOURCE"); hv != nullptr && std::atoi(hv) != 0 &&
             srcp != nullptr && !multi_gpu && stages.empty() && o.batch <= 0 && !prefill_helpers.empty()) {
             prefill_helper_src = std::make_unique<strata::core::RemotePrefillSource>(*srcp, prefill_helpers);
@@ -19779,6 +19778,18 @@ int main(int argc, char** argv) {
                 if (!pump(false)) return false;
             return pmtp_settle();
         };
+        const bool file_tier = srcp == &src;
+        const bool tag_storage = file_tier && o.batch <= 0 && std::getenv("STRATA_MEASURE_STORAGE") != nullptr;
+        const bool cold_log = std::getenv("STRATA_COLD_OVERLAP") != nullptr || std::getenv("STRATA_IO_STATS") != nullptr;
+        struct ColdReads {
+            int64_t direct, layers, pending, ready, batches;
+            double read_ms, ready_ms, cold_ms, wait_ms, hidden_ms;
+        };
+        auto cold_reads = [&]() -> ColdReads {
+            const auto& d = drive.d;
+            return {d.cold_zc, d.cold_layers, d.cold_pending, d.cold_ready, d.cold_batches,
+                    d.ms_cold_r, d.ms_cold_cr, d.ms_cold_cc, d.ms_cold_wait, d.ms_cold_hide};
+        };
         for (;;) {
             line_drain_ms = 0.0;
             strata::core::manifest::instance().flush_if_dirty("request");   // STRATA_MANIFEST: what the last request added (a no-op when off)
@@ -20207,17 +20218,23 @@ int main(int argc, char** argv) {
             }
             const bool geni = bgen_rewritten ? bgen_img : (line.rfind("GENI ", 0) == 0);
             const bool is_gen = bgen_rewritten || geni || line.rfind("GEN ", 0) == 0;
-            if (is_gen) {
-                refresh_file_tier();
-                if (dc_learning || dc_calib) {   // the request's arrival, before its prompt is read: a pause since the last one ended starts a new busy run
-                    const Clock::time_point dc_now = Clock::now();
-                    if (strata::spec::CostLearner::starts_busy_run(dc_seen_request, std::chrono::duration<double>(dc_now - dc_last_end).count(), dc_learning)) dc_busy_since = dc_now;
-                    dc_seen_request = true;
-                }
-            }
             if (!is_gen) {
                 std::printf("ERR expected: GEN <max_new> <id,id,...> or GENI <max_new> <file> <id,id,...>\n");
                 continue;
+            }
+            // After between-request upkeep, before prompt work (including loading GENI embeddings).
+            const auto io_start = file_tier ? strata::platform::proc_io_sample() : strata::platform::ProcIo{};
+            const auto ic_start = io_start.valid ? src.io_counters(false) : strata::core::FileExpertSource::IoCounters{};
+            const uint64_t file_start = file_tier ? src.file_read_bytes() : 0;
+            const ColdReads cold_start = cold_log ? cold_reads() : ColdReads{};
+            const uint64_t helper_blobs_before = prefill_helper_src ? prefill_helper_src->helper_blobs() : 0;
+            const uint64_t helper_bytes_before = prefill_helper_src ? prefill_helper_src->helper_bytes() : 0;
+            ck_from_pool = ck_fresh = 0;
+            refresh_file_tier();
+            if (dc_learning || dc_calib) {   // the request's arrival, before its prompt is read: a pause since the last one ended starts a new busy run
+                const Clock::time_point dc_now = Clock::now();
+                if (strata::spec::CostLearner::starts_busy_run(dc_seen_request, std::chrono::duration<double>(dc_now - dc_last_end).count(), dc_learning)) dc_busy_since = dc_now;
+                dc_seen_request = true;
             }
             char* endp = bgen_rewritten ? bgen_tail : nullptr;
             const long long max_new = bgen_rewritten ? 1LL : std::strtoll(line.c_str() + (geni ? 5 : 4), &endp, 10);
@@ -23358,7 +23375,7 @@ int main(int argc, char** argv) {
             const int64_t dt_sw0 = ajob ? a_swapped : adapt_nswaps;
             int64_t dec_windows = 0, dec_T = 0;
             const int64_t decode_hits0 = drive.d.cache_hits;
-            // CS-T: the RAM and file tiers of this request (the mmap source; 0 with the arena)
+            // CS-T: the RAM and file tiers of this request's decode (the mmap source; 0 with the arena)
             const int64_t ram0 = src.ram_reads(), files0 = src.file_reads();
             const uint64_t file_bytes0 = src.file_read_bytes();
             const int64_t decode_look0 = drive.d.cache_hits + drive.d.cache_admitted + drive.d.cache_refused;
@@ -25216,30 +25233,21 @@ int main(int argc, char** argv) {
             if (fol != nullptr && fol_rows > 0)
                 std::fprintf(stderr, "strata follow: %lld rows on the forced text, %lld of their picks were the forced token (%.2f%%)\n",
                              (long long) fol_rows, (long long) fol_same, 100.0 * (double) fol_same / (double) fol_rows);
-            static strata::platform::ProcIo io_prev;
-            static strata::core::FileExpertSource::IoCounters ic_prev;
-            static uint64_t fb_prev = 0;
-            static const bool measure_storage = std::getenv("STRATA_MEASURE_STORAGE") != nullptr;
-            const bool tag_storage = measure_storage && o.batch <= 0 && srcp == &src;
-            const auto request_io = tag_storage ? strata::platform::proc_io_sample() : strata::platform::ProcIo{};
-            const auto request_ic = tag_storage ? src.io_counters() : strata::core::FileExpertSource::IoCounters{};
-            const uint64_t request_fb = tag_storage ? src.file_read_bytes() : 0;
+            const auto request_io = tag_storage && io_start.valid ? strata::platform::proc_io_sample().since(io_start)
+                                                                  : strata::platform::ProcIo{};
+            const auto request_ic = request_io.valid && src.io_stats() ? src.io_counters().since(ic_start)
+                                                                      : strata::core::FileExpertSource::IoCounters{};
+            const uint64_t file_end = src.file_read_bytes();
             char storage_txt[256] = "";
-            if (request_io.valid) {
-                char os_read[64] = "", faults[64] = "", expert[64] = "", wait[64] = "";
-                if (request_io.read_bytes >= io_prev.read_bytes)
-                    std::snprintf(os_read, sizeof(os_read), " storage_os_bytes=%llu",
-                                  (unsigned long long) (request_io.read_bytes - io_prev.read_bytes));
-                if (request_io.major_faults >= io_prev.major_faults)
-                    std::snprintf(faults, sizeof(faults), " storage_major_faults=%llu",
-                                  (unsigned long long) (request_io.major_faults - io_prev.major_faults));
-                if (request_fb >= fb_prev)
-                    std::snprintf(expert, sizeof(expert), " storage_expert_bytes=%llu",
-                                  (unsigned long long) (request_fb - fb_prev));
-                if (src.io_prefetch() && request_ic.crit_us >= ic_prev.crit_us)
+            if (tag_storage && request_io.valid) {
+                char wait[64] = "";
+                if (src.io_prefetch())
                     std::snprintf(wait, sizeof(wait), " storage_decode_wait_us=%llu",
-                                  (unsigned long long) (request_ic.crit_us - ic_prev.crit_us));
-                std::snprintf(storage_txt, sizeof(storage_txt), "%s%s%s%s", os_read, faults, expert, wait);
+                                  (unsigned long long) request_ic.crit_us);
+                std::snprintf(storage_txt, sizeof(storage_txt),
+                              " storage_os_bytes=%llu storage_major_faults=%llu storage_expert_bytes=%llu%s",
+                              (unsigned long long) request_io.read_bytes, (unsigned long long) request_io.major_faults,
+                              (unsigned long long) (file_end - file_start), wait);
             }
             if (yielded_at >= 0) std::printf("YIELDED %d %lld\n", yielded_slot, (long long) yielded_at);
             std::printf("DONE %lld %lld %.1f %.1f %s %lld %lld %lld %lld %lld %lld %lld %.1f %lld %lld%s chunk=%lld "
@@ -25248,7 +25256,7 @@ int main(int argc, char** argv) {
                         (long long) n, prompt_ms, decode_ms, finish, (long long) draft_accepted, (long long) draft_offered,
                         (long long) resume, (long long) req_hits, (long long) req_look,
                         (long long) (src.ram_reads() - ram0), (long long) (src.file_reads() - files0),
-                        (double) (src.file_read_bytes() - file_bytes0) / 1e6, (long long) read_n,
+                        (double) (file_end - file_bytes0) / 1e6, (long long) read_n,
                         (long long) req_offload, chain_txt, (long long) req_chunk,
                         (long long) (sp.chain_experts_streamed() - streamed0), storage_txt);
             std::fflush(stdout);
@@ -25439,7 +25447,6 @@ int main(int argc, char** argv) {
             if (ck_from_pool + ck_fresh > 0)
                 std::fprintf(stderr, "strata serve: checkpoint pool: this request took %zu checkpoint%s ready from the pool and allocated %zu fresh\n",
                              ck_from_pool, ck_from_pool == 1 ? "" : "s", ck_fresh);
-            ck_from_pool = ck_fresh = 0;
             {   // AMD on Linux: the time the driver kept the GPU paused inside this request, when it is worth a line
                 const std::string pause_line = strata::core::gpu_pause_request_line(g_req_gpu_pause_ms.load(), gpu_pause_now());
                 if (!pause_line.empty()) std::fprintf(stderr, "%s\n", pause_line.c_str());
@@ -25496,35 +25503,28 @@ int main(int argc, char** argv) {
                              (unsigned long long)src.rotated_exchanges(),
                              (unsigned long long)src.avoided_exchange_copy_bytes());
             // CS-T: the tiers, cumulative - GPU cache hits (the decode lookups above), RAM copy, files (SSD / OS cache)
-            if (srcp == &src) {
+            if (file_tier) {
                 std::fprintf(stderr, "strata serve: expert tiers: GPU %lld hits this request; since the start RAM %lld blobs, files %lld blobs "
                                      "%.1f MB read%s\n", (long long) req_hits, (long long) src.ram_reads(),
                              (long long) src.file_reads(), (double) src.file_read_bytes() / 1e6,
                              src.gguf_mode() ? " (the GGUF in place)" : "");
-                // what the OS did for this request (since the previous one): the drive's share of the file tier's reads
-                // against the page cache's, and what the I/O path did about it
-                const auto io_now = tag_storage ? request_io : strata::platform::proc_io_sample();
-                const auto ic = tag_storage ? request_ic : src.io_counters();
-                const uint64_t fb = tag_storage ? request_fb : src.file_read_bytes();
-                if (io_now.valid) {
+                const auto io = tag_storage || !io_start.valid ? request_io : strata::platform::proc_io_sample().since(io_start);
+                if (io.valid) {
+                    const auto ic = tag_storage ? request_ic : src.io_counters().since(ic_start);
+                    const uint64_t file_bytes = (tag_storage ? file_end : src.file_read_bytes()) - file_start;
                     std::fprintf(stderr, "strata serve: file tier I/O this request: the OS read %.1f MB from storage (%llu major faults) for "
-                                         "%.1f MB of expert reads", (double) (io_now.read_bytes - io_prev.read_bytes) / 1e6,
-                                 (unsigned long long) (io_now.major_faults - io_prev.major_faults), (double) (fb - fb_prev) / 1e6);
+                                         "%.1f MB of expert reads", (double) io.read_bytes / 1e6,
+                                 (unsigned long long) io.major_faults, (double) file_bytes / 1e6);
                     if (src.io_stats())
                         std::fprintf(stderr, "; page cache held %.1f MB at the read, not %.1f MB",
-                                     (double) (ic.cached_bytes - ic_prev.cached_bytes) / 1e6,
-                                     (double) (ic.uncached_bytes - ic_prev.uncached_bytes) / 1e6);
+                                     (double) ic.cached_bytes / 1e6, (double) ic.uncached_bytes / 1e6);
                     if (src.io_prefetch())
                         std::fprintf(stderr, "; io prefetch: %llu read ahead (%.1f MB by pread), %llu used, %llu unused, %llu skipped "
                                              "(cached), %llu dropped; decode waited %.1f ms in %llu fetches",
-                                     (unsigned long long) (ic.pf_read_blobs - ic_prev.pf_read_blobs),
-                                     (double) (ic.pread_bytes - ic_prev.pread_bytes) / 1e6,
-                                     (unsigned long long) (ic.pf_used - ic_prev.pf_used),
-                                     (unsigned long long) (ic.pf_unused - ic_prev.pf_unused),
-                                     (unsigned long long) (ic.pf_resident_skips - ic_prev.pf_resident_skips),
-                                     (unsigned long long) (ic.pf_dropped - ic_prev.pf_dropped),
-                                     (double) (ic.crit_us - ic_prev.crit_us) / 1e3,
-                                     (unsigned long long) (ic.crit_n - ic_prev.crit_n));
+                                     (unsigned long long) ic.pf_read_blobs, (double) ic.pread_bytes / 1e6,
+                                     (unsigned long long) ic.pf_used, (unsigned long long) ic.pf_unused,
+                                     (unsigned long long) ic.pf_resident_skips, (unsigned long long) ic.pf_dropped,
+                                     (double) ic.crit_us / 1e3, (unsigned long long) ic.crit_n);
                     if (src.io_prefetch() && src.gate_on())   // 149 STRATA_IO_PF_GATE: the decode's held share, the gate
                         std::fprintf(stderr, "; decode gate: cache room %.2f of the experts, read-ahead used %.0f%%, page cache "
                                              "held %.0f%% of the decode's reads (EWMA), %s, closed in %lld windows so far, %lld flips",
@@ -25534,36 +25534,26 @@ int main(int argc, char** argv) {
                     if (src.io_prefetch())   // 149-prefetch: bytes read ahead, of them used before their demand; the scheduler's drops
                         std::fprintf(stderr, "; read ahead %.1f MB, %.1f MB of it used; %llu late, %llu not admitted (confidence), "
                                              "%llu (budget %.0f MB/window)",
-                                     (double) (ic.pf_bytes - ic_prev.pf_bytes) / 1e6,
-                                     (double) (ic.pf_used_bytes - ic_prev.pf_used_bytes) / 1e6,
-                                     (unsigned long long) (ic.pf_late - ic_prev.pf_late),
-                                     (unsigned long long) (ic.pf_rej_conf - ic_prev.pf_rej_conf),
-                                     (unsigned long long) (ic.pf_rej_budget - ic_prev.pf_rej_budget),
+                                     (double) ic.pf_bytes / 1e6, (double) ic.pf_used_bytes / 1e6,
+                                     (unsigned long long) ic.pf_late, (unsigned long long) ic.pf_rej_conf,
+                                     (unsigned long long) ic.pf_rej_budget,
                                      (double) ic.pf_budget_bytes / 1048576.0);
                     std::fprintf(stderr, "\n");
-                    io_prev = io_now;
-                    ic_prev = ic;
-                    fb_prev = fb;
                 }
             }
-            static const bool cold_log = std::getenv("STRATA_COLD_OVERLAP") != nullptr || std::getenv("STRATA_IO_STATS") != nullptr;
-            if (drive.d.cold_mode != 0 && cold_log) {   // 149-cold STRATA_COLD_OVERLAP: this request's layers that had a blob to read
-                static strata::core::ExpertDispatch cp;
-                const strata::core::ExpertDispatch& c = drive.d;
-                const double nl = (double) std::max<int64_t>(1, c.cold_layers - cp.cold_layers);
+            if (cold_log && drive.d.cold_mode != 0) {   // 149-cold STRATA_COLD_OVERLAP: this request's layers that had a blob to read
+                const ColdReads c = cold_reads();
+                const double nl = (double) std::max<int64_t>(1, c.layers - cold_start.layers);
+                const double wait_ms = c.wait_ms - cold_start.wait_ms;
                 std::fprintf(stderr, "strata serve: cold reads (STRATA_COLD_OVERLAP=%d) this request: %lld experts from the mapping "
                                      "directly; %lld layers with a blob to "
                                      "read (%lld such experts, %lld ready beside them, %lld pool batches); per such layer: "
                                      "R %.3f ms, C_r %.3f ms, C_c %.3f ms, the decode waited %.3f ms; total waited %.1f ms, min(R, C_r) %.1f ms\n",
-                             c.cold_mode, (long long) (c.cold_zc - cp.cold_zc), (long long) (c.cold_layers - cp.cold_layers),
-                             (long long) (c.cold_pending - cp.cold_pending), (long long) (c.cold_ready - cp.cold_ready),
-                             (long long) (c.cold_batches - cp.cold_batches),
-                             (c.ms_cold_r - cp.ms_cold_r) / nl, (c.ms_cold_cr - cp.ms_cold_cr) / nl,
-                             (c.ms_cold_cc - cp.ms_cold_cc) / nl, (c.ms_cold_wait - cp.ms_cold_wait) / nl,
-                             c.ms_cold_wait - cp.ms_cold_wait, c.ms_cold_hide - cp.ms_cold_hide);
-                cp.cold_layers = c.cold_layers; cp.cold_pending = c.cold_pending; cp.cold_ready = c.cold_ready; cp.cold_zc = c.cold_zc;
-                cp.cold_batches = c.cold_batches; cp.ms_cold_r = c.ms_cold_r; cp.ms_cold_cr = c.ms_cold_cr;
-                cp.ms_cold_cc = c.ms_cold_cc; cp.ms_cold_wait = c.ms_cold_wait; cp.ms_cold_hide = c.ms_cold_hide;
+                             drive.d.cold_mode, (long long) (c.direct - cold_start.direct), (long long) (c.layers - cold_start.layers),
+                             (long long) (c.pending - cold_start.pending), (long long) (c.ready - cold_start.ready),
+                             (long long) (c.batches - cold_start.batches),
+                             (c.read_ms - cold_start.read_ms) / nl, (c.ready_ms - cold_start.ready_ms) / nl,
+                             (c.cold_ms - cold_start.cold_ms) / nl, wait_ms / nl, wait_ms, c.hidden_ms - cold_start.hidden_ms);
             }
             // STRATA_SPLIT_TIMING: where each verify stage's host time went, cumulative per window since the start
             // (waiting for its GPU to ring a layer, the CPU pool and plan per layer, staging the window)
@@ -25621,8 +25611,6 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata serve: prefill helper source: %lld blobs / %.1f MiB taken from a helper's "
                                      "cache in this request\n",
                              (long long) (blobs - helper_blobs_before), (double) (bytes - helper_bytes_before) / 1048576.0);
-                helper_blobs_before = blobs;
-                helper_bytes_before = bytes;
             }
         }
         save_profile("exit");   // #477: QUIT, or the server closed stdin
@@ -25641,6 +25629,13 @@ int main(int argc, char** argv) {
 
     // ---- plan v0.3 P5: the prompt's conditioning positions [0, n_prompt - 1) in batched chunks.  The token loop
     // then starts at the last prompt position, whose prediction is the first generated token.
+    const bool cli_file_tier = srcp == &src;
+    const uint64_t cli_file_copies_start = cli_file_tier ? src.file_read_bytes() - src.file_blob_bytes() : 0;
+    const int64_t cli_files_start = cli_file_tier ? src.file_reads() : 0;
+    const int64_t cli_exchanges_start = cli_file_tier ? src.exchanges() : 0;
+    const auto cli_io_start = cli_file_tier && src.io_stats() ? src.io_counters(false)
+                                                            : strata::core::FileExpertSource::IoCounters{};
+    const int64_t cli_reads_start = o.stats && srcp != nullptr ? srcp->reads() : 0;
     int64_t pos_start = 0;
     int64_t spec_pos = strata::spec::kSpecNotStarted;   // plan v0.3 P6: where the speculative loop starts (0 is a real position: a 1-token prompt on a native pack)
     strata::prefill::Prefill prefill;
@@ -26305,6 +26300,11 @@ int main(int argc, char** argv) {
         const int64_t files0 = src.file_reads(), ram0 = src.ram_reads();
         const uint64_t fbytes0 = src.file_blob_bytes(), fall0 = src.file_read_bytes();
         const double fms0 = src.file_ms();
+        const uint64_t crit_us0 = src.io_stats() ? src.io_counters(false).crit_us : 0;
+        const int64_t warmed0 = drive.d.lookahead != nullptr ? src.warmed() : 0;
+        const int64_t warmed_hits0 = drive.d.lookahead != nullptr ? src.warmed_hits() : 0;
+        const int64_t lookahead_skipped0 = drive.d.lookahead != nullptr ? drive.d.lookahead->skipped() : 0;
+        const double lookahead_ms0 = drive.d.lookahead != nullptr ? drive.d.lookahead->busy_ms() : 0;
         {
             // Issue #4870: coverage-based adaptive defaults in non-serve decode path as well.
             const int64_t total_pairs = g.n_layers * g.n_expert;
@@ -27216,7 +27216,7 @@ int main(int argc, char** argv) {
         if (src.complement_ready())
             std::printf("%-24s %.2f GiB of experts in RAM, %lld exchanged with the VRAM tier, %lld blob reads from "
                         "the file\n", "resident RAM", (double) src.resident_bytes() / 1073741824.0,
-                        (long long) src.exchanges(), (long long) src.file_reads());
+                        (long long) (src.exchanges() - cli_exchanges_start), (long long) (src.file_reads() - cli_files_start));
         if (srcp == &src) {  // CS-T: the RAM and file tiers (the GPU cache's share is the hit rate above)
             const double fms = src.file_ms() - fms0, fmb = (double) (src.file_blob_bytes() - fbytes0) / 1e6;
             std::printf("%-24s decode: RAM %lld blobs, files %lld blobs, %.1f MB read from the files (%.2f MB/round, "
@@ -27224,9 +27224,10 @@ int main(int argc, char** argv) {
                         "expert tiers", (long long) (src.ram_reads() - ram0), (long long) (src.file_reads() - files0),
                         fmb, rounds > 0 ? fmb / rounds : 0.0, rounds > 0 ? fms / rounds : 0.0,
                         fms > 0 ? fmb / fms : 0.0, src.gguf_mode() ? " (the GGUF in place)" : "",
-                        (double) (fall0 - fbytes0) / 1e6);
+                        (double) (fall0 - fbytes0 - cli_file_copies_start) / 1e6);
             if (src.io_stats()) {
-                const strata::core::FileExpertSource::IoCounters ic = src.io_counters();
+                const auto io_end = src.io_counters(false);
+                const auto ic = io_end.since(cli_io_start);
                 std::printf("%-24s file reads: page cache held %.1f MB, not %.1f MB (mincore at the read); io prefetch %s: "
                             "%llu read ahead, %llu used, %llu unused, %llu skipped (cached), %llu dropped; pread %.1f MB in %llu calls "
                             "(%.2f ms each); decode waited %.1f ms/round in the fetches\n", "io path",
@@ -27235,15 +27236,18 @@ int main(int argc, char** argv) {
                             (unsigned long long) ic.pf_unused, (unsigned long long) ic.pf_resident_skips,
                             (unsigned long long) ic.pf_dropped, (double) ic.pread_bytes / 1e6,
                             (unsigned long long) ic.pread_n, ic.pread_n > 0 ? (double) ic.pread_us / 1e3 / (double) ic.pread_n : 0.0,
-                            rounds > 0 ? (double) ic.crit_us / 1e3 / rounds : 0.0);
+                            rounds > 0 ? (double) (io_end.crit_us - crit_us0) / 1e3 / rounds : 0.0);
             }
-            if (drive.d.lookahead != nullptr)
+            if (drive.d.lookahead != nullptr) {
+                const int64_t warmed_hits = src.warmed_hits() - warmed_hits0;
+                const int64_t file_reads = src.file_reads() - files0;
                 std::printf("%-24s %lld experts warmed, %lld of the file tier's %lld blob reads had been warmed (%.1f%%); "
                             "predictor %.1f ms/round on its thread, %lld layers skipped (still busy)\n", "routing prefetch",
-                            (long long) src.warmed(), (long long) src.warmed_hits(),
-                            (long long) (src.file_reads() - files0),
-                            src.file_reads() > files0 ? 100.0 * (double) src.warmed_hits() / (double) (src.file_reads() - files0) : 0.0,
-                            rounds > 0 ? drive.d.lookahead->busy_ms() / rounds : 0.0, (long long) drive.d.lookahead->skipped());
+                            (long long) (src.warmed() - warmed0), (long long) warmed_hits, (long long) file_reads,
+                            file_reads > 0 ? 100.0 * (double) warmed_hits / (double) file_reads : 0.0,
+                            rounds > 0 ? (drive.d.lookahead->busy_ms() - lookahead_ms0) / rounds : 0.0,
+                            (long long) (drive.d.lookahead->skipped() - lookahead_skipped0));
+            }
         }
         if (rounds > 0 && drive.d.pcie_num > 0)
             std::printf("%-24s %.2f distinct experts per layer read over PCIe (share %d/256 of the misses)\n",
@@ -27392,7 +27396,7 @@ int main(int argc, char** argv) {
             std::printf("%-24s   wait-park %.3f  drain %.3f  re-park %.3f  ms/token\n",
                         "  pool phases", wp / per, dr / per, rp / per);
         }
-        std::printf("%-24s %lld blobs read\n", "  expert blobs", (long long) srcp->reads());
+        std::printf("%-24s %lld blobs read\n", "  expert blobs", (long long) (srcp->reads() - cli_reads_start));
         for (int r = 0; r < 3; ++r) if (o.expert_cache_remote[(size_t) r] > 0)
             std::printf("  CUDA%d experts           %lld routed entries computed\n",
                         r + 1, (long long) remote_experts[(size_t) r].computed());

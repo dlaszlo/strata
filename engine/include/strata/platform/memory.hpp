@@ -91,6 +91,11 @@ void advise_willneed(int fd, uint64_t offset, uint64_t bytes);
 struct ProcIo {
     bool valid = false;
     uint64_t read_bytes = 0, major_faults = 0;
+
+    ProcIo since(const ProcIo& start) const {
+        if (!valid || !start.valid || read_bytes < start.read_bytes || major_faults < start.major_faults) return {};
+        return {true, read_bytes - start.read_bytes, major_faults - start.major_faults};
+    }
 };
 ProcIo proc_io_sample();
 

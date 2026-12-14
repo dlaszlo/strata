@@ -1055,8 +1055,11 @@ public:
         uint64_t pf_late = 0;                                ///< reads dropped because the decode had reached their layer
         uint64_t pf_rej_conf = 0, pf_rej_budget = 0;         ///< predictions not admitted (STRATA_IO_PF_SCHED)
         uint64_t pf_budget_bytes = 0;                        ///< the current per-window speculative budget (scheduler)
+
+        IoCounters since(const IoCounters& start) const;
     };
-    IoCounters io_counters() const;
+    /// Omit the scheduler's budget gauge when only sampling a baseline.
+    IoCounters io_counters(bool with_budget = true) const;
 
 private:
     const uint8_t* resident_blob(size_t index) const;
