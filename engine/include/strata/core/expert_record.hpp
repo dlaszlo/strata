@@ -63,6 +63,12 @@ struct InkPolicyState {
     std::vector<float> scores, device, previous, batch, snapshot;
 };
 
+struct StrataPolicyState {
+    int swaps = 0, every = 0;
+    double margin = 0, decay = 0;
+    bool async = false;
+};
+
 struct Movement {
     const char* source = "";
     const char* destination = "";
@@ -81,12 +87,42 @@ struct Movement {
     bool admission = false;
     uint64_t completed_ns = 0;
     bool completion_upper_bound = false, submission_lower_bound = false;
+    bool defer_ready = false;  // a later host observation supplies the ready event
 };
 
 struct Counts {
     uint64_t picks = 0, invocations = 0, committed = 0, rejected = 0;
     std::array<uint64_t, lane_count> execution{};
 };
+
+// Observed at the engine's dispatch, copy and verdict boundaries, before serialization.
+struct EngineWork {
+    enum Field { lookups, hits, cpu, staged, peer, tail, copies, drafts, offered, accepted, rejected, count };
+    static constexpr const char* names[] = {"lookups", "hits", "cpu", "staged", "peer", "tail", "copies", "drafts",
+                                            "offered", "accepted", "rejected"};
+    std::array<uint64_t, count> values{};
+    uint64_t& operator[](Field field) { return values[field]; }
+    void add(const EngineWork& work) {
+        for (size_t i = 0; i < values.size(); ++i) values[i] += work.values[i];
+    }
+};
+
+// The same counters printed by DONE for a fresh solo text request.
+struct EngineReceipt {
+    int64_t prompt = 0, generated = 0;
+    int64_t lookups = 0, hits = 0, offload = 0;
+    int64_t prompt_copies = 0, offered = 0, accepted = 0;
+};
+
+inline bool prompt_device_copy(const Movement& move) {
+    return std::string_view(move.reason).starts_with("prompt-stage") && std::string_view(move.destination) == "card";
+}
+
+inline bool dispatch_copy(const Movement& move) {
+    const std::string_view reason(move.reason);
+    return reason == "fill" || reason == "adaptive-fetch" || reason.starts_with("prompt-stage") ||
+           reason.starts_with("verify-stage-");
+}
 
 inline uint64_t now_ns() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -96,22 +132,26 @@ inline uint64_t now_ns() {
 class Writer {
 public:
     Writer(FILE* file, bool detailed, int experts, int top_k, std::vector<int> visits,
-           std::vector<size_t> bytes, std::vector<Pool> pools, int verify_rows = 64)
-        : file_(file), detailed_(detailed), experts_(experts), top_k_(top_k), verify_rows_(verify_rows),
+           std::vector<size_t> bytes, std::vector<Pool> pools, int verify_rows = 64, int draft_visit = -1)
+        : file_(file), detailed_(detailed), experts_(experts), top_k_(top_k), verify_rows_(verify_rows), draft_visit_(draft_visit),
           visits_(std::move(visits)), bytes_(std::move(bytes)), pools_(std::move(pools)), seen_(4 * experts) {}
 
-    void header(const char* engine, const char* model_build = "", const InkPolicyState& policy = {}) {
-        print("{\"type\":\"header\",\"format\":\"strata-expert-use\",\"version\":1,"
+    void header(const char* engine, const char* model_build = "", const InkPolicyState& policy = {},
+                const StrataPolicyState* strata = nullptr) {
+        engine_work_ = strata != nullptr;
+        print("{\"type\":\"header\",\"format\":\"strata-expert-use\",\"version\":%d,"
               "\"mode\":\"%s\",\"engine\":\"%s\",\"clock\":\"host_monotonic_ns\","
               "\"placement\":\"observed\",\"first_seq\":1,\"model_build\":",
-              detailed_ ? "detailed" : "counters", engine);
+              engine_work_ ? 3 : draft_visit_ >= 0 ? 2 : 1, detailed_ ? "detailed" : "counters", engine);
         string(model_build);
         print(",\"geometry\":{\"top_k\":%d,\"experts\":[", top_k_);
         for (size_t layer = 0; layer < bytes_.size() / experts_; ++layer)
             print("%s%d", layer ? "," : "", experts_);
         print("],\"visit_layers\":[");
         for (size_t v = 0; v < visits_.size(); ++v) print("%s%d", v ? "," : "", visits_[v]);
-        print("]},\"tiers\":[");
+        print("]");
+        if (draft_visit_ >= 0) print(",\"draft_visit\":%d", draft_visit_);
+        print("},\"tiers\":[");
         std::map<std::string, const char*> tiers{{"gpu0", "card"}};
         for (const auto& p : pools_) tiers.emplace(p.tier, p.tier == "ram" ? "ram" : "card");
         bool comma = false;
@@ -153,7 +193,11 @@ public:
             print(",\"bytes\":%zu}", bytes_[key]);
         }
         print("]");
-        if (policy.adaptive || policy.legacy) {
+        if (strata) {
+            print(",\"settings\":{\"swaps\":%d,\"adapt_every\":%d,\"margin\":%.9g,"
+                  "\"decay\":%.9g,\"adapt_async\":%s}", strata->swaps, strata->every,
+                  strata->margin, strata->decay, strata->async ? "true" : "false");
+        } else if (policy.adaptive || policy.legacy) {
             print(",\"settings\":{\"ink_legacy\":%s,\"round_rows\":%d,\"ink_rows_since\":%d,"
                   "\"ink_snapshot_age\":%d,\"ink_legacy_step\":%u,\"ink_snapshot_pending\":%s",
                   policy.legacy ? "true" : "false", policy.round_rows, policy.rows_since,
@@ -192,7 +236,7 @@ public:
     void record_routes(uint64_t sequence, uint64_t stamp, int visit, int stage, int device,
                        const Row* rows, int n, const uint16_t* picks, int* picks_per_row,
                        const std::vector<int>& chunk_ends = {}, int* tail_per_row = nullptr,
-                       uint64_t chunk = 0, uint64_t window = 0, bool chunk_dispatch = true) {
+                       uint64_t chunk = 0, uint64_t window = 0, bool chunk_dispatch = true, uint64_t observed = 0) {
         const int layer = visits_[visit];
         std::fill(seen_.begin(), seen_.end(), 0);
         size_t group = 0;
@@ -241,6 +285,7 @@ public:
         }
         if (!detailed_) return;
         event("route", stamp);
+        if (observed) print(",\"observed_ns\":%llu", ull(observed));
         const bool mixed = std::any_of(rows + 1, rows + n, [&](Row row) { return row.phase != rows[0].phase; });
         print(",\"sequence\":%llu,\"chunk\":%llu", ull(sequence), ull(chunk));
         if (window) print(",\"window\":%llu", ull(window));
@@ -304,24 +349,28 @@ public:
     void record_rows(uint64_t sequence, uint64_t stamp, const Row* rows, int n,
                      const int* counts, int executed_visits, const int* tail = nullptr) {
         uint64_t assignments = 0, bypassed = 0;
-        int full = 0;
+        int full = 0, routed_drafts = 0;
         const int expected = executed_visits * top_k_;
         for (int r = 0; r < n; ++r) {
             auto& req = requests_.at(rows[r].slot);
             const int dropped = tail ? tail[r] : 0;
             ++req.rows[rows[r].phase];
+            routed_drafts += rows[r].phase == draft;
             assignments += counts[r];
             bypassed += dropped;
             req.tail_drops += dropped;
             if (counts[r] != expected) ++req.short_rows;
             if (counts[r] + dropped != expected) ++invalid_;
-            if (executed_visits == int(visits_.size()) && counts[r] == expected) ++full;
+            const int target_visits = draft_visit_ >= 0 ? draft_visit_ : int(visits_.size());
+            if (rows[r].phase != draft && executed_visits == target_visits && counts[r] == expected) ++full;
             else ++req.partial;
         }
         event("forward", stamp);
         print(",\"sequence\":%llu,\"rows\":%d,\"visits\":%d,\"full_rows\":%d,"
-              "\"assignments\":%llu,\"tail_dropped\":%llu,\"partial\":%s}\n",
+              "\"assignments\":%llu,\"tail_dropped\":%llu,\"partial\":%s",
               ull(sequence), n, executed_visits, full, ull(assignments), ull(bypassed), full == n ? "false" : "true");
+        if (routed_drafts) print(",\"routed_draft_rows\":%d", routed_drafts);
+        print("}\n");
     }
 
     void record_policy_step(uint64_t sequence, uint64_t stamp, int rows, bool round) {
@@ -332,6 +381,13 @@ public:
             event("round", stamp);
             print(",\"sequence\":%llu,\"mode\":\"observed\",\"compare\":false}\n", ull(sequence));
         }
+    }
+
+    void record_observed_round(uint64_t sequence, uint64_t stamp, int max_swaps) {
+        if (!detailed_) return;
+        event("round", stamp);
+        print(",\"sequence\":%llu,\"mode\":\"observed\",\"compare\":false,\"max_swaps\":%d}\n",
+              ull(sequence), max_swaps);
     }
 
     void record_commit(int slot, uint64_t sequence, int committed, int rejected, uint64_t stamp,
@@ -396,6 +452,10 @@ public:
             req.refills += card_pool && m.active == 1;
             req.promotions += card_pool && m.key >= 0 && m.pending;
             req.movement_bytes += m.active < 0 ? m.bytes : 0;
+            if (engine_work_) {
+                req.dispatch_copies += dispatch_copy(m);
+                req.prompt_device_copies += prompt_device_copy(m);
+            }
         }
         if (!detailed_) return;
         event(m.active >= 0 ? "capacity" : "movement", stamp);
@@ -443,12 +503,30 @@ public:
             print(",\"slot\":%d,\"%s\":", m.slot, m.pending ? "pending" : "install"); body(m.key);
         }
         print("}\n");
-        if (m.pending) {
-            // Ordered publication on the inference stream, before the next dispatch.
-            event("ready", stamp);
-            print(",\"pool\":"); string(pools_[m.pool].id.c_str());
-            print(",\"slot\":%d}\n", m.slot);
-        }
+        if (m.pending && !m.defer_ready) record_ready(m.pool, m.slot, stamp, engine_work_ ? m.ready_ns : 0);
+    }
+
+    void record_ready(int pool, int slot, uint64_t stamp, uint64_t observed = 0) {
+        if (!detailed_) return;
+        event("ready", stamp);
+        print(",\"pool\":"); string(pools_.at(pool).id.c_str());
+        if (observed) print(",\"ready_ns\":%llu,\"completed_ns\":%llu,"
+                            "\"readiness_upper_bound\":true,\"completion_upper_bound\":true",
+                            ull(observed), ull(observed));
+        print(",\"slot\":%d}\n", slot);
+    }
+
+    void record_engine_work(int slot, const EngineWork& work) {
+        auto it = requests_.find(slot);
+        if (it == requests_.end()) { ++invalid_; return; }
+        it->second.work.add(work);
+    }
+
+    void record_engine_receipt(int slot, EngineReceipt receipt) {
+        auto it = requests_.find(slot);
+        if (it == requests_.end() || it->second.has_receipt) { ++invalid_; return; }
+        it->second.receipt = receipt;
+        it->second.has_receipt = true;
     }
 
     void flush_request(int slot, uint64_t stamp) {
@@ -488,7 +566,21 @@ public:
                 comma = true;
             }
         }
-        print("]}\n");
+        print("]");
+        if (engine_work_) {
+            print(",\"dispatch_copies\":%llu,\"prompt_device_copies\":%llu",
+                  ull(req.dispatch_copies), ull(req.prompt_device_copies));
+            print_work(req.work);
+            if (req.has_receipt) {
+                const auto& r = req.receipt;
+                print(",\"engine_report\":{\"prompt\":%lld,\"generated\":%lld,\"lookups\":%lld,\"hits\":%lld,"
+                      "\"offload\":%lld,\"prompt_copies\":%lld,\"offered\":%lld,\"accepted\":%lld}",
+                      (long long) r.prompt, (long long) r.generated, (long long) r.lookups, (long long) r.hits,
+                      (long long) r.offload, (long long) r.prompt_copies, (long long) r.offered, (long long) r.accepted);
+            }
+            work_total_.add(req.work);
+        }
+        print("}\n");
         requests_.erase(it);
         std::fflush(file_);
     }
@@ -496,16 +588,32 @@ public:
     void end(uint64_t dropped) {
         while (!requests_.empty()) flush_request(requests_.begin()->first, now_ns());
         print("{\"type\":\"end\",\"complete\":%s,\"events\":%llu,\"assignments\":%llu,"
-              "\"dropped_records\":%llu,\"invalid_rows\":%llu}\n",
+              "\"dropped_records\":%llu,\"invalid_rows\":%llu",
               dropped || invalid_ || failed_ ? "false" : "true", ull(events_), ull(assignments_),
               ull(dropped + failed_), ull(invalid_));
+        if (engine_work_) print_work(work_total_);
+        print("}\n");
         std::fflush(file_);
         if (std::ferror(file_)) std::fprintf(stderr, "[expert-use] write failed\n");
     }
 
 private:
+    bool engine_work_ = false;
+    EngineWork work_total_;
+
+    void print_work(const EngineWork& work) {
+        print(",\"engine_work\":{");
+        for (size_t i = 0; i < work.values.size(); ++i)
+            print("%s\"%s\":%llu", i ? "," : "", EngineWork::names[i], ull(work.values[i]));
+        print("}");
+    }
+
     struct Request {
         std::string id;
+        EngineWork work;
+        EngineReceipt receipt;
+        bool has_receipt = false;
+        uint64_t dispatch_copies = 0, prompt_device_copies = 0;
         std::array<std::vector<Counts>, 4> counts;
         std::vector<uint16_t> verify_picks;
         uint64_t verify_sequence = 0;
@@ -545,7 +653,7 @@ private:
 
     FILE* file_;
     bool detailed_;
-    int experts_, top_k_, verify_rows_;
+    int experts_, top_k_, verify_rows_, draft_visit_;
     std::vector<int> visits_;
     std::vector<size_t> bytes_;
     std::vector<Pool> pools_;

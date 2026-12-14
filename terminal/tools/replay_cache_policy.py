@@ -14,7 +14,7 @@ if __name__ == "__main__" and (sys.flags.isolated or getattr(sys.flags, "safe_pa
 
 from cache_replay_engine import ENGINES
 from cache_replay_sim import ALTERNATIVES, Replay, exact_pool, future_card_bounds
-from cache_replay_trace import check_expert_use, read_legacy, read_profile, read_records, read_trace, require, route_groups
+from cache_replay_trace import Trace, check_expert_use, read_legacy, read_profile, read_records, read_trace, require, route_groups
 
 
 def legacy(args):
@@ -323,7 +323,14 @@ def main(argv=None):
         parser.add_argument("trace")
         argv.pop(0)
         def run(args):
-            print(json.dumps(check_expert_use(*read_records(args.trace)), indent=2))
+            header, events, trailer = read_records(args.trace)
+            if header.get("engine") == "strata" and header.get("mode") == "detailed":
+                trace = Trace(header, events, trailer)
+                Replay(trace, "engine", Fraction(1)).run()
+                totals = trace.completeness
+            else:
+                totals = check_expert_use(header, events, trailer)
+            print(json.dumps(totals, indent=2))
             return 0
     elif argv and argv[0] == "detailed":
         parser = argparse.ArgumentParser(description=__doc__, prog="replay_cache_policy.py detailed")

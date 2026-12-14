@@ -228,6 +228,8 @@ class RequestCheck:
     rejected: Counter = field(default_factory=Counter)
     committed_rows: int = 0
     rejected_rows: int = 0
+    offered: int = 0
+    accepted: int = 0
     moves: Counter = field(default_factory=Counter)
 
 
@@ -255,12 +257,18 @@ def check_movement(event, active, pools, tier_kinds):
         moves["promotions"] += tier == "card" and event.get("pending") is not None
         moves["useful_prefetches"] += event.get("unused") is False
         moves["movement_bytes"] += 0 if capacity else integer(event["bytes"], "movement bytes")
+        reason = event["reason"]
+        moves["dispatch_copies"] += reason in ("fill", "adaptive-fetch") or reason.startswith(("prompt-stage", "verify-stage-"))
+        moves["prompt_device_copies"] += reason.startswith("prompt-stage") and event["destination"] == "card"
 
 
 def check_expert_use(header, events, trailer):
     """Check recorder streams independently of the replay placement model."""
-    require(header.get("format") == EXPERT_USE and header.get("version") == 1,
-            "expected strata-expert-use version 1")
+    version = header.get("version")
+    require(header.get("format") == EXPERT_USE and version in (1, 2, 3),
+            "expected strata-expert-use version 1, 2 or 3")
+    engine_work = version == 3
+    require(not engine_work or header.get("engine") == "strata", "engine work requires main Strata")
     require(trailer.get("complete") is True and trailer.get("dropped_records") == 0
             and trailer.get("invalid_rows") == 0, "expert-use stream is incomplete")
     mode = header.get("mode")
@@ -277,8 +285,18 @@ def check_expert_use(header, events, trailer):
     pools = {p["id"]: p for p in header["pools"]}
     movement_fields = ("admissions", "evictions", "ram_admissions", "ram_evictions", "cold_admissions",
                        "cold_evictions", "loans", "refills", "promotions", "movement_bytes", "useful_prefetches")
-    expected = len(layers) * top_k
+    draft_visit = header["geometry"].get("draft_visit")
+    if version == 2 or (engine_work and draft_visit is not None):
+        require(type(draft_visit) is int and draft_visit == len(layers) - 1 and draft_visit > 0,
+                "invalid routed draft visit")
+    else:
+        require(draft_visit is None, "draft visit requires version 2")
+    target_visits = len(layers) - (draft_visit is not None)
+    expected = target_visits * top_k
     active, pending, route_visits = {}, {}, {}
+    pending_moves = set()
+    engine_totals = Counter()
+    routed_drafts = dense_drafts = draft_picks = 0
     rows_per_phase = Counter()
     request_count = forwards = full = rows = assignments = request_picks = committed = rejected = 0
     count, timestamp, bypassed = 0, -1, 0
@@ -317,10 +335,17 @@ def check_expert_use(header, events, trailer):
                     branch = info["branch"]
                     req = active[slot]
                     tail = integer(info.get("tail_dropped", 0), "tail-dropped picks")
-                    require(req.name == info["request"] and phase in PHASES and phase != "draft",
+                    require(req.name == info["request"] and phase in PHASES and ((phase == "draft") == (visit == draft_visit)),
                             "unmatched route request or phase")
                     require(1 <= len(body_ids) and len(body_ids) + tail == top_k
                             and len(info["lanes"]) == len(body_ids), "unexpected picks or lanes")
+                    if engine_work:
+                        parent = info["parent"]
+                        require(len(body_ids) == len(set(body_ids)), "duplicate expert in one row")
+                        require(type(branch) is int and type(parent) is int and
+                                (branch == parent == -1 if phase != "verify" else
+                                 branch == 0 and parent == -1 or 0 <= parent < branch),
+                                "invalid verification parent")
                     for expert, lane in zip(body_ids, info["lanes"]):
                         geometry.body((layers[visit], expert))
                         require(integer(lane, "execution lane") < len(EXECUTION) and lane != 7, "invalid execution lane")
@@ -332,7 +357,8 @@ def check_expert_use(header, events, trailer):
                         if phase == "verify":
                             window = pending.setdefault((event["sequence"], slot), {})
                             window.setdefault(branch, Counter())[key] += 1
-                    picks.append((slot, phase, info["position"], branch, info.get("chunk"), len(body_ids), tail))
+                    picks.append((slot, phase, info["position"], branch, info.get("parent"),
+                                  info.get("chunk"), len(body_ids), tail))
                 route_visits[visit] = picks
             elif kind == "forward":
                 forwards += 1
@@ -342,15 +368,22 @@ def check_expert_use(header, events, trailer):
                 visits = integer(event["visits"], "visit count", 1)
                 p = event["partial"]
                 tail = integer(event.get("tail_dropped", 0), "tail-dropped picks")
-                require(event["sequence"] == forwards and visits <= len(layers) and f <= n
+                require(event["sequence"] == forwards and visits <= target_visits and f <= n
                         and f * expected <= a and a + tail == n * visits * top_k,
                         "forward totals differ from geometry")
+                d = integer(event.get("routed_draft_rows", 0), "routed draft rows")
+                require(d == 0 or (draft_visit is not None and d == n and visits == 1 and not f and not tail),
+                        "invalid routed draft forward")
+                routed_drafts += d
                 if not p:
-                    require(f == n and visits == len(layers) and a == n * expected,
+                    require(f == n and visits == target_visits and a == n * expected,
                             "ordinary forward is incomplete")
                 if detailed:
                     require(len(route_visits) == visits and all(len(r) == n for r in route_visits.values()),
                             "missing detailed routes for forward")
+                    schedule = set(route_visits)
+                    require(schedule == {draft_visit} if d else schedule <= set(range(target_visits)),
+                            "target and draft visits mixed in one forward")
                     first = next(iter(route_visits.values()))
                     work = [0] * n
                     row_tails = [0] * n
@@ -384,12 +417,16 @@ def check_expert_use(header, events, trailer):
                         (req.kept if branch in kept else req.rejected).update(picks)
                 req.committed_rows += n
                 req.rejected_rows += r
+                req.offered += n + r - 1
+                req.accepted += max(0, n - 1)
                 committed += n
                 rejected += r
             elif kind == "draft":
                 req = active[event["slot"]]
                 require(req.name == event["request"] and event["assignments"] == 0, "invalid dense draft")
-                req.rows["draft"] += integer(event["rows"], "draft rows", 1)
+                dense = integer(event["rows"], "draft rows", 1)
+                req.rows["draft"] += dense
+                dense_drafts += dense
             elif kind == "request_end":
                 slot = event["slot"]
                 require(not any(s == slot for _, s in pending), "request totals differ: unresolved verification")
@@ -397,7 +434,8 @@ def check_expert_use(header, events, trailer):
                 require(req.name == event["request"], "unmatched request end")
                 counts = dict(zip(PHASES, event["rows"], strict=True))
                 require(all(type(n) is int and n >= 0 for n in counts.values()), "invalid request rows")
-                require(counts["draft"] == req.rows["draft"], "draft rows differ from request")
+                if detailed or draft_visit is None:
+                    require(counts["draft"] == req.rows["draft"], "draft rows differ from request")
                 require(event.get("committed_rows", req.committed_rows) == req.committed_rows
                         and event.get("rejected_rows", req.rejected_rows) == req.rejected_rows,
                         "request commitment differs from commit events")
@@ -408,11 +446,13 @@ def check_expert_use(header, events, trailer):
                 rows_per_phase.update(counts)
                 request_count += 1
                 keys = set()
+                execution = Counter()
+                decode_execution = Counter()
                 for counter in event["counters"]:
                     phase, layer, visit, expert, picks, invocations, hit, miss, hit_b, miss_b, lanes, kept, gone = counter
                     key = (phase, visit, expert)
                     size = body_bytes[(layer, expert)]
-                    require(phase in PHASES and phase != "draft" and key not in keys
+                    require(phase in PHASES and ((phase == "draft") == (visit == draft_visit)) and key not in keys
                             and layers[visit] == layer and 0 < invocations <= picks
                             and len(lanes) == len(EXECUTION) and sum(lanes) == picks
                             and sum(lanes[:2]) == hit and hit + miss == picks
@@ -425,23 +465,75 @@ def check_expert_use(header, events, trailer):
                                 "per-expert counters differ from ordered routes or kept verification branches")
                     keys.add(key)
                     request_picks += picks
+                    if phase == "draft":
+                        draft_picks += picks
+                    else:
+                        execution.update(dict(enumerate(lanes)))
+                        if phase in ("decode", "verify"):
+                            decode_execution.update(dict(enumerate(lanes)))
+                if engine_work:
+                    copies = integer(event["dispatch_copies"], "dispatch copies")
+                    prompt_copies = integer(event["prompt_device_copies"], "prompt device copies")
+                    if detailed:
+                        require(copies == req.moves["dispatch_copies"]
+                                and prompt_copies == req.moves["prompt_device_copies"],
+                                "dispatch copies differ from movement rows")
+                    cpu = execution[4] + execution[6]
+                    want = dict(lookups=execution[0] + cpu, hits=execution[0], cpu=cpu,
+                                staged=sum(execution[i] for i in (2, 3, 5, 8)), peer=execution[1],
+                                tail=event.get("tail_dropped", 0), copies=copies, drafts=counts["draft"],
+                                offered=req.offered, accepted=req.accepted, rejected=req.offered - req.accepted)
+                    work = event["engine_work"]
+                    for key, value in want.items():
+                        require(integer(work[key], f"engine {key}") == value,
+                                f"engine work differs from recorded rows: {key} ({work[key]} vs {value})")
+                    require(work.keys() == want.keys(), "unknown engine work counter")
+                    engine_totals.update(work)
+                    if "engine_report" in event:
+                        report = event["engine_report"]
+                        require(all(type(value) is int and value >= 0 for value in report.values()),
+                                "invalid engine DONE counters")
+                        require(counts["prompt"] == max(0, report["prompt"] - 1)
+                                and counts["decode"] + req.committed_rows >= report["generated"],
+                                "recorded prompt or generated rows differ from engine DONE")
+                        require(report["prompt_copies"] == prompt_copies and report["accepted"] == req.accepted
+                                and report["offered"] <= req.offered,
+                                "recorded prompt copies or draft verdicts differ from engine DONE")
+                        require(report["hits"] <= decode_execution[0]
+                                and report["lookups"] <= sum(decode_execution[i] for i in (0, 4, 6))
+                                and report["offload"] <= sum(decode_execution[i] for i in (1, 2, 3, 5, 8)),
+                                "recorded decode lanes undercount engine DONE")
                 if detailed:
                     require(keys == req.lanes.keys(), "missing per-expert counter")
             elif kind in ("movement", "capacity"):
                 check_movement(event, active, pools, tier_kinds)
+                if header["engine"] == "strata" and event.get("pending") is not None:
+                    key = (event["pool"], event["slot"])
+                    require(key not in pending_moves, "slot has two pending copies")
+                    pending_moves.add(key)
+            elif kind == "ready" and header["engine"] == "strata":
+                key = (event["pool"], event["slot"])
+                require(key in pending_moves, "ready without a pending copy")
+                pending_moves.remove(key)
             elif kind not in ("ready", "round", "step", "dispatch", "cold_job"):
                 raise ValueError(f"unknown recorder event {kind!r}")
         except (KeyError, ValueError, TypeError, IndexError) as error:
             raise ValueError(f"line {line}: {error}") from error
-    require(not (active or pending or route_visits) and rows > 0 and count == trailer["events"]
+    require(not engine_work or trailer.get("engine_work") == dict(engine_totals),
+            "engine work differs from trailer")
+    require(draft_picks == routed_drafts * top_k, "draft pick total differs from routed drafts")
+    require(not (active or pending or route_visits or pending_moves) and rows > 0 and count == trailer["events"]
             and assignments == request_picks == trailer["assignments"]
             and committed + rejected == rows_per_phase["verify"]
-            and sum(rows_per_phase[p] for p in ("prompt", "decode", "verify")) == rows,
+            and sum(rows_per_phase[p] for p in ("prompt", "decode", "verify")) + routed_drafts == rows
+            and rows_per_phase["draft"] == routed_drafts + dense_drafts,
             "request, verification or assignment totals differ from trailer")
     return dict(complete=True, mode=mode, requests=request_count, forwards=forwards,
-                visits=len(layers), top_k=top_k, full_row_assignments=expected, full_rows=full,
-                partial_rows=rows-full, assignments=assignments, tail_dropped=bypassed, rows=dict(rows_per_phase),
-                committed_rows=committed, rejected_rows=rejected, dropped_records=0)
+                visits=target_visits, top_k=top_k, full_row_assignments=expected, full_rows=full,
+                partial_rows=rows-full, routed_draft_rows=routed_drafts, partial_target_rows=rows-full-routed_drafts,
+                assignments=assignments, tail_dropped=bypassed, rows=dict(rows_per_phase),
+                committed_rows=committed, rejected_rows=rejected, dropped_records=0,
+                **({"engine_work": dict(engine_totals)} if engine_work else {}))
 
 
 class Trace:

@@ -421,7 +421,18 @@ class Replay:
             require(expected == actual, f"{label}: expected {expected!r}, predicted {actual!r}")
 
     def run(self):
-        for sequence, (line, event) in enumerate(self.trace.events):
+        events = self.trace.events
+        native_main = self.trace.observed and self.trace.engine == "strata"
+        if native_main:
+            # Main Strata drains whole forward packets. The placement observation
+            # clock preserves the order of per-stage routes and published copies.
+            def placement_time(entry):
+                event = entry[1]
+                if event["type"] == "ready":
+                    return event.get("ready_ns", event["timestamp_ns"])
+                return event.get("observed_ns", event["timestamp_ns"])
+            events = sorted(events, key=placement_time)
+        for sequence, (line, event) in enumerate(events):
             self.current = []
             kind = event["type"]
             try:
@@ -436,8 +447,18 @@ class Replay:
                             for key, lane in zip(row, info["lanes"]):
                                 self.execution[EXECUTION[lane]] += 1
                                 if self.trace.observed:
-                                    resident = any(key in pool.resident for pool in cards)
-                                    require(resident == (lane < 2), f"card snapshot disagrees with routed body {key}")
+                                    if native_main:
+                                        local = f"gpu{event['device']}"
+                                        on_local = any(pool.tier == local and key in pool.resident for pool in cards)
+                                        if lane == 1:
+                                            require(any(pool.tier != local and key in pool.resident for pool in cards),
+                                                    f"peer lane has no resident body {key}")
+                                        else:
+                                            require(on_local == (lane == 0),
+                                                    f"local card residency disagrees with execution lane for routed body {key}")
+                                    else:
+                                        resident = any(key in pool.resident for pool in cards)
+                                        require(resident == (lane < 2), f"card snapshot disagrees with routed body {key}")
                                     self.summary["checked_card_assignments"] += 1
                 elif kind == "capacity":
                     self.capacity(event)
