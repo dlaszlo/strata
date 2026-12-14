@@ -15,6 +15,7 @@
 #include "strata/kernels/cpu/iq_avx1.hpp"
 #include "strata/kernels/cpu/nvfp4_avx2.hpp"
 #include "strata/kernels/cpu/nvfp4_avx512.hpp"
+#include "act_quant_width.hpp"
 
 #include <atomic>
 #include <cmath>
@@ -53,6 +54,7 @@ inline float bf16f(uint16_t h) {
 
 
 void act_quant_q8_1(const float* x, int n, ActQ& a) {
+    check_act_quant_width(n);
     // The Q8_0 oracle contract (expert.cpp's quantize_oracle_q8_0) is an AVX rounding.  The legacy scalar loop
     // below is what the engine uses; the oracle flag would silently quantize differently here.
     if (oracle_q8_0.load(std::memory_order_relaxed)) unsupported("the Q8_0 oracle activation quantizer");

@@ -3,6 +3,7 @@
 #include "strata/hy4flash_gguf/cpu/native_expert.hpp"
 
 #include "strata/hy4flash_gguf/cpu/own_rows.hpp"
+#include "strata/kernels/cpu/expert.hpp"
 
 #include "own/swiglu_math.hpp"
 
@@ -47,6 +48,12 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
     }
     if (n_ff > kNativeFfMax) {
         err = "native experts: expert width " + std::to_string(n_ff) + " is above the supported " + std::to_string(kNativeFfMax);
+        return false;
+    }
+    // The Q2 down path in the split pool uses the compiled-width ActQ for the intermediate.
+    if (n_ff > kernels::cpu::H) {
+        err = "native experts: expert width " + std::to_string(n_ff) + " exceeds the CPU ActQ capacity of " +
+              std::to_string(kernels::cpu::H);
         return false;
     }
     if (n_embd % rows::block_elems(gu_type) != 0 || n_ff % rows::block_elems(d_type) != 0) {

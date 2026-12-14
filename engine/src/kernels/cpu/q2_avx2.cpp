@@ -8,6 +8,7 @@
 // bit for bit.
 #include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
+#include "act_quant_width.hpp"
 
 #include <immintrin.h>
 
@@ -227,6 +228,7 @@ void bitplane_image(ActQ& a) {
 }  // namespace
 
 void act_quant_q8_1_avx2(const float* x, int n, ActQ& a) {
+    check_act_quant_width(n);
     a.nchunks = n / QKA;
     const __m256 absmask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
     const __m256 half = _mm256_set1_ps(0.5f), mhalf = _mm256_set1_ps(-0.5f), zero = _mm256_setzero_ps();

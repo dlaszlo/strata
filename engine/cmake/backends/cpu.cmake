@@ -651,6 +651,14 @@ if(STRATA_BUILD_TESTS)
   add_test(NAME expert_multi_test COMMAND expert_multi_test)
   set_tests_properties(expert_multi_test PROPERTIES SKIP_RETURN_CODE 77)   # no AVX-512: skipped
 
+  if(UNIX)
+    add_executable(act_quant_width_test src/kernels/cpu/act_quant_width_test.cpp)
+    target_compile_definitions(act_quant_width_test PRIVATE STRATA_TEST_X86=$<BOOL:${STRATA_CPU_X86}>)
+    target_link_libraries(act_quant_width_test PRIVATE strata_kernels_cpu)
+    add_test(NAME act_quant_width_test COMMAND act_quant_width_test)
+    set_tests_properties(act_quant_width_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
+  endif()
+
   # PR #706: the opt-in AVX-2 Q2_0 bit-plane kernel (STRATA_Q2_BITPLANE=1) against the legacy one, bitwise alone/window
   if(STRATA_BUILD_TESTS AND CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|x86_64|x64|X86")
     add_executable(q2_bitplane_parity src/kernels/cpu/q2_bitplane_parity.cpp)
