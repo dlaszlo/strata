@@ -413,6 +413,146 @@ For solo stdin sessions the runner compares prompt copy counts and accepted draf
 a full Qwen3.8 measurement, restore the four shards and run the separate build and prompt
 command above.
 
+## Hy4-Flash expert-use recording
+
+Set `STRATA_EXPERT_RECORD` for `strata-hy4` and optionally set
+`STRATA_EXPERT_RECORD_MODE=detailed`. The engine writes version 3 with
+`engine: "hy4"` and `hy4_format: 2`. A full target row has 41 routed visits
+with 16 picks each.
+The dense DFly2 proposal pass has zero routed assignments. Target verification
+records the tree parents and the target's full `accepted_path`, including
+the anchor. The `kept_rows` prefix survives the stop and length decisions.
+`rejected_rows` counts target rejections. `discarded_rows` counts accepted
+rows cut by stop or length. In the per-expert counters, executed verify
+picks minus kept and rejected picks gives the number on discarded rows.
+Recomputed diagnostic rows count as decode work. The checker reads earlier
+unversioned Hy4 captures with their original verdict accounting.
+
+The `hy4_work` object records target and proposal row counts, generated
+tokens, verifier steps and verdicts, CPU pool pairs and skips, CPU cold-store
+loads, hits, unpadded body bytes and errors, and the engine's tail-skip count.
+The prefill driver supplies the prompt rows it processed, including when a
+request resumes. The forward paths and the speculative loop supply decode,
+verify and draft counts. Offered and accepted draft counts exclude the anchor.
+The engine counts aligned prompt DMA bytes and expert bodies in gather and
+full-layer staging. Its decode PCIe counters supply decode staging bytes and
+copy counts, and its cache supplies the published promotion count. The writer
+emits the observed cold, skip and movement totals in `hy4_dispatch`. The
+checker reconciles them with the engine work and checks the `hy4_work` sum
+at the trailer. The
+`hy4-adaptive`, `hy4-local`, `hy4-peer*`, `hy4-mapped`, `hy4-ram` and
+`hy4-cold` pools give the initial owners of the live tiers. Adaptive fills
+keep publication separate from submission. A reclaimed adaptive slot has a
+capacity event.
+
+`cpu_skips` counts pairs submitted to the CPU pool whose expert has neither
+a CPU RAM body nor a cold-store entry. In a complete recording those picks
+have a peer GPU executor and stay in the peer lane. Detailed routes list their
+expert IDs in `row_info.cpu_skips`. A peer pick can also be excluded by the CPU
+tail mask before it reaches the pool. Those IDs appear in `row_info.peer_tail_skips`.
+The engine tail total includes these peer picks as well as genuinely dropped
+routes. `tail_dropped` counts only the dropped routes. Both modes count the CPU
+skip observations in `hy4_dispatch`. Invalid routing IDs and failed cold reads
+invalidate the recording.
+
+Cold work runs in 512-row CPU subblocks. A route's `cpu_subblock_rows`
+sets the invocation boundary for its CPU lanes. GPU lanes keep their
+layer dispatch boundary. A `cold-demand` or `cold-hit`
+movement identifies the forward, layer, subblock row offset, wave, expert and
+physical cold slot. Wave zero includes hits. A demand fill includes its
+evicted owner, if any, plus the total aligned length and the first span
+length. The read movements carry `file_offset`, `requested_bytes`,
+`bytes` actually returned, and the I/O and consumption observation times.
+The `late` field indicates a projection still pending at the existing wait.
+For contiguous .strata bodies, the scheduler reads gate and up together in
+`gate+up`. Its aligned first read can also contain the first down bytes.
+The `down` span reads the remainder. When alignment leaves no second span,
+the scheduler reads one `body` span. Short alignment padding at EOF is
+zero-filled by the reader. A cold-slot hit uses the CPU RAM lane. A demand
+read uses the CPU SSD lane. The checker reconciles each read with the
+subblock's route and verifies that the two spans cover the engine's request.
+
+This engine branch has no production caller of `CpuExperts::prefetch_cold`.
+The trace therefore reports demand I/O and cold hits in the normal
+`strata-hy4` paths. Engram reads and CPU L3 lookahead do not transfer routed
+expert bodies from disk. For PCIe expert staging, the branch uses
+`HY4_PF_BOUNCE`, the gather threshold and the decode PCIe share.
+`HY4_PF_BOUNCE=0` requests direct DMA from the pinned arena, with the
+existing fallback if registration fails. Detailed staging records use
+aligned bytes and distinguish `pinned-arena` from `pinned-bounce`. The stream fence gives a completion upper bound for
+the GPU staging and same-stream promotions. The drain thread blocks while
+waiting on the fence. A cache reclaim or promotion flush outside a forward
+queues its movements together.
+
+The scheduler fix series from `b5dba5b1f` through `2b17cba97` changes the
+identity, cancellation and lifetime of SSD reads. It also waits for
+gate/up on wave-zero hits and skips arithmetic when projection reads fail.
+Qualify cold recording again after merging that series. Bind the read
+observation to the new ticket when integrating the series. The current
+trace rejects missing or failed projection observations.
+
+Hy4 serves one request at a time over stdin. `READY … stop rid`
+advertises the `rid=<id>` key on `GEN`. IDs use the main engine's
+validation. Send the ID with the GEN head to join the capture to
+an upstream request. Hy4 retains `local` as the fallback.
+
+Run [the Hy4 qualification script](../engine/tests/core/qualify_hy4_expert_record.py)
+on the GPU rig, using the native SQ-64 .strata and its matching Engram
+shard. The standard SQ-64 model contains DFly2. Supply a local
+`--dfly-override` only when testing an alternate drafter. Provide a
+text file of token IDs, preferably a representative prompt with at least
+1,024 IDs for the cold, gather and full cases. Each run uses local stdin
+and writes the trace, engine stderr, the native receipt, and checker
+and replay summaries to the specified output directory. `launch.json` records
+the command, case-specific Hy4 and Strata settings, and device visibility.
+The runner clears inherited `HY4_*` and `STRATA_*` settings before applying
+the case.
+
+```sh
+Q=engine/tests/core/qualify_hy4_expert_record.py
+ENGINE=/path/to/build/strata-hy4
+MODEL=/path/to/local-ssd/Hy4-Flash-SQ-64.strata
+ENGRAM=/path/to/local-ssd/Hy4-Flash-Engram-Q8.strata
+TOKENS=/path/to/local/prompt.ids
+OUT=/path/to/results
+GPUS=0,1                  # CUDA ordinals in the chosen primary-first order
+VRAM_GB=6                  # choose a primary expert budget with room for staging and K/V
+RAM_GB=24                  # choose a RAM expert budget that leaves an SSD tier
+common=(--engine "$ENGINE" --model "$MODEL" --engram "$ENGRAM" --tokens "$TOKENS"
+        --vram-gb "$VRAM_GB" --ram-gb "$RAM_GB")
+python3 -IB "$Q" cold --mode counters "${common[@]}" --gpus "$GPUS" --output "$OUT/cold-counters"
+python3 -IB "$Q" cold "${common[@]}" --gpus "$GPUS" --output "$OUT/cold-detailed"
+for case in cpu gather full verify verify-stop tail peer; do
+    python3 -IB "$Q" "$case" "${common[@]}" --gpus "$GPUS" --output "$OUT/$case"
+done
+python3 -IB "$Q" adapt "${common[@]}" --gpus "${GPUS%%,*}" --output "$OUT/adapt"
+```
+
+The `resident` case needs enough primary-card memory for all expert
+bodies and the trunk, along with context and scratch. The `mapped`
+case needs enough RAM for the spill. Give those cases their own budgets
+and GPU lists. The adaptive case uses a single card on this branch. Use `--graph 0` to repeat the eager path. The gather case
+uses bounce buffers. The full case can use `--bounce 0` to qualify
+direct DMA. Check stderr for successful arena registration when testing
+direct DMA. Use a sufficiently diverse prompt and generation length to
+exercise both retained and rejected verifier rows. `verify-stop` also
+requires STOP to cut at least one accepted row. Add `--require-branch`
+to require a branched tree, or use a separate `--sabotage` run to exercise
+rejection.
+
+Compare `--mode off` runs of the baseline and patched engines on identical
+settings. With the pre-rid binary pass `--baseline-protocol`. Pass
+`--compare BASELINE/receipt.json` to the patched run to check tokens
+and finish status. Measure recorder overhead with repeated off and
+counters runs of the same patched engine under the same cache and
+placement conditions. The script's timing fields come from native DONE.
+Leave scheduling priority at its default for overhead timing. Use
+`--nice 19` for functional qualification when the engine should yield CPU
+time to other work.
+Detailed replay validates recorded placement and byte traffic. Choosing
+a new Hy4 replacement or cold-wave policy requires separate validation
+against real captures.
+
 ## Detailed input
 
 `strata-cache-replay` version 1 remains the replay adapter's JSON Lines format for policy verification and fixtures.
