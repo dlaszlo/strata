@@ -151,6 +151,9 @@ public:
     /// The bytes the first `n` slots span.
     int64_t bytes_of(int64_t n) const { return slot_end(n < 0 ? 0 : n > slots_ ? slots_ : n); }
 
+    void set_trace_pool(int pool) { trace_pool_ = pool; }
+    int trace_pool() const { return trace_pool_; }
+
     /// `(layer, expert)` -> slot index, or `kNotResident`.  Bounds-checked: a bad layer or expert returns
     /// `kNotResident` rather than reading whatever is adjacent in the table.
     int32_t slot_of(int64_t layer, int64_t expert) const;
@@ -174,6 +177,7 @@ public:
         old = kNotResident;
     }
 #endif
+    void trace_replacement(int64_t layer, int32_t out, int32_t in, uint64_t bytes, uint64_t submitted = 0) const;
 
     /// **R4.2g: GIVE EACH LAYER ITS OWN SLOTS.  ROUND 328 MEASURED WHY THE GLOBAL FORM CANNOT WORK.**
     ///
@@ -295,6 +299,7 @@ private:
     std::vector<int32_t> layer_next_;   ///< [n_layers] -> that layer's next free slot
     std::vector<uint64_t> off_;         ///< plan v0.3 P6: slot offsets (slots + 1 entries) when sized
     int64_t admitted_ = 0;
+    int trace_pool_ = -1;
     bool sealed_ = false;               ///< STRATA_EXPERT_NIBBLE: `seal` was called (no slot is written after it)
 };
 

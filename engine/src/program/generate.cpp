@@ -1,3 +1,4 @@
+#include "strata/core/main_expert_record.hpp"
 #include "strata/core/logit_bias.hpp"
 #include "strata/core/tap_plan.hpp"
 #include "../comm/split_dflash2.hpp"
@@ -925,6 +926,45 @@ static const char* pipe_dbg_env(const char* name) {
 // owning card's cache on that card's stream: `locate(layer)` names them (cache, stream, device; -1 = CUDA0).  Reading
 // a later stage's slot number out of CUDA0's cache copied another expert's bytes into RAM - the resident mode with a
 // split then computed some experts from the wrong weights after the first adaptive swaps (garbage output).
+namespace trace = strata::core::expert_trace;
+namespace er = strata::expert_record;
+
+void trace_slot_move(const strata::core::ExpertCache& cache, int slot, int key, int evicted,
+                     uint64_t bytes, const char* reason, uint64_t submitted, bool pending, int active = -1) {
+    const int pool = cache.trace_pool();
+    if (!trace::get_recorder() || pool < 0) return;
+    er::Movement m{"ram", "card", reason, bytes, key, pool, slot, evicted, active};
+    m.submitted_ns = submitted;
+    m.pending = m.defer_ready = pending;
+    m.observed_ns = er::now_ns();
+    if (bytes && !pending) {
+        m.completed_ns = m.ready_ns = m.observed_ns;
+        m.completion_upper_bound = m.readiness_upper_bound = true;
+    }
+    trace::movement(m);
+}
+
+void trace_refills(const strata::core::ExpertCache& cache, const std::vector<std::pair<int32_t, int32_t>>& lent,
+                   int64_t experts) {
+    auto* recorder = trace::get_recorder();
+    const int pool = cache.trace_pool();
+    if (!recorder || pool < 0 || lent.empty()) return;
+    std::vector<er::Movement> refills;
+    refills.reserve(2 * lent.size());
+    const uint64_t landed = er::now_ns();
+    for (const auto& [key, slot] : lent) {
+        er::Movement capacity{"ram", "card", "prompt-refill", 0, -1, pool, slot, -1, 1};
+        capacity.observed_ns = landed;
+        refills.push_back(capacity);
+        er::Movement copy{"ram", "card", "prompt-refill", strata::kernels::cpu::expert_layout().blob_bytes(key / experts),
+                          key, pool, slot};
+        copy.observed_ns = copy.ready_ns = copy.completed_ns = landed;
+        copy.readiness_upper_bound = copy.completion_upper_bound = true;
+        refills.push_back(copy);
+    }
+    recorder->movements(std::move(refills), trace::participants());
+}
+
 struct SwapHome {
     strata::core::ExpertCache* cache;
     cudaStream_t stream;
@@ -934,7 +974,7 @@ template <class Swap, class Locate>
 bool resident_stage_swaps(strata::core::FileExpertSource& src, const std::vector<int32_t>& host_res,
                           int64_t n_expert, std::vector<Swap>& swaps, Locate locate) {
     if (!src.complement_ready() || swaps.empty()) return true;
-    struct Staged { int32_t layer, in, out; int64_t q; };
+    struct Staged { int32_t layer, in, out; int64_t q; uint64_t submitted; };
     std::vector<Staged> staged;
     std::vector<SwapHome> used;
     std::vector<Swap> kept;
@@ -948,6 +988,7 @@ bool resident_stage_swaps(strata::core::FileExpertSource& src, const std::vector
         const SwapHome home = locate(s.layer);
         const strata::core::OnDevice on(home.dev);
         nib::guard_raw(s.layer, "the adaptive tier's copy back (resident_stage_swaps)");
+        const uint64_t submitted = trace::get_recorder() ? er::now_ns() : 0;
         if (const cudaError_t e = cudaMemcpyAsync(src.exchange_buffer(q, s.layer), home.cache->device_slot(slot),
 #if defined(STRATA_HAVE_Q4S)
                             (size_t) strata::kernels::cpu::expert_layout().blob_bytes(s.layer, s.out), cudaMemcpyDeviceToHost,
@@ -962,7 +1003,7 @@ bool resident_stage_swaps(strata::core::FileExpertSource& src, const std::vector
         bool seen = false;
         for (const SwapHome& u : used) seen = seen || u.stream == home.stream;
         if (!seen) used.push_back(home);
-        staged.push_back({s.layer, s.in, s.out, q});
+        staged.push_back({s.layer, s.in, s.out, q, submitted});
         kept.push_back(s);
     }
     if (!staged.empty()) {
@@ -973,12 +1014,21 @@ bool resident_stage_swaps(strata::core::FileExpertSource& src, const std::vector
                 return false;
             }
         }
-        for (const Staged& x : staged)
+        for (const Staged& x : staged) {
+            if (x.submitted) {
+                er::Movement copy{"card", "ram", "adaptive-copyback",
+                    strata::kernels::cpu::expert_layout().blob_bytes(x.layer), int(x.layer * n_expert + x.out)};
+                copy.submitted_ns = x.submitted;
+                copy.ready_ns = copy.completed_ns = er::now_ns();
+                copy.readiness_upper_bound = copy.completion_upper_bound = true;
+                trace::movement(copy);
+            }
             if (!src.stage_exchange(x.layer, x.in, x.out, x.q)) {
                 std::fprintf(stderr, "strata: stage_exchange refused layer %d in %d out %d\n", (int) x.layer,
                              (int) x.in, (int) x.out);
                 return false;
             }
+        }
     }
     swaps.swap(kept);
     return true;
@@ -1906,6 +1956,10 @@ void drive_pool(void* user, const float* x_f, const int32_t* ids, const float* w
                 float* out) {
     Drive* t = (Drive*) user;
     const Clock::time_point a = Clock::now();
+    auto* forward = trace::attached_forward.get();
+    const int layer = int(t->d.layers);
+    trace::DispatchContext routes({forward, layer, forward ? trace::get_recorder()->stage(layer) : 0,
+                                   strata::core::primary_device(), 0});
     strata::core::expert_pool_dispatch(&t->d, x_f, ids, weights, n_embd, k, out);
     t->cpu_ms += std::chrono::duration<double, std::milli>(Clock::now() - a).count();
     ++t->calls;
@@ -4046,6 +4100,14 @@ int main(int argc, char** argv) {
     // pipe or a file is block-buffered, so a program that dies loses every line it had already printed - which
     // turns "it crashed at step 7" into "it crashed somewhere", and the difference is a debugging session.
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    const char* trace_path = std::getenv("STRATA_EXPERT_RECORD");
+    trace::requested = trace_path && *trace_path;
+    std::unique_ptr<trace::Recorder> trace_owner;
+    struct TraceOwner {
+        std::unique_ptr<trace::Recorder>& recorder;
+        ~TraceOwner() { trace::instance.store(nullptr, std::memory_order_release); recorder.reset(); }
+    } trace_lifetime{trace_owner};
+
     // A requested pipelined MTP window needs deferred commits. Keep an explicit
     // self-commit choice, but prevent architecture defaults from silently overriding the request.
     if (strata::program::batch_groups::disable_default_self_commit(std::getenv("STRATA_PIPED_MTP"), std::getenv("STRATA_BATCH_SELF_COMMIT"))) {
@@ -14759,6 +14821,117 @@ int main(int argc, char** argv) {
                          ev, v.why.c_str());
         return false;
     };
+    auto open_expert_trace = [&]() -> bool {
+        if (!trace::requested) return true;
+        if (o.batch > 62) {
+            std::fprintf(stderr, "expert-use: at most 62 batch slots fit the recorder's request mask\n");
+            return false;
+        }
+#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP)
+        std::fprintf(stderr, "expert-use: main engine recording requires the CUDA backend\n");
+        return false;
+#endif
+        const char* mode = std::getenv("STRATA_EXPERT_RECORD_MODE");
+        if (mode && std::strcmp(mode, "detailed") && std::strcmp(mode, "counters")) {
+            std::fprintf(stderr, "expert-use: expected mode counters or detailed\n");
+            return false;
+        }
+        FILE* file = std::fopen(trace_path, "w");
+        if (!file) {
+            std::fprintf(stderr, "expert-use: could not open %s\n", trace_path);
+            return false;
+        }
+        const int ne = int(g.n_expert), nl = int(g.n_layers);
+        const auto& layout = strata::kernels::cpu::expert_layout();
+        std::vector<size_t> bytes(size_t(ne) * nl);
+        for (int l = 0; l < nl; ++l)
+            std::fill_n(bytes.begin() + size_t(l) * ne, ne, layout.blob_bytes(l));
+
+        std::vector<er::Pool> pools;
+        auto gpu_pool = [&](strata::core::ExpertCache& cache, int device, std::string id, const char* role,
+                            int lb, int le, const int32_t* live) {
+            cache.set_trace_pool(int(pools.size()));
+            er::Pool p(std::move(id), "gpu" + std::to_string(device), role);
+            p.owners.assign(size_t(cache.full_slots()), -1);
+            p.active.resize(p.owners.size());
+            p.sizes.resize(p.owners.size());
+            for (size_t j = 0; j < p.owners.size(); ++j) {
+                p.active[j] = j < size_t(cache.slots());
+                p.sizes[j] = cache.slot_room(int32_t(j));
+            }
+            for (int l = lb; l < le; ++l)
+                for (int e = 0; e < ne; ++e) {
+                    const int key = l * ne + e;
+                    const int slot = live ? live[key] : cache.slot_of(l, e);
+                    if (slot >= 0 && size_t(slot) < p.owners.size()) p.owners[slot] = key;
+                }
+            pools.push_back(std::move(p));
+        };
+        const int32_t* live = host_res.empty() ? nullptr : host_res.data();
+        gpu_pool(xcache, primary_device, "primary0", "primary", 0, multi_gpu ? int(split_at[0]) : nl, live);
+        for (size_t i = 0; i < stages.size(); ++i) {
+            auto& stage = *stages[i];
+            gpu_pool(stage.cache, stage.dev, "primary" + std::to_string(i + 1), "primary",
+                     int(stage.lb), int(stage.le), live);
+        }
+        if (peer.valid()) gpu_pool(peer.trace_cache(), peer.device(), "peer", "peer", 0, nl, peer.trace_residency());
+        for (int i = 0; i < int(remote_experts.size()); ++i)
+            if (o.expert_cache_remote[size_t(i)] > 0)
+                gpu_pool(remote_experts[size_t(i)].trace_cache(), remote_dev[i], "remote" + std::to_string(i),
+                         "peer", 0, nl, nullptr);
+        er::Pool backing("backing", "ram", "backing");
+        std::vector<std::pair<uintptr_t, int>> ram_bodies;
+        for (int l = 0; l < nl; ++l)
+            for (int e = 0; e < ne; ++e) {
+                const uint8_t* b = srcp == &arena_src ? arena_src.blob_at(l, e) : src.resident_blob(l, e);
+                if (b) ram_bodies.emplace_back(reinterpret_cast<uintptr_t>(b), l * ne + e);
+            }
+        std::sort(ram_bodies.begin(), ram_bodies.end());
+        for (const auto& entry : ram_bodies) {
+            backing.owners.push_back(entry.second);
+            backing.sizes.push_back(layout.blob_bytes(entry.second / ne));
+        }
+        if (!backing.owners.empty()) {
+            src.set_trace_backing(int(pools.size()), backing.owners);
+            pools.push_back(std::move(backing));
+        }
+
+        if (srcp == &src) {
+            auto cold = src.trace_file_stage();
+            if (!cold.owners.empty()) pools.push_back(std::move(cold));
+        }
+
+        int draft_layer = -1, draft_stage = -1;
+        if (!o.mtp.empty() && mtp.experts_bytes() > 0) {
+            draft_layer = nl;
+            draft_stage = 0;
+            for (size_t i = 0; i < stages.size(); ++i)
+                if (stages[i]->dev == mtp.trace_device()) draft_stage = int(i + 1);
+            const size_t payload = mtp.experts_bytes() / size_t(ne);
+            bytes.resize(bytes.size() + ne, payload);
+            mtp.set_trace_experts(int(pools.size()), draft_layer);
+            er::Pool drafter("mtp", "gpu" + std::to_string(mtp.trace_device()), "primary", payload);
+            for (int e = 0; e < ne; ++e) drafter.owners.push_back(nl * ne + e);
+            pools.push_back(std::move(drafter));
+        }
+        std::vector<int> ends(split_at.begin(), split_at.end());
+        trace_owner = std::make_unique<trace::Recorder>(file, mode && std::strcmp(mode, "detailed") == 0,
+                                                        ne, int(K), nl, std::move(bytes), std::move(pools),
+                                                        o.pack.c_str(), std::move(ends), draft_layer,
+                                                        er::StrataPolicyState{o.adapt_swaps, o.adapt_every,
+                                                            o.serve ? o.adapt_min_gain : 1.5, o.adapt_decay, o.adapt_async != 0}, draft_stage);
+        trace::instance.store(trace_owner.get(), std::memory_order_release);
+        return true;
+    };
+    struct TraceRequest {
+        int slot;
+        bool detached = false;
+        TraceRequest(int s, const std::string& id, int n) : slot(s) {
+            if (trace::get_recorder()) trace::get_recorder()->begin(slot, id.empty() ? "local" : id, n);
+        }
+        ~TraceRequest() { if (trace::get_recorder() && !detached) trace::get_recorder()->end(slot); }
+    };
+
     if (o.serve) {
         if (o.spec < 2 || o.prefill_chunk <= 0 ||
             (graph_hits && (thits.d_res == nullptr || host_res.empty()))) {
@@ -16324,6 +16497,7 @@ int main(int argc, char** argv) {
                     return 1;
                 }
                 slot_mtp_rows.emplace_back(r, free_slot_mtp_rows);
+                slot_mtp[size_t(b)]->set_trace_slot(b);
                 if (!slot_mtp[(size_t) b]->bind(last_st && !mtp_first ? last_st->wt : wt, last_st ? &last_st->head : &native_head, r, err,
                                                 &mtp) ||
                     (piped_mtp && !slot_mtp[(size_t) b]->prepare_chain(err))) {   // STRATA_PIPED_MTP: the chain graphs
@@ -17870,6 +18044,17 @@ int main(int argc, char** argv) {
         cudaEventCreateWithFlags(&adapt_ev, cudaEventDisableTiming);
         // 0.1.43 STRATA_ADAPT_OVERLAP=1 (adapt_overlap above): the single-GPU, plain-RAM-arena decode loop only
         strata::core::AdaptGate agate;
+        std::set<int32_t> trace_gated_ready;
+        if (trace::requested) agate.trace_ready = [&](int32_t main_through, int32_t peer_through) {
+            if (!trace::get_recorder()) return;
+            for (const auto& [key, slot] : pending) {
+                const int layer = int(key / g.n_expert);
+                if (layer > main_through || !trace_gated_ready.insert(key).second) continue;
+                const int stage = stage_of(layer);
+                trace::landed(stage == 0 ? xcache.trace_pool() : stages[size_t(stage - 1)]->cache.trace_pool(), slot);
+            }
+            if (peer.valid()) peer.trace_landed_through(peer_through);
+        };
         bool aflipped = false;   // the pending swaps are in the tables and their copies may still be landing
         bool aov = false;
         int64_t aov_flips = 0;
@@ -17975,6 +18160,10 @@ int main(int argc, char** argv) {
             src.commit_exchanges();   // the resident RAM mode: the evicted experts take their places in RAM
             for (const auto& [i, slot] : pending) {
                 host_res[(size_t) i] = slot;
+                if (trace::get_recorder() && !trace_gated_ready.erase(i)) {
+                    const int stage = stage_of(i / g.n_expert);
+                    trace::landed(stage == 0 ? xcache.trace_pool() : stages[size_t(stage - 1)]->cache.trace_pool(), slot);
+                }
                 srcp->release((int64_t) i / g.n_expert, (int64_t) i % g.n_expert);   // in VRAM now: RAM not needed
                 if (!drive.d.in_flight.empty()) drive.d.in_flight[(size_t) i] = 0;
             }
@@ -18098,6 +18287,7 @@ int main(int argc, char** argv) {
         // #6560: request thread owns drive.d.usage exclusively (no race with expert_pool_dispatch_multi's += 1.0f
         // under --pipeline-windows 2); snapshot + heat + decay run on the request thread before spawning adapt().
         auto snapshot_usage = [&]() -> std::vector<float> {
+            if (trace::get_recorder()) trace::get_recorder()->round(o.adapt_swaps);
             std::vector<float> snap = drive.d.usage;
             for (size_t i = 0; i < heat.size(); ++i) heat[i] += (double) snap[i];
             for (float& v : drive.d.usage) v *= o.adapt_decay;
@@ -18266,6 +18456,10 @@ int main(int argc, char** argv) {
                     const size_t out = (size_t) s.layer * g.n_expert + s.out;
 #endif
                     fenced_slots.push_back(host_res[out]);
+                    if (trace::get_recorder() && host_res[out] >= 0) {
+                        const SwapHome home = home_of(s.layer);
+                        trace_slot_move(*home.cache, host_res[out], -1, int(out), 0, "adaptive-evict", 0, false);
+                    }
                     host_res[out] = strata::core::kNotResident;
                 }
                 std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -18281,6 +18475,7 @@ int main(int argc, char** argv) {
             std::vector<void*> cp_dst;
             std::vector<const void*> cp_src;
             std::vector<size_t> cp_bytes;
+            std::vector<std::tuple<int, int, int>> trace_batch;
             for (size_t si = 0; si < swaps.size(); ++si) {
                 const Swap& s = swaps[si];
                 if (aov && (si == 0 || swaps[si - 1].layer != s.layer)) {
@@ -18290,6 +18485,7 @@ int main(int argc, char** argv) {
                     if (slow_us > 0)
                         cudaLaunchHostFunc(adapt_stream, [](void* p) { std::this_thread::sleep_for(std::chrono::microseconds(*(int*) p)); }, &slow_arg);
                 }
+                const uint64_t trace_submitted = trace::get_recorder() ? er::now_ns() : 0;
 #if defined(STRATA_HAVE_Q4S)
                 const size_t in = (size_t) s.layer * g.n_expert + s.in, out = (size_t) s.out_layer * g.n_expert + s.out;
                 const int32_t slot = fenced_slots.empty() ? host_res[out] : fenced_slots[si];
@@ -18312,6 +18508,7 @@ int main(int argc, char** argv) {
                 } else {
                     const uint8_t* b = srcp->blob_stable(s.layer, s.in);
                     if (dma_mode != 0 && slot >= 0 && b != nullptr) {
+                        if (trace_submitted) trace_batch.emplace_back(slot, int(in), fenced_slots.empty() ? int(out) : -1);
                         cp_dst.push_back(xcache.device_slot(slot));
                         cp_src.push_back(b);
                         cp_bytes.push_back((size_t) elay.blob_bytes(s.layer, s.in));
@@ -18339,6 +18536,7 @@ int main(int argc, char** argv) {
                 GpuStage* gs = stn > 0 ? stages[(size_t) stn - 1].get() : nullptr;
                 const strata::core::OnDevice on(gs ? gs->dev : -1);
                 if (dma_mode != 0 && slot >= 0 && b != nullptr) {
+                    if (trace::get_recorder()) trace_batch.emplace_back(slot, int(in), fenced_slots.empty() ? int(out) : -1);
                     cp_dst.push_back(xcache.device_slot(slot));
                     cp_src.push_back(b);
                     cp_bytes.push_back((size_t) strata::kernels::cpu::expert_layout().blob_bytes(s.layer));
@@ -18358,6 +18556,14 @@ int main(int argc, char** argv) {
                     return false;
 #endif
                 }
+                if (trace_submitted)
+                    trace_slot_move(gs ? gs->cache : xcache, slot, int(in), fenced_slots.empty() ? int(out) : -1,
+#if defined(STRATA_HAVE_Q4S)
+                                    elay.blob_bytes(s.layer, s.in),
+#else
+                                    strata::kernels::cpu::expert_layout().blob_bytes(s.layer),
+#endif
+                                    "adaptive-swap", trace_submitted, true);
                 if (gs) gs->adapt_live = true;
                 else main_live = true;
                 host_res[out] = strata::core::kNotResident;   // evicted now: the CPU computes it meanwhile
@@ -18389,11 +18595,16 @@ int main(int argc, char** argv) {
 #endif
                 drive.d.res_dirty = true;
             }
+            const uint64_t trace_batch_submitted = trace_batch.empty() ? 0 : er::now_ns();
             if (!cp_dst.empty() && strata::core::copy_blobs(cp_dst.data(), cp_src.data(), cp_bytes.data(), cp_dst.size(),
                                                             adapt_stream, dma_mode) != cudaSuccess) {
                 std::fprintf(stderr, "strata serve: adaptive swap copy failed (batched): %s\n",
                              cudaGetErrorString(cudaGetLastError()));
                 return false;
+            }
+            for (size_t j = 0; j < trace_batch.size(); ++j) {
+                const auto [slot, in, out] = trace_batch[j];
+                trace_slot_move(xcache, slot, in, out, cp_bytes[j], "adaptive-swap", trace_batch_submitted, true);
             }
             if (!swaps.empty()) cudaEventRecord(adapt_ev, adapt_stream);
             // #2188: hand the copies and their landing signals to the GPU now.  WDDM batches a stream's work until a
@@ -18586,6 +18797,7 @@ int main(int argc, char** argv) {
                 for (const ASwap& w : aswaps) {
                     if (w.home != hi || !w.exchange) continue;
                     nib::guard_raw(w.layer, "the async adaptive tier's copy back (a_back)");
+                    const uint64_t submitted = trace::get_recorder() ? er::now_ns() : 0;
                     if (const cudaError_t e = cudaMemcpyAsync(src.exchange_buffer(w.j, w.layer), h.cache->device_slot(w.slot),
 #if defined(STRATA_HAVE_Q4S)
                                                               (size_t) strata::kernels::cpu::expert_layout().blob_bytes(w.layer, w.out),
@@ -18596,6 +18808,12 @@ int main(int argc, char** argv) {
                         std::fprintf(stderr, "strata serve: adaptive tier: copy back of layer %d slot %d (CUDA%d) failed: %s\n",
                                      (int) w.layer, (int) w.slot, h.dev, cudaGetErrorString(e));
                         a_err = true;
+                    }
+                    if (submitted && !a_err.load()) {
+                        er::Movement copy{"card", "ram", "adaptive-copyback",
+                            strata::kernels::cpu::expert_layout().blob_bytes(w.layer), int(w.layer * g.n_expert + w.out)};
+                        copy.submitted_ns = submitted;
+                        trace::movement(copy);
                     }
                     any = true;
                 }
@@ -18628,6 +18846,7 @@ int main(int argc, char** argv) {
             AHome& h = ahomes[(size_t) w.home];
             const strata::core::OnDevice on(h.dev);
             nib::guard_raw(w.layer, "the async adaptive tier's copy in (a_in_one)");
+            const uint64_t trace_submitted = trace::get_recorder() ? er::now_ns() : 0;
             if (const cudaError_t e = cudaMemcpyAsync(h.cache->device_slot(w.slot), b,
 #if defined(STRATA_HAVE_Q4S)
                                                       (size_t) strata::kernels::cpu::expert_layout().blob_bytes(w.layer, w.in),
@@ -18638,6 +18857,14 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata serve: adaptive tier: copy of layer %d into slot %d (CUDA%d) failed: %s\n",
                              (int) w.layer, (int) w.slot, h.dev, cudaGetErrorString(e));
                 a_err = true;
+            } else if (trace_submitted) {
+                trace_slot_move(*h.cache, w.slot, int(w.layer * g.n_expert + w.in), -1,
+#if defined(STRATA_HAVE_Q4S)
+                                strata::kernels::cpu::expert_layout().blob_bytes(w.layer, w.in),
+#else
+                                strata::kernels::cpu::expert_layout().blob_bytes(w.layer),
+#endif
+                                "adaptive-swap", trace_submitted, true);
             }
         };
         auto a_choose = [&]() {   // step 1 on the job thread (the serial loop)
@@ -18722,6 +18949,7 @@ int main(int argc, char** argv) {
                     a_last = a_win;
                     ++a_rounds;
                     a_t0 = Clock::now();
+                    if (trace::get_recorder()) trace::get_recorder()->round(a_cap);
                     a_usage = drive.d.usage;
                     a_res = host_res;
                     // #477: the routing counted, as adapt() counts it (--expert-profile-save; else `heat` is empty)
@@ -18766,6 +18994,9 @@ int main(int argc, char** argv) {
                         }
                         host_res[out] = strata::core::kNotResident;   // the CPU computes it from the next window on
                         srcp->prefetch(w.layer, w.out);
+                        if (trace::get_recorder())
+                            trace_slot_move(*ahomes[size_t(w.home)].cache, w.slot, -1, int(out), 0,
+                                            "adaptive-evict", 0, false);
                         aswaps[k++] = w;
                     }
                     aswaps.resize(k);
@@ -18798,6 +19029,7 @@ int main(int argc, char** argv) {
                     for (size_t i = a_rng.landed_begin(pl); i < a_rng.landed_end(pl, aswaps.size()); ++i) {   // (the batch just landed)
                         const ASwap& w = aswaps[i];
                         host_res[(size_t) w.layer * g.n_expert + w.in] = w.slot;
+                        trace::landed(ahomes[size_t(w.home)].cache->trace_pool(), w.slot);
                         srcp->release(w.layer, w.in);
                     }
                     if (pl) a_res_dirty = true;
@@ -19365,7 +19597,8 @@ int main(int argc, char** argv) {
             }
         }
         g_gpu_pause_idle.idle(gpu_pause_now());   // AMD on Linux: the gap before the first request starts here (the start-up's own pauses are not a "between")
-        std::printf("READY %lld stop hold holdb\n", (long long) o.max_context);   // "stop": this engine honours STOP; "hold": GEN hold=N:ID; "holdb": the --batch slots end at the hold too (BDONE hold)
+        if (!open_expert_trace()) return 1;
+        std::printf("READY %lld stop hold holdb rid\n", (long long) o.max_context);   // "stop": this engine honours STOP; "hold": GEN hold=N:ID; "holdb": the --batch slots end at the hold too (BDONE hold)
         std::fflush(stdout);
         std::string line;
         int64_t rounds = 0;
@@ -20001,7 +20234,7 @@ int main(int argc, char** argv) {
         // the SAME layer-major pass as the next BGEN's prompt into the named idle slots' sessions (the experts a layer
         // streams are shared), so their own admissions find the prompt in the slot and read nothing.  BCOK <slot> <tokens>
         // says a slot holds its prompt; a declined or failed co-read says nothing and costs nothing.
-        struct CoReq { int slot = -1; std::vector<int64_t> ids; };
+        struct CoReq { int slot = -1; std::string rid; std::vector<int64_t> ids; };
         std::vector<CoReq> co_pending, co_set;
         // A cancelled server-side reservation may never send BGEN. Bound the hold by both completed
         // windows and wall time: a stalled pipeline cannot count windows to expire its own hold.
@@ -21139,6 +21372,7 @@ int main(int argc, char** argv) {
                     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
                     std::printf("BDONE %d %lld nonfinite %.1f\n", b, (long long) sl.produced, ms);
                     sl.active = false;
+                    if (trace::get_recorder()) trace::get_recorder()->end(b);
                     sl.cached = false;
                     sl.checks.clear();
                     if (slot_kv_elastic && !in_prompt_read) shrink_slot_kv(b, slot_kv_init);
@@ -21170,6 +21404,7 @@ int main(int argc, char** argv) {
                         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
                         std::printf("BDONE %d %lld %s %.1f%s\n", b, (long long) sl.produced, fin, ms, strata::program::bdone_drafts_text(sl.drafts_off, sl.drafts_acc).c_str());
                         sl.active = false;
+                        if (trace::get_recorder()) trace::get_recorder()->end(b);
                         sl.cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;
                         if (sl.cached) sl.cached_tick = ++slot_cache_clock;
                         if (slot_kv_elastic && !sl.cached && !in_prompt_read) shrink_slot_kv(b, slot_kv_init);
@@ -21468,6 +21703,7 @@ int main(int argc, char** argv) {
             return 1;
         }
         struct PGroup {
+            std::shared_ptr<trace::Forward> record;
             bool inflight = false;
             int stage = 0;                  ///< the stage it runs on or waits for
             int32_t tok[strata::kernels::kVerifyMaxT] = {};
@@ -21532,6 +21768,7 @@ int main(int argc, char** argv) {
                 }
         }
         // the chain of slot b has landed: its proposals are the slot's next drafts (1), still drafting (0), or an error (-1)
+        std::array<bool, 64> trace_end_after_draft{};
         auto pmtp_poll_draft = [&](int b, bool wait) -> int {
             if (!pm_drafting[(size_t) b]) return 1;
             for (;;) {
@@ -21541,6 +21778,10 @@ int main(int argc, char** argv) {
                 if (!wait) return 0;
             }
             pm_drafting[(size_t) b] = 0;
+            if (trace_end_after_draft[size_t(b)]) {
+                trace::get_recorder()->end(b);
+                trace_end_after_draft[size_t(b)] = false;
+            }
             // the first proposal always; another while the draft layer was at least --spec-min-p sure of the one before
             // (the solo path's rule, MtpDrafter::draft)
             BSlot& sl = bs[(size_t) b];
@@ -21727,6 +21968,12 @@ int main(int argc, char** argv) {
                 }
                 blks.push_back(blk);
             }
+            if (trace::get_recorder()) for (const Blk& blk : blks) {
+                if (blk.n <= 1) continue;
+                bool bad = false;
+                for (int t = blk.f; t < blk.f + blk.n; ++t) bad |= vk.nonfinite_in(t);
+                trace::get_recorder()->commit(blk.b, bad ? 0 : blk.keep);
+            }
             // The rows each slot's drafter catches up on - the last stage's final residuals - are copied on THAT stage's
             // stream, so its next window, which rewrites them, runs after the copy; and before the commits are queued
             // there, so the drafters' chains (below) wait for the copy only, not for the stage's commit.
@@ -21761,6 +22008,7 @@ int main(int argc, char** argv) {
                                          "nonfinite) and the next request reads its prompt from token 0\n", b, (long long) sl.p);
                     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
                     std::printf("BDONE %d %lld nonfinite %.1f\n", b, (long long) sl.produced, ms);
+                    if (trace::get_recorder() && sl.active) trace::get_recorder()->end(b);
                     sl.active = false;
                     sl.fly = 0;
                     sl.cached = false;
@@ -21869,7 +22117,10 @@ int main(int argc, char** argv) {
                 // (it ended: no more drafts for it.  STRATA_SLOT_READ: its drafter still catches up on the rows this
                 // window kept, so the conversation's next turn - read in this slot - finds every cell of the draft
                 // layer's K/V; not at the context's end, where the chain's step would have no cell)
-                if (!sl.active && !(slot_read && blk.ended && G.pos[blk.f] + blk.n + 2 <= o.max_context)) continue;
+                if (!sl.active && !(slot_read && blk.ended && G.pos[blk.f] + blk.n + 2 <= o.max_context)) {
+                    if (trace::get_recorder() && blk.ended) trace::get_recorder()->end(blk.b);
+                    continue;
+                }
                 const strata::core::OnDevice on_slot_mtp(slot_mtp[(size_t) blk.b]->device());
                 sl.draft_ready = false;
                 // row t pairs with the token at the next position: the window's picks, or - prompt rows - the prompt's
@@ -21889,6 +22140,8 @@ int main(int argc, char** argv) {
                     return false;
                 }
                 pm_drafting[(size_t) blk.b] = 1;
+                if (trace::get_recorder() && blk.ended)
+                    trace_end_after_draft[size_t(blk.b)] = true;
             }
             return true;
         };
@@ -21991,6 +22244,7 @@ int main(int argc, char** argv) {
                 strata::core::Verifier& vk = stage_verifier(n_pipe - 1);
                 // the last stage: the group's picks
                 const int32_t* outb = deferred ? done_out.data() : vk.batch_out();
+                if (G.record) trace::get_recorder()->submit(std::move(G.record));
                 if (pmtp && !pmtp_verdict(G, vk, outb)) return false;
                 const strata::program::PipeProbe::VerdictScope p4_verdict(p4);
                 for (int t = 0; t < G.S && !pmtp; ++t) {
@@ -22004,6 +22258,7 @@ int main(int argc, char** argv) {
                         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
                         std::printf("BDONE %d %lld nonfinite %.1f\n", b, (long long) sl.produced, ms);
                         sl.active = false;
+                        if (trace::get_recorder()) trace::get_recorder()->end(gi * GS + t);
                         sl.cached = false;
                         sl.checks.clear();
                         release_slot_shared_kv(b);
@@ -22025,6 +22280,7 @@ int main(int argc, char** argv) {
                         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
                         std::printf("BDONE %d %lld %s %.1f%s\n", b, (long long) sl.produced, fin, ms, strata::program::bdone_drafts_text(sl.drafts_off, sl.drafts_acc).c_str());
                         sl.active = false;
+                        if (trace::get_recorder()) trace::get_recorder()->end(gi * GS + t);
                         // a pipelined slot is a cache again (#857: a request left alone in its slot goes back to the solo path with its
                         // drafts): its state is final once its last window has left the last stage.  A later group window whose pad
                         // row writes this slot clears the flag (below, where the group starts), so a stale state is never reused
@@ -22570,6 +22826,17 @@ int main(int argc, char** argv) {
                         return false;
                     }
                 }
+                if (trace::get_recorder()) {
+                    if (k == 0) {
+                        if (pmtp) G.record = trace::batch(G.S, G.rows, G.pos);
+                        else {
+                            int rows[strata::kernels::kVerifyMaxT];
+                            std::iota(rows, rows + G.S, pick * GS);
+                            G.record = trace::batch(G.S, rows, G.pos);
+                        }
+                    }
+                    stage_verifier(k).set_expert_forward(G.record);
+                }
                 if (!(pmtp ? stage_verifier(k).batch_launch_rows(G.rows, G.S, G.hbase, G.tok, G.pos, err)
                            : G.compact ? stage_verifier(k).batch_launch_selected(G.rows, G.S, G.hbase, G.tok, G.pos, err)
                                        : stage_verifier(k).batch_launch(pick * GS, G.S, G.tok, G.pos, err))) {
@@ -22768,11 +23035,22 @@ int main(int argc, char** argv) {
                 if (b >= 0 && b < (int) bs.size()) bs[(size_t) b].stop = true;
                 continue;
             }
-            if (line.rfind("BCO ", 0) == 0) {   // BCO <slot> <id,id,...>: kept for the next BGEN
+            if (line.rfind("BCO ", 0) == 0) {   // BCO <slot> [rid=ID] <id,id,...>: kept for the next BGEN
                 CoReq cr;
                 char* e1 = nullptr;
                 cr.slot = (int) std::strtol(line.c_str() + 4, &e1, 10);
-                for (const char* q = e1; q != nullptr && *q != '\0';) {
+                const char* ids = e1;
+                while (*ids == ' ') ++ids;
+                if (std::strncmp(ids, "rid=", 4) == 0) {
+                    const size_t count = std::strcspn(ids + 4, " ");
+                    cr.rid.assign(ids + 4, count);
+                    if (!trace::valid_request_id(cr.rid)) {
+                        std::printf("ERR BCO: invalid rid\n");
+                        continue;
+                    }
+                    ids += 4 + count;
+                }
+                for (const char* q = ids; *q != '\0';) {
                     while (*q == ' ' || *q == ',') ++q;
                     if (*q == '\0') break;
                     char* e2 = nullptr;
@@ -23223,7 +23501,8 @@ int main(int argc, char** argv) {
             float req_min_p = 0.0f, req_penalty_repeat = 1.0f, req_penalty_freq = 0.0f, req_penalty_present = 0.0f;
             int req_penalty_last_n = 0;
             long long req_pen_from = -1;   // pen_from=N: this request continues one that began at token N (the last token of the original prompt): the penalty window starts there
-            std::string req_bias_text;
+            std::string req_bias_text, req_trace_id;
+            bool req_bad_trace_id = false;
             bool req_bias_present = false;
             int req_cvec = 1;   // cvec=0|1: a loaded control vector for this request (on when absent)
 #ifdef STRATA_WITH_LOOP
@@ -23287,7 +23566,12 @@ int main(int argc, char** argv) {
                     if (eq == std::string::npos) { endp = const_cast<char*>(start); break; }
                     const std::string key = tok.substr(0, eq);
                     const float fv = std::strtof(tok.c_str() + eq + 1, nullptr);
-                    if (key == "logit_bias") { req_bias_text = tok.substr(eq + 1); req_bias_present = true; }
+                    if (key == "rid") {
+                        const std::string_view value(tok.data() + eq + 1, tok.size() - eq - 1);
+                        if (!req_trace_id.empty() || !trace::valid_request_id(value)) req_bad_trace_id = true;
+                        else req_trace_id.assign(value);
+                    }
+                    else if (key == "logit_bias") { req_bias_text = tok.substr(eq + 1); req_bias_present = true; }
                     else if (key == "pen_from") req_pen_from = std::atoll(tok.c_str() + eq + 1);
                     else if (key == "cvec") req_cvec = std::atoi(tok.c_str() + eq + 1);
 #ifdef STRATA_WITH_LOOP
@@ -23348,6 +23632,10 @@ int main(int argc, char** argv) {
                     }
                     // unknown keys are skipped: the ids start at the first token without '='
                 }
+            }
+            if (req_bad_trace_id) {
+                std::printf("ERR bad request: malformed or duplicate rid\n");
+                continue;
             }
             strata::prefill::Prefill::set_pipe_request(req_pipe);   // every request sets it: none carries over
 #ifdef STRATA_WITH_LOOP
@@ -23458,6 +23746,9 @@ int main(int argc, char** argv) {
                             (long long) max_new, (long long) o.max_context);
                 continue;
             }
+            const int trace_slot = bgen_rewritten ? admit_slot : (o.batch > 0 ? 63 : 0);
+            trace::RequestContext trace_context(trace::get_recorder() ? trace_slot : -1);
+            TraceRequest trace_request(trace_slot, req_trace_id, int(n));
             if (geni || !mrope_identity) {
                 // positions for every cell this request can reach; the identity again for a text request
                 std::string ve;
@@ -23941,6 +24232,7 @@ int main(int argc, char** argv) {
                     sl.cvec = held_cvec;
                     sl.active = true;
                     sl.cached_tick = ++slot_cache_clock;
+                    trace_request.detached = true;
                     sl.req_gen = next_batch_gen++;
                     sl.prompt_len = (size_t) n;
                     sl.x = (int32_t) ids[(size_t) rd_from];
@@ -25109,11 +25401,11 @@ int main(int argc, char** argv) {
                     strata::core::Verifier* v[2];
                     ~Restore() { v[0]->set_head_sampling(true); v[1]->set_head_sampling(true); }
                 } restore{{PV[0][0], PV[0][1]}};
-                struct Win { int T; int64_t q; };
+                struct Win { int T; int64_t q; std::shared_ptr<trace::Forward> record; };
                 std::vector<Win> wins;
                 for (int64_t q = a; q < b;) {
                     const int T = (int) std::min<int64_t>(S, b - q);
-                    wins.push_back({T, q});
+                    wins.push_back({T, q, {}});
                     q += T;
                 }
                 const size_t N = wins.size();
@@ -25123,6 +25415,7 @@ int main(int argc, char** argv) {
                 drive.d.experts = 0;
                 drive.d.failed = false;
                 auto fail = [&](std::string why) -> bool {
+                    if (trace::get_recorder()) trace::get_recorder()->drop();
                     pl_drain();
                     e = why.empty() ? std::string("a pipelined prompt window failed") : why;
                     return false;
@@ -25150,9 +25443,13 @@ int main(int argc, char** argv) {
                     // stage 0: up to two windows queued; window K+2 (K's parity) only once stage 1 has finished window
                     // K, whose hand-off K+2 overwrites
                     while (l0 < N && l0 < f0 + 2 && l0 < f1 + 2) {
-                        const Win& w = wins[l0];
+                        Win& w = wins[l0];
                         for (int t = 0; t < w.T; ++t) w0[(size_t) t] = (int32_t) cur[(size_t) (w.q + t)];
                         strata::core::Verifier& v = *PV[0][l0 & 1];
+                        if (trace::get_recorder()) {
+                            w.record = trace::target(w.T, int(w.q));
+                            v.set_expert_forward(w.record);
+                        }
                         if (!v.pl_launch(w.T, w0.data(), w.q, e) || !v.pl_commit_async(w.T, e)) return fail(e);
                         ++l0;
                     }
@@ -25172,6 +25469,7 @@ int main(int argc, char** argv) {
                             const strata::core::OnDevice on(mtp.device());
                             cudaStreamWaitEvent(v.stream(), pl_mtp_ev[l1 & 1], 0);
                         }
+                        if (trace::get_recorder()) v.set_expert_forward(w.record);
                         if (!v.pl_launch(w.T, w1.data(), w.q, e) || !v.pl_commit_async(w.T, e)) return fail(e);
                         ++l1;
                     }
@@ -25181,7 +25479,8 @@ int main(int argc, char** argv) {
                         if (v.done(e)) {
                             if (!v.pl_finish(nullptr, e)) return fail(e);
                             if (nonfinite_hit(v, "prompt")) return fail("non-finite logits (#879)");
-                            const Win& w = wins[f1];
+                            Win& w = wins[f1];
+                            if (w.record) trace::get_recorder()->submit(std::move(w.record));
                             for (int t = 0; t < w.T; ++t) nx[(size_t) t] = (int32_t) cur[(size_t) (w.q + t + 1)];
                             // the drafter shares stage 0's card: no stage-0 window may still be in flight when its
                             // prefill waits on the host (see serve_stage0_to_end)
@@ -25342,6 +25641,7 @@ int main(int argc, char** argv) {
             auto refill_wait = [&](PfPart& p, std::string& e) -> bool {
                 const strata::core::OnDevice on(p.dev);
                 if (!p.cache->sync_queued(e)) return false;
+                trace_refills(*p.cache, p.lent, g.n_expert);
 #if defined(_WIN32)
                 // The copies have landed: the file pages touched by the loan need not stay in the working set.
                 for (const auto& [i, slot] : p.lent)
@@ -25600,6 +25900,8 @@ int main(int argc, char** argv) {
                         for (int64_t ex = 0; ex < g.n_expert; ++ex) {
                             const size_t i = (size_t) (l * g.n_expert + ex);
                             if (host_res[i] >= first) {
+                                if (trace::get_recorder())
+                                    trace_slot_move(*p.cache, host_res[i], -1, int(i), 0, "prompt-loan", 0, false, 0);
                                 p.lent.emplace_back((int32_t) i, host_res[i]);
                                 host_res[i] = strata::core::kNotResident;
                                 any = true;
@@ -25712,6 +26014,7 @@ int main(int argc, char** argv) {
                     lead.tokens = ids.data() + q;
                     lead.n = r - q;
                     lead.pos0 = q;
+                    lead.trace_slot = trace::request_slot;
                     segs.push_back(lead);
                     // Protect the whole pass independently of BSlot resets and pending-cache timeouts.
                     const auto used = strata::core::co_read_followers(co_set, bs, admit_slot);
@@ -25721,6 +26024,7 @@ int main(int argc, char** argv) {
                         sg.tokens = c.ids.data();
                         sg.n = (int64_t) c.ids.size() - 1;   // (the last token goes through the slot's own first window)
                         sg.pos0 = 0;
+                        sg.trace_slot = c.slot;
                         for (size_t k = 0; k < bslot_ss.size(); ++k) sg.stage_ss.push_back(bslot_ss[k][(size_t) c.slot].get());
                         segs.push_back(sg);
                     }
@@ -25788,6 +26092,17 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata batch: co-read starting: %zu more prompt(s) with this request's %lld tokens\n",
                                  used.size(), (long long) lead.n);
                     std::fflush(stderr);
+                    struct PrefillTraceRequests {
+                        const std::vector<const CoReq*>& used;
+                        ~PrefillTraceRequests() {
+                            if (auto* recorder = trace::get_recorder())
+                                for (const CoReq* co : used) recorder->end(co->slot);
+                        }
+                    } co_trace{used};
+                    if (auto* recorder = trace::get_recorder())
+                        for (const CoReq* co : used)
+                            recorder->begin(co->slot, co->rid.empty() ? "co-read-" + std::to_string(co->slot) : co->rid,
+                                            int(co->ids.size()));
                     if (!sp.run_multi(segs, ce)) {
                         if (!fence()) return false;
                         if (ce.rfind("prefill: multi-prompt read declined", 0) == 0 ||
@@ -27026,6 +27341,7 @@ int main(int argc, char** argv) {
                     return 1;
                 }
                 struct PW {
+                    std::shared_ptr<trace::Forward> record;
                     int T = 0, seq = 0;
                     int64_t p = 0;
                     int32_t tok[8] = {};
@@ -27235,6 +27551,10 @@ int main(int argc, char** argv) {
                     for (auto& st : stages) st->adapt_live = false;
                     for (const auto& [i, slot] : pending) {
                         host_res[(size_t) i] = slot;
+                        if (trace::get_recorder()) {
+                            const int stage = stage_of(i / g.n_expert);
+                            trace::landed(stage == 0 ? xcache.trace_pool() : stages[size_t(stage - 1)]->cache.trace_pool(), slot);
+                        }
                         pl_landed.push_back(i);
                     }
                     pending.clear();
@@ -27374,6 +27694,10 @@ int main(int argc, char** argv) {
                     // ---- a wrong speculative window has stopped (it is launched on no further stage once doomed):
                     // every front stage it ran on back to the verified window's real commit
                     if (doomed && !D.fl) {
+                        if (D.record) {
+                            D.record->expected_visits = trace::get_recorder()->stage_end(D.fr - 1);
+                            trace::get_recorder()->submit_verdict(std::move(D.record), 0);
+                        }
                         for (int st = 0; st < pl_nf; ++st) {
                             if ((undo_w.com & (1u << st)) == 0) continue;
                             PlSnap& sn = pl_snaps[(size_t) st];
@@ -27521,6 +27845,10 @@ int main(int argc, char** argv) {
                             return die("the K/V cannot grow: no pinned RAM is left");
                         if (ajob && st == 0) a_gap(0);   // --adapt-async: stage 0 is idle until this launch
                         if (!snap_take(st, A.seq)) return die("the GDN snapshot failed");
+                        if (trace::get_recorder()) {
+                            if (!A.record) A.record = trace::target(A.T, int(A.p), false, true);
+                            VF(st, A).set_expert_forward(A.record);
+                        }
                         if (!VF(st, A).pl_launch(A.T, A.tok, A.p, err)) return die(err);
                         A.fl = true;
                         if (st == 0) A.launched = true;
@@ -27553,6 +27881,10 @@ int main(int argc, char** argv) {
                                 undo_ple[0] = ss.ple_prev[0];
                                 undo_ple[1] = ss.ple_prev[1];
                             }
+                            if (trace::get_recorder()) {
+                                if (!B.record) B.record = trace::target(B.T, int(B.p), false, true);
+                                VF(st, B).set_expert_forward(B.record);
+                            }
                             if (!VF(st, A).pl_commit_async(A.T, err) || !snap_take(st, B.seq) ||
                                 !VF(st, B).pl_launch(B.T, B.tok, B.p, err))
                                 return die(err.empty() ? std::string("the GDN snapshot failed") : err);
@@ -27573,6 +27905,7 @@ int main(int argc, char** argv) {
                     if (A.finished && !A.s1) {
                         if (chain_kind == 1 && !B.ready) ++pl_late;   // stage 0 idles until the chain has B
                         if (ajob) a_gap(1);   // --adapt-async: stage 1 is idle until this launch
+                        if (trace::get_recorder()) V1(A).set_expert_forward(A.record);
                         if (!V1(A).pl_launch(A.T, A.tok, A.p, err)) return die(err);
                         A.s1 = true;
                         tre("L1", A.seq, A.T);
@@ -27602,6 +27935,7 @@ int main(int argc, char** argv) {
                         for (int st = 0; deferred && st < pl_nf; ++st) deferred = VF(st, A).commit_deferred();
                         if (strata::core::serve_skip_stopped_window(true, true, false, false, deferred)) {
                             finish = "cancel";
+                            if (A.record) trace::get_recorder()->submit_verdict(std::move(A.record), 0);
                             if (B.launched) {
                                 doomed = true;
                                 D = B;
@@ -27622,6 +27956,7 @@ int main(int argc, char** argv) {
                     ++dec_windows;
                     dec_T += A.T;
                     const bool nf = nonfinite_hit(V1(A), "decode");   // #879: none of its tokens goes out
+                    if (A.record) trace::get_recorder()->submit_verdict(std::move(A.record), nf ? 0 : a + 1);
                     bool eos = false;
                     for (int i = 0; !nf && i <= a && produced_n < cap_now() && !eos; ++i) {
                         emit_token(outp[(size_t) i]);
@@ -29867,6 +30202,11 @@ int main(int argc, char** argv) {
                               (unsigned long long) request_io.proc.read_bytes, (unsigned long long) request_io.proc.major_faults,
                               (unsigned long long) request_io.file_bytes, wait);
             }
+            if (auto* recorder = trace::get_recorder(); recorder && o.batch <= 0 && resume == 0 &&
+                req_imgs.empty() && std::strcmp(finish, "length") == 0) {
+                recorder->report(trace_slot, {read_n, produced_n, req_look, req_hits, req_offload,
+                                               sp.chain_experts_streamed() - streamed0, draft_offered, draft_accepted});
+            }
             auto publish_done = [&]() {
                 if (clone_admission && produced_n == 1) {
                     std::printf("T %d\n", (int) pending_token);
@@ -29936,6 +30276,7 @@ int main(int argc, char** argv) {
                     const auto tc2 = Clock::now();   // (the slot's old checkpoints freed)
                     sl.active = true;
                     sl.cached_tick = ++slot_cache_clock;
+                    trace_request.detached = true;
                     sl.req_gen = next_batch_gen++;
                     sl.prompt_len = live.size();
                     sl.x = x;
@@ -30290,6 +30631,14 @@ int main(int argc, char** argv) {
                              (long long) (blobs - helper_blobs_before), (double) (bytes - helper_bytes_before) / 1048576.0);
             }
         }
+        if (auto* recorder = trace::get_recorder()) {
+            if (piped && !pipe_drain()) return 1;
+            adapt_quiesce();
+            for (size_t b = 0; b < bs.size(); ++b)
+                if (bs[b].active) recorder->end(int(b));
+            trace::instance.store(nullptr, std::memory_order_release);
+            trace_owner.reset();
+        }
         save_profile("exit");   // #477: QUIT, or the server closed stdin
 #if defined(STRATA_USE_HIP) && defined(__linux__)
         kfdq_exit::g_stop.store(nullptr);   // the flag goes with this scope
@@ -30313,6 +30662,9 @@ int main(int argc, char** argv) {
     const auto cli_io_start = cli_file_tier && src.io_stats() ? src.io_counters(false)
                                                             : strata::core::FileExpertSource::IoCounters{};
     const int64_t cli_reads_start = o.stats && srcp != nullptr ? srcp->reads() : 0;
+    if (!open_expert_trace()) return 1;
+    trace::RequestContext trace_context(trace::get_recorder() ? 0 : -1);
+    TraceRequest trace_request(0, "local", int(n_prompt));
     int64_t pos_start = 0;
     int64_t spec_pos = strata::spec::kSpecNotStarted;   // plan v0.3 P6: where the speculative loop starts (0 is a real position: a 1-token prompt on a native pack)
     strata::prefill::Prefill prefill;
@@ -30489,6 +30841,8 @@ int main(int argc, char** argv) {
                 if (!kvg_ensure(n_prompt + o.max_new + 64, [] { cudaDeviceSynchronize(); })) return 1;
                 for (size_t i = 0; i < host_res.size(); ++i)
                     if (host_res[i] >= first) {
+                        if (trace::get_recorder())
+                            trace_slot_move(xcache, host_res[i], -1, int(i), 0, "prompt-loan", 0, false, 0);
                         lent.emplace_back((int32_t) i, host_res[i]);
                         host_res[i] = strata::core::kNotResident;
                     }
@@ -30603,6 +30957,7 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata generate: refilling the lent slots failed: %s\n", err.c_str());
                 return 1;
             }
+            trace_refills(xcache, lent, g.n_expert);
 #if defined(_WIN32)
             for (const auto& [i, slot] : lent)
                 srcp->release(i / g.n_expert, i % g.n_expert);
@@ -30700,6 +31055,7 @@ int main(int argc, char** argv) {
         drive.d.experts = 0;
         drive.d.failed = false;
         err.clear();
+        trace::ForwardScope trace_row(trace::target(1, int(pos)));
         if (o.no_capture) {
             if (!strata::core::session_token(wt, g, pos, /*pos_base=*/0, ss, d_parts, main_cs,
                                              o.sync_every_layer, err)) {
@@ -31168,6 +31524,7 @@ int main(int argc, char** argv) {
             src.commit_exchanges();   // the resident RAM mode: the evicted experts take their places in RAM
             for (const auto& [i, slot] : pending) {
                 host_res[(size_t) i] = slot;
+                trace::landed(xcache.trace_pool(), slot);
                 srcp->release((int64_t) i / g.n_expert, (int64_t) i % g.n_expert);   // in VRAM now: RAM not needed
                 if (!drive.d.in_flight.empty()) drive.d.in_flight[(size_t) i] = 0;
             }
@@ -31188,6 +31545,7 @@ int main(int argc, char** argv) {
         auto adapt = [&](const std::vector<float>& usage_snap) -> bool {
             const Clock::time_point ta = Clock::now();
             ++adapt_rounds;
+            if (trace::get_recorder()) trace::get_recorder()->round(o.adapt_swaps);
             // STRATA_TRACE_ADAPT: why an adapt round did or did not swap.  Default off, one getenv, and it
             // reports the only thing that can make an adapt round a coin flip: whether the PREVIOUS round's
             // asynchronous expert copies had landed by the time this round started.
@@ -31326,6 +31684,7 @@ int main(int argc, char** argv) {
             std::vector<void*> cp_dst;
             std::vector<const void*> cp_src;
             std::vector<size_t> cp_bytes;
+            std::vector<std::tuple<int, int, int>> trace_batch;
             for (const Swap& s : swaps) {
 #if defined(STRATA_HAVE_Q4S)
                 const size_t in = (size_t) s.layer * g.n_expert + s.in, out = (size_t) s.out_layer * g.n_expert + s.out;
@@ -31370,7 +31729,9 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata generate: an adaptive refill failed\n");
                     return false;
                 }
+                const uint64_t submitted = trace::get_recorder() ? er::now_ns() : 0;
                 if (dma_mode != 0) {
+                    if (submitted) trace_batch.emplace_back(slot, int(in), int(out));
                     cp_dst.push_back(xcache.device_slot(slot));
                     cp_src.push_back(b);
                     cp_bytes.push_back(blob_n);
@@ -31378,6 +31739,8 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata generate: an adaptive refill failed\n");
                     return false;
                 }
+                if (submitted && dma_mode == 0)
+                    trace_slot_move(xcache, slot, int(in), int(out), blob_n, "adaptive-swap", submitted, true);
                 host_res[out] = strata::core::kNotResident;   // evicted now: the CPU computes it meanwhile
                 srcp->prefetch(s.layer, s.out);   // a file-backed arena released its pages: read them back ahead
 #endif
@@ -31392,10 +31755,15 @@ int main(int argc, char** argv) {
 #endif
                 drive.d.res_dirty = true;
             }
+            const uint64_t batch_submitted = trace_batch.empty() ? 0 : er::now_ns();
             if (!cp_dst.empty() && strata::core::copy_blobs(cp_dst.data(), cp_src.data(), cp_bytes.data(), cp_dst.size(),
                                                             adapt_stream, dma_mode) != cudaSuccess) {
                 std::fprintf(stderr, "strata generate: an adaptive refill failed\n");
                 return false;
+            }
+            for (size_t j = 0; j < trace_batch.size(); ++j) {
+                const auto [slot, in, out] = trace_batch[j];
+                trace_slot_move(xcache, slot, in, out, cp_bytes[j], "adaptive-swap", batch_submitted, true);
             }
             if (!swaps.empty()) cudaEventRecord(adapt_ev, adapt_stream);
             if (trace_adapt)

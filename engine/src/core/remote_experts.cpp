@@ -1,3 +1,4 @@
+#include "strata/core/main_expert_record.hpp"
 #include "strata/core/remote_experts.hpp"
 #include "strata/core/device.hpp"   // primary_device() (STRATA_PRIMARY_DEVICE)
 #include "strata/core/remote_expert_opt.hpp"
@@ -415,6 +416,7 @@ bool RemoteExperts::copy_cached_blobs(const int32_t* layers, const int32_t* expe
     DeviceScope scope(device_);
     if (!scope.ok) { err = scope.error(device_); return false; }
     std::lock_guard<std::mutex> lock(read_mu_);
+    const uint64_t submitted = expert_trace::get_recorder() ? expert_record::now_ns() : 0;
     bool queued = false;
     for (size_t i = 0; i < n; ++i) {
         if (dst[i] == nullptr) continue;
@@ -439,6 +441,16 @@ bool RemoteExperts::copy_cached_blobs(const int32_t* layers, const int32_t* expe
     if (queued && !check(cudaStreamSynchronize(read_stream_), "cache read wait", err, device_)) {
         std::fill(hit, hit + n, 0);   // a failed wait means no copied buffer may be trusted
         return false;
+    }
+    if (submitted) for (size_t i = 0; i < n; ++i) {
+        if (!hit[i]) continue;
+        expert_record::Movement m{"card", "ram", "remote-prompt-copy", lay.blob_bytes(layers[i]),
+                                  int(layers[i] * n_expert_ + experts[i])};
+        m.submitted_ns = submitted;
+        m.submission_lower_bound = true;
+        m.ready_ns = m.completed_ns = expert_record::now_ns();
+        m.readiness_upper_bound = m.completion_upper_bound = true;
+        expert_trace::movement(m);
     }
     return true;
 }

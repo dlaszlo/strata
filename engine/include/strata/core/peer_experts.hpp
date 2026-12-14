@@ -58,6 +58,8 @@ public:
               ExpertSource& src, int64_t n_layers, int64_t n_expert, int reserve_mib, int64_t max_slots,
               std::string& err);
     void close();
+    ExpertCache& trace_cache() { return cache_; }
+    const int32_t* trace_residency() const { return res_.data(); }
     bool valid() const { return device_ >= 0; }
     int device() const { return device_; }
 
@@ -85,6 +87,7 @@ public:
     /// swapped-in expert becomes resident at `apply_pending`.  Call only between verify windows.
     bool adapt(const float* usage, const int32_t* res0, int max_swaps, std::string& err);
     void apply_pending(bool wait);
+    void trace_landed_through(int32_t layer);
     /// STRATA_ADAPT_OVERLAP=1 with a peer: adapt() then issues its copies in layer order and raises `*landed` to each
     /// layer as that layer's copies land (host functions on the refill stream), marking `(*has)[layer]` and `*last`
     /// first; the verify window holds such a layer's plan back until then (AdaptGate).  Call once after open().
@@ -127,6 +130,7 @@ private:
     ExpertCache cache_;
     ExpertSource* src_ = nullptr;
     std::vector<int32_t> res_;                        ///< [n_layers * n_expert] -> peer slot or -1
+    std::vector<uint8_t> trace_ready_;
     std::vector<std::pair<int32_t, int32_t>> pending_;   ///< (residency index, slot) once the copies land
     struct Tick { std::atomic<int32_t>* counter; int32_t layer; };
     std::atomic<int32_t>* gate_landed_ = nullptr;        ///< set_overlap_gate: the counter, per-layer marks and the last layer

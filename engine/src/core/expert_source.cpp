@@ -1,3 +1,6 @@
+#include "strata/core/expert_record_gpu.hpp"
+
+#include <bitset>
 // src/core/expert_source.cpp - the adapter.  See the header for the three clauses of the contract.
 #include "strata/core/expert_source.hpp"
 #include "strata/core/expert_nibble.hpp"
@@ -1465,6 +1468,13 @@ void FileExpertSource::io_worker() {
                 if (scratch.size() < sp[i].n) scratch.resize((size_t) sp[i].n);
                 const auto t0 = std::chrono::steady_clock::now();
                 if (pread_full(sp[i].fd, scratch.data(), sp[i].n, sp[i].off)) {
+                    if (expert_trace::get_recorder()) {
+                        expert_record::Movement m{"file", "ram", "page-prefetch", sp[i].n, int(index)};
+                        m.submitted_ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(t0.time_since_epoch()).count());
+                        m.ready_ns = m.completed_ns = expert_record::now_ns();
+                        m.readiness_upper_bound = m.completion_upper_bound = true;
+                        expert_trace::movement(m);
+                    }
                     io_pread_bytes_.fetch_add(sp[i].n, std::memory_order_relaxed);
                     io_pread_us_.fetch_add((uint64_t) std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count(),
                                            std::memory_order_relaxed);
@@ -1962,11 +1972,20 @@ bool FileExpertSource::copy_from_files(int64_t layer, int64_t expert, uint8_t* d
             }
             if (io_pf_ && res < sp[i].n && sp[i].fd >= 0 && !(dec && !gate_open())) {
                 const auto t0 = std::chrono::steady_clock::now();
+                const uint64_t submitted = expert_trace::get_recorder() ? expert_record::now_ns() : 0;
                 const bool ok = pread_full(sp[i].fd, dst + sp[i].at, sp[i].n, sp[i].off);
                 io_pread_us_.fetch_add((uint64_t) std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count(),
                                        std::memory_order_relaxed);
                 io_pread_n_.fetch_add(1, std::memory_order_relaxed);
                 if (ok) {
+                    if (submitted) {
+                        expert_record::Movement m{"file", "ram", "buffered-read", sp[i].n,
+                                                  int(layer * n_expert_ + expert)};
+                        m.submitted_ns = submitted;
+                        m.ready_ns = m.completed_ns = expert_record::now_ns();
+                        m.readiness_upper_bound = m.completion_upper_bound = true;
+                        expert_trace::movement(m);
+                    }
                     io_pread_bytes_.fetch_add(sp[i].n, std::memory_order_relaxed);
                     continue;
                 }
@@ -2219,6 +2238,14 @@ bool FileExpertSource::claim_stage(int64_t key, size_t& v, bool& fill, bool ahea
         stage_epoch_[v] = epoch_;
         stage_used_[v] = seq;
         if (!ahead && stage_pf_[v]) {   // a layer asked for what was read ahead
+            if (expert_trace::get_recorder()) {
+                expert_record::Movement m{"file", "ram", "prefetch-demand", 0, int(key)};
+                m.storage_slot = int(v);
+                m.use = 1;
+                m.late = stage_busy_[v] != 0;
+                m.consumed_ns = expert_record::now_ns();
+                expert_trace::movement(m);
+            }
             stage_pf_[v] = 0;
             io_pf_used_.fetch_add(1, std::memory_order_relaxed);
             io_pf_used_bytes_.fetch_add(layer_blob_bytes_[(size_t) (key / n_expert_)], std::memory_order_relaxed);
@@ -2278,7 +2305,16 @@ bool FileExpertSource::claim_stage(int64_t key, size_t& v, bool& fill, bool ahea
         }
     } else {
         stage_of_.erase(stage_key_[v]);
-        if (stage_pf_[v]) { stage_pf_[v] = 0; io_pf_unused_.fetch_add(1, std::memory_order_relaxed); }   // read ahead, never asked for
+        if (stage_pf_[v]) {
+            if (expert_trace::get_recorder()) {
+                expert_record::Movement m{"file", "ram", "prefetch-evicted", 0, int(stage_key_[v])};
+                m.storage_slot = int(v);
+                m.use = 0;
+                expert_trace::movement(m);
+            }
+            stage_pf_[v] = 0;
+            io_pf_unused_.fetch_add(1, std::memory_order_relaxed);
+        }   // read ahead, never asked for
         // #1237: a page-locked buffer is read by the DMA after the copy call returned: it is refilled only once the
         // last copy queued out of it (note_async_read) has finished.  Rare: the pool is sized so that a buffer asked
         // for has long been consumed; a wait here means the stream is more than a pool behind.
@@ -2508,7 +2544,13 @@ void FileExpertSource::prefetch(int64_t layer, const int64_t* experts, int64_t n
             const int64_t e = experts[i];
             if (e < 0 || e >= n_expert_) continue;
             const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) e;
-            if (pf_mark_ && pf_mark_[index].exchange(0, std::memory_order_relaxed)) {   // 149-prefetch: read ahead, now asked for
+            if (pf_mark_ && pf_mark_[index].exchange(0, std::memory_order_relaxed)) {
+                if (expert_trace::get_recorder()) {
+                    expert_record::Movement m{"file", "ram", "page-prefetch-demand", 0, int(index)};
+                    m.use = 1;
+                    m.consumed_ns = expert_record::now_ns();
+                    expert_trace::movement(m);
+                }   // 149-prefetch: read ahead, now asked for
                 io_pf_used_.fetch_add(1, std::memory_order_relaxed);
                 io_pf_used_bytes_.fetch_add(layer_blob_bytes_[(size_t) layer], std::memory_order_relaxed);
             }
@@ -3351,6 +3393,18 @@ bool FileExpertSource::map_view(std::string& why) {
 }
 
 bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
+#if defined(_WIN32) || defined(__linux__)
+    const uint64_t submitted = expert_trace::get_recorder() ? expert_record::now_ns() : 0;
+    auto record_read = [&](uint64_t bytes) {
+        if (!submitted || !bytes) return;
+        const int key = n == 1 ? int(fills[0].layer * n_expert_ + fills[0].e) : -1;
+        expert_record::Movement m{"ssd", "ram", "direct-read", bytes, key};
+        m.submitted_ns = submitted;
+        m.completed_ns = expert_record::now_ns();
+        m.completion_upper_bound = true;
+        expert_trace::movement(m);
+    };
+#endif
 #if defined(_WIN32)
     // NTFS runs the unbuffered reads of a file one at a time while the file is mapped or cached anywhere (the engine
     // maps the GGUF shards for the token embedding and the PLE table): measured on a PCIe 5 drive, 512 KiB reads at
@@ -3458,6 +3512,7 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
     got.assign(sc.req.size(), 0);
     for (size_t q = 0; q < issued; ++q)
         if (!GetOverlappedResult(sc.req[q].h, &sc.ov[q], &got[q], TRUE)) ok = false;
+    if (submitted) record_read(std::accumulate(got.begin(), got.end(), uint64_t{0}));
     if (!ok || issued < sc.req.size()) return false;
     for (const Window& x : sc.win) {
         // a request may run past the end of the file: only the role's own bytes have to arrive
@@ -3599,6 +3654,11 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
             }
             done += (size_t) r;
         }
+    }
+    if (submitted) {
+        uint64_t bytes = 0;
+        for (int64_t got : sc.got) if (got > 0) bytes += uint64_t(got);
+        record_read(bytes);
     }
     if (!ok) return false;
     for (const Window& x : sc.win) {
@@ -5050,6 +5110,49 @@ uint8_t* FileExpertSource::exchange_buffer(int64_t q, int64_t layer) const {
     return xstage_ + (size_t) q * (size_t) xstage_blob_;
 }
 
+expert_record::Pool FileExpertSource::trace_file_stage() {
+    std::lock_guard lock(stage_mu_);
+    expert_record::Pool p("file-stage", "ram", "cold", stage_blob_);
+    p.snapshot_only = true;
+    p.owners.reserve(stage_key_.size());
+    p.pending.reserve(stage_key_.size());
+    p.ticks.reserve(stage_key_.size());
+    for (size_t i = 0; i < stage_key_.size(); ++i) {
+        p.owners.push_back(stage_busy_[i] ? -1 : int(stage_key_[i]));
+        p.pending.push_back(stage_busy_[i] ? int(stage_key_[i]) : -1);
+        p.ticks.push_back(stage_used_[i]);
+    }
+    return p;
+}
+
+bool FileExpertSource::trace_staged(int64_t layer, int e, const uint8_t* body) {
+    std::lock_guard lock(stage_mu_);
+    const auto at = stage_of_.find(layer * n_expert_ + e);
+    return at != stage_of_.end() && !stage_busy_[at->second] && stage_buf_[at->second].get() == body;
+}
+
+void FileExpertSource::set_trace_backing(int pool, const std::vector<int>& owners) {
+    trace_backing_ = pool;
+    trace_ram_slot_.assign(size_t(blobs_), -1);
+    for (size_t slot = 0; slot < owners.size(); ++slot)
+        if (size_t(owners[slot]) < trace_ram_slot_.size()) trace_ram_slot_[owners[slot]] = int(slot);
+}
+
+void FileExpertSource::trace_ram_exchange(size_t in, size_t out, size_t bytes) {
+    auto* r = expert_trace::get_recorder();
+    if (!r || trace_backing_ < 0) return;
+    if (in >= trace_ram_slot_.size() || out >= trace_ram_slot_.size() || trace_ram_slot_[in] < 0) {
+        r->drop();
+        return;
+    }
+    const int slot = std::exchange(trace_ram_slot_[in], -1);
+    trace_ram_slot_[out] = slot;
+    expert_record::Movement m{"ram", "ram", "ram-exchange", bytes, int(out), trace_backing_, slot, int(in)};
+    m.ready_ns = m.completed_ns = expert_record::now_ns();
+    m.readiness_upper_bound = m.completion_upper_bound = true;
+    r->movement(m, r->participants());
+}
+
 bool FileExpertSource::stage_exchange(int64_t layer, int64_t in, int64_t out, int64_t q) {
     if (out < 0 || out >= n_expert_ || !has_resident(layer, in) || has_resident(layer, out) ||
         exchange_buffer(q, layer) == nullptr) return false;
@@ -5104,6 +5207,7 @@ int64_t FileExpertSource::commit_exchanges() {
                 std::abort();
             }
             ++n;
+            trace_ram_exchange(x.in, x.out, 0);
             override_[x.out] = nullptr;
             continue;
         }
@@ -5111,7 +5215,10 @@ int64_t FileExpertSource::commit_exchanges() {
         if (src != nullptr && at != kNoComplement && at <= complement_bytes_ && x.bytes <= complement_bytes_ - at &&
             complement_host_ != nullptr) {
             std::memcpy((uint8_t*) complement_host_ + (size_t) at, src, (size_t) x.bytes);
-            if (detail::exchange_cache_complement(complement_offsets_, x.in, x.out)) ++n;
+            if (detail::exchange_cache_complement(complement_offsets_, x.in, x.out)) {
+                ++n;
+                trace_ram_exchange(x.in, x.out, size_t(x.bytes));
+            }
         }
         override_[x.out] = nullptr;
     }
@@ -5166,7 +5273,11 @@ bool FileExpertSource::replace_resident_staged(int64_t layer, int64_t in, int64_
         moved = detail::exchange_cache_complement(complement_offsets_, i_out, i_in);
         if (fs != nullptr) fs->unhold(layer, (int32_t) out);
     }
-    if (moved) { ++ram_adapts_; ++ram_staged_; }
+    if (moved) {
+        ++ram_adapts_;
+        ++ram_staged_;
+        trace_ram_exchange(i_out, i_in, size_t(bytes));
+    }
     return moved;
 }
 
@@ -5191,6 +5302,7 @@ bool FileExpertSource::install_resident(int64_t layer, int64_t in, int64_t out, 
     if (fs != nullptr) fs->unhold(layer, (int32_t) out);
     if (!moved) return false;
     ++ram_adapts_;
+    trace_ram_exchange(i_out, i_in, size_t(bytes));
     return true;
 }
 
@@ -5331,14 +5443,17 @@ int64_t FileExpertSource::commit_flip() {
                 std::abort();
             }
             ++n;
+            trace_ram_exchange(x.in, x.out, 0);
             override_[x.out] = nullptr;
             continue;
         }
         const uint64_t at = complement_offsets_[x.in];
         // the same test as commit_copies: an exchange whose bytes were copied is the one that flips
         if (src != nullptr && at != kNoComplement && at <= complement_bytes_ && x.bytes <= complement_bytes_ - at &&
-            complement_host_ != nullptr && detail::exchange_cache_complement(complement_offsets_, x.in, x.out))
+            complement_host_ != nullptr && detail::exchange_cache_complement(complement_offsets_, x.in, x.out)) {
             ++n;
+            trace_ram_exchange(x.in, x.out, size_t(x.bytes));
+        }
         override_[x.out] = nullptr;
     }
     fs_hold_staged(false);
@@ -5518,7 +5633,7 @@ void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, cons
     // `njobs` indexes the JOB ARRAY and `i` indexes the OUTPUT - they are the same only when nothing is a hit.
     const bool graph_hits = d.host_res != nullptr;
     const bool use_hits = graph_hits || (d.hits_ready() && d.decided);
-    int64_t njobs = 0;
+    int64_t njobs = 0, remote_rows = 0;
 
     if (d.remote_count > 0) {
         int32_t kind[32];
@@ -5575,6 +5690,7 @@ void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, cons
         bool remote_owns = false;
         for (int r = 0; r < d.remote_count; ++r) remote_owns |= d.remote[r]->owns(i);
         if (remote_owns) {
+            ++remote_rows;
             std::memset(out + (size_t) i * (size_t) n_embd, 0, (size_t) n_embd * sizeof(float));
             continue;
         }
@@ -5598,6 +5714,23 @@ void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, cons
             if (!d.remote[r]->finish(out, remote_error)) {
                 d.failed = true; d.fail = remote_error.c_str(); d.fail_layer = d.layers; return;
             }
+    }
+    if (const auto& obs = expert_trace::dispatch; obs.forward) {
+        using Work = expert_record::EngineWork;
+        obs.forward->account(obs.visit, obs.first, 1, [&](Work& work, int) {
+            work[Work::hits] += k - njobs - remote_rows;
+            work[Work::lookups] += k - remote_rows;
+            work[Work::cpu] += njobs;
+            work[Work::peer] += remote_rows;
+        });
+        expert_trace::routed(ids, 1, int(k), [&](int i, int e) {
+            if (use_hits && (graph_hits ? d.host_res[size_t(d.layers) * d.n_expert + e] >= 0
+                                        : d.is_hit[size_t(i)] != 0))
+                return expert_record::card;
+            for (int r = 0; r < d.remote_count; ++r)
+                if (d.remote[r]->owns(i)) return expert_record::peer;
+            return expert_record::cpu_ram;
+        });
     }
     ++d.layers;
     d.experts += k;
@@ -5630,6 +5763,11 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                                 float* out, strata::kernels::cpu::NativeArithmetic arithmetic) {
     using namespace strata::kernels::cpu;
     if (d.failed) return;
+    const auto& trace_dispatch = expert_trace::dispatch;
+    const auto dispatch_counts = [&] {
+        return std::array{d.cache_hits, d.cache_refused, d.offload_entries, d.tail_skipped, d.pcie_experts};
+    };
+    const auto before = trace_dispatch.forward ? dispatch_counts() : std::array<int64_t, 5>{};
     if (n_tok < 1 || n_tok > strata::kernels::kWindowMaxT) {
         d.failed = true;
         d.fail = "a verify window has more tokens than the multi-token expert kernel takes";
@@ -5872,6 +6010,17 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                                                                                    : (size_t) slot * (size_t) d.cache_blob));
                 d.res_mut[lb + (size_t) v] = -1;   // kNotResident
                 d.res_mut[lb + (size_t) e] = slot;
+                if (auto* f = expert_trace::dispatch.forward) {
+                    const auto& obs = expert_trace::dispatch;
+                    expert_record::Movement m{"ram", "card", "adaptive-fetch", bb,
+                                              int(lb + size_t(e)), obs.stage, slot, int(lb + size_t(v))};
+                    m.visit = obs.visit;
+                    m.submitted_ns = f->stamp;
+                    m.submission_lower_bound = true;
+                    m.pending = m.defer_ready = true;
+                    m.observed_ns = expert_record::now_ns();
+                    f->visits[obs.visit].moves.push_back(m);
+                }
                 ++d.fetch_admitted;
                 d.res_dirty = true;
                 d.res_dirty_idx.push_back((int32_t) (lb + (size_t) v));
@@ -5895,7 +6044,21 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             pt("publish", fetches);
             if (P.publish) P.publish(P.ctx);
             pt("fetch", fetches);
-            if (P.fetch) P.fetch(P.ctx, dma_src, P.pcie_mode != 0 ? 0 : fetches, (size_t) bb);   // the copy engine, beside the CPU's work
+            if (P.fetch) P.fetch(P.ctx, dma_src, P.pcie_mode != 0 ? 0 : fetches, (size_t) bb);
+            if (expert_trace::dispatch.forward && P.pcie_mode != 1) {
+                expert_trace::dispatch.forward->count_copies(expert_trace::dispatch.visit, fetches);
+                const uint64_t bound = expert_trace::dispatch.forward->stamp;
+                for (int q = 0; q < fetches; ++q) {
+                    expert_record::Movement move{"ram", "card",
+                        P.pcie_mode == 2 ? "verify-stage-in-graph" : "verify-stage-dma",
+                        bb, int(d.layers * d.n_expert + ids[pcie_i0[q]])};
+                    move.visit = expert_trace::dispatch.visit;
+                    move.submitted_ns = bound;
+                    move.submission_lower_bound = true;
+                    if (P.dst2 && P.dst2[q]) continue;  // already recorded as an adaptive fetch
+                    expert_trace::dispatch.forward->visits[move.visit].moves.push_back(move);
+                }
+            }   // the copy engine, beside the CPU's work
         }
     } else {
         for (int64_t i = 0; i < n; ++i) {
@@ -5974,6 +6137,9 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     // its own token rows (the pool splits rows, never a row's sum), and the weighted sum over a token's experts is
     // the GPU's, after the dispatch - so the result is the same bits in any batch order.  The stage buffers stay
     // claimed (busy, then young) until the dispatch has joined its reads and run every batch.
+    std::vector<uint8_t> file_stage;
+    auto* trace_source = expert_trace::dispatch.forward ? dynamic_cast<FileExpertSource*>(d.src) : nullptr;
+    if (trace_source) file_stage.resize(size_t(d.n_expert));
     static thread_local std::vector<int64_t> miss;
     static thread_local std::vector<uint8_t> mstate;   // per miss: 0 ready, 1 being read, 2 landed, 3 computed
     miss.clear();
@@ -6067,6 +6233,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     ++d.missing;
                     return;
                 }
+                if (trace_source && trace_source->trace_staged(d.layers, int(e), b)) file_stage[size_t(e)] = 1;
                 jo = (int16_t) njobs++;
                 ExpertJobMulti& nj = d.jobs_multi[(size_t) jo];
                 nj.blob = b;
@@ -6176,6 +6343,43 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             return;
         }
     }
+    if (const auto& obs = trace_dispatch; obs.forward) {
+        using Work = expert_record::EngineWork;
+        std::array<int64_t, 5> observed{};
+        std::bitset<expert_record::expert_mask + 1> staged_bodies;
+        obs.forward->account(obs.visit, obs.first, int(n_tok), [&](Work& work, int row) {
+            for (int64_t j = 0; j < k; ++j) {
+                const int decision = kind[row * k + j];
+                work[Work::lookups] += decision == 0 || decision == -1;
+                work[Work::hits] += decision == 0;
+                work[Work::cpu] += decision == -1;
+                work[Work::staged] += decision == 1;
+                work[Work::peer] += decision == 2;
+                work[Work::tail] += decision == -2;
+                observed[0] += decision == 0;
+                observed[1] += decision == -1;
+                observed[2] += decision == 1 || decision == 2;
+                observed[3] += decision == -2;
+                if (decision == 1) staged_bodies.set(size_t(ids[row * k + j]));
+            }
+        });
+        observed[4] = staged_bodies.count();
+        const auto after = dispatch_counts();
+        for (size_t i = 0; i < observed.size(); ++i)
+            if (after[i] - before[i] != observed[i]) obs.forward->bad = true;
+        expert_trace::routed(ids, int(n_tok), int(k), [&](int i, int e) -> int {
+            switch (kind[i]) {
+            case -2: return expert_record::tail_dropped;
+            case 0: return expert_record::card;
+            case 1:
+                if (!d.plan || d.plan->pcie_mode == 0) return expert_record::staged_ram;
+                return d.plan->pcie_mode == 2 ? expert_record::staged_direct : expert_record::mapped;
+            case 2: return expert_record::peer;
+            default:
+                return !file_stage.empty() && file_stage[size_t(e)] ? expert_record::cpu_ssd : expert_record::cpu_ram;
+            }
+        });
+    }
     const auto c4 = std::chrono::steady_clock::now();
     pt("ran");
     auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
@@ -6217,6 +6421,8 @@ void expert_hit_run(void* user, void* stream, HitPhase phase, const int32_t* ids
         // admitted and filled if there is room (which makes it a hit on THIS call, because the fill and the
         // kernel are on one stream in that order), and otherwise it stays a miss for the CPU.
         d.n_hits = 0;
+        auto* recorder = expert_trace::get_recorder();
+        std::vector<expert_record::Movement> admissions;
         for (int64_t i = 0; i < k; ++i) {
             const int64_t e = ids[i];
             d.is_hit[(size_t) i] = 0;
@@ -6230,6 +6436,7 @@ void expert_hit_run(void* user, void* stream, HitPhase phase, const int32_t* ids
                 }
                 // `blob` is asked ONLY for an expert about to be filled, so the source's read counter stays a
                 // count of distinct experts moved rather than of looks.
+                const uint64_t submitted = recorder ? expert_record::now_ns() : 0;
 #if defined(STRATA_HAVE_Q4S)
                 std::string ferr;
                 bool filled = false;
@@ -6266,6 +6473,20 @@ void expert_hit_run(void* user, void* stream, HitPhase phase, const int32_t* ids
 #if !defined(STRATA_HAVE_Q4S)
                 d.src->note_async_read(b, cs);   // #1237: a page-locked stage buffer is not recycled under the queued copy
 #endif
+                if (recorder && d.cache->trace_pool() >= 0) {
+#if defined(STRATA_HAVE_Q4S)
+                    const uint64_t moved = strata::kernels::cpu::expert_layout().sk
+                        ? (uint64_t) strata::kernels::cpu::expert_layout().blob_bytes(d.layers, e)
+                        : (uint64_t) strata::kernels::cpu::expert_layout().blob_bytes(d.layers);
+#else
+                    const uint64_t moved = strata::kernels::cpu::expert_layout().blob_bytes(d.layers);
+#endif
+                    expert_record::Movement m{"ram", "card", "fill", moved,
+                        int(d.layers * d.n_expert + e), d.cache->trace_pool(), cand};
+                    m.observed_ns = m.submitted_ns = submitted;
+                    m.visit = int(d.layers);
+                    admissions.push_back(m);
+                }
                 ++d.cache_admitted;
                 slot = cand;
             } else {
@@ -6275,6 +6496,26 @@ void expert_hit_run(void* user, void* stream, HitPhase phase, const int32_t* ids
             d.h_slot[(size_t) d.n_hits] = slot;
             d.h_dst[(size_t) d.n_hits] = (int32_t) i;
             ++d.n_hits;
+        }
+        if (!admissions.empty()) {
+            if (auto* forward = expert_trace::attached_forward.get()) {
+                forward->count_copies(int(d.layers), admissions.size());
+                auto fence = std::make_shared<expert_trace::Fence>(cs);
+                forward->defer([notes = std::move(admissions), fence,
+                                clients = expert_trace::participants()](expert_trace::Forward& f) mutable {
+                    const uint64_t landed = fence->wait();
+                    if (!landed) f.bad = true;
+                    for (auto& m : notes) {
+                        // The slot is eligible for this issuer at submission. The hit kernel
+                        // reads it on the same stream, after the fill.
+                        m.ready_ns = m.completed_ns = landed;
+                        m.readiness_upper_bound = m.completion_upper_bound = landed != 0;
+                        f.movement(m, clients);
+                    }
+                });
+            } else {
+                recorder->drop();
+            }
         }
         d.decided = true;
         if (d.n_hits <= 0) return;   // nothing resident yet: no GPU work, and nothing for `Combine` to add

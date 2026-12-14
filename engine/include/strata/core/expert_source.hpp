@@ -52,6 +52,8 @@ namespace strata::kernels::cpu {
 struct ExpertLayout;
 }
 
+namespace strata::expert_record { struct Pool; }
+
 namespace strata::core {
 
 class PeerExperts;   // multi-GPU: the second GPU's expert tier (peer_experts.hpp)
@@ -858,6 +860,9 @@ public:
     // differ in block size keeps spares per size).
     /// Whether the compact copy holds `(layer, expert)`.
     bool has_resident(int64_t layer, int64_t expert) const;
+    void set_trace_backing(int pool, const std::vector<int>& owners);
+    strata::expert_record::Pool trace_file_stage();
+    bool trace_staged(int64_t layer, int e, const uint8_t* blob);
     /// Host room for `n` evicted blobs (page-locked when possible).  Idempotent for the same or a smaller `n`.
     /// `bounce`: how many of the last buffers are only staged through and never hold an exchange (STRATA_EXCHANGE_ROTATE
     /// keeps those in the largest block size alone).
@@ -1337,6 +1342,9 @@ private:
     std::vector<Exchange> staged_;
     std::atomic<ForesightSwap*> fs_swap_{nullptr};   ///< set_foresight_swap
     void fs_hold_staged(bool hold);
+    int trace_backing_ = -1;
+    std::vector<int> trace_ram_slot_;
+    void trace_ram_exchange(size_t in, size_t out, size_t bytes);
     std::vector<size_t> soft_in_;             ///< soft_commit_exchanges: per `out` index, the `in` whose place it will take (SIZE_MAX: none)
     const uint8_t* xstage_dev_ = nullptr;     ///< the exchange buffers' device alias (soft_commit_exchanges)
     uint8_t* xstage_ = nullptr;               ///< exchange buffers, `xstage_cap_ x xstage_blob_`

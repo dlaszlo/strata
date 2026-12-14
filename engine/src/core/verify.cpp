@@ -1,3 +1,4 @@
+#include "strata/core/main_expert_record.hpp"
 // src/core/verify.cpp - see include/strata/core/verify.hpp.
 // HostGraphLaunch (the graph launched by the calling thread, or by a helper thread so this one can serve the doorbells):
 // CUDA builds and non-gfx906 HIP builds (STRATA_VERIFY_ASYNC_LAUNCH=1 launches from a helper thread; STRATA_LAUNCH_PROBE=1 logs the launch timing).
@@ -946,7 +947,7 @@ Verifier::~Verifier() {
     if (arena_) cudaFree(arena_);
     if (mk_counters_) cudaFree(mk_counters_);
     if (hcount_d_) cudaFree(hcount_d_);
-    void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_tree_parent_, h_tree_anc_, h_tree_commit_, h_ple_, h_out_, h_x_, h_ids_, h_w_, h_seq_, h_flag_, h_ymiss_,
+    void* hosts[] = {expert_trace_ids_, expert_trace_device_plan_, h_tok_, h_step_, h_pos_, h_commit_, h_tree_parent_, h_tree_anc_, h_tree_commit_, h_ple_, h_out_, h_x_, h_ids_, h_w_, h_seq_, h_flag_, h_ymiss_,
 #ifdef STRATA_WITH_LOOP
                      h_flagA_, h_plan_, h_flagB_, h_plan_err_, h_nf_, herr_h_, hdrop_h_, h_bal_, h_mk_stall_, h_cd_omega_};
 #else
@@ -1771,6 +1772,14 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
                              cudaMemcpyHostToDevice) == cudaSuccess;
         }
         if (!ok2) { cudaGetLastError(); all_resident_ = false; device_plan_ = false; device_hits_ = false; }
+    }
+    if (expert_trace::requested) {
+        const size_t count = size_t(g.n_layers) * max_t_ * ss.k;
+        if (cudaHostAlloc((void**) &expert_trace_ids_, count * sizeof(int32_t), cudaHostAllocPortable) != cudaSuccess ||
+            cudaHostAlloc((void**) &expert_trace_device_plan_, size_t(g.n_layers) * 2 * sizeof(uint32_t), cudaHostAllocPortable) != cudaSuccess) {
+            err = "expert-use: could not allocate the verifier's pinned route observations";
+            return false;
+        }
     }
     std::fprintf(stderr, "strata verify: window up to %d tokens, %.1f MiB of device buffers%s\n", max_t,
                  (double) count.used / 1048576.0,
@@ -4111,6 +4120,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 cudaStreamWaitEvent(sh_cs_, ev_fork_, 0);
             }
         }
+        if (expert_trace_ids_ && (ar_on() || device_plan_)) {
+            int32_t* dst = expert_trace_ids_ + (size_t(l) * max_t_ + tb) * K;
+            if (cudaMemcpyAsync(dst, ids_ + tb * K, size_t(n) * K * sizeof(int32_t), cudaMemcpyDeviceToHost, cs) != cudaSuccess ||
+                (!ar_on() && cudaMemcpyAsync(expert_trace_device_plan_ + l * 2 + grp, skip_ + grp, sizeof(uint32_t),
+                                             cudaMemcpyDeviceToHost, cs) != cudaSuccess)) {
+                err = "expert-use: could not capture verify routes";
+                return false;
+            }
+        }
         stamp(l, 17, grp);
         bool qdedup = false;   // STRATA_VERIFY_QDEDUP took effect: the experts' q8_1 image of xm is already made
         if (!rsh_coop_done) {
@@ -5446,6 +5464,7 @@ bool Verifier::adapt_gate_wait(int32_t layer, std::string& err) {
             return false;
         }
     }
+    if (ag.trace_ready) ag.trace_ready(ag.reached(), ag.peer_reached());
     ms_gate += ms_since(t0);
     return true;
 }
@@ -5535,8 +5554,67 @@ static inline void metal_fold_nf(uint32_t nf_mask, uint32_t scan, int T, const i
 }
 #endif
 
+void Verifier::collect_expert_routes(int rows, int groups) {
+    auto* f = expert_trace::attached_forward.get();
+    if (!f) return;
+    for (int l = int(lb_); l < le_; ++l) {
+        auto& moves = f->visits[l].moves;
+        if (moves.empty()) continue;
+        const uint64_t stamp = expert_record::now_ns();
+        uint64_t slots = 0;
+        for (const auto& row : f->rows) slots |= uint64_t{1} << row.slot;
+        for (auto& m : moves) {
+            m.completed_ns = m.ready_ns = stamp;
+            m.completion_upper_bound = m.readiness_upper_bound = true;
+            m.defer_ready = false;
+            f->movement(m, slots);
+        }
+        moves.clear();
+    }
+    if (!ar_on() && !device_plan_) return;
+    if (!expert_trace_ids_) { f->bad = true; return; }
+    const int k = f->top_k;
+    for (int l = int(lb_); l < le_; ++l) {
+        for (int group = 0; group < groups; ++group) {
+            const int first = group == 0 ? 0 : (rows + 1) / 2;
+            const int end = group == 0 && groups == 2 ? (rows + 1) / 2 : rows;
+            if (f->has(l, first)) continue;
+            const bool local = ar_on() || (!peer_autonomous_ && expert_trace_device_plan_[l * 2 + group] != 0);
+            if (!local && !peer_autonomous_) continue;  // a missing host dispatch stays missing
+            const int32_t* ids = expert_trace_ids_ + (size_t(l) * max_t_ + first) * k;
+            const auto lane = [&](int, int e) {
+                if (local || (e >= 0 && e < g_->n_expert && hits_.h_res &&
+                              hits_.h_res[size_t(l) * g_->n_expert + e] >= 0)) return expert_record::card;
+                if (peer_ && e >= 0 && e < g_->n_expert && peer_->has(l, e)) return expert_record::peer;
+                return expert_record::unavailable;
+            };
+            using Work = expert_record::EngineWork;
+            f->account(l, first, end - first, [&](Work& work, int row) {
+                if (local) {
+                    work[Work::lookups] += k;
+                    work[Work::hits] += k;
+                    return;
+                }
+                for (int i = 0; i < k; ++i) {
+                    const int executor = lane(i, ids[row * k + i]);
+                    work[Work::lookups] += executor == expert_record::card;
+                    work[Work::hits] += executor == expert_record::card;
+                    work[Work::peer] += executor == expert_record::peer;
+                }
+            });
+            f->route(l, expert_trace::get_recorder()->stage(l), device_, first, end - first, ids, lane);
+        }
+    }
+}
+
 bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out,
                    std::string& err) {
+    expert_trace::ForwardScope trace(expert_trace::target(T, int(pos0), active_tree_ != nullptr));
+    if (trace.owns && trace.forward && active_tree_)
+        for (int t = 0; t < T; ++t) {
+            trace.forward->rows[t].parent = active_tree_->parent[t];
+            trace.forward->rows[t].position = int(pos0) + active_tree_->depth[t];
+        }
     const bool measure = spec_measure_;
     // Clear this borrow and propagated stage borrows on every exit.
     struct ProposalBorrow {
@@ -5936,6 +6014,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         sink_.peer_signals_flag = false;
         const int tb = gtb[grp], n = gte[grp] - gtb[grp];
         progress_at("verify window: the CPU experts of layer", l);
+        expert_trace::DispatchContext routes({trace.forward.get(), int(l),
+            trace.forward ? expert_trace::get_recorder()->stage(int(l)) : 0, device_, tb});
         if (remote_opt_) remote_opt_->begin(h_w_ + (size_t) tb * ss.k, tb, n);
         if (pool != nullptr)
             pool(user, h_x_ + (size_t) tb * g.n_embd, h_ids_ + (size_t) tb * ss.k, n, ss.k,
@@ -5997,6 +6077,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             cudaStreamSynchronize(copy_);
             copy_used_ = false;
         }
+        if (se == cudaSuccess && trace.forward) collect_expert_routes(T, G);
         if (!ok) return false;
         if (se != cudaSuccess) { err = std::string("verify: ") + cudaGetErrorString(se); return false; }
         if (handoff_failed(err)) return false;   // a middle stage of three or more: its own hand-in
@@ -6027,6 +6108,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     const cudaError_t se = cudaStreamSynchronize(cs_);
     trace_ev("SYNCED", -1, -1, (int64_t) se);
     if (se != cudaSuccess) { err = std::string("verify: ") + cudaGetErrorString(se); return false; }
+    if (trace.forward) collect_expert_routes(T, G);
     if (handoff_failed(err)) return false;   // a stale hand-off: nothing of this window is used
     if (ar_on() && h_plan_err_ != nullptr && *(volatile uint32_t*) h_plan_err_ != 0) {   // #871: refresh_ar saw the table whole
         *(volatile uint32_t*) h_plan_err_ = 0;
@@ -6733,6 +6815,9 @@ bool Verifier::commit_tree(const int32_t* path, int n_keep, std::string& err) {
     }
 #endif
     ms_commit += ms_since(t0);
+    if (expert_trace::get_recorder() && expert_trace::request_slot >= 0)
+        expert_trace::get_recorder()->commit(expert_trace::request_slot, nonfinite_row() >= 0 ? 0 : n_keep,
+                                       nonfinite_row() >= 0 ? nullptr : path);
     return true;
 #endif
 }
@@ -6802,7 +6887,10 @@ bool Verifier::commit(int n_keep, std::string& err) {
     }
 #endif
     ms_commit += ms_since(t0);
-    return next_ == nullptr || next_->commit(n_keep, err);
+    const bool ok = next_ == nullptr || next_->commit(n_keep, err);
+    if (ok && lb_ == 0 && expert_trace::get_recorder() && expert_trace::request_slot >= 0)
+        expert_trace::get_recorder()->commit(expert_trace::request_slot, nonfinite_row() >= 0 ? 0 : n_keep);
+    return ok;
 }
 
 bool Verifier::commit_deferred() const {
@@ -7694,6 +7782,7 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     progress_beat();
     return true;
 #endif
+    expert_trace::ForwardScope trace(expert_trace::batch(S, rows, pos));
     using namespace strata::kernels;
     if (batch_commit_pending_ && !commit_slot_prefixes_wait(err)) return false;
     const OnDevice on_device(device_);
@@ -7743,6 +7832,7 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
         }
         const cudaError_t se = cudaStreamSynchronize(cs_);
         if (se != cudaSuccess) { err = std::string("verify batch: ") + cudaGetErrorString(se); return false; }
+        if (trace.forward) collect_expert_routes(S, 1);
         cudaStreamSynchronize(copy_);
         if (prof_on_) collect_profile();
         ++windows;
@@ -7786,6 +7876,8 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
         progress_at("verify batch: the CPU experts of layer", l);
         // The recorded graph consumes the helper mask and weighted sum just as
         // the solo graph does. Reset both and supply this layer's routing weights.
+        expert_trace::DispatchContext routes({trace.forward.get(), int(l),
+            trace.forward ? expert_trace::get_recorder()->stage(int(l)) : 0, device_, 0});
         if (remote_opt_) remote_opt_->begin(h_w_, 0, S);
         if (pool != nullptr) pool(user, h_x_, h_ids_, S, ss_->k, h_ymiss_, l);
         if (remote_opt_) remote_opt_->end();
@@ -7808,6 +7900,7 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     }
     const cudaError_t se = cudaStreamSynchronize(cs_);
     if (se != cudaSuccess) { err = std::string("verify batch: ") + cudaGetErrorString(se); return false; }
+    if (trace.forward) collect_expert_routes(S, 1);
     cudaStreamSynchronize(copy_);
     if (prof_on_) collect_profile();
     ++windows;
@@ -7872,7 +7965,20 @@ bool Verifier::commit_slot_prefixes_async(const int* keep, std::string& err) {
         }
     batch_commit_pending_ = true;
     batch_commit_need_sync_ = need_sync;
-    return next_ == nullptr || next_->commit_slot_prefixes_async(keep, err);
+    const bool ok = next_ == nullptr || next_->commit_slot_prefixes_async(keep, err);
+    if (ok && lb_ == 0 && expert_trace::get_recorder())
+        for (int first = 0; first < S;) {
+            int end = first + 1;
+            const int slot = last_rows_[first];
+            while (end < S && last_rows_[end] == slot) ++end;
+            if (end - first > 1 && (expert_trace::get_recorder()->participants() & (uint64_t{1} << slot))) {
+                bool bad = false;
+                for (int t = first; t < end; ++t) bad |= nonfinite_in(t);
+                expert_trace::get_recorder()->commit(slot, bad ? 0 : keep[slot]);
+            }
+            first = end;
+        }
+    return ok;
 }
 
 bool Verifier::commit_slot_prefixes_wait(std::string& err) {
@@ -8172,6 +8278,8 @@ int Verifier::batch_serve(PoolMultiFn pool, void* user) {
         const Clock::time_point b = Clock::now();
         cur_layer_ = want - 1;
         set_plan_slot(0);
+        expert_trace::DispatchContext routes({expert_forward_.get(), int(lb_ + k),
+            expert_forward_ ? expert_trace::get_recorder()->stage(int(lb_ + k)) : 0, device_, 0});
         if (remote_opt_) remote_opt_->begin(h_w_, 0, S);
         if (pool != nullptr) pool(user, h_x_, h_ids_, S, ss_->k, h_ymiss_, lb_ + k);
         if (remote_opt_) remote_opt_->end();
@@ -8254,6 +8362,11 @@ int Verifier::batch_poll(PoolMultiFn pool, void* user, std::string& err) {
     if (q != cudaSuccess) { err = std::string("verify batch: ") + cudaGetErrorString(q); b_running_ = false; return -1; }
     const cudaError_t qc = cudaStreamQuery(copy_);   // no host function of this window may raise flag B in the next
     if (qc == cudaErrorNotReady) return 0;
+    if (expert_forward_) {
+        expert_trace::AttachForward attach(expert_forward_);
+        collect_expert_routes(S, 1);
+    }
+    expert_forward_.reset();
     if (prof_on_) collect_profile();
     if (last_stage()) {
         if (!sample_rows(S, err)) { b_running_ = false; return -1; }
@@ -8586,6 +8699,8 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
         sink_.peer_signals_flag = false;
         const int tb = gtb[grp], n = gte[grp] - gtb[grp];
         progress_at("verify window (pipelined): the CPU experts of layer", l);
+        expert_trace::DispatchContext routes({expert_forward_.get(), int(l),
+            expert_forward_ ? expert_trace::get_recorder()->stage(int(l)) : 0, device_, tb});
         if (pool != nullptr)
             pool(user, h_x_ + (size_t) tb * g.n_embd, h_ids_ + (size_t) tb * ss.k, n, ss.k,
                  h_ymiss_ + (size_t) tb * ss.k * g.n_embd, l);
@@ -8641,6 +8756,11 @@ bool Verifier::pl_finish(int32_t* out, std::string& err) {
     if (fl_prof_) accumulate_profile(prof_pin_);
     ++windows;
     trace_ev("DONE (pipelined)", -1, -1, (int64_t) (now_ms() - fl_launch_ms_));
+    if (expert_forward_) {
+        expert_trace::AttachForward attach(expert_forward_);
+        collect_expert_routes(fl_T_, groups_[fl_T_] > 0 ? groups_[fl_T_] : 1);
+    }
+    expert_forward_.reset();
     if (le_ < g.n_layers) return true;   // an earlier stage: the hand-off is written
     const int T = fl_T_;
     const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;

@@ -54,6 +54,9 @@ public:
     /// Flash-Next's 512 S2 experts (~675 MiB) plus dense/KV overhead, and scales up only when `experts.bin` exceeds
     /// that baseline (so smaller 256-expert q4_lite packs are not over-reserved).
     static int64_t reserve_mib(const std::string& rt_dir, int64_t base_mib = 1000);
+    void set_trace_slot(int slot) { expert_trace_slot_ = slot; }
+    int trace_device() const { return device_; }
+    void set_trace_experts(int pool, int layer) { trace_expert_pool_ = pool; trace_expert_layer_ = layer; }
     bool native_experts() const { return native_experts_; }
     int expert_gu_type() const { return expert_layout_.gu_type; }
     int expert_d_type() const { return expert_layout_.d_type; }
@@ -406,6 +409,13 @@ private:
     std::vector<Tensor> tensors_;
     uint8_t* dense_ = nullptr;
     uint8_t* experts_ = nullptr;
+    int32_t* expert_trace_ids_ = nullptr;
+    int expert_trace_slot_ = -1;
+    int trace_expert_pool_ = -1, trace_expert_layer_ = -1;
+    int trace_chain_slot_ = -1, trace_chain_pos_ = 0, trace_chain_rows_ = 0;
+    bool prepare_expert_trace(std::string& err);
+    void trace_draft(int slot, int pos, int first, int end);
+
     bool native_experts_ = false;
 #if defined(STRATA_HAVE_Q4S)
     bool q4s_experts_ = false;
