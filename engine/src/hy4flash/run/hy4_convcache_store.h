@@ -2,12 +2,14 @@
 #pragma once
 #include <algorithm>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -16,18 +18,27 @@
 #ifdef _WIN32
 #include <io.h>
 #include <process.h>
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 #else
+#include <signal.h>
 #include <unistd.h>
 #endif
+
+#include "mla_cache_layout.h"
 
 namespace hy4 {
 
 constexpr char CC_MAGIC[] = "H4CC0003";  // 0002 stored the row size; 0003 binds the model and settings.
+// Bump when Hy4 changes the stored representation or numerics of KV or IndexPool rows.
+constexpr int32_t CC_KV_FORMAT_VERSION = 1;
 struct CcHeader {
     char magic[8];
     uint32_t hdr_bytes;
     int32_t n_layers, ring, window, ntok, nring, row_bytes;
-    int32_t reserved;
+    int32_t kv_format_version;
     int32_t ring_pos[2];    // set 0 is the live end, set 1 is an optional earlier prompt end
     uint64_t swa_mask;
     uint64_t model_bytes;
@@ -89,18 +100,31 @@ private:
     }
 };
 
-inline bool cc_valid_header(const CcHeader& h, CcHeader expected, int max_ctx) {
-    if (h.ntok <= 0 || h.ntok > max_ctx || h.ring_pos[0] != h.ntok) return false;
+inline bool cc_valid_positions(const CcHeader& h) {
+    if (h.ntok <= 0 || h.ring_pos[0] != h.ntok) return false;
     if (h.nring == 1) {
-        if (h.ring_pos[1] != -1) return false;
-    } else if (h.nring != 2 || h.ring_pos[1] <= 0 || h.ring_pos[1] >= h.ntok) {
-        return false;
+        return h.ring_pos[1] == -1;
     }
+    return h.nring == 2 && h.ring_pos[1] > 0 && h.ring_pos[1] < h.ntok;
+}
+
+inline bool cc_same_fingerprint(const CcHeader& h, CcHeader expected) {
     expected.ntok = h.ntok;
     expected.nring = h.nring;
     expected.token_hash = h.token_hash;
     std::copy_n(h.ring_pos, 2, expected.ring_pos);
     return std::memcmp(&h, &expected, sizeof h) == 0;
+}
+
+inline bool cc_valid_header(const CcHeader& h, const CcHeader& expected, int max_ctx) {
+    return h.ntok <= max_ctx && cc_valid_positions(h) && cc_same_fingerprint(h, expected);
+}
+
+inline bool cc_valid_geometry(const CcHeader& h) {
+    return h.n_layers > 0 && h.n_layers <= 64 &&
+           (h.n_layers == 64 || !(h.swa_mask >> h.n_layers)) &&
+           h.window > 0 && h.ring >= h.window &&
+           (h.row_bytes == (int)mla_cache_bytes(1, true) || h.row_bytes == (int)mla_cache_bytes(1, false));
 }
 
 namespace cc_disk {
@@ -123,6 +147,15 @@ namespace cc_disk {
         return ::_close(fd) == 0;
 #else
         return ::close(fd) == 0;
+#endif
+    }
+    inline bool sync_fd(int fd) {
+#ifdef _WIN32
+        return ::_commit(fd) == 0;
+#else
+        int rc;
+        do { rc = ::fsync(fd); } while (rc < 0 && errno == EINTR);
+        return rc == 0;
 #endif
     }
     inline bool wr(int fd, const void* p, size_t n) {
@@ -189,6 +222,67 @@ namespace cc_disk {
         ReadFile& operator=(const ReadFile&) = delete;
         const int fd;
     };
+
+    // A concurrent park may have replaced the path while we were reading the old file.
+    inline bool same_file(int fd, const std::string& path) {
+#ifdef _WIN32
+        const auto opened = (HANDLE)::_get_osfhandle(fd);
+        const HANDLE named = ::CreateFileW(std::filesystem::path(path).c_str(), 0,
+                                          FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                          nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (named == INVALID_HANDLE_VALUE) return false;
+        BY_HANDLE_FILE_INFORMATION a{}, b{};
+        const bool same = ::GetFileInformationByHandle(opened, &a) && ::GetFileInformationByHandle(named, &b) &&
+                          a.dwVolumeSerialNumber == b.dwVolumeSerialNumber &&
+                          a.nFileIndexHigh == b.nFileIndexHigh && a.nFileIndexLow == b.nFileIndexLow;
+        ::CloseHandle(named);
+        return same;
+#else
+        struct stat opened{}, named{};
+        return ::fstat(fd, &opened) == 0 && ::lstat(path.c_str(), &named) == 0 &&
+               opened.st_dev == named.st_dev && opened.st_ino == named.st_ino;
+#endif
+    }
+
+    inline bool publish(const std::string& tmp, const std::string& target, const std::string& dir) {
+#ifdef _WIN32
+        (void)dir;
+        // Windows does not provide fsync on a directory handle. Ask for a write-through rename.
+        return ::MoveFileExW(std::filesystem::path(tmp).c_str(), std::filesystem::path(target).c_str(),
+                             MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+#else
+        const ReadFile parent(dir);
+        if (parent.fd < 0 || !sync_fd(parent.fd) || ::rename(tmp.c_str(), target.c_str()) != 0) return false;
+        if (!sync_fd(parent.fd))
+            std::fprintf(stderr, "[convcache] could not sync %s after publishing %s: %s\n",
+                         dir.c_str(), target.c_str(), std::strerror(errno));
+        return true;
+#endif
+    }
+
+    inline bool process_alive(int pid) {
+#ifdef _WIN32
+        HANDLE process = ::OpenProcess(SYNCHRONIZE, FALSE, (DWORD)pid);
+        if (!process) return ::GetLastError() != ERROR_INVALID_PARAMETER;
+        const bool alive = ::WaitForSingleObject(process, 0) != WAIT_OBJECT_0;
+        ::CloseHandle(process);
+        return alive;
+#else
+        return ::kill(pid, 0) == 0 || errno != ESRCH;
+#endif
+    }
+
+    inline bool abandoned_temp(std::string_view name) {
+        const auto suffix = name.find(".h4cc.");
+        if (suffix == name.npos || name.substr(name.size() - 4) != ".tmp") return false;
+        name.remove_prefix(suffix + 6);
+        if (name == "tmp") return true;  // older writers did not include a PID
+        const auto dot = name.find('.');
+        if (dot == name.npos) return true;
+        int pid = 0;
+        const auto parsed = std::from_chars(name.data(), name.data() + dot, pid);
+        return parsed.ec != std::errc{} || parsed.ptr != name.data() + dot || pid <= 0 || !process_alive(pid);
+    }
 }  // namespace cc_disk
 
 struct CcPick {
@@ -202,13 +296,17 @@ enum class CcRestore { unavailable, partial, restored };
 class CcStore {
 public:
     bool init(const std::string& dir, uint64_t budget, CcHeader geometry, int max_ctx) {
-        if (dir.empty() || !budget || geometry.n_layers <= 0 || geometry.n_layers > 64 ||
-            geometry.window <= 0 || geometry.ring < geometry.window || geometry.row_bytes <= 0 || max_ctx <= 0) return false;
+        if (dir.empty() || !budget || !cc_valid_geometry(geometry) || max_ctx <= 0) return false;
         dir_ = dir;
         budget_ = budget;
         geometry_ = geometry;
         std::memcpy(geometry_.magic, CC_MAGIC, sizeof geometry_.magic);
         geometry_.hdr_bytes = sizeof(CcHeader);
+        geometry_.kv_format_version = CC_KV_FORMAT_VERSION;
+        const auto* fingerprint = reinterpret_cast<const unsigned char*>(&geometry_);
+        fingerprint_hash_ = 1469598103934665603ull;
+        for (size_t i = 0; i < sizeof geometry_; ++i)
+            fingerprint_hash_ = (fingerprint_hash_ ^ fingerprint[i]) * 1099511628211ull;
         max_ctx_ = max_ctx;
         std::error_code ec;
         std::filesystem::create_directories(dir_, ec);
@@ -255,8 +353,9 @@ public:
 
         e.toks.assign(toks.begin(), toks.begin() + fwd);
         e.h.token_hash = cc_token_hash(e.toks);
-        char name[32];
-        std::snprintf(name, sizeof name, "%016llx.h4cc", (unsigned long long)e.h.token_hash);
+        char name[48];
+        std::snprintf(name, sizeof name, "%016llx-%016llx.h4cc",
+                      (unsigned long long)e.h.token_hash, (unsigned long long)fingerprint_hash_);
         e.path = (std::filesystem::path(dir_) / name).string();
 #ifdef _WIN32
         const auto pid = ::_getpid();
@@ -274,15 +373,11 @@ public:
         bool ok = wr(fd, &e.h, sizeof e.h) && wr(fd, e.toks.data(), (size_t)fwd * sizeof(int32_t)) &&
                   write_payload(fd, e.h);
         uint64_t written = 0;
-        ok = ok && cc_disk::size(fd, written) && written == e.bytes;
+        ok = ok && cc_disk::size(fd, written) && written == e.bytes && cc_disk::sync_fd(fd);
         ok = cc_disk::close_fd(fd) && ok;
-        std::error_code ec;
-        if (ok) {
-            std::filesystem::rename(tmp, e.path, ec);
-            ok = !ec;
-        }
+        if (ok) ok = cc_disk::publish(tmp, e.path, dir_);
         if (!ok) {
-            std::filesystem::remove(tmp, ec);
+            remove_file(tmp);
             std::fprintf(stderr, "[convcache] writing %s failed\n", e.path.c_str());
             return false;
         }
@@ -292,7 +387,7 @@ public:
             if (it->path == e.path) {
                 it = entries_.erase(it);
             } else if (it->h.ntok <= fwd && cc_common(it->toks.data(), it->h.ntok, e.toks) == it->h.ntok) {
-                std::filesystem::remove(it->path, ec);
+                remove_file(it->path);
                 it = entries_.erase(it);
             } else {
                 ++it;
@@ -322,24 +417,32 @@ public:
             err = "parked prefix no longer matches";
             return CcRestore::unavailable;
         }
-        cc_disk::ReadFile file(it->path);
-        Entry actual;
-        if (file.fd < 0 || !read_entry(file.fd, actual) || actual.bytes != it->bytes ||
-            std::memcmp(&actual.h, &it->h, sizeof(CcHeader)) != 0 || actual.toks != it->toks) {
-            err = "parked file changed or is unreadable: " + it->path;
-            entries_.erase(it);
-            return CcRestore::unavailable;
+        CcRestore result = CcRestore::unavailable;
+        bool forget = false, remove = false;
+        {
+            cc_disk::ReadFile file(it->path);
+            Entry actual;
+            const auto state = read_entry(file.fd, actual);
+            if (state != FileState::valid || actual.bytes != it->bytes ||
+                std::memcmp(&actual.h, &it->h, sizeof(CcHeader)) != 0 || actual.toks != it->toks) {
+                err = "parked file changed or is unreadable: " + it->path;
+                forget = true;
+            } else {
+                result = read_payload(file.fd, actual.h);
+                if (result == CcRestore::partial) {
+                    err = "reading parked state failed: " + it->path;
+                    forget = true;
+                } else if (result == CcRestore::restored && cc_disk::same_file(file.fd, it->path)) {
+                    it->used = FileTime::clock::now();
+                    std::error_code ec;
+                    std::filesystem::last_write_time(it->path, it->used, ec);
+                }
+            }
+            remove = (state == FileState::invalid || result == CcRestore::partial) &&
+                     file.fd >= 0 && cc_disk::same_file(file.fd, it->path);
         }
-
-        const CcRestore result = read_payload(file.fd, actual.h);
-        if (result == CcRestore::partial) {
-            err = "reading parked state failed: " + it->path;
-            entries_.erase(it);
-        } else if (result == CcRestore::restored) {
-            it->used = FileTime::clock::now();
-            std::error_code ec;
-            std::filesystem::last_write_time(it->path, it->used, ec);
-        }
+        if (remove) remove_file(it->path);
+        if (forget) entries_.erase(it);
         return result;
     }
 
@@ -355,21 +458,31 @@ private:
     std::vector<Entry> entries_;
     CcHeader geometry_{};
     std::string dir_;
-    uint64_t budget_ = 0, last_id_ = 0;
+    uint64_t budget_ = 0, last_id_ = 0, fingerprint_hash_ = 0;
     int max_ctx_ = 0;
 
-    bool read_entry(int fd, Entry& e) const {
-        if (!cc_disk::size(fd, e.bytes) || !cc_disk::rd(fd, 0, &e.h, sizeof e.h) ||
-            !cc_valid_header(e.h, geometry_, max_ctx_) || e.bytes != CcLayout{e.h}.file_bytes()) return false;
+    enum class FileState { invalid, foreign, valid };
+
+    FileState read_entry(int fd, Entry& e) const {
+        if (fd < 0 || !cc_disk::size(fd, e.bytes) || !cc_disk::rd(fd, 0, &e.h, sizeof e.h) ||
+            std::memcmp(e.h.magic, CC_MAGIC, sizeof e.h.magic) != 0 || e.h.hdr_bytes != sizeof e.h ||
+            e.h.kv_format_version < CC_KV_FORMAT_VERSION || !cc_valid_geometry(e.h) ||
+            !cc_valid_positions(e.h) || e.bytes != CcLayout{e.h}.file_bytes()) return FileState::invalid;
+        if (!cc_valid_header(e.h, geometry_, max_ctx_)) return FileState::foreign;
         e.toks.resize((size_t)e.h.ntok);
         return cc_disk::rd(fd, sizeof(CcHeader), e.toks.data(), e.toks.size() * sizeof(int32_t)) &&
-               cc_token_hash(e.toks) == e.h.token_hash;
+               cc_token_hash(e.toks) == e.h.token_hash ? FileState::valid : FileState::invalid;
+    }
+
+    static void remove_file(const std::string& path) {
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+        if (ec) std::fprintf(stderr, "[convcache] could not remove %s: %s\n", path.c_str(), ec.message().c_str());
     }
 
     void drop(std::vector<Entry>::iterator it) {
         std::fprintf(stderr, "[convcache] dropped %s (%d tokens): over %.1f GiB\n", it->path.c_str(), it->h.ntok, budget_ / 1073741824.0);
-        std::error_code ec;
-        std::filesystem::remove(it->path, ec);
+        remove_file(it->path);
         entries_.erase(it);
     }
 
@@ -385,16 +498,28 @@ private:
         std::error_code ec;
         for (auto it = std::filesystem::directory_iterator(dir_, ec); !ec && it != std::filesystem::directory_iterator(); it.increment(ec)) {
             std::error_code entry_error;
-            if (it->path().extension() != ".h4cc" || !it->is_regular_file(entry_error)) continue;
+            if (!std::filesystem::is_regular_file(it->symlink_status(entry_error))) continue;
+            if (it->path().extension() == ".tmp" && cc_disk::abandoned_temp(it->path().filename().string())) {
+                remove_file(it->path().string());
+                continue;
+            }
+            if (it->path().extension() != ".h4cc") continue;
             Entry e;
             e.path = it->path().string();
-            bool ok = false;
+            FileState state;
+            bool remove = false;
             {
                 cc_disk::ReadFile file(e.path);
-                ok = file.fd >= 0 && read_entry(file.fd, e);
+                state = read_entry(file.fd, e);
+                if (file.fd < 0 && errno != ENOENT)
+                    std::fprintf(stderr, "[convcache] could not inspect %s: %s\n", e.path.c_str(), std::strerror(errno));
+                remove = state == FileState::invalid && file.fd >= 0 && cc_disk::same_file(file.fd, e.path);
             }
-            if (!ok) {
-                std::fprintf(stderr, "[convcache] ignoring %s (another model, format, ring or a damaged file)\n", e.path.c_str());
+            if (state != FileState::valid) {
+                if (remove) {
+                    std::fprintf(stderr, "[convcache] removing obsolete or damaged park %s\n", e.path.c_str());
+                    remove_file(e.path);
+                }
                 continue;
             }
             e.id = ++last_id_;

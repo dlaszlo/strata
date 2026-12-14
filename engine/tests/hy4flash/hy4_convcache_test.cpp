@@ -1,6 +1,7 @@
 // T12 host regressions. No GPU runtime, model, or server.
 #include <fstream>
 #include <iterator>
+#include <limits>
 
 #include "hy4_convcache_store.h"
 #include "mla_cache_layout.h"
@@ -15,6 +16,7 @@ static CcHeader geometry(bool q8 = true) {
     CcHeader h{};
     std::memcpy(h.magic, CC_MAGIC, 8);
     h.hdr_bytes = sizeof h;
+    h.kv_format_version = CC_KV_FORMAT_VERSION;
     h.n_layers = 2;
     h.ring = 96;
     h.window = 32;
@@ -101,6 +103,30 @@ static void selection(const fs::path& dir) {
     std::puts("selection across eviction, reindexing, replacement and subsumption: checked");
 }
 
+static void abandoned_temp_files(const fs::path& dir) {
+    fs::create_directories(dir);
+#ifdef _WIN32
+    const auto pid = ::_getpid();
+#else
+    const auto pid = ::getpid();
+#endif
+    const auto dead = cc_disk::process_alive(4242) ? std::numeric_limits<int>::max() : 4242;
+    const auto stale = dir / ("0123456789abcdef.h4cc." + std::to_string(dead) + ".99.tmp");
+    const auto legacy = dir / "0123456789abcdef.h4cc.tmp";
+    const auto live = dir / ("0123456789abcdef.h4cc." + std::to_string(pid) + ".99.tmp");
+    const auto unrelated = dir / "unrelated.tmp";
+    for (const auto& file : {stale, legacy, live, unrelated}) {
+        std::ofstream out(file);
+        out << std::string(1000, 'x');
+    }
+    CcStore store;
+    CHECK(store.init(dir.string(), 1 << 20, geometry(), 256));
+    CHECK(!fs::exists(stale) && !fs::exists(legacy));
+    CHECK(fs::file_size(live) == 1000 && fs::file_size(unrelated) == 1000);
+    CHECK(store.total() == 0);
+    std::puts("review P1: dead and legacy temps removed; live and unrelated temps preserved: checked");
+}
+
 static void budget(const fs::path& dir) {
     CcStore store;
     const auto one = CcLayout{snapshot(64)}.file_bytes();
@@ -154,22 +180,33 @@ static void compatibility(const fs::path& dir) {
     CHECK(reopened.init(dir.string(), 1000000, geometry(), 256));
     CHECK(reopened.parked() == 1);
     const auto path = fs::directory_iterator(dir)->path();
-    for (const char* old : {"H4CC0001", "H4CC0002", CC_MAGIC}) {
-        {
-            std::fstream f(path, std::ios::binary | std::ios::in | std::ios::out);
-            f.write(old, 8);
-            CHECK(f.good());
-        }
-        CcStore scan;
-        CHECK(scan.init(dir.string(), 1000000, geometry(), 256));
-        CHECK(scan.parked() == (std::strcmp(old, CC_MAGIC) == 0 ? 1 : 0));
+    for (const char* old : {"H4CC0001", "H4CC0002"}) {
+        const auto obsolete = dir / (std::string(old) + ".h4cc");
+        fs::copy_file(path, obsolete);
+        std::fstream f(obsolete, std::ios::binary | std::ios::in | std::ios::out);
+        f.write(old, 8);
     }
+    const auto old_numerics = dir / "old-numerics.h4cc";
+    fs::copy_file(path, old_numerics);
+    {
+        std::fstream f(old_numerics, std::ios::binary | std::ios::in | std::ios::out);
+        const int32_t version = CC_KV_FORMAT_VERSION - 1;
+        f.seekp(offsetof(CcHeader, kv_format_version));
+        f.write(reinterpret_cast<const char*>(&version), sizeof version);
+        CHECK(f.good());
+    }
+    CcStore scan;
+    CHECK(scan.init(dir.string(), 1000000, geometry(), 256));
+    CHECK(scan.parked() == 1 && std::distance(fs::directory_iterator(dir), fs::directory_iterator()) == 1);
     auto changed = geometry();
     changed.model_sections[1][0] ^= 1;  // same file size, different weight digest
     for (auto incompatible : {geometry(false), changed}) {
         CcStore other;
         CHECK(other.init(dir.string(), 1000000, incompatible, 256) && !other.parked());
+        CHECK(fs::exists(path));
+        CHECK(other.park(q, 64, 44, payload));  // same token sequence, different fingerprint
     }
+    CHECK(std::distance(fs::directory_iterator(dir), fs::directory_iterator()) == 3);
     changed = geometry();
     changed.engram_on = 1;
     changed.engram_sha[0] = 42;
@@ -189,12 +226,12 @@ static void compatibility(const fs::path& dir) {
     }
     std::string err;
     CHECK(store.restore(current, q, err, expect_no_copy) == CcRestore::unavailable);
-    CHECK(!store.best(q));
-    CcStore corrupt;
-    CHECK(corrupt.init(dir.string(), 1000000, geometry(), 256) && !corrupt.parked());
+    CHECK(!store.best(q) && !fs::exists(path));
+    CHECK(store.park(q, 64, 44, payload));
     fs::resize_file(path, sizeof(CcHeader));
     CcStore truncated;
-    CHECK(truncated.init(dir.string(), 1000000, geometry(), 256) && !truncated.parked());
+    CHECK(truncated.init(dir.string(), 1000000, geometry(), 256) && !truncated.parked() && !fs::exists(path));
+    CHECK(std::distance(fs::directory_iterator(dir), fs::directory_iterator()) == 2);
     std::puts("file identity, older versions, geometry and truncation: checked");
 }
 
@@ -210,6 +247,21 @@ static void failed_io(const fs::path& dir) {
     }));
     CHECK(store.parked() == 1 && store.best(q).id == pick.id);
     CHECK(std::distance(fs::directory_iterator(dir), fs::directory_iterator()) == 1);
+#ifndef _WIN32
+    // Keep a complete open fd and make rename fail. The old file must still be there.
+    CHECK(!store.park(q, 64, -1, [&](int fd, const CcHeader& h) {
+        if (!payload(fd, h)) return false;
+        for (const auto& file : fs::directory_iterator(dir)) {
+            if (file.path().extension() == ".tmp") {
+                CHECK(fs::remove(file.path()));
+                break;
+            }
+        }
+        return true;
+    }));
+    CHECK(store.parked() == 1 && store.best(q).id == pick.id);
+    CHECK(std::distance(fs::directory_iterator(dir), fs::directory_iterator()) == 1);
+#endif
     std::string err;
     CHECK(store.restore(pick, q, err, [](int fd, const CcHeader& h) {
         const CcLayout l{h};
@@ -218,7 +270,7 @@ static void failed_io(const fs::path& dir) {
         CHECK(!cc_disk::rd(fd, l.file_bytes(), &byte, 1));
         return CcRestore::partial;
     }) == CcRestore::partial);
-    CHECK(!store.best(q));  // no reuse after a payload failure
+    CHECK(!store.best(q) && fs::is_empty(dir));  // no reuse or disk usage after a payload failure
     CHECK(store.park(q, 64, -1, payload));  // a later successful reread can replace the damaged state
     CHECK(store.best(q).id != pick.id);
     std::puts("failed-write rollback and partial-read invalidation: checked");
@@ -229,6 +281,7 @@ int main() {
     const fs::path dir = fs::current_path() / ("hy4-convcache-test-" + std::to_string(stamp));
     layout_and_boundary();
     selection(dir / "selection");
+    abandoned_temp_files(dir / "temporary");
     budget(dir / "budget");
     compatibility(dir / "compatibility");
     failed_io(dir / "failure");
