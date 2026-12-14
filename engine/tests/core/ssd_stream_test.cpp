@@ -454,6 +454,69 @@ void test_router_lookahead_v2() {
     std::printf("ssd_stream_test: router_lookahead_v2 PASS\n");
 }
 
+void test_stop_cancels_queued_reads() {
+    constexpr size_t kBlob = 4096;
+    std::vector<uint8_t> slots(3 * kBlob);
+    std::latch active_read_started(1), finish_active_read(1);
+    std::array<int, 4> reads{};
+    std::array<int, 4> completions{};
+    std::array<bool, 4> succeeded{};
+    int bindings = 0;
+
+    TwoPriorityExpertScheduler sched;
+    sched.start(1, 3, [&](int, uint64_t off, uint8_t*, size_t) {
+        ++reads[off / kBlob];
+        if (off == 0) {
+            active_read_started.count_down();
+            finish_active_read.wait();
+        }
+        return true;
+    }, [&](const StreamExpertReq&, int& slot, uint8_t*& dst) {
+        ++bindings;
+        slot = 1;
+        dst = slots.data() + kBlob;
+        return true;
+    }, [&](const StreamExpertReq& req, bool ok, bool) {
+        ++completions[req.key];
+        succeeded[req.key] = ok;
+    });
+
+    auto active = StreamExpertReq::make_contiguous_split(0, 0, 1, 0, slots.data(), 0, 0, kBlob, 0);
+    auto bound = StreamExpertReq::make_contiguous_split(1, 0, 1, 1, slots.data() + kBlob, 0, kBlob, kBlob, 0);
+    auto unbound = StreamExpertReq::make_contiguous_split(2, 0, 1, -1, nullptr, 0, 2 * kBlob, kBlob, 0);
+    auto queued = StreamExpertReq::make_contiguous_split(3, 0, 1, 2, slots.data() + 2 * kBlob, 0, 3 * kBlob, kBlob, 0);
+    CHECK(sched.enqueue_demand(active));
+    active_read_started.wait();
+    CHECK(sched.enqueue_prefetch(bound));
+    CHECK(sched.enqueue_prefetch(unbound));
+    CHECK(sched.enqueue_demand(queued));
+
+    std::thread stop([&] { sched.stop(); });
+    // The only worker stays busy until stop() has entered shutdown.
+    while (!sched.slot_state(0)->cancelled.load(std::memory_order_acquire)) std::this_thread::yield();
+    finish_active_read.count_down();
+    stop.join();
+
+    CHECK(reads[0] == 1);
+    CHECK(reads[1] == 0);
+    CHECK(reads[2] == 0);
+    CHECK(reads[3] == 0);
+    CHECK(bindings == 0);
+    CHECK(completions[0] == 1 && succeeded[0]);
+    CHECK(completions[1] == 1 && !succeeded[1]);
+    CHECK(completions[2] == 0);
+    CHECK(completions[3] == 1 && !succeeded[3]);
+    for (int slot : {1, 2}) {
+        for (const auto& ready : sched.slot_state(slot)->proj_ready) {
+            CHECK(ready.load(std::memory_order_acquire) == kProjError);
+        }
+    }
+    CHECK(sched.pending_demand() == 0);
+    CHECK(sched.pending_prefetch() == 0);
+    CHECK(sched.stats().prefetch_dropped == 2);
+    std::printf("ssd_stream_test: stop cancels queued reads PASS\n");
+}
+
 }  // namespace
 
 int main() {
@@ -470,6 +533,7 @@ int main() {
     test_moe_wave_plan_pe128();
     test_copyback_and_idle_preloader();
     test_router_lookahead_v2();
-    std::printf("ssd_stream_test: ALL 11 SUITES PASSED\n");
+    test_stop_cancels_queued_reads();
+    std::printf("ssd_stream_test: ALL 12 SUITES PASSED\n");
     return 0;
 }

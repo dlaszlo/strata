@@ -220,26 +220,38 @@ public:
     }
 
     void stop() {
+        std::deque<StreamExpertReq> cancelled_demand;
+        std::deque<PrefetchItem> cancelled_prefetch;
         {
             std::unique_lock<std::mutex> lk(mu_);
             if (workers_.empty()) return;
             stopping_ = true;
+            cancelled_demand.swap(q_demand_);
+            cancelled_prefetch.swap(q_prefetch_);
+            demand_waiting_.store(0, std::memory_order_relaxed);
             for (auto& read : inflight_) cancel_read(read);
         }
         cv_.notify_all();
+
+        // Complete bound requests with an error so callers can release their slot reservations.
+        auto cancel_queued = [this](const StreamExpertReq& req, bool was_prefetch) {
+            publish_span_ready(req.slot, 0, 1, false);
+            if (complete_fn_ && (!was_prefetch || req.slot >= 0)) complete_fn_(req, false, was_prefetch);
+        };
+        for (const auto& req : cancelled_demand) cancel_queued(req, false);
+        for (const auto& item : cancelled_prefetch) cancel_queued(item.req, true);
+
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stats_.prefetch_dropped += cancelled_prefetch.size();
+            pending_demand_.fetch_sub(static_cast<int>(cancelled_demand.size()), std::memory_order_release);
+            pending_prefetch_.fetch_sub(static_cast<int>(cancelled_prefetch.size()), std::memory_order_release);
+        }
+        done_cv_.notify_all();
         for (auto& t : workers_) {
             if (t.joinable()) t.join();
         }
         workers_.clear();
-        {
-            std::unique_lock<std::mutex> lk(mu_);
-            q_demand_.clear();
-            q_prefetch_.clear();
-            inflight_.clear();
-            demand_waiting_.store(0, std::memory_order_relaxed);
-            pending_demand_.store(0, std::memory_order_relaxed);
-            pending_prefetch_.store(0, std::memory_order_relaxed);
-        }
     }
 
     SlotProjState* slot_state(int slot) noexcept {
@@ -252,11 +264,12 @@ public:
     /// Submit a high-priority whole-expert demand read.
     /// Resets `proj_ready[0..2] = 0` BEFORE enqueueing so compute never sees stale readiness.
     /// If `key` was queued in `q_prefetch`, promotes it to demand without duplicating I/O.
-    /// Returns false if an in-flight prefetch already targets the same slot.
+    /// Returns false if stopping or an in-flight prefetch already targets the same slot.
     bool enqueue_demand(StreamExpertReq req) {
         bool notify = false;
         {
             std::unique_lock<std::mutex> lk(mu_);
+            if (stopping_) return false;
             // 1. Check if already in-flight (e.g., as a prefetch): promote priority so it stops yielding!
             for (auto& read : inflight_) {
                 if (read.key != req.key || !read.is_prefetch || read.cancelled.load(std::memory_order_relaxed)) {
@@ -309,6 +322,7 @@ public:
         bool notify = false;
         {
             std::unique_lock<std::mutex> lk(mu_);
+            if (stopping_) return false;
             for (const auto& read : inflight_) {
                 if (read.key == req.key) return false;
             }
@@ -336,6 +350,7 @@ public:
     /// Returns true if `key` was found in `q_prefetch` or `inflight_`.
     bool promote_to_demand(int64_t key, int bound_slot = -1, uint8_t* bound_dst = nullptr) {
         std::lock_guard<std::mutex> lk(mu_);
+        if (stopping_) return false;
         for (auto& read : inflight_) {
             if (read.key != key || read.cancelled.load(std::memory_order_relaxed) ||
                 (bound_slot >= 0 && read.slot >= 0 && read.slot != bound_slot)) {
@@ -514,7 +529,7 @@ private:
                 cv_.wait(lk, [&]() {
                     return stopping_ || !q_demand_.empty() || !q_prefetch_.empty();
                 });
-                if (stopping_ && q_demand_.empty() && q_prefetch_.empty()) return;
+                if (stopping_) return;
 
                 // STRICT PRIORITY: q_demand ALWAYS preempts q_prefetch!
                 if (!q_demand_.empty()) {
