@@ -1,13 +1,9 @@
 #include "engine.cuh"
 #include "serve.hpp"
 
-int main(int argc,char** argv) try {
-    strata::comet::Options opts(argc,argv);
-    strata::comet::Engine engine(opts);
-    if (opts.server) {
-        strata::comet::serve(engine,opts.ctx);
-        return 0;
-    }
+static void generate(strata::comet::Engine& engine) {
+    const auto& opts=engine.opts;
+
     const size_t prompt=opts.tokens.size();
     int next=-1;
     auto emit=[&](size_t i,int token,const float* logits) {
@@ -29,11 +25,19 @@ int main(int argc,char** argv) try {
     }
     if (opts.mtp) std::cerr << "proposed=" << engine.proposed << " accepted=" << engine.accepted
                             << " rollbacks=" << engine.rejected << '\n';
+}
+
+int main(int argc,char** argv) try {
+    strata::comet::Options opts(argc,argv);
+    strata::comet::Engine engine(opts);
+    if (opts.server) strata::comet::serve(engine,opts.ctx);
+    else generate(engine);
     strata::comet::check(cudaDeviceSynchronize());
     const auto& stats=engine.placement->stats();
     for (int d=0;d<3;d++)
         std::cerr << (d==2?"host":d?"gpu1":"gpu0") << " resident_bytes=" << stats.resident_bytes[d]
-                  << " picks=" << stats.picks[d] << " requested_bytes=" << stats.bytes[d] << '\n';
+                  << " picks=" << stats.picks[d] << " requested_bytes=" << stats.bytes[d]
+                  << " distinct_tile_bytes=" << stats.distinct_bytes[d] << '\n';
 } catch(const std::exception& e) {
     std::cerr << "Comet: " << e.what() << '\n';
     return 1;
