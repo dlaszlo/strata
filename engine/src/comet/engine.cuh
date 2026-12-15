@@ -6,6 +6,7 @@
 #include "moe.cuh"
 #include "mtp.cuh"
 #include <fstream>
+#include <filesystem>
 #include <charconv>
 #include <sstream>
 #include <iostream>
@@ -57,11 +58,18 @@ struct Options {
             else if (key=="--routes") routes=val;
             else if (key=="--trace") trace=val;
             else if (key=="--tokens") {
+                if (val.empty() || val.back()==',') throw std::invalid_argument("missing token ID");
                 std::istringstream input(val);
                 std::string id;
                 while (std::getline(input,id,',')) tokens.push_back(number(id));
             } else throw std::runtime_error("unknown option "+key);
         }
+        for (int id:tokens)
+            if (id>=131072) throw std::invalid_argument("token outside Comet vocabulary");
+        if (!routes.empty() && std::filesystem::exists(routes) &&
+            (std::filesystem::equivalent(routes,model) ||
+             (!profile.empty() && std::filesystem::equivalent(routes,profile))))
+            throw std::invalid_argument("route output aliases an input file");
         if (reuse>1 || mtp>3 || tile<1 || tile>16 || model.empty() || ctx<1 || ctx>131072 || (server!=tokens.empty()) || generate<1 ||
             tokens.size()+size_t(generate)-1>size_t(ctx))
             throw std::runtime_error("usage: strata-comet --model FILE (--serve | --tokens ID,...) [--generate N] [--trace DIR]");
@@ -136,10 +144,12 @@ struct Engine {
     }
     void trace(const std::string& name,const float* data,int n=4096) {
         if (opts.trace.empty()) return;
-        std::vector<float> row(n);
-        check(cudaMemcpy(row.data(),data,n*4,cudaMemcpyDeviceToHost));
-        auto path=opts.trace+"/"+std::to_string(pos+this->row)+"."+name;
-        if (!std::ofstream(path,std::ios::binary).write(reinterpret_cast<char*>(row.data()),n*4))
+        std::vector<float> values(n);
+        check(cudaMemcpy(values.data(),data,n*4,cudaMemcpyDeviceToHost));
+        auto path=opts.trace+"/"+std::to_string(pos+row)+"."+name;
+        if (std::filesystem::exists(path) && std::filesystem::equivalent(path,opts.model))
+            throw std::invalid_argument("trace output aliases model");
+        if (!std::ofstream(path,std::ios::binary).write(reinterpret_cast<char*>(values.data()),n*4))
             throw std::runtime_error("cannot write "+path);
     }
     void project(const Weight& w,const float* input,float* output) {
