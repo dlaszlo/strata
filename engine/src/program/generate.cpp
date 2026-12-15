@@ -8370,14 +8370,17 @@ int main(int argc, char** argv) {
         const strata::core::OnDevice on0(primary_device);   // STRATA_PRIMARY_DEVICE (upstream: a literal 0)
         const int64_t hi0 = multi_gpu ? split_at[0] : -1;
         // the elastic K/V (--kv-grow, see kvg_ensure): one GPU, the whole K/V in VRAM (no streaming), a profiled cache
-        // that can give slots up, and every expert in RAM for the CPU to compute the ones it gives up
+        // that can give slots up, and every expert in RAM for the CPU to compute the ones it gives up.  The resident RAM
+        // mode is that too: its copy keeps the experts of the slots the K/V may take (keep_from, where the copy is
+        // built), so only a RAM budget (--resident-budget-gib, the low-RAM form) still turns it off.  The plain
+        // --mmap-experts file tier was never refused here, though a given-up expert there is read from the file.
         {
             const char* ev = std::getenv("STRATA_KV_GROW");
             bool remote = false;
             for (const int r : o.expert_cache_remote) remote = remote || r > 0;
             const bool asked = ev != nullptr && ev[0] != '\0' ? ev[0] != '0' : o.kv_grow;
             const bool on = asked && !multi_gpu && o.kv_resident <= 0 &&
-                            !o.expert_profile.empty() && !o.resident_cpu_experts && o.expert_cache != 0 && !remote &&
+                            !o.expert_profile.empty() && o.resident_budget == 0 && o.expert_cache != 0 && !remote &&
                             strata::core::vmm_available() &&
                             // the batch slots carve their own K/V and --vram-elastic's cache is not one VMM range
                             o.batch == 0 && !o.vram_elastic && o.peer_device < 0;
@@ -8386,7 +8389,7 @@ int main(int argc, char** argv) {
                 const char* why = multi_gpu ? "a layer split runs on more than one GPU"
                                   : o.kv_resident > 0 ? "--kv-resident streams the K/V"
                                   : o.expert_profile.empty() ? "no --expert-profile"
-                                  : o.resident_cpu_experts ? "the resident RAM mode (--resident-experts / --resident-cpu-experts)"
+                                  : o.resident_budget != 0 ? "a RAM budget for the experts (--resident-budget-gib)"
                                   : o.expert_cache == 0 ? "no expert cache"
                                   : remote ? "--expert-cache-remote"
                                   : !strata::core::vmm_available() ? "this GPU has no virtual memory management"
@@ -12782,6 +12785,29 @@ int main(int argc, char** argv) {
 #endif
             if (k > 0) lend_from = xcache.slots() - k;
         }
+        // --kv-grow: as the context grows, kvg_ensure gives the K/V the slots just below the prompt path's loan, and the
+        // CPU (or the PCIe path) computes their experts from here.  Without them in the copy those experts would be
+        // read from the model file (the copy holds only what the GPU did not), so the copy keeps them as it keeps the
+        // loan's: from the loan's first slot down, enough slots for every byte the K/V can still take, plus two
+        // granules for the chunks a slot shares.  The experts kvg_ensure moves into the loan region came from these
+        // slots, and the adaptive tier only puts experts of the copy into them (an `out` the copy holds is no
+        // exchange), so every expert that leaves the GPU this way stays in RAM.  RAM: about the bytes the cache gained
+        // by not holding the whole K/V at start.
+        int64_t keep_from = lend_from;   // the first slot whose expert the copy keeps too (-1: none)
+        if (strata::core::qsa_kv_elastic() && xcache.vmm_range() != nullptr && !multi_gpu && xcache.slots() > 0) {
+            const int64_t top = lend_from >= 0 ? lend_from : xcache.slots();
+            const uint64_t full = strata::core::qsa_kv_elastic_full_bytes(), mapped = strata::core::qsa_kv_elastic_mapped_bytes();
+            const uint64_t want = (full > mapped ? full - mapped : 0) + 2 * strata::core::vmm_granularity();
+            int64_t s = top;
+            while (s > 0 && xcache.slot_offset(top) - xcache.slot_offset(s) < want) --s;
+            if (s < top) {
+                std::fprintf(stderr, "strata generate: --kv-grow: the RAM copy also keeps the experts of slots %lld-%lld "
+                                     "(%.2f GiB), the ones the K/V may take as the context grows\n",
+                             (long long) s, (long long) top - 1,
+                             (double) (xcache.slot_offset(top) - xcache.slot_offset(s)) / 1073741824.0);
+                keep_from = s;
+            }
+        }
         // a layer split: the experts every later stage's cache holds are left out of the RAM copy, as CUDA0's are
         // (with them the copy keeps no lend region: pin_cache_complement turns the loan off)
         // (true of the single lend region only: the stage_lend_regions block below hands every part's
@@ -12928,7 +12954,7 @@ int main(int argc, char** argv) {
 #endif
         const std::vector<std::pair<int32_t, int32_t>>& rank_all = profile_all.empty() ? profile : profile_all;
         src.budget_is_automatic(ram_fallback_resident);   // its clamp line then names no flag
-        bool resident_ok = src.pin_cache_complement(xcache, err, o.resident_pin, stage_pairs, lend_from,
+        bool resident_ok = src.pin_cache_complement(xcache, err, o.resident_pin, stage_pairs, keep_from,
                                                     o.resident_headroom, o.resident_budget, &rank_all);
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
         // cut = the RAM copy reached the cap (within 16 MiB: the ranked experts are taken while they fit, the last gap is under one expert's blob, about 4 MiB)
