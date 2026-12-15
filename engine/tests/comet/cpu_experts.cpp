@@ -41,6 +41,37 @@ Bytes matrix(int stride, int scales) {
     return data;
 }
 
+bool grouped(const Bytes& up, const Bytes& down, int type, const float* latent) {
+    constexpr int n = strata::comet::max_expert_tokens;
+    std::vector<float> x(n*1024), actual(n*22*1024), reference(actual.size());
+    int ids[n*22];
+    for (int t = 0; t < n; ++t) {
+        for (int j = 0; j < 1024; ++j)
+            x[t*1024+j] = t == 5 ? 0.f : latent[(j + 173*t)%1024];
+        for (int i = 0; i < 22; ++i) ids[t*22+i] = (21 + i*7 + t)%22;
+        strata::comet::cpu_experts(up.data(), down.data(), type, x.data() + t*1024,
+                                   ids + t*22, 22, reference.data() + t*22*1024);
+    }
+    for (int count : {n, 4, 1}) {
+        // Preserve GPU-owned slots, including a token with no CPU work.
+        if (count != n) {
+            for (int i = 0; i < count*22; ++i)
+                if (i/22 == 2 || i%3 == 0) ids[i] = -1;
+        }
+        std::fill(actual.begin(), actual.end(), -1.f);
+        strata::comet::cpu_experts_batch(up.data(), down.data(), type, x.data(), ids, count, actual.data());
+        for (int i = 0; i < n*22*1024; ++i) {
+            float expected = i/1024 >= count*22 || ids[i/1024] == -1 ? -1.f : reference[i];
+            if (std::memcmp(&actual[i], &expected, sizeof(float))) {
+                std::printf("tile mismatch type %d count %d offset %d %a vs %a\n",
+                            type, count, i, actual[i], expected);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 bool check(int type, uint64_t expected) {
     const int stride = type == 6 ? 22 : 34;
     const auto up = matrix(144, 2);
@@ -83,6 +114,7 @@ bool check(int type, uint64_t expected) {
         hash = (hash ^ bits)*1099511628211ULL;
     }
     std::printf("type %d hash %016llx\n", type, static_cast<unsigned long long>(hash));
+    if (!grouped(up, down, type, latent)) return false;
     std::fill_n(latent, 1024, 0.f);
     strata::comet::cpu_experts(up.data(), down.data(), type, latent, ids, 1, out);
     for (int i = 0; i < 1024; ++i) if (out[i] != 0.f) return false;
