@@ -56,6 +56,9 @@ def _expert_placement(line: str, primary: str) -> list[tuple[str, int]]:
         return [(primary, int(match[1]))]
     if match := re.match(r"\[load\] experts 4-tier: (\d+) static VRAM \([^)]*\) \+ (\d+) adaptive VRAM slots ", line):
         return [(primary, int(match[1]) + int(match[2]))]
+    if line.startswith("[InkCUDA] Loaded ") and (match := re.search(r", experts=(\d+) VRAM / \d+ host \(", line)):
+        # The native .strata load on one card names no ordinal: it is the primary.
+        return [(primary, int(match[1]))]
     if line.startswith("[InkCUDA] Loaded ") and (match := re.search(
             r", experts=(\d+) GPU(\d+) \+ (\d+) GPU(-?\d+) / \d+ host \(", line)):
         count, gpu, peer_count, peer_gpu = match.groups()

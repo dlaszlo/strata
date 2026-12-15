@@ -117,6 +117,12 @@ class ExpertPlacementTests(unittest.TestCase):
                                    protocol=["INFO expert_slots=10240 experts=10240 expert_cache_mib=16000\n"]),
                            {"CUDA0": 10240, "CUDA2": 0}, f"{LOG}:1", f"{PROTOCOL}:1")
 
+    def test_inkling_native_single_card_load_names_the_primary(self):
+        line = ("[InkCUDA] Loaded /m/Inkling-2-Mini-SQv2-20.strata (sq20): trunk=2.10 GB (1.00s), experts=2900 VRAM / 172 host "
+                "(3.00s, hyb=1, promo=0, pf_buf=64MB), sm120_tc=0, screen=1")
+        self.assert_counts(observe(line), {"CUDA0": 2900}, f"{LOG}:1")
+        self.assert_counts(observe(line, info={"device_stage_1": 0}), {"CUDA1": 2900}, f"{LOG}:1")
+
     def test_estimates_and_unassigned_totals_do_not_supply_counts(self):
         values = observe(QWEN4_LOG[0], QWEN4_LOG[2], *QWEN4_LOG[4:],
                          "strata generate: layer split, CUDA1 expert cache: out of memory; trying 900 of 1000 slots (try 1 of 3)",
