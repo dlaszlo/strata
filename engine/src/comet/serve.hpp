@@ -177,11 +177,11 @@ inline auto elapsed_ms(Clock::time_point from) {
 template<class Engine>
 void run_request(Engine& engine, const Request& request, std::ostream& out) {
     const auto prefill_start = Clock::now();
-    engine.reset();
     Sampler sampler(request.sampling);
     const float* logits = nullptr;
+    const size_t reused = engine.begin(request.prompt, logits);
     auto last_progress = prefill_start;
-    for (std::size_t first = 0; first < request.prompt.size();) {
+    for (std::size_t first = reused; first < request.prompt.size();) {
         const int n = int(std::min<std::size_t>(engine.tile_size(), request.prompt.size() - first));
         logits = engine.prefill(request.prompt.data() + first, n, true);
         first += n;
@@ -192,6 +192,7 @@ void run_request(Engine& engine, const Request& request, std::ostream& out) {
             last_progress = now;
         }
     }
+    engine.checkpoint(request.prompt, logits);
     const auto prefill_ms = elapsed_ms(prefill_start);
     const auto decode_start = Clock::now();
     int generated = 0, predicted = 0, matched = 0;
@@ -213,13 +214,13 @@ void run_request(Engine& engine, const Request& request, std::ostream& out) {
             finish = "eos";
             break;
         }
-        if (generated < request.limit) logits = engine.step(chosen, request.limit - generated);
+        if (generated < request.limit) logits = engine.advance(chosen, request.limit - generated);
     }
+    engine.finish(std::string_view(finish) != "nonfinite");
     const auto decode_ms = elapsed_ms(decode_start);
     // Count only proposals reached by the sampler, excluding discarded suffixes.
-    if (predicted) out << "MTP " << matched << ' ' << predicted << std::endl;
     out << "DONE " << generated << ' ' << request.prompt.size() << ' ' << prefill_ms << ' '
-        << decode_ms << ' ' << finish << " 0 0 0" << std::endl;
+        << decode_ms << ' ' << finish << ' ' << matched << ' ' << predicted << ' ' << reused << std::endl;
 }
 
 } // namespace pipe

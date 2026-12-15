@@ -14,10 +14,12 @@ struct StubEngine {
     int resets = 0;
     std::vector<int> input;
 
-    void reset() { ++resets; }
+    size_t begin(const std::vector<int>&, const float*&) { ++resets; return 0; }
+    void checkpoint(const std::vector<int>&, const float*) {}
+    void finish(bool) {}
     int tile_size() const { return 1; }
-    const float* prefill(const int* tokens, int, bool) { return step(*tokens, 1); }
-    const float* step(int token, int) {
+    const float* prefill(const int* tokens, int, bool) { return advance(*tokens, 1); }
+    const float* advance(int token, int) {
         input.push_back(token);
         logits[5] = logits[11] = -100;
         logits[6] = token == 13 ? std::numeric_limits<float>::quiet_NaN() : -100;
@@ -42,8 +44,8 @@ void test_pipe() {
     serve(engine, 4, in, out);
     const auto text = out.str();
     require(text.starts_with("READY 4\n"), "ready or idle STOP produced the wrong response");
-    require(text.find("T 5\nT 11\nMTP 1 2\nDONE 2 1 ") != std::string::npos, "generation or MTP agreement");
-    require(text.find(" eos 0 0 0\n") != std::string::npos, "EOS finish or unsupported draft counters");
+    require(text.find("T 5\nT 11\nDONE 2 1 ") != std::string::npos, "generation or MTP agreement");
+    require(text.find(" eos 1 2 0\n") != std::string::npos, "EOS finish or draft counters");
     require(text.find(" length 0 0 0\n") != std::string::npos, "length finish");
     require(text.find("ERR prompt and token limit exceed context capacity\n") != std::string::npos, "context was not checked");
     require(text.find("ERR prompt token outside vocabulary\n") != std::string::npos, "vocabulary was not checked");
