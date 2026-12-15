@@ -753,7 +753,13 @@ public:
 
         strata::ink::sm120_plan_slots_ref().store(max_slots_);
         strata::ink::sm120_plan_swa_host_bytes_ref().store(plan.swa_host_bytes);
-        model_.compact_elastic_ctx = std::max(256, opts.max_ctx);   // the COMPACT elastic pool is limited to the contexts it is proven for (STRATA_INK_ELASTIC_COMPACT_MAX_CTX, default 262144)
+        model_.compact_elastic_ctx = std::max(256, opts.max_ctx);
+        {   // a layer split keeps room on each card for the global K/V of the whole context before its experts (ink_runner.cuh, ls_kv_ctx); --kv-offload on keeps its host K/V
+            const char* kf = std::getenv("STRATA_INK_LS_KV_FIRST");
+            model_.ls_kv_ctx = (kv_offload_mode != 1 && !(kf && kf[0] == '0')) ? std::max(256, opts.max_ctx) : 0;
+            model_.ls_kv_pos_bytes = (size_t)max_slots_ * plan.per_visit_pos;
+            model_.ls_kv_init_ctx = plan.init_glob;
+        }   // the COMPACT elastic pool is limited to the contexts it is proven for (STRATA_INK_ELASTIC_COMPACT_MAX_CTX, default 262144)
         // Load .strata v1.1 / .gguf (Unsloth + ggml-org) / HF safetensors trunk + experts (Single-GPU, EP2, Layer-Split, or 4-tier GPU+RAM+SSD!)
         // A card with too little free memory for even the shared layers (the trunk) is a refusal with a message, not the fatal GPU error that ends the engine (PLAN-0225 item 24).
         bool loaded_ok = false;
