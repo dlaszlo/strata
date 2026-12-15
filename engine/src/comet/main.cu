@@ -1,5 +1,8 @@
 #include "model.hpp"
 #include "mamba.cuh"
+#include "attention.cuh"
+#include "cpu_experts.hpp"
+#include "moe.cuh"
 #include <fstream>
 #include <sstream>
 #include <iostream>
@@ -22,7 +25,7 @@ struct Arena {
 };
 
 struct Options {
-    std::string model, trace;
+    std::string model, trace, routes;
     int ctx=512;
     std::vector<int> tokens;
     Options(int argc,char** argv) {
@@ -32,6 +35,7 @@ struct Options {
             std::string val=argv[i];
             if (key=="--model") model=val;
             else if (key=="--ctx") ctx=std::stoi(val);
+            else if (key=="--routes") routes=val;
             else if (key=="--trace") trace=val;
             else if (key=="--tokens") {
                 std::istringstream input(val);
@@ -58,12 +62,25 @@ struct Engine {
     float* tmp=arena.allocate(8192*4);
     float* scratch=arena.allocate(1<<20);
 
+    void* cache[89]{};
+    Routing* routing=reinterpret_cast<Routing*>(arena.allocate(sizeof(Routing)));
+    float* raw=arena.allocate(22*1024*4);
+    float* scores=arena.allocate(131072*4);
+    std::vector<float> logits=std::vector<float>(131072);
+    std::vector<float> rows=std::vector<float>(22*1024);
+    std::ofstream routes;
+
     explicit Engine(const Options& o) : opts(o),model(o.model) {
-        auto& b=model.blocks[0];
-        if (b.kind!=Kind::Mamba) throw std::runtime_error("expected a recurrent first block");
-        for (auto w:{&model.embedding,&b.in,&b.norm,&b.conv,&b.bias,&b.dt,&b.a,&b.d,&b.group,&b.out})
-            w->device=arena.allocate(w->bytes,w->host);
-        state[0]=arena.allocate(state_size*4);
+        if (!o.routes.empty()) {
+            routes.open(o.routes);
+            if (!routes) throw std::runtime_error("cannot open route trace");
+        }
+        for (auto w:model.dense) w->device=arena.allocate(w->bytes,w->host);
+        for (int i=0;i<88;i++) {
+            auto kind=model.blocks[i].kind;
+            if (kind==Kind::Mamba) state[i]=arena.allocate(state_size*4);
+            if (kind==Kind::Attention) cache[i]=arena.allocate(kv_bytes(opts.ctx,false));
+        }
         reset();
     }
     void reset() {
@@ -92,17 +109,66 @@ struct Engine {
         project(b.out,tmp,mixed);
         if (!layer) trace("mamba_out-0",mixed);
     }
-    void step(int token) {
+    void attention(int i) {
+        auto& b=model.blocks[i];
+        project(b.q,norm,proj);
+        project(b.k,norm,proj+4096);
+        project(b.v,norm,proj+4352);
+        attend(cache[i],opts.ctx,pos,false,proj,proj+4096,proj+4352,y,nullptr);
+        project(b.o,y,mixed);
+        if (i==7) trace("attn_out-7",mixed);
+    }
+    void moe(int i) {
+        auto& b=model.blocks[i];
+        project(b.reduce,norm,routing->latent);
+        project(b.router,norm,proj);
+        if (i==1) trace("ffn_moe_logits-1",proj,256);
+        route<<<1,32>>>(proj,b.correction.device,routing);
+        if (i==1) trace("ffn_moe_weights_scaled-1",routing->weights,22);
+        Routing r;
+        check(cudaMemcpy(&r,routing,sizeof(r),cudaMemcpyDeviceToHost));
+        if (routes.is_open()) {
+            routes << i;
+            for (int id:r.ids) routes << ' ' << id;
+            routes << '\n';
+        }
+        // The shared branch depends only on the normalized residual, so
+        // launch it before the CPU begins working on the selected experts.
+        project(b.shared_up,norm,tmp);
+        relu_squared<<<21,256>>>(tmp);
+        project(b.shared_down,tmp,y);
+        cpu_experts(b.up.host,b.down.host,b.down.type,r.latent,r.ids,22,rows.data());
+        check(cudaMemcpy(raw,rows.data(),rows.size()*4,cudaMemcpyHostToDevice));
+        combine<<<4,256>>>(raw,routing,tmp);
+        if (i==1) {
+            trace("ffn_moe_out-1",tmp,1024);
+            trace("ffn_shexp-1",y);
+        }
+        project(b.expand,tmp,mixed);
+        add<<<16,256>>>(mixed,y);
+    }
+    const float* step(int token) {
         if (token<0 || token>=131072 || pos>=opts.ctx) throw std::out_of_range("token or context");
         embed(model.embedding.device,token,x,nullptr);
         trace("inp_embd",x);
-        rms<<<1,1024>>>(x,model.blocks[0].norm.device,norm);
-        trace("attn_norm-0",norm);
-        mamba(0);
-        add<<<16,256>>>(x,mixed);
-        trace("nemotron_h_block_out-0",x);
-        check(cudaGetLastError());
+        for (int i=0;i<88;i++) {
+            auto& b=model.blocks[i];
+            rms<<<1,1024>>>(x,b.norm.device,norm);
+            if (!i) trace("attn_norm-0",norm);
+            if (b.kind==Kind::Mamba) mamba(i);
+            else if (b.kind==Kind::Attention) attention(i);
+            else moe(i);
+            add<<<16,256>>>(x,mixed);
+            if (!opts.trace.empty()) trace("nemotron_h_block_out-"+std::to_string(i),x);
+            check(cudaGetLastError());
+        }
+        rms<<<1,1024>>>(x,model.norm.device,norm);
+        trace("result_norm",norm);
+        project(model.head,norm,scores);
+        trace("logits",scores,131072);
+        check(cudaMemcpy(logits.data(),scores,logits.size()*4,cudaMemcpyDeviceToHost));
         ++pos;
+        return logits.data();
     }
 };
 } // namespace strata::comet
@@ -110,7 +176,11 @@ struct Engine {
 int main(int argc,char** argv) try {
     strata::comet::Options opts(argc,argv);
     strata::comet::Engine engine(opts);
-    for (int token:opts.tokens) engine.step(token);
+    for (int token:opts.tokens) {
+        auto* logits=engine.step(token);
+        auto best=std::max_element(logits,logits+131072)-logits;
+        std::cout << engine.pos-1 << " " << token << " " << best << " " << logits[best] << std::endl;
+    }
     strata::comet::check(cudaDeviceSynchronize());
 } catch(const std::exception& e) {
     std::cerr << "Comet: " << e.what() << '\n';
