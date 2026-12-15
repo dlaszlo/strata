@@ -56,6 +56,21 @@ void test_pipe() {
     require(engine.resets == 5 && engine.input == std::vector{42, 5, 4, 5, 42, 13, 42}, "request state or QUIT");
 }
 
+void test_long_prompt() {
+    constexpr int capacity = 262144;
+    std::string ids = "1";
+    for (int i = 1; i < capacity; ++i) ids += ",1";
+    std::istringstream exact("0 " + ids);
+    require(pipe::parse_request(exact, capacity).prompt.size() == capacity, "full prompt");
+    for (const auto& text : {"1 " + ids, "0 " + ids + ",1"}) {
+        std::istringstream over(text);
+        try {
+            pipe::parse_request(over, capacity);
+            throw std::runtime_error("accepted oversized context");
+        } catch (const std::invalid_argument&) {}
+    }
+}
+
 void test_sampler() {
     std::vector<float> logits(pipe::vocabulary, -100);
     logits[9] = 3;
@@ -80,6 +95,7 @@ void test_sampler() {
 int main() {
     try {
         test_pipe();
+        test_long_prompt();
         test_sampler();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

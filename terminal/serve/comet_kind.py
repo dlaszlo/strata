@@ -19,8 +19,8 @@ def engine_args(cfg: dict) -> list[str]:
         if args.count(flag) != 1 or args.index(flag) + 1 == len(args) or args[args.index(flag) + 1].startswith("--"):
             raise ValueError(f"Comet args require one {flag} with a value")
     ctx = args[args.index("--ctx") + 1]
-    if not ctx.isdecimal() or int(ctx) < 1:
-        raise ValueError("Comet --ctx must be a positive integer")
+    if not ctx.isascii() or not ctx.isdecimal() or not 1 <= int(ctx) <= 262144:
+        raise ValueError("Comet --ctx must be an integer from 1 to 262144")
     exe = cfg.get("exe")
     if not isinstance(exe, str) or not exe or exe.startswith("component:"):
         raise ValueError("Comet needs an explicit path to strata-comet in exe")

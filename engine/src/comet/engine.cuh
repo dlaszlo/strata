@@ -70,7 +70,7 @@ struct Options {
             (std::filesystem::equivalent(routes,model) ||
              (!profile.empty() && std::filesystem::equivalent(routes,profile))))
             throw std::invalid_argument("route output aliases an input file");
-        if (reuse>1 || mtp>3 || tile<1 || tile>16 || model.empty() || ctx<1 || ctx>131072 || (server!=tokens.empty()) || generate<1 ||
+        if (reuse>1 || mtp>3 || tile<1 || tile>16 || model.empty() || ctx<1 || ctx>262144 || (server!=tokens.empty()) || generate<1 ||
             tokens.size()+size_t(generate)-1>size_t(ctx))
             throw std::runtime_error("usage: strata-comet --model FILE (--serve | --tokens ID,...) [--generate N] [--trace DIR]");
     }

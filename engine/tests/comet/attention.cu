@@ -128,7 +128,8 @@ int main(int argc, char **argv) try {
     std::cout << (draft ? "F16 draft" : "Q8_0 target") << "\n";
     std::cout << "tokens differing_values max_abs_error\n";
     for (int len : {1, 2, 5, 17, 31, 32, 33, 64, 127, 128, 129, 255, 256, 257,
-                    511, 512, 513, 743, 1024, 4097, 8193, 32768, 65537, 131071, 131072})
+                    511, 512, 513, 743, 1024, 4097, 8193, 32768, 65537, 131071, 131072,
+                    131073, 196608, 262143, 262144})
         misses += compare(backend, len, rng, draft, scratch);
     if (draft) {
         for (int len : {768, 769, 7935, 7936, 7937, 8192, 8448, 12289})
