@@ -1,8 +1,13 @@
 #include "engine.cuh"
+#include "serve.hpp"
 
 int main(int argc,char** argv) try {
     strata::comet::Options opts(argc,argv);
     strata::comet::Engine engine(opts);
+    if (opts.server) {
+        strata::comet::serve(engine,opts.ctx);
+        return 0;
+    }
     const size_t prompt=opts.tokens.size();
     int next=-1;
     auto emit=[&](size_t i,int token,const float* logits) {

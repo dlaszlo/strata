@@ -28,6 +28,7 @@ struct Arena {
 };
 
 struct Options {
+    bool server=false;
     std::string model, trace, routes, profile;
     int ctx=512, generate=1, cache_mib=0, peer_mib=0, tile=1, mtp=0;
     static int number(const std::string& val) {
@@ -41,6 +42,7 @@ struct Options {
     Options(int argc,char** argv) {
         for (int i=1;i<argc;i++) {
             std::string key=argv[i];
+            if (key=="--serve") { server=true; continue; }
             if (++i==argc) throw std::runtime_error("missing value for "+key);
             std::string val=argv[i];
             if (key=="--model") model=val;
@@ -59,9 +61,9 @@ struct Options {
                 while (std::getline(input,id,',')) tokens.push_back(number(id));
             } else throw std::runtime_error("unknown option "+key);
         }
-        if (mtp>3 || tile<1 || tile>16 || model.empty() || ctx<1 || ctx>131072 || tokens.empty() || generate<1 ||
+        if (mtp>3 || tile<1 || tile>16 || model.empty() || ctx<1 || ctx>131072 || (server!=tokens.empty()) || generate<1 ||
             tokens.size()+size_t(generate)-1>size_t(ctx))
-            throw std::runtime_error("usage: strata-comet --model FILE --tokens ID,... [--generate N] [--trace DIR]");
+            throw std::runtime_error("usage: strata-comet --model FILE (--serve | --tokens ID,...) [--generate N] [--trace DIR]");
     }
 };
 
@@ -277,6 +279,7 @@ struct Engine {
         if (!std::isfinite(*top)) throw std::runtime_error("nonfinite MTP logits");
         return int(top-logits.begin());
     }
+    int tile_size() const { return opts.tile; }
     const float* prefill(const int* tokens,int n,bool last_only) {
         forward(tokens,n,last_only);
         if (opts.mtp) {
