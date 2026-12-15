@@ -1,5 +1,6 @@
 /* Attention, rotation and quantization adapted from llama.cpp ggml-cuda/fwht.cu,
-   cpy-utils.cuh, fattn-vec.cuh and fattn-common.cuh (2026-12-10).
+   cpy-utils.cuh, fattn-vec.cuh, fattn-common.cuh, fattn-mma-f16.cuh and
+   mma.cuh (2026-12-10).
 MIT License
 
 Copyright (c) 2023-2026 The ggml authors
@@ -223,59 +224,280 @@ inline void decode_target(const Q8 *cache, int capacity, int position,
         cache, capacity, position, q, out);
 }
 
-constexpr int draft_warps = 8;
-
-// Each warp accumulates a disjoint sequence of tokens. The final warp
-// merge rescales both numerator and denominator to the global maximum.
-static __global__ void decode_draft(const void *cache, int capacity, int pos,
-                              const float *q, float *out) {
+// The Ada F16 vector kernel uses four groups of eight lanes per warp.
+// K advances through consecutive runs of eight tokens in each group,
+// whereas V visits every fourth token. Reproduce both reduction orders.
+static __global__ void draft_vector(const __half *cache, int capacity, int pos,
+                                    const float *q, float *out) {
     const int lane = threadIdx.x, w = threadIdx.y, head = blockIdx.x;
-    const int col = 4 * lane;
-    float query[4];
+    const int group = lane / 8, col = (lane % 8) * 8;
+    const int count = blockDim.y / 4, split = w / 4;
+    const __half *keys = cache + 128 * (head / 16) + col;
+    const __half *values = keys + 256 * capacity;
+    float query[16], acc[16] = {};
 #pragma unroll
-    for (int j = 0; j < 4; ++j) query[j] = q[head * 128 + col + j] * scale;
-    float hi = -CUDART_INF_F, sum = 0, acc[4] = {};
-    for (int t = w; t <= pos; t += draft_warps) {
-        const int row = t * 2 + head / 16;
-        float score = 0, val[4];
-        const __half *key = static_cast<const __half *>(cache) + row * 128 + col;
+    for (int j = 0; j < 16; ++j)
+        query[j] = q[128 * head + col + j % 8 + 64 * (j / 8)] * scale;
+    float hi = -FLT_MAX / 2.f, sum = 0.f;
+    for (int t = 32 * w; t <= pos; t += 128 * count) {
+        float score = -CUDART_INF_F, next = hi;
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            score += query[j] * __half2float(key[j]);
-            val[j] = __half2float(key[capacity * 256 + j]);
+        for (int i = 0; i < 8; ++i) {
+            const int row = t + 8 * group + i;
+            float dot = 0.f;
+            if (row <= pos) {
+#pragma unroll
+                for (int j = 0; j < 16; ++j) {
+                    const float k = __half2float(keys[256 * row + j % 8 + 64 * (j / 8)]);
+                    dot = __fmaf_rn(k, query[j], dot);
+                }
+            }
+#pragma unroll
+            for (int bit = 4; bit; bit >>= 1)
+                dot += __shfl_xor_sync(mask, dot, bit);
+            if (row <= pos) {
+                if (i == lane % 8) score = dot;
+                next = fmaxf(next, dot + 3.f * 0.6931f);
+            }
         }
-        score = warp_sum(score);
-        const float next = fmaxf(hi, score);
+        next = fmaxf(next, __shfl_xor_sync(mask, next, 8));
+        next = fmaxf(next, __shfl_xor_sync(mask, next, 16));
         const float keep = expf(hi - next), weight = expf(score - next);
-        sum = sum * keep + weight;
+        sum = __fmaf_rn(sum, keep, weight);
 #pragma unroll
-        for (int j = 0; j < 4; ++j) acc[j] = acc[j] * keep + weight * val[j];
+        for (int i = 0; i < 8; ++i) {
+            const int row = t + 4 * i + group;
+            const float a = __shfl_sync(mask, weight, 4 * i + group);
+#pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                const int idx = 256 * row + j % 8 + 64 * (j / 8);
+                const float val = row <= pos ? __half2float(values[idx]) : 0.f;
+                acc[j] = i == 0 ? __fmaf_rn(keep, acc[j], __fmul_rn(a, val))
+                                : __fmaf_rn(a, val, acc[j]);
+            }
+        }
         hi = next;
     }
 
-    __shared__ float maxima[draft_warps], sums[draft_warps], values[draft_warps][128];
-    if (!lane) {
-        maxima[w] = hi;
-        sums[w] = sum;
-    }
-#pragma unroll
-    for (int j = 0; j < 4; ++j) values[w][col + j] = acc[j];
+    // Merge four warps per split, then combine the splits. Reuse shared
+    // memory for the second half of a head to stay below 48 KiB per CTA.
+    __shared__ float maxima[24], sums[24], parts[96][64];
+    if (!lane) maxima[w] = hi;
     __syncthreads();
-    if (w) return;
-    float top = maxima[0], denom = 0, result[4] = {};
+    float top = maxima[4 * split];
 #pragma unroll
-    for (int i = 1; i < draft_warps; ++i) top = fmaxf(top, maxima[i]);
+    for (int i = 1; i < 4; ++i) top = fmaxf(top, maxima[4 * split + i]);
+    const float factor = expf(hi - top);
+    sum = warp_sum(sum * factor);
+    if (!lane) sums[w] = sum;
+    for (int half_idx = 0; half_idx < 2; ++half_idx) {
 #pragma unroll
-    for (int i = 0; i < draft_warps; ++i) {
-        float weight = expf(maxima[i] - top);
-        denom += weight * sums[i];
+        for (int j = 0; j < 8; ++j)
+            parts[4 * w + group][col + j] = acc[8 * half_idx + j] * factor;
+        __syncthreads();
+        if (w < 2) {
+            float global = maxima[0], denom = 0.f, result = 0.f;
+            for (int i = 1; i < 4 * count; ++i) global = fmaxf(global, maxima[i]);
+            const int d = w * 32 + lane;
+            for (int s = 0; s < count; ++s) {
+                float local = maxima[4 * s], vec = 0.f;
 #pragma unroll
-        for (int j = 0; j < 4; ++j) result[j] += weight * values[i][32 * j + lane];
+                for (int i = 1; i < 4; ++i) local = fmaxf(local, maxima[4 * s + i]);
+#pragma unroll
+                for (int i = 0; i < 16; ++i) vec += parts[16 * s + i][d];
+                const float weight = expf(local - global);
+                denom += weight * warp_sum(lane < 4 ? sums[4 * s + lane] : 0.f);
+                result += weight * vec;
+            }
+            out[128 * head + 64 * half_idx + d] = result / denom;
+        }
+        __syncthreads();
     }
+}
+
+// The reference switches to eight-query tensor-core tiles once its
+// 256-row padded cache reaches 8192. On the 66-SM 4070 Ti Super, each
+// query tile uses 16 contiguous partitions of the padded KV history.
+struct DraftPart {
+    float hi, sum, vec[128];
+};
+constexpr int partitions = 16;
+constexpr size_t draft_bytes = partitions * 32 * sizeof(DraftPart);
+static_assert(draft_bytes <= (1u << 20));
+
+__device__ inline unsigned pack(__half a, __half b) {
+    return unsigned(__half_as_ushort(a)) | (unsigned(__half_as_ushort(b)) << 16);
+}
+__device__ inline float diff_scale(float d) {
+    return d >= -20.f ? expf(d) : 0.f;
+}
+
+static __global__ void draft_mma(const __half *cache, int capacity, int pos,
+                                 const float *q, DraftPart *parts) {
+    const int lane = threadIdx.x, w = threadIdx.y;
+    const int row = lane / 4, pair = 2 * (lane % 4);
+    const int h = 8 * blockIdx.y;
+    const int tiles = 2 * (pos / 256 + 1);
+    const int begin = (blockIdx.x * tiles) / partitions;
+    const int end = ((blockIdx.x + 1) * tiles) / partitions;
+    const __half *key = cache + 128 * (h / 16);
+    const __half *value = key + 256 * capacity;
+    const __half alpha = __float2half_rn(scale);
+    // Convert Q and the scale separately to half before multiplying.
+    unsigned query[16];
 #pragma unroll
-    for (int j = 0; j < 4; ++j) result[j] /= denom;
+    for (int j = 0; j < 16; ++j) {
+        const float *x = q + (h + row) * 128 + pair + j * 8;
+        query[j] = pack(__hmul(__float2half_rn(x[0]), alpha), __hmul(__float2half_rn(x[1]), alpha));
+    }
+    float hi[2] = {-FLT_MAX/2.f, -FLT_MAX/2.f}, sum[2] = {};
+    unsigned acc[16] = {};
+    __shared__ __half weights[4][8][32];
+    for (int tile = begin; tile < end; ++tile) {
+        const int base = tile * 128 + w * 16;
+        // Each warp computes two 16-token by 8-head score tiles.
+        // MMA stores rows 0 and 8 of each pair in the same lane.
+        float score[2][4] = {};
 #pragma unroll
-    for (int j = 0; j < 4; ++j) out[128 * head + 32 * j + lane] = result[j];
+        for (int i = 0; i < 2; ++i) {
+#pragma unroll
+            for (int d = 0; d < 128; d += 16) {
+                unsigned a[4];
+#pragma unroll
+                for (int l = 0; l < 4; ++l) {
+                    const int t = base + 64 * i + row + 8 * (l % 2);
+                    const int k = t * 256 + d + pair + 8 * (l / 2);
+                    a[l] = t <= pos ? pack(key[k], key[k + 1]) : 0;
+                }
+                asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                    "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+                    : "+f"(score[i][0]), "+f"(score[i][1]), "+f"(score[i][2]), "+f"(score[i][3])
+                    : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]),
+                      "r"(query[d / 8]), "r"(query[d / 8 + 1]));
+            }
+        }
+        // The softmax denominator stays in float. Store half weights
+        // transposed for the V product, which accumulates in half.
+        __half keep[2];
+#pragma unroll
+        for (int c = 0; c < 2; ++c) {
+            float top = hi[c], add = 0;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float &s = score[j / 2][2 * (j % 2) + c];
+                if (base + row + 64 * (j / 2) + 8 * (j % 2) > pos) s = -CUDART_INF_F;
+                top = fmaxf(top, s + 3.f * 0.6931f);
+            }
+#pragma unroll
+            for (int bit = 16; bit >= 4; bit /= 2)
+                top = fmaxf(top, __shfl_xor_sync(mask, top, bit));
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float weight = expf(score[j / 2][2 * (j % 2) + c] - top);
+                add += weight;
+                weights[w][pair + c][row + 8 * j] = __float2half_rn(weight);
+            }
+            const float factor = diff_scale(hi[c] - top);
+            sum[c] = __fmaf_rn(sum[c], factor, add);
+            keep[c] = __float2half_rn(factor);
+            hi[c] = top;
+        }
+        __syncwarp();
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            const __half x = __ushort_as_half(acc[j]);
+            const __half y = __ushort_as_half(acc[j] >> 16);
+            acc[j] = pack(__hmul(x, keep[0]), __hmul(y, keep[1]));
+        }
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const __half *b = weights[w][row] + 16 * i + pair;
+            const unsigned b0 = pack(b[0], b[1]), b1 = pack(b[8], b[9]);
+#pragma unroll
+            for (int d = 0; d < 128; d += 16) {
+                unsigned a[4];
+#pragma unroll
+                for (int l = 0; l < 4; ++l) {
+                    const int t = base + 64 * i + pair + 8 * (l / 2);
+                    const int k = t * 256 + d + row + 8 * (l % 2);
+                    a[l] = pack(t <= pos ? value[k] : __float2half_rn(0.f),
+                                t < pos ? value[k + 256] : __float2half_rn(0.f));
+                }
+                asm("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 "
+                    "{%0,%1},{%2,%3,%4,%5},{%6,%7},{%0,%1};"
+                    : "+r"(acc[d/8]), "+r"(acc[d/8 + 1])
+                    : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+            }
+        }
+        __syncwarp();
+    }
+
+    __shared__ float maxima[4][8], sums[4][8];
+    __shared__ __half vals[4][8][128];
+#pragma unroll
+    for (int c = 0; c < 2; ++c) {
+#pragma unroll
+        for (int bit = 16; bit >= 4; bit /= 2)
+            sum[c] += __shfl_xor_sync(mask, sum[c], bit);
+        if (!row) {
+            maxima[w][pair + c] = hi[c];
+            sums[w][pair + c] = sum[c];
+        }
+#pragma unroll
+        for (int j = 0; j < 16; ++j)
+            vals[w][pair + c][8 * j + row] = __ushort_as_half(acc[j] >> (16 * c));
+    }
+    __syncthreads();
+    const int d = 32 * w + lane;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        DraftPart &dst = parts[(h + j) * partitions + blockIdx.x];
+        float top = maxima[0][j], denom[4], result = 0.f;
+#pragma unroll
+        for (int i = 1; i < 4; ++i) top = fmaxf(top, maxima[i][j]);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float factor = expf(maxima[i][j] - top);
+            denom[i] = __fmul_rn(sums[i][j], factor);
+            result = __fmaf_rn(factor, __half2float(vals[i][j][d]), result);
+        }
+        if (!d) {
+            dst.sum = (denom[0] + denom[2]) + (denom[1] + denom[3]);
+            dst.hi = top;
+        }
+        dst.vec[d] = result;
+    }
+}
+
+static __global__ void draft_merge(const DraftPart *parts, float *out) {
+    const int head = blockIdx.x, d = threadIdx.x;
+    const DraftPart *a = parts + head * partitions;
+    float hi = a[partitions-1].hi, sum = a[partitions-1].sum;
+    float result = a[partitions-1].vec[d];
+    // Stream-K fixup starts at the last partition and walks backwards.
+    for (int i = partitions - 2; i >= 0; --i) {
+        const float top = fmaxf(hi, a[i].hi);
+        const float keep = diff_scale(hi - top), add = diff_scale(a[i].hi - top);
+        sum = __fmaf_rn(keep, sum, __fmul_rn(add, a[i].sum));
+        result = __fmaf_rn(keep, result, __fmul_rn(add, a[i].vec[d]));
+        hi = top;
+    }
+    out[head * 128 + d] = result / sum;
+}
+
+inline void decode_draft(const __half *cache, int capacity, int position,
+                         const float *q, float *out, cudaStream_t stream, void *scratch) {
+    if (position < 7936) {
+        const int splits = position < 256 ? 2 : position < 512 ? 4 : 6;
+        draft_vector<<<32, dim3(32, 4 * splits), 0, stream>>>(cache, capacity, position, q, out);
+        return;
+    }
+    DraftPart *parts = static_cast<DraftPart *>(scratch);
+    if (!scratch && cudaMallocAsync(&parts, draft_bytes, stream) != cudaSuccess)
+        throw std::runtime_error("cannot allocate draft attention workspace");
+    draft_mma<<<dim3(partitions, 4), dim3(32, 4), 0, stream>>>(cache, capacity, position, q, parts);
+    draft_merge<<<32, 128, 0, stream>>>(parts, out);
+    if (!scratch) cudaFreeAsync(parts, stream);
 }
 } // namespace attention_detail
 
@@ -286,14 +508,15 @@ inline size_t kv_bytes(int capacity, bool draft) {
 
 // One layer, one sequence. Positions [0, position) must already be valid.
 // Overwriting position hides all later rows. Target Q is rotated in place.
+// Long F16 drafts can reuse an aligned device buffer of at least
+// attention_detail::draft_bytes on this stream. Null uses the CUDA pool.
 inline void attend(void *cache, int capacity, int position, bool draft,
-                   float *q, float *k, float *v, float *out, cudaStream_t stream) {
+                   float *q, float *k, float *v, float *out, cudaStream_t stream, void *scratch = nullptr) {
     if (position < 0 || position >= capacity)
         throw std::out_of_range("Comet attention position outside KV cache");
     if (draft) {
-        const dim3 threads(32, attention_detail::draft_warps);
         attention_detail::append<true><<<4, 32, 0, stream>>>(cache, capacity, position, q, k, v);
-        attention_detail::decode_draft<<<32, threads, 0, stream>>>(cache, capacity, position, q, out);
+        attention_detail::decode_draft(static_cast<const __half *>(cache), capacity, position, q, out, stream, scratch);
     } else {
         attention_detail::append<false><<<36, 32, 0, stream>>>(cache, capacity, position, q, k, v);
         attention_detail::decode_target(static_cast<const attention_detail::Q8 *>(cache),
