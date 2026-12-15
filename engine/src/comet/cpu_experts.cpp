@@ -1,0 +1,223 @@
+// Adapted from llama.cpp ggml/src/{ggml-quants.c,ggml-cpu/arch/x86/quants.c}.
+/*
+MIT License
+
+Copyright (c) 2023-2026 The ggml authors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+*/
+#include "cpu_experts.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <immintrin.h>
+#include <stdexcept>
+
+namespace strata::comet {
+namespace {
+
+constexpr int width = 1024;
+constexpr int hidden = 2432;
+constexpr int blocks = hidden / 32;
+constexpr int selected = 22;
+constexpr int up_stride = (width / 256) * 144;
+constexpr int q5_0 = 6, q8_0 = 8;
+using Byte = unsigned char;
+
+inline float half(const Byte* p) {
+    uint16_t bits;
+    std::memcpy(&bits, p, sizeof(bits));
+    return _cvtsh_ss(bits);
+}
+
+inline __m256i load(const void* p) {
+    return _mm256_loadu_si256(static_cast<const __m256i*>(p));
+}
+
+inline float sum4(__m128 x) {
+    x = _mm_add_ps(x, _mm_movehl_ps(x, x));
+    return _mm_cvtss_f32(_mm_add_ss(x, _mm_movehdup_ps(x)));
+}
+
+inline float sum8(__m256 x) {
+    return sum4(_mm_add_ps(_mm256_extractf128_ps(x, 1), _mm256_castps256_ps128(x)));
+}
+
+// Expanded activation layouts are local to the executor. Keep sums over
+// 32 elements and preconvert Q8_0 scales once per expert.
+struct LatentBlock {
+    __m256i q[8];
+    int16_t sums[8];
+    float scale;
+};
+
+struct HiddenRow {
+    __m256i q[blocks];
+    float scales[blocks];
+};
+
+inline __m256i pack32(const float* x, float mul) {
+    auto convert = [mul](const float* p) {
+        const auto v = _mm256_mul_ps(_mm256_loadu_ps(p), _mm256_set1_ps(mul));
+        return _mm256_cvtps_epi32(_mm256_round_ps(v, _MM_FROUND_TO_NEAREST_INT));
+    };
+    const auto lo = _mm256_packs_epi32(convert(x), convert(x + 8));
+    const auto hi = _mm256_packs_epi32(convert(x + 16), convert(x + 24));
+    return _mm256_permutevar8x32_epi32(_mm256_packs_epi16(lo, hi),
+                                        _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7));
+}
+
+void quantize_latent(const float* x, LatentBlock& y) {
+    // Q8_K uses the sign of the first largest-magnitude element.
+    float peak = 0;
+    for (int i = 0; i < 256; ++i)
+        if (std::abs(x[i]) > std::abs(peak)) peak = x[i];
+    const float mul = peak ? -127.f / peak : 0;
+    y.scale = peak ? 1.f / mul : 0;
+    for (int i = 0; i < 8; ++i) {
+        y.q[i] = pack32(x + 32*i, mul);
+        const auto pairs = _mm256_maddubs_epi16(_mm256_set1_epi8(1), y.q[i]);
+        auto s = _mm_add_epi16(_mm256_castsi256_si128(pairs), _mm256_extracti128_si256(pairs, 1));
+        s = _mm_hadd_epi16(s, s);
+        s = _mm_hadd_epi16(s, s);
+        y.sums[i] = _mm_extract_epi16(_mm_hadd_epi16(s, s), 0);
+    }
+}
+
+inline __m256i add_scaled(__m256i sum, __m256i pairs, __m256i scales, int idx) {
+    const auto scale = _mm256_shuffle_epi8(scales, _mm256_set1_epi16(0x0100 + 0x0202*idx));
+#if defined(__AVXVNNI__)
+    return _mm256_dpwssd_avx_epi32(sum, pairs, scale);
+#else
+    return _mm256_add_epi32(sum, _mm256_madd_epi16(pairs, scale));
+#endif
+}
+
+inline float up_dot(const Byte* row, const LatentBlock* y) {
+    __m256 acc = _mm256_setzero_ps();
+    __m128 mins = _mm_setzero_ps();
+    const auto mask = _mm256_set1_epi8(15);
+    for (int b = 0; b < width / 256; ++b, row += 144) {
+        // Q4_K stores eight 6-bit scales and eight 6-bit minima in 12 bytes.
+        uint32_t u[3];
+        std::memcpy(u, row + 4, sizeof(u));
+        const auto unpack = [](uint32_t a, uint32_t tail) {
+            return _mm_set_epi32(0, 0, (tail & 0x0f0f0f0f) | ((a >> 2) & 0x30303030), a & 0x3f3f3f3f);
+        };
+        const auto scales = _mm256_broadcastsi128_si256(_mm_cvtepu8_epi16(unpack(u[0], u[2])));
+        const auto m = _mm_cvtepu8_epi16(unpack(u[1], u[2] >> 4));
+        const auto sums = _mm_loadu_si128(reinterpret_cast<const __m128i*>(y[b].sums));
+        mins = _mm_fmadd_ps(_mm_set1_ps(-y[b].scale * half(row + 2)),
+                            _mm_cvtepi32_ps(_mm_madd_epi16(m, sums)), mins);
+
+        __m256i sum = _mm256_setzero_si256();
+        for (int j = 0; j < 4; ++j) {
+            const auto v = load(row + 16 + 32*j);
+            const auto lo = _mm256_and_si256(v, mask);
+            const auto hi = _mm256_and_si256(_mm256_srli_epi16(v, 4), mask);
+            sum = add_scaled(sum, _mm256_maddubs_epi16(lo, y[b].q[2*j]), scales, 2*j);
+            sum = add_scaled(sum, _mm256_maddubs_epi16(hi, y[b].q[2*j+1]), scales, 2*j+1);
+        }
+        acc = _mm256_fmadd_ps(_mm256_set1_ps(y[b].scale * half(row)), _mm256_cvtepi32_ps(sum), acc);
+    }
+    return sum8(acc) + sum4(mins);
+}
+
+inline __m256i unpack_q5(const Byte* p) {
+    const auto packed = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 6));
+    const auto both = _mm256_set_m128i(_mm_srli_epi16(packed, 4), packed);
+    const auto low = _mm256_and_si256(both, _mm256_set1_epi8(15));
+    int bits;
+    std::memcpy(&bits, p + 2, sizeof(bits));
+    const auto bytes = _mm256_shuffle_epi8(_mm256_set1_epi32(bits),
+        _mm256_set_epi64x(0x0303030303030303, 0x0202020202020202, 0x0101010101010101, 0));
+    const auto high = _mm256_and_si256(bytes, _mm256_set1_epi64x(0x8040201008040201ULL));
+    const auto neg = _mm256_cmpeq_epi8(high, _mm256_setzero_si256());
+    return _mm256_or_si256(low, _mm256_and_si256(neg, _mm256_set1_epi8(-16)));
+}
+
+template<bool Q5>
+void down_rows(const Byte* matrix, const HiddenRow& y, float* out) {
+    constexpr int stride = Q5 ? 22 : 34;
+    for (int i = 0; i < 16; ++i) {
+        __m256 acc = _mm256_setzero_ps();
+        for (int j = 0; j < blocks; ++j, matrix += stride) {
+            const auto w = Q5 ? unpack_q5(matrix) : load(matrix + 2);
+            // Squared ReLU makes all activation bytes nonnegative.
+#if defined(__AVXVNNI__)
+            const auto dot = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), y.q[j], w);
+#else
+            const auto pairs = _mm256_maddubs_epi16(y.q[j], w);
+            const auto dot = _mm256_madd_epi16(pairs, _mm256_set1_epi16(1));
+#endif
+            const auto scale = _mm256_set1_ps(half(matrix) * y.scales[j]);
+            acc = _mm256_fmadd_ps(scale, _mm256_cvtepi32_ps(dot), acc);
+        }
+        out[i] = sum8(acc);
+    }
+}
+
+} // namespace
+
+void cpu_experts(const void* up, const void* down, int down_type, const float* latent,
+                 const int* ids, int count, float* outputs) {
+    if (count == 0) return;
+    if (count < 0 || count > selected || (down_type != q5_0 && down_type != q8_0) ||
+        !up || !down || !latent || !ids || !outputs)
+        throw std::invalid_argument("invalid Comet CPU expert arguments");
+    for (int i = 0; i < count; ++i)
+        if (ids[i] < 0 || ids[i] >= 256) throw std::out_of_range("invalid Comet expert id");
+
+    LatentBlock input[width / 256];
+    for (int i = 0; i < width / 256; ++i) quantize_latent(latent + i*256, input[i]);
+    HiddenRow rows[selected];
+
+    // Split each projection by row tiles even for small host complements.
+    // The implicit barrier makes every quantized hidden row available to down.
+#pragma omp parallel
+    {
+#pragma omp for schedule(static)
+        for (int tile = 0; tile < count*blocks; ++tile) {
+            const int rank = tile / blocks, block = tile % blocks;
+            const auto* p = static_cast<const Byte*>(up) + (ids[rank]*hidden + block*32)*up_stride;
+            float values[32];
+            float peak = 0;
+            for (float& v : values) {
+                const float a = std::max(0.f, up_dot(p, input));
+                v = a*a;
+                peak = std::max(peak, v);
+                p += up_stride;
+            }
+            rows[rank].scales[block] = _cvtsh_ss(_cvtss_sh(peak / 127.f, _MM_FROUND_TO_NEAREST_INT));
+            rows[rank].q[block] = pack32(values, peak ? 127.f / peak : 0);
+        }
+#pragma omp for schedule(static) nowait
+        for (int i = 0; i < count*width; i += 16) {
+            const int rank = i / width;
+            const int offset = (ids[rank]*width + i % width)*blocks;
+            const auto* p = static_cast<const Byte*>(down);
+            if (down_type == q5_0) down_rows<true>(p + offset*22, rows[rank], outputs + i);
+            else down_rows<false>(p + offset*34, rows[rank], outputs + i);
+        }
+    }
+}
+
+} // namespace strata::comet
