@@ -8381,9 +8381,21 @@ int main(int argc, char** argv) {
                             strata::core::vmm_available() &&
                             // the batch slots carve their own K/V and --vram-elastic's cache is not one VMM range
                             o.batch == 0 && !o.vram_elastic && o.peer_device < 0;
-            if (asked && !on)
-                std::fprintf(stderr, "strata generate: --kv-grow is off (one GPU, a profile, the whole K/V in VRAM, "
-                                     "every expert in RAM, no --batch, --vram-elastic or --peer-device)\n");
+            if (asked && !on) {
+                // the first condition that failed, so a config that asks for it can tell what to change
+                const char* why = multi_gpu ? "a layer split runs on more than one GPU"
+                                  : o.kv_resident > 0 ? "--kv-resident streams the K/V"
+                                  : o.expert_profile.empty() ? "no --expert-profile"
+                                  : o.resident_cpu_experts ? "the resident RAM mode (--resident-experts / --resident-cpu-experts)"
+                                  : o.expert_cache == 0 ? "no expert cache"
+                                  : remote ? "--expert-cache-remote"
+                                  : !strata::core::vmm_available() ? "this GPU has no virtual memory management"
+                                  : o.batch != 0 ? "--batch"
+                                  : o.vram_elastic ? "--vram-elastic"
+                                  : "--peer-device";
+                std::fprintf(stderr, "strata generate: --kv-grow is off: %s (it needs one GPU, a profile, the whole K/V "
+                                     "in VRAM, every expert in RAM, no --batch, --vram-elastic or --peer-device)\n", why);
+            }
             const char* iv = std::getenv("STRATA_KV_GROW_INIT");
             strata::core::qsa_set_kv_elastic(on, iv != nullptr && std::atoll(iv) > 0 ? std::atoll(iv) : 16384);
             strata::core::ExpertCache::set_vmm(on);
