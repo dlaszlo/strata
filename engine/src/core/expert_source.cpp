@@ -1179,27 +1179,31 @@ uint64_t FileExpertSource::cached_bytes(int64_t layer, int64_t expert, uint64_t&
 #endif
 }
 
+// A request's counters: this sample less the one at its entry.  A counter below its baseline (close() resets them)
+// gives 0, not a wrapped-around figure; the budget is a gauge and keeps its current value.
 FileExpertSource::IoCounters FileExpertSource::IoCounters::since(const IoCounters& start) const {
+    static_assert(sizeof(IoCounters) == 20 * sizeof(uint64_t), "an IoCounters field was added or removed: subtract it here");
+    auto d = [](uint64_t end, uint64_t begin) { return end >= begin ? end - begin : 0; };
     IoCounters c;
-    c.cached_bytes = cached_bytes - start.cached_bytes;
-    c.uncached_bytes = uncached_bytes - start.uncached_bytes;
-    c.pread_bytes = pread_bytes - start.pread_bytes;
-    c.pread_us = pread_us - start.pread_us;
-    c.pread_n = pread_n - start.pread_n;
-    c.pf_demand = pf_demand - start.pf_demand;
-    c.pf_jobs = pf_jobs - start.pf_jobs;
-    c.pf_read_blobs = pf_read_blobs - start.pf_read_blobs;
-    c.pf_resident_skips = pf_resident_skips - start.pf_resident_skips;
-    c.pf_dropped = pf_dropped - start.pf_dropped;
-    c.pf_used = pf_used - start.pf_used;
-    c.pf_unused = pf_unused - start.pf_unused;
-    c.crit_us = crit_us - start.crit_us;
-    c.crit_n = crit_n - start.crit_n;
-    c.pf_bytes = pf_bytes - start.pf_bytes;
-    c.pf_used_bytes = pf_used_bytes - start.pf_used_bytes;
-    c.pf_late = pf_late - start.pf_late;
-    c.pf_rej_conf = pf_rej_conf - start.pf_rej_conf;
-    c.pf_rej_budget = pf_rej_budget - start.pf_rej_budget;
+    c.cached_bytes = d(cached_bytes, start.cached_bytes);
+    c.uncached_bytes = d(uncached_bytes, start.uncached_bytes);
+    c.pread_bytes = d(pread_bytes, start.pread_bytes);
+    c.pread_us = d(pread_us, start.pread_us);
+    c.pread_n = d(pread_n, start.pread_n);
+    c.pf_demand = d(pf_demand, start.pf_demand);
+    c.pf_jobs = d(pf_jobs, start.pf_jobs);
+    c.pf_read_blobs = d(pf_read_blobs, start.pf_read_blobs);
+    c.pf_resident_skips = d(pf_resident_skips, start.pf_resident_skips);
+    c.pf_dropped = d(pf_dropped, start.pf_dropped);
+    c.pf_used = d(pf_used, start.pf_used);
+    c.pf_unused = d(pf_unused, start.pf_unused);
+    c.crit_us = d(crit_us, start.crit_us);
+    c.crit_n = d(crit_n, start.crit_n);
+    c.pf_bytes = d(pf_bytes, start.pf_bytes);
+    c.pf_used_bytes = d(pf_used_bytes, start.pf_used_bytes);
+    c.pf_late = d(pf_late, start.pf_late);
+    c.pf_rej_conf = d(pf_rej_conf, start.pf_rej_conf);
+    c.pf_rej_budget = d(pf_rej_budget, start.pf_rej_budget);
     c.pf_budget_bytes = pf_budget_bytes;
     return c;
 }
