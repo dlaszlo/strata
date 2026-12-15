@@ -81,9 +81,11 @@ std::vector<Candidate> priorities(const Model& model, const std::string& profile
             if (b.up.host) order.push_back({layer, id, expert_bytes(b), hits[layer*experts + id]});
         }
     }
+    // Each hit saves the matrix size in host reads and costs that same
+    // size in device memory. Rank by expected saved bytes per byte.
     if (!profile.empty())
         std::stable_sort(order.begin(), order.end(), [](const Candidate& a, const Candidate& b) {
-            return double(a.hits) / a.bytes > double(b.hits) / b.bytes;
+            return a.hits > b.hits;
         });
     return order;
 }
@@ -251,12 +253,17 @@ struct Placement::Impl {
         Batch batches[host][max_expert_tokens];
         Batch cpu;
         int tile_ids[max_expert_tokens*selected];
-        int picks[3]{};
+        int picks[3]{}, distinct[3]{};
+        bool seen[experts]{};
         for (int i = 0; i < selected*tokens; ++i) {
             const int id = ids[i];
             if (id < 0 || id >= experts) throw std::out_of_range("invalid Comet expert id");
             const int where = owner[block][id];
             ++picks[where];
+            if (!seen[id]) {
+                seen[id]=true;
+                ++distinct[where];
+            }
             if (where != host) batches[where][i / selected].add(id, i % selected);
             else if (tokens == 1) cpu.add(id, i);
             tile_ids[i] = where == host ? id : -1;
@@ -291,6 +298,7 @@ struct Placement::Impl {
         for (int i = 0; i <= host; ++i) {
             stats.picks[i] += picks[i];
             stats.bytes[i] += picks[i] * expert_bytes(b);
+            stats.distinct_bytes[i] += distinct[i] * expert_bytes(b);
         }
     }
 };

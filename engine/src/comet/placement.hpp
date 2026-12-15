@@ -12,7 +12,7 @@ struct Model;
 // bytes counts requested packed bytes, including repeated uses.
 struct PlacementStats {
     uint64_t calls = 0;
-    std::array<uint64_t,3> picks{}, bytes{}, resident{}, resident_bytes{};
+    std::array<uint64_t,3> picks{}, bytes{}, distinct_bytes{}, resident{}, resident_bytes{};
 };
 
 class Placement {
