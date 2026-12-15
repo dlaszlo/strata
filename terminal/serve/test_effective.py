@@ -108,6 +108,11 @@ class ExpertPlacementTests(unittest.TestCase):
             with self.subTest(line=line):
                 self.assert_counts(observe(line, protocol=protocol), {"CUDA0": 2048, "CUDA2": 1024},
                                    f"{LOG}:1", f"{PROTOCOL}:1")
+        # only the MTP block hybrid: the tier stays closed beside whole main layers
+        self.assert_counts(observe("strata-q36: CUDA2: card 0 holds every main layer's expert (the tier serves main layers "
+                                   "only), nothing to place on the second card",
+                                   protocol=["INFO expert_slots=10240 experts=10240 expert_cache_mib=16000\n"]),
+                           {"CUDA0": 10240, "CUDA2": 0}, f"{LOG}:1", f"{PROTOCOL}:1")
         self.assert_counts(observe("strata-q36: CUDA2: card 0 holds every expert, nothing to place on the second card",
                                    protocol=["INFO expert_slots=10240 experts=10240 expert_cache_mib=16000\n"]),
                            {"CUDA0": 10240, "CUDA2": 0}, f"{LOG}:1", f"{PROTOCOL}:1")
