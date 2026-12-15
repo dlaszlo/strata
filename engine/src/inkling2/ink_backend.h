@@ -43,6 +43,8 @@ struct BackendOpts {
     double vram_experts_gb = -1.0; // <0 = auto (3x loop-weighted vram_load_order!)
     double ram_experts_gb = -1.0;  // <0 = auto, 0 = GPU+SSD only (bounded 1-2 GiB DMA ring, 0 host arena)
     bool ssd_experts = false;      // first-class GPU+SSD / CPU+SSD direct NVMe streaming mode
+    std::string expert_profile;      // --expert-profile P (CUDA): place the experts by a saved profile's routed counts (ink_expert_profile.h)
+    std::string expert_profile_save; // --expert-profile-save P (CUDA): save this run's routed counts at exit (one card with experts in RAM)
     KvDtype kv_dtype = KvDtype::FP16;
     bool kv_dtype_auto = true;   // default lossless FP16; Host KV Offload handles VRAM capacity (#552)
     std::string kv_offload = "auto"; // "auto" | "on" | "off" (zero-copy mapped pinned host global KV spill)

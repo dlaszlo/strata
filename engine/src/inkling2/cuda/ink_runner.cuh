@@ -12,6 +12,7 @@
 #include "ink_dflash2_path.cuh"
 #include "ink_hybrid.cuh"
 #include "../ink_elastic_sec4.hpp"
+#include "../ink_expert_profile.h"
 #include "ink_elastic_kv_ssd.cuh"
 #include "ink_rtx5060ti_opt.cuh"
 #include "ink_5060ti_fp8.cuh"
@@ -38,6 +39,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <map>
 #include <mutex>
 #include <string>
@@ -318,6 +320,73 @@ struct InkCudaModel {
     uint64_t elastic_arena_used = 0;
     std::vector<int64_t> elastic_arena_off;         // per key: its slot in the host arena (-1 = none yet); a slot stays with its key
     uint64_t elastic_evicted_total = 0;             // experts that left the card, over the session (for the log)
+
+    // Learned expert profile (ink_expert_profile.h): --expert-profile places the experts by the routed counts a run saved, --expert-profile-save writes
+    // this run's counts at exit (added to the loaded profile's when it is of the same model file). Set by the backend before the load.
+    std::string expert_profile_path, expert_profile_save_path;
+    ink2::InkExpertProfile expert_profile;          // the loaded profile, empty unless it was used for this model's placement
+    uint64_t expert_profile_model_bytes = 0;
+
+    // Reorder the load order (directory indices; key_of(di) = layer * experts + expert id) by the profile, most picked first. true when it was used.
+    template <class Idx, class KeyOf>
+    bool apply_expert_profile(const std::string& model_path, std::vector<Idx>& order, KeyOf key_of) {
+        expert_profile = {};
+        std::error_code ec;
+        const auto fsz = std::filesystem::file_size(model_path, ec);
+        expert_profile_model_bytes = ec ? 0 : (uint64_t)fsz;
+        if (expert_profile_path.empty()) return false;
+        ink2::InkExpertProfile p;
+        std::string perr;
+        if (!p.load(expert_profile_path, perr)) {
+            std::fprintf(stderr, "[InkProfile] %s: %s; the experts are placed in the pack's order\n", expert_profile_path.c_str(), perr.c_str());
+            return false;
+        }
+        if (!p.matches((uint32_t)man.c.n_phys, (uint32_t)man.c.n_experts, expert_profile_model_bytes)) {
+            std::fprintf(stderr, "[InkProfile] %s was saved for another model file (%u x %u experts, %llu bytes; this one %d x %d, %llu bytes): the experts are placed in the pack's order\n",
+                         expert_profile_path.c_str(), p.layers, p.experts, (unsigned long long)p.model_bytes, man.c.n_phys, man.c.n_experts, (unsigned long long)expert_profile_model_bytes);
+            return false;
+        }
+        if (!(p.total() > 0.0)) {
+            std::fprintf(stderr, "[InkProfile] %s holds no routed picks: the experts are placed in the pack's order\n", expert_profile_path.c_str());
+            return false;
+        }
+        ink2::ink_profile_reorder(order, p.cnt, key_of);
+        std::fprintf(stderr, "[InkProfile] experts placed by %s (%.0f routed picks): the most picked go to the card first\n", expert_profile_path.c_str(), p.total());
+        expert_profile = std::move(p);
+        return true;
+    }
+    // After tier_alloc: the tier's starting usage from the profile (STRATA_INK_PROFILE_SEED=0 leaves it at zero, the placement still follows the profile).
+    void seed_tier_from_profile() {
+        if (expert_profile.empty() || !hybrid.tier_on) return;
+        if (const char* e = std::getenv("STRATA_INK_PROFILE_SEED"); e && e[0] == '0') return;
+        const int cs = man.c.core_start, ce = man.c.core_end;
+        hybrid.tier_seed(ink2::ink_profile_usage(expert_profile, kInkTopK, hybrid.tier_round_rows, InkHybridEngine::kTierDecay,
+                                                 [&](int il) { return (il >= cs && il < ce) ? 3 : 1; }));
+    }
+    // At exit (free_all): this run's routed counts, plus the loaded profile's, to --expert-profile-save.
+    void save_expert_profile() {
+        if (expert_profile_save_path.empty()) return;
+        const std::string path = expert_profile_save_path;
+        expert_profile_save_path.clear();
+        cudaSetDevice(primary_gpu);
+        std::vector<double> c;
+        if (!hybrid.tier_profile_counts(c)) {
+            std::fprintf(stderr, "[InkProfile] nothing saved to %s: the adaptive expert tier is off here (every expert on the card, a layer split or two cards); "
+                                 "a profile saved by a one-card run can still be loaded with --expert-profile\n", path.c_str());
+            return;
+        }
+        ink2::InkExpertProfile out;
+        out.layers = (uint32_t)man.c.n_phys;
+        out.experts = (uint32_t)man.c.n_experts;
+        out.model_bytes = expert_profile_model_bytes;
+        out.cnt = std::move(c);
+        double run = out.total();
+        if (expert_profile.matches(out.layers, out.experts, out.model_bytes) && expert_profile.cnt.size() == out.cnt.size())
+            for (size_t k = 0; k < out.cnt.size(); ++k) out.cnt[k] += expert_profile.cnt[k];
+        std::string serr;
+        if (out.save(path, serr)) std::fprintf(stderr, "[InkProfile] saved %s: %.0f routed picks this run, %.0f in all\n", path.c_str(), run, out.total());
+        else std::fprintf(stderr, "[InkProfile] %s\n", serr.c_str());
+    }
 
     // Exact 2-stage unembed screening index (for BF16 unembed in SQ-20)
     UnembedScreenIndex unembed_screen;
@@ -1067,6 +1136,7 @@ struct InkCudaModel {
                 for (int il = man.c.core_end; il < man.c.n_phys; ++il)
                     for (int r = 0; r < man.c.n_experts; ++r) order.push_back((uint16_t)(il * man.c.n_experts + r));
             }
+            const bool by_profile = apply_expert_profile(strata_path, order, [&](uint16_t di) { return (di / man.c.n_experts) * man.c.n_experts + dir[di].expert_id; });
             const auto& opt5060 = ink_rtx5060ti_cfg(primary_gpu);
             if (opt5060.core_graph) {
                 hybrid.rtx5060ti_opt = true;
@@ -1171,6 +1241,7 @@ struct InkCudaModel {
                 }
                 std::vector<double> kw(n_total, 1.0);
                 for (int key = 0; key < n_total; ++key) { const int il = key / E; if (il >= man.c.core_start && il < man.c.core_end) kw[(size_t)key] = 3.0; }
+                hybrid.tier_plan_greedy = by_profile;
                 hybrid.tier_plan(kb, ord_keys, vram_used, kw);
             }
             // #6617: Allocate ping-pong prefill staging buffers BEFORE d_sec4 and the pinned host arena so
@@ -1188,6 +1259,7 @@ struct InkCudaModel {
                 if (InkElasticSec4Pool::env_enabled() && InkElasticSec4Pool::slots_allowed(sm120_plan_slots_ref().load()) && !(kv_vmm_env_t && kv_vmm_env_t[0] == '0') && strata::core::vmm_available()) hybrid.tier_vmm = &elastic_sec4;
                 if (hybrid.tier_alloc()) {
                     elastic_tier = hybrid.tier_vmm != nullptr;
+                    seed_tier_from_profile();
                     const int E = man.c.n_experts;
                     size_t n_start = 0;
                     for (int di = 0; di < n_total; ++di) {
@@ -2085,6 +2157,7 @@ struct InkCudaModel {
             for (int il = man.c.core_end; il < man.c.n_phys; ++il)
                 for (int r = 0; r < man.c.n_experts; ++r) order.push_back((uint16_t)(il * man.c.n_experts + r));
         }
+        const bool by_profile = apply_expert_profile(mf.path, order, [&](uint16_t di) { return (di / man.c.n_experts) * man.c.n_experts + dir[di].expert_id; });
 
         float eff_split = ep_split;
         if (ep2_active && std::fabs(ep_split_in - 0.5f) < 1e-3f && vf1 > vf0 + (512ull << 20)) {
@@ -2235,6 +2308,7 @@ struct InkCudaModel {
             // pool = the bytes the static fill would have used
             std::vector<double> kw(n_total, 1.0);
             for (int key = 0; key < n_total; ++key) { const int il = key / E; if (il >= man.c.core_start && il < man.c.core_end) kw[(size_t)key] = 3.0; }
+            hybrid.tier_plan_greedy = by_profile;
             hybrid.tier_plan(kb, ord_keys, u0, kw);
             max_body_all = 0;
             for (int di = 0; di < n_total; ++di) max_body_all = std::max<size_t>(max_body_all, eff_bytes[di]);
@@ -2251,6 +2325,7 @@ struct InkCudaModel {
         }
         if (tier_mode) {
             if (hybrid.tier_alloc()) {
+                seed_tier_from_profile();
                 // every expert is now a host expert; the ones that start in a slot are copied into it below
                 int n_start = 0;
                 size_t uh2 = 0;
@@ -2902,6 +2977,7 @@ struct InkCudaModel {
         }
         ep2_active = false; ep2_p2p = false; peer_gpu = -1;
         n_peer_experts = 0; sec4_peer_bytes = 0;
+        save_expert_profile();   // --expert-profile-save: needs the tier's counters, freed next
         hybrid.free_all();
         unembed_screen.free_all();
         for (int i = 0; i < 12; ++i) {
