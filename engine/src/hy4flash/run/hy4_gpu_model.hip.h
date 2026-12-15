@@ -464,7 +464,12 @@ inline int plan_memory(int max_ctx, int chunk, size_t total, const std::string& 
     const double per_pos = 12.0 * kv_row_b + 12.0 * 512.0 + 12.0 * 64.0;
     int init_slots = max_ctx;
     int kv_step = 16384;
-    if (!multi_gpu && !getenv("HY4_KV_NO_GROW") && total < (44ull << 30)) {
+    // Two or more cards: the primary keeps its full-context reserve for the static expert placement (that does not change), but the K/V starts small and
+    // the room it has not grown into yet is lent to adaptive expert slots on the primary, which kv_grow_to() takes back slab by slab (load_experts_tiered).
+    // HY4_VCACHE_FRAC=0 turns the lending (and with it the elastic start) off; HY4_KV_NO_GROW=1 keeps the full K/V from the start.
+    const bool vcache_off = getenv("HY4_VCACHE_FRAC") && atof(getenv("HY4_VCACHE_FRAC")) <= 0.0;
+    const bool lend_kv = multi_gpu && !vcache_off;
+    if ((!multi_gpu || lend_kv) && !getenv("HY4_KV_NO_GROW") && total < (44ull << 30)) {
         const int target_init = (tot <= 9.0) ? 4096 : (tot <= 13.5 ? 8192 : 16384);
         kv_step = target_init;
         if (max_ctx > target_init) {
@@ -483,6 +488,8 @@ inline int plan_memory(int max_ctx, int chunk, size_t total, const std::string& 
         }
     }
     const double kv_init_gb = (double)((init_slots + 8 + 15) / 16 * 16) * per_pos / GB;
+    // the chunk is planned with the K/V the card must hold at the end: on two cards (lent room) that is the full context, as before the lending
+    const double kv_plan_gb = multi_gpu ? (double)((max_ctx + 8 + 15) / 16 * 16) * per_pos / GB : kv_init_gb;
     const double wkv = 0.03;  // single-layer reusable FP16 wk/wv prefill scratch (28 MiB)
     const double cublas_gb = HY4_CUDA ? 0.12 : 0.0;  // reusable side-stream FP16 dequant + cuBLAS workspace/handles
     const double dfly_gb = has_draft ? 0.28 : 0.0;  // DFly2 runtime KV/logit/graph buffers (allocated AFTER Runner::init)
@@ -501,7 +508,7 @@ inline int plan_memory(int max_ctx, int chunk, size_t total, const std::string& 
         if (multi_gpu && min_card_gb < 10.0 && c > 2048) c = 2048;
         const double work_cap = (tot >= 15.0) ? 0.22 : (tot >= 7.0 ? 0.16 : 0.14);
         while (c > 256 && est_work_gb(c) > work_cap * eff_tot) c >>= 1;
-        while (c > 256 && trunk + est_work_gb(c) + kv_init_gb + wkv + cublas_gb + dfly_gb + wddm_floor > eff_tot) c >>= 1;
+        while (c > 256 && trunk + est_work_gb(c) + kv_plan_gb + wkv + cublas_gb + dfly_gb + wddm_floor > eff_tot) c >>= 1;
         // Preserve 100%-resident placement when a smaller chunk keeps all experts + full KV in VRAM (e.g. SQ-96 128K on 96 GB card)
         if (sec4_gb > 0.0 && c > 4096) {
             const double kv_full = (double)((max_ctx + 8 + 15) / 16 * 16) * per_pos / GB;
@@ -551,7 +558,7 @@ inline int plan_memory(int max_ctx, int chunk, size_t total, const std::string& 
         const double full_kv_gb = rows + pivg;
         const double kv_res = (mask & 1) ? 0.0
                             : (dev_pos ? (dev_pos * per_pos / GB)
-                            : ((init_slots < max_ctx && tot < 30.0) ? kv_init_gb : full_kv_gb));
+                            : ((init_slots < max_ctx && tot < 30.0 && !multi_gpu) ? kv_init_gb : full_kv_gb));
         // Compact double-buffered d_scratch[0..1]: 2x96 MiB on 8 GB, 2x160 MiB on 10-12 GB, 2x256 MiB on 16 GB, 2x384 MiB on 24-48 GB!
         const double pf_res = (mask != 0 || tot >= 64.0) ? 0.0
                             : (tot >= 21.5 ? 0.82 : (tot >= 14.5 ? 0.56 : (tot >= 10.0 ? 0.34 : 0.22)));
@@ -563,10 +570,21 @@ inline int plan_memory(int max_ctx, int chunk, size_t total, const std::string& 
         char b[32];
         snprintf(b, sizeof b, "%.2f", reserve_gib);
         hy4_setenv("HY4_RESERVE_GB", b, 1);
+        // Two cards: the part of the primary's reserve that the engine can take back from adaptive slots when it needs it: the K/V the context has not
+        // reached yet (kv_grow_to releases slabs) and the on-demand Vision room (the picture path releases slabs). Only with the whole K/V on the card.
+        if (lend_kv && !getenv("HY4_VCACHE_LEND_GB")) {
+            const double lend_gb = (mask == 0 && !dev_pos) ? std::max(0.0, full_kv_gb - kv_init_gb) + vis_res : 0.0;
+            char lb[32];
+            snprintf(lb, sizeof lb, "%.2f", std::min(lend_gb / 1.073741824, reserve_gib));
+            hy4_setenv("HY4_VCACHE_LEND_GB", lb, 1);
+        }
     }
     fprintf(stderr, "[plan] ctx %d (init %d, kv=%s) chunk %d: buffers ~%.2f GB, KV+idx %.2f GB (128K full %.2f GB), dfly %.2f GB, floor %.2f GB, trunk %.2f GB%s on %.1f/%.1f GB -> host mask %d; reserve %s GiB\n",
             max_ctx, init_slots, kv_q8 ? "q8" : "fp16", chunk, work_gb, kv_init_gb, rows + pivg, dfly_gb, wddm_floor, trunk, host_embed ? " (embed in RAM)" : "", free_gb, tot, atoi(getenv("HY4_KV_HOST")), getenv("HY4_RESERVE_GB"));
     if (dev_pos) fprintf(stderr, "[plan] growable KV: up to %ld positions stay in VRAM, moves to pinned host memory if context exceeds that\n", dev_pos);
+    if (lend_kv && getenv("HY4_VCACHE_LEND_GB") && atof(getenv("HY4_VCACHE_LEND_GB")) > 0.0)
+        fprintf(stderr, "[plan] %d GPUs: the K/V starts at %d positions; %s GiB of the primary's reserve is lent to adaptive expert slots until the K/V or Vision takes it\n",
+                1 + std::max(n_peers, 1), init_slots, getenv("HY4_VCACHE_LEND_GB"));
     return chunk;
 }
 
@@ -1117,14 +1135,28 @@ inline bool load_experts_tiered(GpuModel& g, const std::string& path, size_t vra
         }
     }
     uint64_t vb = vb_gpu[0];
-    // Size adaptive vcache slots to the largest remaining non-VRAM (tier != 0) expert so static S6/S8 hot experts do not bloat dynamic slot stride!
+    // Size adaptive vcache slots to the largest remaining host (tier 1-3) expert so static S6/S8 hot experts do not bloat dynamic slot stride!
+    // (Peer-held experts, tier 4, never enter a slot.)
     size_t vcache_slot_sz = max_body_sz;
-    if (ng == 1 && cpu_mode && dyn_frac > 0.01 && vram_budget > vb) {
+    auto host_slot_sz = [&]() {
         size_t t2_max = 0;
         for (size_t i = 0; i < N; ++i)
-            if (tier[i] != 0) t2_max = std::max<size_t>(t2_max, (size_t)al(dir[i].body_bytes));
+            if (tier[i] != 0 && tier[i] != 4) t2_max = std::max<size_t>(t2_max, (size_t)al(dir[i].body_bytes));
         if (t2_max > 0 && t2_max < vcache_slot_sz) vcache_slot_sz = t2_max;
+    };
+    if (ng == 1 && cpu_mode && dyn_frac > 0.01 && vram_budget > vb) {
+        host_slot_sz();
         dyn_slots = vcache_slot_sz > 0 ? (int)((vram_budget - vb) / vcache_slot_sz) : 0;
+        dyn_bytes = (size_t)dyn_slots * vcache_slot_sz;
+    }
+    // Two or more cards: the static placement above used the primary's whole budget, as before. Adaptive slots on the primary come from the part of the
+    // runner reserve the planner lent (HY4_VCACHE_LEND_GB: K/V room not grown into yet, on-demand Vision room); the engine takes it back slab by slab.
+    size_t lend_bytes = 0;
+    if (ng > 1 && cpu_mode && g.vram_experts_gb_cap < 0.0 && getenv("HY4_VCACHE_LEND_GB")) {
+        lend_bytes = (size_t)(std::max(0.0, atof(getenv("HY4_VCACHE_LEND_GB"))) * 1073741824.0);
+        host_slot_sz();
+        dyn_slots = (lend_bytes > 0 && vcache_slot_sz > 0) ? (int)(lend_bytes / vcache_slot_sz) : 0;
+        if (dyn_slots < 2) dyn_slots = 0;
         dyn_bytes = (size_t)dyn_slots * vcache_slot_sz;
     }
     uint64_t n_v = nv_gpu[0], n_h = 0, n_cold = 0, cold_bytes = 0;
@@ -1179,7 +1211,8 @@ inline bool load_experts_tiered(GpuModel& g, const std::string& path, size_t vra
     }
     int actual_dyn = 0;
     const double keep_res_gb = getenv("HY4_RESERVE_GB") ? std::max(0.0, atof(getenv("HY4_RESERVE_GB"))) : 0.0;
-    const size_t keep_res_bytes = (keep_res_gb > 0.0 && !gpu_is_uma()) ? (size_t)(keep_res_gb * 1073741824.0) : 0u;
+    size_t keep_res_bytes = (keep_res_gb > 0.0 && !gpu_is_uma()) ? (size_t)(keep_res_gb * 1073741824.0) : 0u;
+    if (lend_bytes > 0) keep_res_bytes = keep_res_bytes > lend_bytes ? keep_res_bytes - lend_bytes : (size_t)1;  // the lent part may go to slabs, the rest stays free
     while (actual_dyn < dyn_slots) {
         const int take = std::min(g.vcache_slots_per_slab, dyn_slots - actual_dyn);
         const size_t slab_b = (size_t)take * vcache_slot_sz;
@@ -1316,6 +1349,9 @@ inline bool load_experts_tiered(GpuModel& g, const std::string& path, size_t vra
         fprintf(stderr, "[load] multi-GPU experts (%zu GPUs): total %llu in VRAM (%.2f GB: GPU%d=%llu/%.2fGB", ng, (unsigned long long)tot_vram_n, tot_vram_b / 1e9, g.primary_gpu, (unsigned long long)n_v, vb / 1e9);
         for (const auto& pr : g.peers) fprintf(stderr, ", GPU%d=%llu/%.2fGB", pr.dev, (unsigned long long)pr.n_experts, pr.vram_bytes / 1e9);
         fprintf(stderr, "), %llu in RAM (%.2f GB), %llu on SSD (%.2f GB), %.1f s\n", (unsigned long long)n_h, ram_gb_shown, (unsigned long long)n_cold, cold_bytes / 1e9, g.t_load_experts);
+        if (lend_bytes > 0)
+            fprintf(stderr, "[load] GPU%d adaptive VRAM slots: %d of %.2f MB (%.2f GB) in the %.2f GiB lent from the runner reserve\n", g.primary_gpu, dyn_slots, vcache_slot_sz / 1e6, dyn_bytes / 1e9,
+                    lend_bytes / 1073741824.0);
     }
     return true;
 }
