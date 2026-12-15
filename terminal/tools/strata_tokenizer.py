@@ -100,7 +100,15 @@ O200K_PATTERN = (
 )
 O200K_PRES = ("o200k", "o200k_base", "gpt-4o", "inkling", "inkling2")
 # Qwen4 (`tokenizer.ggml.pre = "qwen4"`) uses the qwen35 splitting rule with ignore_merges=true (llama.cpp src/llama-vocab.cpp).
-IGNORE_MERGES_PRES = O200K_PRES + ("qwen4",)
+TEKKEN_PRES = ("tekken", "pixtral")
+IGNORE_MERGES_PRES = O200K_PRES + TEKKEN_PRES + ("qwen4",)
+
+# Ported from llama.cpp's LLAMA_VOCAB_PRE_TYPE_TEKKEN. See UPSTREAM-COMET.md.
+TEKKEN_PATTERN = (
+    r"[^\r\n\p{L}\p{N}]?(?:(?=[\p{L}\p{M}])[^a-z])*(?:(?=[\p{L}\p{M}])[^A-Z])+"
+    r"|[^\r\n\p{L}\p{N}]?(?:(?=[\p{L}\p{M}])[^a-z])+(?:(?=[\p{L}\p{M}])[^A-Z])*"
+    r"|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+)
 
 
 # The `qwen2` pre-tokenizer (Qwen2 / Qwen3-Next; llama.cpp LLAMA_VOCAB_PRE_TYPE_QWEN2,
@@ -164,6 +172,8 @@ def pre_tokenizer_kind(pre) -> str | None:
         return "qwen2"
     if p == "ling32":
         return "ling32"
+    if p in TEKKEN_PRES:
+        return "tekken"
     if p.startswith("deepseek") or p in DEEPSEEK3_PRES:
         return "deepseek3"
     if p in O200K_PRES:
@@ -180,8 +190,7 @@ class Tokenizer:
         if normalizer not in (None, "", "nfc"):
             raise ValueError("this tokenizer names a text normalizer Strata does not have (%r)" % (normalizer,))
         self.nfc = normalizer == "nfc"
-        # Qwen4-35B-A3B's "qwen4" pre-tokenizer is qwen35's split rule with ignore_merges on, as llama.cpp reads it
-        # (src/llama-vocab.cpp: pre_type = QWEN35; ignore_merges = true).
+        # These tokenizers take a whole pre-tokenized piece from the vocabulary before attempting merges.
         self.ignore_merges = pre in IGNORE_MERGES_PRES
         if pre_tokenizer_kind(pre) is None:
             # Not a fallback: another model's pre-tokenizer splits text differently, so encoding with the qwen35 rule would
@@ -190,11 +199,11 @@ class Tokenizer:
                                       "running it with the wrong rule would change what it reads." % (pre,))
         self.token_types = token_types
         self.special_ids = special_ids or {}
-        if pre == "hy_v4":
-            # Hy4-Flash packs and GGUF metadata keep fully qualified token-id keys; both entry points present the same EOS/BOS contract
+        if pre == "hy_v4" or pre in TEKKEN_PRES:
+            # Hy4-Flash and TEKKEN GGUF metadata keep fully qualified token-id keys; both entry points present the same EOS/BOS contract
             # to the server (scoped to this family: every other model keeps the dict it was given).
             self.special_ids = dict(self.special_ids)
-            for name in ("bos", "eos", "padding"):
+            for name in (("bos", "eos", "padding", "unknown") if pre in TEKKEN_PRES else ("bos", "eos", "padding")):
                 value = self.special_ids.get(f"tokenizer.ggml.{name}_token_id")
                 if value is not None:
                     self.special_ids.setdefault(name, int(value))
@@ -227,6 +236,9 @@ class Tokenizer:
             self._split = self._re.findall
         elif pre_tokenizer_kind(pre) == "qwen2":
             self._re = regex.compile(QWEN2_PATTERN)
+            self._split = self._re.findall
+        elif pre_tokenizer_kind(pre) == "tekken":
+            self._re = regex.compile(TEKKEN_PATTERN)
             self._split = self._re.findall
         elif pre_tokenizer_kind(pre) == "ling32":
             self._re = regex.compile(LING32_PATTERN)
@@ -278,7 +290,10 @@ class Tokenizer:
     def from_gguf(cls, path) -> "Tokenizer":
         sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
         from gguf_reader import GGUFFile
-        md = GGUFFile(pathlib.Path(path)).metadata
+        return cls.from_gguf_metadata(GGUFFile(pathlib.Path(path)).metadata)
+
+    @classmethod
+    def from_gguf_metadata(cls, md: dict) -> "Tokenizer":
         need = ["tokenizer.ggml.tokens", "tokenizer.ggml.merges"]
         missing = [k for k in need if k not in md]
         if missing:
