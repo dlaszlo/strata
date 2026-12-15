@@ -1,7 +1,7 @@
 #include "model.hpp"
 #include "mamba.cuh"
 #include "attention.cuh"
-#include "cpu_experts.hpp"
+#include "placement.hpp"
 #include "moe.cuh"
 #include <fstream>
 #include <charconv>
@@ -26,8 +26,8 @@ struct Arena {
 };
 
 struct Options {
-    std::string model, trace, routes;
-    int ctx=512, generate=1;
+    std::string model, trace, routes, profile;
+    int ctx=512, generate=1, cache_mib=0, peer_mib=0;
     static int number(const std::string& val) {
         int n;
         auto r=std::from_chars(val.data(),val.data()+val.size(),n);
@@ -44,6 +44,9 @@ struct Options {
             if (key=="--model") model=val;
             else if (key=="--ctx") ctx=number(val);
             else if (key=="--generate") generate=number(val);
+            else if (key=="--cache-mib") cache_mib=number(val);
+            else if (key=="--peer-mib") peer_mib=number(val);
+            else if (key=="--profile") profile=val;
             else if (key=="--routes") routes=val;
             else if (key=="--trace") trace=val;
             else if (key=="--tokens") {
@@ -79,6 +82,7 @@ struct Engine {
     std::vector<float> logits=std::vector<float>(131072);
     std::vector<float> rows=std::vector<float>(22*1024);
     std::ofstream routes;
+    std::unique_ptr<Placement> placement;
 
     explicit Engine(const Options& o) : opts(o),model(o.model) {
         if (!o.routes.empty()) {
@@ -91,6 +95,7 @@ struct Engine {
             if (kind==Kind::Mamba) state[i]=arena.allocate(state_size*4);
             if (kind==Kind::Attention) cache[i]=arena.allocate(kv_bytes(opts.ctx,false));
         }
+        placement=std::make_unique<Placement>(model,o.cache_mib,o.peer_mib,o.profile);
         reset();
     }
     void reset() {
@@ -147,7 +152,7 @@ struct Engine {
         project(b.shared_up,norm,tmp);
         relu_squared<<<21,256>>>(tmp);
         project(b.shared_down,tmp,y);
-        cpu_experts(b.up.host,b.down.host,b.down.type,r.latent,r.ids,22,rows.data());
+        placement->run(i,r.latent,r.ids,rows.data());
         check(cudaMemcpy(raw,rows.data(),rows.size()*4,cudaMemcpyHostToDevice));
         combine<<<4,256>>>(raw,routing,tmp);
         if (i==1) {
@@ -198,6 +203,10 @@ int main(int argc,char** argv) try {
             opts.tokens.push_back(int(best));
     }
     strata::comet::check(cudaDeviceSynchronize());
+    const auto& stats=engine.placement->stats();
+    for (int d=0;d<3;d++)
+        std::cerr << (d==2?"host":d?"gpu1":"gpu0") << " resident_bytes=" << stats.resident_bytes[d]
+                  << " picks=" << stats.picks[d] << " requested_bytes=" << stats.bytes[d] << '\n';
 } catch(const std::exception& e) {
     std::cerr << "Comet: " << e.what() << '\n';
     return 1;

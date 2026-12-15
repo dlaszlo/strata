@@ -23,3 +23,11 @@ if(STRATA_BUILD_TESTS)
   target_link_libraries(comet-cpu-test PRIVATE comet-host)
   add_test(NAME comet-cpu COMMAND comet-cpu-test)
 endif()
+
+# Keep the host-compatible expert kernels out of the fast-math translation unit.
+target_sources(strata-comet PRIVATE placement.cu)
+if(STRATA_BUILD_TESTS)
+  add_executable(comet-cuda-test ../../tests/comet/cuda_experts.cu)
+  set_target_properties(comet-cuda-test PROPERTIES CUDA_STANDARD 20)
+  target_link_libraries(comet-cuda-test PRIVATE comet-host)
+endif()
