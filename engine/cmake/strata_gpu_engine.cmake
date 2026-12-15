@@ -351,6 +351,15 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_link_libraries(file_expert_source_test PRIVATE strata_engine)
     add_test(NAME file_expert_source_test COMMAND file_expert_source_test)
     set_tests_properties(file_expert_source_test PROPERTIES TIMEOUT 60)
+    # the serve loop's per-request file-tier I/O: the arithmetic, the samples of a live source, and that generate.cpp
+    # takes each request's baseline at its entry and reports end minus entry (its source is read: main() needs a model
+    # and a GPU)
+    add_executable(request_io_test tests/program/request_io_test.cpp)
+    target_link_libraries(request_io_test PRIVATE strata_engine)
+    target_compile_definitions(request_io_test PRIVATE
+                               STRATA_GENERATE_CPP="${CMAKE_CURRENT_SOURCE_DIR}/src/program/generate.cpp")
+    add_test(NAME request_io_test COMMAND request_io_test)
+    set_tests_properties(request_io_test PROPERTIES TIMEOUT 60)
     add_executable(vmm_test tests/core/vmm_test.cpp)
     target_link_libraries(vmm_test PRIVATE strata_engine)
     add_test(NAME vmm_test COMMAND vmm_test)
