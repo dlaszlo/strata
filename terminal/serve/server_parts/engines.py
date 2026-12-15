@@ -460,6 +460,31 @@ def parse_engine_stage_line(line: str) -> list[dict] | None:
     return stages
 
 
+def parse_device_stages(engine: dict) -> list[dict] | None:
+    """The stage plan an engine reports per card (device_stage_<n> with device_layers_<n>=first-last, inclusive):
+    strata-inkling and the qwen35moe engine in a measured run.  The same rule as the log line: two or more stages,
+    numbered 0.. in order, layers contiguous from 0; anything else is no plan."""
+    rows = []
+    for key, value in engine.items():
+        match = re.fullmatch(r"device_layers_([0-9]{1,2})", str(key))
+        if match is None:
+            continue
+        span = re.fullmatch(r"([0-9]{1,5})-([0-9]{1,5})", str(value))
+        stage = engine.get(f"device_stage_{match[1]}")
+        if span is None or not re.fullmatch(r"[0-9]{1,2}", str(stage)):
+            return None
+        rows.append((int(stage), int(span[1]), int(span[2]), int(match[1])))
+    if not 2 <= len(rows) <= 16:
+        return None
+    stages, next_layer = [], 0
+    for i, (stage, first, last, ordinal) in enumerate(sorted(rows)):
+        if stage != i or first != next_layer or last < first or ordinal > 15:
+            return None
+        stages.append({"stage": i, "layer_start": first, "layer_end": last, "engine_ordinal": ordinal})
+        next_layer = last + 1
+    return stages
+
+
 def read_engine_stage_log(path: str | None, start: int, limit: int = 2 << 20) -> list[dict]:
     """Read this engine start only; oversized/unavailable logs leave placement unknown."""
     if not path or start < 0:
