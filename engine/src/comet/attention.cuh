@@ -161,14 +161,17 @@ static __global__ void target(const Q8 *cache, int capacity, int pos,
         }
         const float keep = expf(hi - next), weight = expf(score - next);
         sum = sum * keep + weight;
-#pragma unroll
-        for (int j = 0; j < 4; ++j) acc[j] *= keep;
+        // The reference CUDA compiler fuses the rescale with the first
+        // addition, rounding the first weighted V separately on each tile.
         for (int i = 0; i < n; ++i) {
             const float a = __shfl_sync(mask, weight, i);
             const Q8 &v = values[8 * (t + i)];
 #pragma unroll
-            for (int j = 0; j < 4; ++j)
-                acc[j] += a * (__half2float(v.d) * v.code[col % 32 + j]);
+            for (int j = 0; j < 4; ++j) {
+                const float val = __half2float(v.d) * v.code[col % 32 + j];
+                acc[j] = i == 0 ? __fmaf_rn(keep, acc[j], __fmul_rn(a, val))
+                                : __fmaf_rn(a, val, acc[j]);
+            }
         }
         hi = next;
     }
@@ -208,6 +211,16 @@ static __global__ void target(const Q8 *cache, int capacity, int pos,
     rotate<true>(result);
 #pragma unroll
     for (int j = 0; j < 4; ++j) out[128 * head + 32 * j + lane] = result[j];
+}
+
+inline void decode_target(const Q8 *cache, int capacity, int position,
+                          const float *q, float *out, cudaStream_t stream) {
+    // For 32 heads the reference dispatch on the 66-SM 4070 Ti Super
+    // fits two CTAs per SM and selects four partitions once the padded
+    // cache exceeds 256 rows. Omit a completely masked second partition.
+    const int splits = position < 128 ? 1 : position < 256 ? 2 : 4;
+    target<<<32, dim3(32, 4 * splits), 0, stream>>>(
+        cache, capacity, position, q, out);
 }
 
 constexpr int draft_warps = 8;
@@ -283,12 +296,8 @@ inline void attend(void *cache, int capacity, int position, bool draft,
         attention_detail::decode_draft<<<32, threads, 0, stream>>>(cache, capacity, position, q, out);
     } else {
         attention_detail::append<false><<<36, 32, 0, stream>>>(cache, capacity, position, q, k, v);
-        // For 32 heads the reference dispatch on the 66-SM 4070 Ti Super
-        // fits two CTAs per SM and selects four partitions once the padded
-        // cache exceeds 256 rows. Omit a completely masked second partition.
-        const int splits = position < 128 ? 1 : position < 256 ? 2 : 4;
-        attention_detail::target<<<32, dim3(32, 4 * splits), 0, stream>>>(
-            static_cast<const attention_detail::Q8 *>(cache), capacity, position, q, out);
+        attention_detail::decode_target(static_cast<const attention_detail::Q8 *>(cache),
+                                        capacity, position, q, out, stream);
     }
 }
 } // namespace strata::comet
