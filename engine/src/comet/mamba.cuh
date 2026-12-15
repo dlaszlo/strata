@@ -46,7 +46,8 @@ __global__ void scan(float* state, const float* z, const float* xbc, const float
     const float* b=xbc+8192+(head/16)*128;
 #pragma unroll
     for (int k=lane;k<128;k+=32) {
-        float s=state[128*i+k]*decay+b[k]*value;
+        // Round the decay product before the injection FMA, as in the Ada scan.
+        float s=__fmaf_rn(b[k],value,__fmul_rn(state[128*i+k],decay));
         state[128*i+k]=s;
         sum+=s*b[k+1024];
     }
