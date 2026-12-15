@@ -3633,9 +3633,13 @@ struct InkCudaRunner {
                 std::fprintf(stderr, "[InkCUDA] Host KV Offload ON (kv_fmt=%d): 8 global visits = 0 VRAM + %d mapped host tokens (%.1f MiB host RAM)\n",
                              (int)kv_dtype, kv_host_ctx, (double)((size_t)kv_host_ctx * per_pos_all_glob) / (1024.0 * 1024.0));
             } else if (vram_fit_ctx >= max_ctx) {
-                kv_dev_ctx = std::max(256, std::min(max_ctx, (max_slots == 1) ? c1_init_dev_cap : 4096));
+                // A layer split takes the whole context now: its K/V grows by copying (new buffer, copy, free; one visit at a time, ensure_global_kv_cap) and needs
+                // the old visit and a 256 MiB floor free beside the growth, so a card with room for just the whole K/V would spill the rest to host RAM near the
+                // end of the context. The memory is not wanted by anything else there (no elastic pool, no drafter on a split).
+                kv_dev_ctx = m.ls_active ? max_ctx : std::max(256, std::min(max_ctx, (max_slots == 1) ? c1_init_dev_cap : 4096));
                 kv_host_ctx = 0;
                 kv_alloc_ctx = kv_dev_ctx;
+                if (m.ls_active) std::fprintf(stderr, "[InkCUDA] layer split: global K/V of the whole context on the cards from the start (%d tokens)\n", kv_dev_ctx);
             } else if (max_slots == 1 && !m.ls_active && !m.ep2_active && m.all_sf4_vram && kv_offload_mode == 0 && m.elastic_sec4.active() && m.n_host_experts == 0 &&
                        strata::core::vmm_available() && elastic_fits_max_ctx(avail_glob, per_pos_glob, max_ctx)) {
                 // COMPACT elastic pool (16 GB RTX 50, every expert on the card as SF4): the global K/V is no longer in the slab. It starts small (what the 128 MiB-free rule leaves, at most
