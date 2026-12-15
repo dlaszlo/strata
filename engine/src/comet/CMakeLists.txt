@@ -1,0 +1,5 @@
+if(STRATA_BUILD_TESTS)
+  add_executable(comet-inspect ../../tests/comet/inspect.cpp)
+  target_include_directories(comet-inspect PRIVATE .)
+  target_link_libraries(comet-inspect PRIVATE strata_artifact)
+endif()
