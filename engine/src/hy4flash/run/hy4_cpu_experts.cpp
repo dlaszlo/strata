@@ -1508,6 +1508,8 @@ struct CpuExperts::Impl {
     size_t arena_size = 0, arena_map_size = 0;
     uint64_t n_resident = 0;
     bool locked = false;
+    bool thp_madvised = false;  // arena marked MADV_HUGEPAGE (see alloc_arena)
+    std::string thp_why;        // why: the THP defrag mode or the STRATA_CPUEXP_THP override
     double t_load = 0;
     // ---- pool
     int nth = 0;
@@ -1622,7 +1624,31 @@ struct CpuExperts::Impl {
         arena_base = p;
         uint8_t* a = (uint8_t*)(((uintptr_t)p + HP - 1) & ~(uintptr_t)(HP - 1));
 #ifdef MADV_HUGEPAGE
-        madvise(a, bytes, MADV_HUGEPAGE);
+        // MADV_HUGEPAGE makes every page fault in the arena ask for a 2 MiB page. When the kernel's THP defrag mode
+        // compacts synchronously for madvised regions (always, madvise, defer+madvise), filling a 30-40 GB arena runs
+        // direct compaction fault after fault and stalls the whole machine (PSI full ~27, load aborted). So by default
+        // the arena is madvised only when defrag is "defer" or "never" (no compaction in the fault path).
+        // STRATA_CPUEXP_THP=1 always madvises, =0 never. Page size does not change any computed value.
+        thp_madvised = false;
+        const char* thp_env = std::getenv("STRATA_CPUEXP_THP");
+        if (thp_env && (thp_env[0] == '0' || thp_env[0] == '1')) {
+            thp_madvised = thp_env[0] == '1';
+            thp_why = std::string("STRATA_CPUEXP_THP=") + thp_env[0];
+        } else {
+            std::string mode = "?";
+            if (std::FILE* f = std::fopen("/sys/kernel/mm/transparent_hugepage/defrag", "r")) {
+                char ln[256] = {0};
+                if (std::fgets(ln, sizeof ln, f)) {
+                    const char* lb = std::strchr(ln, '[');
+                    const char* rb = lb ? std::strchr(lb, ']') : nullptr;
+                    if (lb && rb) mode.assign(lb + 1, rb);
+                }
+                std::fclose(f);
+            }
+            thp_madvised = mode == "defer" || mode == "never";
+            thp_why = "defrag=" + mode;
+        }
+        if (thp_madvised) madvise(a, bytes, MADV_HUGEPAGE);
 #endif
         arena = a;
         if (want_lock) locked = mlock(arena, bytes) == 0;  // best effort (RLIMIT_MEMLOCK)
@@ -1820,8 +1846,9 @@ bool CpuExperts::Impl::load(const std::string& path, int n_threads, const std::v
                 else badb += len;
             }
         }
-        std::fprintf(stderr, "[cpuexp] THP: AnonHugePages %.2f GB -> %.2f GB of %.2f GB arena (collapse %s: %zu MiB ok, %zu MiB failed, %.1f s)\n",
-                     before / 1048576.0, anon_huge_kb() / 1048576.0, arena_size / 1073741824.0, (ce && ce[0] == '1') ? "on" : "off", okb >> 20, badb >> 20, now_s() - tc0);
+        std::fprintf(stderr, "[cpuexp] THP: AnonHugePages %.2f GB -> %.2f GB of %.2f GB arena (madvise %s, %s; collapse %s: %zu MiB ok, %zu MiB failed, %.1f s)\n",
+                     before / 1048576.0, anon_huge_kb() / 1048576.0, arena_size / 1073741824.0, thp_madvised ? "on" : "off", thp_why.c_str(),
+                     (ce && ce[0] == '1') ? "on" : "off", okb >> 20, badb >> 20, now_s() - tc0);
     }
 #endif
     t_load = now_s() - t0;
