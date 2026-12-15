@@ -18,6 +18,7 @@
 // [--force IDS] [--dump-full-logits F] (tools/qwen35/kl.py's reference interface), --bench-pp N / --bench-tg N.
 #include "strata/artifact/dequant.hpp"
 #include "strata/artifact/gguf_reader.hpp"
+#include "strata/core/device_evidence.hpp"
 #include "strata/core/family_layout.hpp"
 #include "strata/kernels/fused_gdn.hpp"
 #include "strata/kernels/iq_kernels.hpp"
@@ -4726,6 +4727,48 @@ struct Slot {
     long long offered = 0, accepted = 0;
 };
 
+/// T14: the cards this engine runs on, for a measured run (strata/core/device_evidence.hpp).  The current device (card 0 of this process) holds the
+/// trunk, every main layer and the VRAM expert slots; --peer-device N is an expert tier on another card, counted only when it computes
+/// (de::q36_peer_works: open, buffers fitted, experts held, and a hybrid main layer to serve): otherwise that card reports 0.
+/// Host fields the placement already set, and the runtime's bus ids; printed once, before READY.
+static std::string device_lines(const Engine& E) {
+    namespace de = strata::core::device_evidence;
+    de::Report r;
+    de::add_visible(r, [] {
+        int n = 0;
+        if (cudaGetDeviceCount(&n) == cudaSuccess) return n;
+        (void) cudaGetLastError();
+        return -1;
+    }, [](int dev, char* bdf, int len) {
+        if (cudaDeviceGetPCIBusId(bdf, len, dev) == cudaSuccess) return true;
+        (void) cudaGetLastError();
+        return false;
+    });
+    int primary = 0;
+    if (cudaGetDevice(&primary) != cudaSuccess) {
+        (void) cudaGetLastError();
+        primary = 0;
+    }
+    de::Q36Placement p;   // the decision itself is de::place_q36 (host-tested in device_evidence_test)
+    p.primary = primary;
+    p.n_layers = E.m != nullptr ? (int) E.m->layers.size() : 0;
+    p.vram_slots = E.expert_info.slots;
+    p.peer_flag = E.peer_device;
+    p.peer_device = E.peer.device;
+    p.peer_compute = E.peer.comp != nullptr;
+    p.peer_resident = (long long) E.peer.resident;
+    p.main_hybrid = E.main_hybrid;
+    de::place_q36(r, p);
+#if defined(CUDART_VERSION) && !defined(STRATA_USE_HIP)
+    r.cuda_compile_version = CUDART_VERSION;
+    if (cudaRuntimeGetVersion(&r.cuda_runtime_version) != cudaSuccess) {
+        (void) cudaGetLastError();
+        r.cuda_runtime_version = 0;
+    }
+#endif
+    return de::info_lines(r);
+}
+
 /// The engine protocol (serve/server.py).  One request at a time on the control lines: GEN / GENI (alone: speculative
 /// steps with the MTP block), or with --batch N BGEN / BGENI <slot> (the request's prompt is read into that slot's
 /// session - the decode windows of the other slots go on between its chunks - then its tokens come as BT lines, one
@@ -5290,6 +5333,7 @@ struct Serve {
     int run() {
         if (E.n_sess > 1) std::printf("INFO batch_slots=%d slot_cache=1\n", E.n_sess);
         if (E.expert_info.experts > 0) std::fputs(strata::qwen35::expert_info_line(E.expert_info).c_str(), stdout);   // #5012
+        if (strata::core::device_evidence::measuring()) std::fputs(device_lines(E).c_str(), stdout);   // T14: measurement off prints nothing new
         std::printf("READY %d stop\n", E.ctx);
         std::fflush(stdout);
         std::thread reader([&] {
