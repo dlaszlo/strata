@@ -64,7 +64,8 @@ def _expert_placement(line: str, primary: str) -> list[tuple[str, int]]:
         if peer_gpu != "-1":
             counts.append((peer_gpu, int(peer_count)))
         return counts
-    if match := re.fullmatch(r"strata-q36: CUDA(\d+): card 0 holds every expert, nothing to place on the second card", line):
+    if match := re.fullmatch(r"strata-q36: CUDA(\d+): card 0 holds every (?:main layer's )?expert"
+                             r"(?: \(the tier serves main layers only\))?, nothing to place on the second card", line):
         return [(match[1], 0)]
     if match := re.fullmatch(r"\[load\] peer GPU(\d+) free .*; placing 0 experts on GPU\1", line):
         return [(match[1], 0)]
