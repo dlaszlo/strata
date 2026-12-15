@@ -8,11 +8,18 @@ int main(int argc,char** argv) try {
     Options opts(argc,argv);
     if (opts.mtp!=3 || opts.ctx<12) throw std::invalid_argument("use --mtp 3 --tokens 3149");
     Engine engine(opts);
+    // With --ctx 11451 a Q4_K + Q5_0 expert fits at the end of
+    // each plane. The first verification tile must evict all of them.
+    const bool crossing=opts.kv_lend && opts.ctx==11451;
     for (int rejected=0;rejected<3;rejected++) {
         std::vector<int> ids={3149,12333,4790,4244,1850,2460};
         engine.reset();
         engine.prefill(ids.data(),5,true);
+        if (crossing && !engine.placement->stats().loan_bytes)
+            throw std::runtime_error("expected loans after five rows");
         engine.step(ids.back(),4);
+        if (crossing && engine.placement->stats().loan_bytes)
+            throw std::runtime_error("speculative rows did not reclaim KV");
         if (engine.offered!=3) throw std::runtime_error("expected three draft candidates");
         for (int t=0;t<rejected;t++) {
             ids.push_back(engine.predict());
@@ -27,6 +34,8 @@ int main(int argc,char** argv) try {
         const float* next=engine.step(ids.back(),1);
         expected.insert(expected.end(),next,next+131072);
         engine.reset();
+        // The control tile computes everything after reclaiming all loans.
+        if (opts.kv_lend) engine.placement->reserve_kv(kv_bytes(opts.ctx,false)/2);
         engine.forward(ids.data(),int(ids.size()));
         if (std::memcmp(expected.data(),engine.logits.data()+131072*(ids.size()-2),expected.size()*4))
             throw std::runtime_error("target logits changed after rejecting slot "+std::to_string(rejected));

@@ -195,16 +195,47 @@ struct Placement::Impl {
     Card cards[2];
     float cpu_rows[selected * width];
 
-    Impl(Model& model_, int cache_mib, int peer_mib, const std::string& profile) : model(model_) {
+    struct Loan {
+        int layer, id;
+        size_t offset;
+        Byte* ptr;
+    };
+    std::vector<Loan> loans;
+    size_t active = 0;
+
+    Impl(Model& model_, int cache_mib, int peer_mib, const std::string& profile,
+         const std::vector<KvPlane>& planes) : model(model_) {
         Restore restore;
         if (cache_mib < 0 || peer_mib < 0) throw std::invalid_argument("negative Comet cache budget");
         size_t left[] = {size_t(cache_mib)*mib, size_t(peer_mib)*mib};
-        for (const auto& c : priorities(model, profile)) {
+        const auto order = priorities(model, profile);
+        for (const auto& c : order) {
             const int where = c.bytes <= left[0] ? 0 : c.bytes <= left[1] ? 1 : host;
             if (where != host) left[where] -= c.bytes;
             owner[c.layer][c.id] = Byte(where);
             ++stats.resident[where];
             stats.resident_bytes[where] += c.bytes;
+        }
+
+        // Pack less popular experts from the ends of the planes. Give the
+        // most valuable loans the longest lifetime as the context grows.
+        std::vector<size_t> ends;
+        for (const auto& p : planes) ends.push_back(p.bytes);
+        if (!ends.empty() && stats.resident[0]) {
+            for (const auto& c : order) {
+                if (owner[c.layer][c.id] != host) continue;
+                auto end = std::max_element(ends.begin(), ends.end());
+                if (*end < c.bytes) continue;
+                auto* base = static_cast<Byte*>(planes[end - ends.begin()].data);
+                // The V plane can start at a non-aligned address for odd capacities.
+                const size_t padding = reinterpret_cast<uintptr_t>(base + *end - c.bytes) % 256;
+                if (*end < c.bytes + padding) continue;
+                *end -= c.bytes + padding;
+                loans.push_back({c.layer, c.id, *end, base + *end});
+            }
+            std::sort(loans.begin(), loans.end(), [](const Loan& a, const Loan& b) {
+                return a.offset > b.offset;
+            });
         }
 
         // Allocate on both cards before touching any expert pages. Upload
@@ -235,6 +266,13 @@ struct Placement::Impl {
                 upload(b.down, tables->down[layer]);
             }
             if (offset != stats.resident_bytes[d]) throw std::logic_error("Comet cache size mismatch");
+            // Addresses stay fixed. Only the host dispatcher decides whether
+            // an address currently contains an expert or attention history.
+            if (d == 0) for (const auto& slot : loans) {
+                const auto& b = model.blocks[slot.layer];
+                tables->up[slot.layer][slot.id] = slot.ptr;
+                tables->down[slot.layer][slot.id] = slot.ptr + b.up.bytes / experts;
+            }
             check(cudaMemcpy(&card.work->tables, tables.get(), sizeof(Tables), cudaMemcpyHostToDevice),
                   "upload expert addresses");
             // Pageable host copies can return after staging. Join the default
@@ -242,6 +280,46 @@ struct Placement::Impl {
             check(cudaStreamSynchronize(nullptr), "complete weight uploads");
         }
         restore.finish();
+    }
+
+    void transfer(const Loan& slot, int from, int to) {
+        const auto bytes = expert_bytes(model.blocks[slot.layer]);
+        owner[slot.layer][slot.id] = Byte(to);
+        --stats.resident[from];
+        ++stats.resident[to];
+        stats.resident_bytes[from] -= bytes;
+        stats.resident_bytes[to] += bytes;
+        if (from == host) stats.loan_bytes += bytes;
+        else stats.loan_bytes -= bytes;
+    }
+
+    void reset_loans() {
+        if (active == loans.size()) return;
+        check(cudaSetDevice(0), "select primary for loan reload");
+        for (size_t i = active; i < loans.size(); ++i) {
+            const auto& slot = loans[i];
+            const auto& b = model.blocks[slot.layer];
+            auto* dst = slot.ptr;
+            for (const auto* w : {&b.up, &b.down}) {
+                const auto size = w->bytes / experts;
+                check(cudaMemcpy(dst, static_cast<const Byte*>(w->host) + slot.id * size,
+                                 size, cudaMemcpyHostToDevice), "upload borrowed expert");
+                dst += size;
+            }
+        }
+        check(cudaStreamSynchronize(nullptr), "complete borrowed uploads");
+        for (; active < loans.size(); ++active) {
+            const auto& slot = loans[active];
+            transfer(slot, host, 0);
+            stats.loan_upload_bytes += expert_bytes(model.blocks[slot.layer]);
+        }
+    }
+
+    void reserve_kv(size_t used) {
+        // Every run joins its nonblocking streams before returning. Once
+        // demoted, even a speculative rewind leaves a slot on CPU until reset.
+        while (active && loans[active - 1].offset < used)
+            transfer(loans[--active], 0, host);
     }
 
     void run(int block, int tokens, const float* latent, const int* ids, float* outputs) {
@@ -303,8 +381,11 @@ struct Placement::Impl {
     }
 };
 
-Placement::Placement(Model& model, int cache_mib, int peer_mib, const std::string& profile)
-    : impl_(std::make_unique<Impl>(model, cache_mib, peer_mib, profile)) {}
+Placement::Placement(Model& model, int cache_mib, int peer_mib, const std::string& profile,
+                     const std::vector<KvPlane>& planes)
+    : impl_(std::make_unique<Impl>(model, cache_mib, peer_mib, profile, planes)) {}
+void Placement::reset_loans() { impl_->reset_loans(); }
+void Placement::reserve_kv(size_t used) { impl_->reserve_kv(used); }
 Placement::~Placement() = default;
 const PlacementStats& Placement::stats() const noexcept { return impl_->stats; }
 void Placement::run(int block, const float* latent, const int* ids, float* outputs) {

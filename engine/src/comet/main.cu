@@ -34,6 +34,8 @@ int main(int argc,char** argv) try {
     else generate(engine);
     strata::comet::check(cudaDeviceSynchronize());
     const auto& stats=engine.placement->stats();
+    if (opts.kv_lend)
+        std::cerr << "loan_bytes=" << stats.loan_bytes << " loan_upload_bytes=" << stats.loan_upload_bytes << '\n';
     for (int d=0;d<3;d++)
         std::cerr << (d==2?"host":d?"gpu1":"gpu0") << " resident_bytes=" << stats.resident_bytes[d]
                   << " picks=" << stats.picks[d] << " requested_bytes=" << stats.bytes[d]

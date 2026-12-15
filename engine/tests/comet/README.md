@@ -50,6 +50,7 @@ The ready file gives the assigned port. The server reads the tokenizer and chat 
 * `--ctx` sets capacity from 1 through 262144. The default is 512.
 * `--tile` groups 1 through 16 prompt positions to reuse expert rows. The default is 1. Dense projections keep single-token arithmetic.
 * `--cache-mib` and `--peer-mib` budget packed expert weights on logical devices 0 and 1. Both default to zero, with all selected experts evaluated from the mapped file on CPU. Keep RAM available for the file cache. A cold or evicted mapping can be much slower. Dense weights, K/V history and recurrent state also occupy device 0.
+* `--kv-lend 1` lets device 0 use empty target K/V tails for extra experts beyond the fixed budgets. This is off by default and requires at least 4 MiB primary cache. The engine reclaims space before writes, including speculative tiles. A shorter prefix keeps reclaimed slots on CPU until the next complete reset. The draft K/V is separate. Check `loan_bytes` and cumulative `loan_upload_bytes` on stderr. Reloading after long requests costs host reads and transfers.
 * `--routes FILE` records a block number and 22 selected expert IDs per row. Use a fresh private file. `--profile FILE` prefers frequently selected experts from an earlier recording at startup. Without a profile the engine allocates cyclically across layers. The placement is static. Counters on stderr report resident bytes, selected bytes and distinct requested bytes per tile, summed over all tiles.
 * `--mtp` enables 1 through 3 NextN proposals. The default is 0. Only target decisions are emitted. Rejected suffixes restore the corresponding scan and convolution state and hide uncommitted K/V rows.
 * `--reuse 1` is the server default. It keeps the last prompt boundary and the committed continuation in memory. An earlier edit causes a full reset. Use `--reuse 0` for repeated cold-prompt measurements.
@@ -62,6 +63,8 @@ The GPU tests need the same shared lock as the engine. Run on a free machine and
 ```bash
 flock "$LOCK" "$B/src/comet/comet-cuda-test"
 flock "$LOCK" "$B/src/comet/comet-rollback" --model "$MODEL" --mtp 3 --tokens 3149
+flock "$LOCK" "$B/src/comet/comet-rollback" --model "$MODEL" --mtp 3 --tokens 3149 \
+  --ctx 11451 --cache-mib 512 --kv-lend 1
 flock "$LOCK" python3 tests/comet/replay.py "$B/strata-comet" "$MODEL" --peer
 flock "$LOCK" env STRATA_TEST_COMET_EXE="$B/strata-comet" STRATA_TEST_COMET_GGUF="$MODEL" \
   python3 -m pytest -q ../terminal/serve/test_comet_live.py
