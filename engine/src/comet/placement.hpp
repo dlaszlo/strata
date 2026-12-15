@@ -25,6 +25,9 @@ public:
     // Single caller. Arrays are on the host. Emit 22 unweighted 1024-float
     // rows in selection order and return with device 0 current.
     void run(int block, const float* latent, const int* ids, float* outputs);
+    // 1..16 tokens. Per token the layout matches run(). Each token counts
+    // as one call in stats, including when several use the same expert.
+    void run_batch(int block, int count, const float* latent, const int* ids, float* outputs);
     const PlacementStats& stats() const noexcept;
 
 private:

@@ -157,27 +157,30 @@ struct Card {
                 " free bytes including 128 MiB reserve, available " + std::to_string(available));
         check(cudaMalloc(&arena, bytes), "allocate resident weights");
         check(cudaMalloc(&work, sizeof(Workspace)), "allocate workspace");
-        check(cudaHostAlloc(&pinned, sizeof(Buffers), cudaHostAllocDefault), "allocate staging");
+        check(cudaHostAlloc(&pinned, max_expert_tokens*sizeof(Buffers), cudaHostAllocDefault), "allocate staging");
     }
 
-    void start(int block, int type, const float* latent, const Batch& batch) {
-        check(cudaSetDevice(index), "select worker");
-        std::memcpy(pinned->input.latent, latent, width*sizeof(float));
-        std::memcpy(pinned->input.ids, batch.ids, batch.count*sizeof(int));
+    void start(int block, int type, const float* latent, const Batch& batch, int token) {
+        // Device buffers are reused in stream order. Separate pinned slots
+        // keep all host inputs and outputs alive until the single final join.
+        auto& slot = pinned[token];
+        std::memcpy(slot.input.latent, latent, width*sizeof(float));
+        std::memcpy(slot.input.ids, batch.ids, batch.count*sizeof(int));
         auto& io = work->io;
-        check(cudaMemcpyAsync(&io.input, &pinned->input, sizeof(Input), cudaMemcpyHostToDevice, stream),
+        check(cudaMemcpyAsync(&io.input, &slot.input, sizeof(Input), cudaMemcpyHostToDevice, stream),
               "upload activations");
         gpu_experts(work->tables.up[block], work->tables.down[block], type,
                     io.input.latent, io.input.ids, batch.count, io.output, &work->scratch, stream);
         check(cudaGetLastError(), "launch experts");
-        check(cudaMemcpyAsync(pinned->output, io.output, batch.count*width*sizeof(float),
+        check(cudaMemcpyAsync(slot.output, io.output, batch.count*width*sizeof(float),
                               cudaMemcpyDeviceToHost, stream), "return expert rows");
     }
 
-    void finish(const Batch& batch, float* outputs) {
+    void finish(const Batch* batches, int tokens, float* outputs) {
         check(cudaSetDevice(index), "select worker");
         check(cudaStreamSynchronize(stream), "wait for experts");
-        batch.scatter(pinned->output, outputs);
+        for (int t = 0; t < tokens; ++t)
+            batches[t].scatter(pinned[t].output, outputs + t*selected*width);
     }
 };
 
@@ -239,28 +242,43 @@ struct Placement::Impl {
         restore.finish();
     }
 
-    void run(int block, const float* latent, const int* ids, float* outputs) {
+    void run(int block, int tokens, const float* latent, const int* ids, float* outputs) {
         Restore restore;
-        if (block < 0 || block >= layers || !model.blocks[block].up.host || !latent || !ids || !outputs)
+        if (block < 0 || block >= layers || !model.blocks[block].up.host || !latent || !ids || !outputs ||
+            tokens < 1 || tokens > max_expert_tokens)
             throw std::invalid_argument("invalid Comet placement input");
         const auto& b = model.blocks[block];
-        Batch batches[3];
-        for (int i = 0; i < selected; ++i) {
+        Batch batches[host][max_expert_tokens];
+        Batch cpu;
+        int tile_ids[max_expert_tokens*selected];
+        int picks[3]{};
+        for (int i = 0; i < selected*tokens; ++i) {
             const int id = ids[i];
             if (id < 0 || id >= experts) throw std::out_of_range("invalid Comet expert id");
-            batches[owner[block][id]].add(id, i);
+            const int where = owner[block][id];
+            ++picks[where];
+            if (where != host) batches[where][i / selected].add(id, i % selected);
+            else if (tokens == 1) cpu.add(id, i);
+            tile_ids[i] = where == host ? id : -1;
         }
-        const auto& cpu = batches[host];
         try {
-            for (int d = 0; d < host; ++d)
-                if (batches[d].count) cards[d].start(block, b.down.type, latent, batches[d]);
+            for (int d = 0; d < host; ++d) {
+                if (!picks[d]) continue;
+                check(cudaSetDevice(d), "select worker");
+                for (int t = 0; t < tokens; ++t) {
+                    const auto& batch = batches[d][t];
+                    if (batch.count) cards[d].start(block, b.down.type, latent + t*width, batch, t);
+                }
+            }
             if (cpu.count) {
                 cpu_experts(b.up.host, b.down.host, b.down.type, latent, cpu.ids, cpu.count,
                             cpu.count == selected ? outputs : cpu_rows);
                 if (cpu.count != selected) cpu.scatter(cpu_rows, outputs);
+            } else if (picks[host]) {
+                cpu_experts_batch(b.up.host, b.down.host, b.down.type, latent, tile_ids, tokens, outputs);
             }
             for (int d = 0; d < host; ++d)
-                if (batches[d].count) cards[d].finish(batches[d], outputs);
+                if (picks[d]) cards[d].finish(batches[d], tokens, outputs);
             restore.finish();
         } catch (...) {
             // Do not let a retry overwrite staging still used by either stream.
@@ -269,10 +287,10 @@ struct Placement::Impl {
                     cudaStreamSynchronize(card.stream);
             throw;
         }
-        ++stats.calls;
+        stats.calls += tokens;
         for (int i = 0; i <= host; ++i) {
-            stats.picks[i] += batches[i].count;
-            stats.bytes[i] += batches[i].count * expert_bytes(b);
+            stats.picks[i] += picks[i];
+            stats.bytes[i] += picks[i] * expert_bytes(b);
         }
     }
 };
@@ -282,7 +300,10 @@ Placement::Placement(Model& model, int cache_mib, int peer_mib, const std::strin
 Placement::~Placement() = default;
 const PlacementStats& Placement::stats() const noexcept { return impl_->stats; }
 void Placement::run(int block, const float* latent, const int* ids, float* outputs) {
-    impl_->run(block, latent, ids, outputs);
+    impl_->run(block, 1, latent, ids, outputs);
+}
+void Placement::run_batch(int block, int count, const float* latent, const int* ids, float* outputs) {
+    impl_->run(block, count, latent, ids, outputs);
 }
 
 } // namespace strata::comet

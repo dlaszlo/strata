@@ -29,6 +29,7 @@ SOFTWARE.
 #include <cstdint>
 #include <cstring>
 #include <immintrin.h>
+#include <memory>
 #include <stdexcept>
 
 namespace strata::comet {
@@ -154,25 +155,55 @@ inline __m256i unpack_q5(const Byte* p) {
     return _mm256_or_si256(low, _mm256_and_si256(neg, _mm256_set1_epi8(-16)));
 }
 
-template<bool Q5>
-void down_rows(const Byte* matrix, const HiddenRow& y, float* out) {
+inline void store_hidden(HiddenRow& y, int block, const float* values) {
+    float peak = 0;
+    for (int i = 0; i < 32; ++i) peak = std::max(peak, values[i]);
+    y.scales[block] = _cvtsh_ss(_cvtss_sh(peak / 127.f, _MM_FROUND_TO_NEAREST_INT));
+    y.q[block] = pack32(values, peak ? 127.f / peak : 0);
+}
+
+// A tile contains at most one occurrence per token for each routed expert.
+// Split repeated IDs into additional groups if the caller supplies duplicates.
+struct Group {
+    int id, count;
+    int slot[max_expert_tokens];
+};
+
+template<bool Q5, int Capacity = 1>
+void down_rows(const Byte* matrix, const HiddenRow* rows, float* out, const Group* group = nullptr) {
     constexpr int stride = Q5 ? 22 : 34;
+    const int count = Capacity == 1 ? 1 : group->count;
     for (int i = 0; i < 16; ++i) {
-        __m256 acc = _mm256_setzero_ps();
+        __m256 acc[Capacity]{};
         for (int j = 0; j < blocks; ++j, matrix += stride) {
+            // Unpack each block once, applying it to every selected token
+            // while keeping the per-token FMA chains in block order.
             const auto w = Q5 ? unpack_q5(matrix) : load(matrix + 2);
-            // Squared ReLU makes all activation bytes nonnegative.
+            const float d = half(matrix);
+            for (int k = 0; k < count; ++k) {
+                const auto& y = rows[Capacity == 1 ? 0 : group->slot[k]];
+                // Squared ReLU makes all activation bytes nonnegative.
 #if defined(__AVXVNNI__)
-            const auto dot = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), y.q[j], w);
+                const auto dot = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), y.q[j], w);
 #else
-            const auto pairs = _mm256_maddubs_epi16(y.q[j], w);
-            const auto dot = _mm256_madd_epi16(pairs, _mm256_set1_epi16(1));
+                const auto pairs = _mm256_maddubs_epi16(y.q[j], w);
+                const auto dot = _mm256_madd_epi16(pairs, _mm256_set1_epi16(1));
 #endif
-            const auto scale = _mm256_set1_ps(half(matrix) * y.scales[j]);
-            acc = _mm256_fmadd_ps(scale, _mm256_cvtepi32_ps(dot), acc);
+                const auto scale = _mm256_set1_ps(d * y.scales[j]);
+                acc[k] = _mm256_fmadd_ps(scale, _mm256_cvtepi32_ps(dot), acc[k]);
+            }
         }
-        out[i] = sum8(acc);
+        for (int k = 0; k < count; ++k)
+            out[(Capacity == 1 ? 0 : group->slot[k])*width + i] = sum8(acc[k]);
     }
+}
+
+template<bool Q5>
+void down_group(const Byte* matrix, const HiddenRow* rows, float* out, const Group& group) {
+    if (group.count == 1)
+        down_rows<Q5>(matrix, rows + group.slot[0], out + group.slot[0]*width);
+    else
+        down_rows<Q5, max_expert_tokens>(matrix, rows, out, &group);
 }
 
 } // namespace
@@ -199,23 +230,82 @@ void cpu_experts(const void* up, const void* down, int down_type, const float* l
             const int rank = tile / blocks, block = tile % blocks;
             const auto* p = static_cast<const Byte*>(up) + (ids[rank]*hidden + block*32)*up_stride;
             float values[32];
-            float peak = 0;
             for (float& v : values) {
                 const float a = std::max(0.f, up_dot(p, input));
                 v = a*a;
-                peak = std::max(peak, v);
                 p += up_stride;
             }
-            rows[rank].scales[block] = _cvtsh_ss(_cvtss_sh(peak / 127.f, _MM_FROUND_TO_NEAREST_INT));
-            rows[rank].q[block] = pack32(values, peak ? 127.f / peak : 0);
+            store_hidden(rows[rank], block, values);
         }
 #pragma omp for schedule(static) nowait
         for (int i = 0; i < count*width; i += 16) {
             const int rank = i / width;
             const int offset = (ids[rank]*width + i % width)*blocks;
             const auto* p = static_cast<const Byte*>(down);
-            if (down_type == q5_0) down_rows<true>(p + offset*22, rows[rank], outputs + i);
-            else down_rows<false>(p + offset*34, rows[rank], outputs + i);
+            if (down_type == q5_0) down_rows<true>(p + offset*22, rows + rank, outputs + i);
+            else down_rows<false>(p + offset*34, rows + rank, outputs + i);
+        }
+    }
+}
+
+void cpu_experts_batch(const void* up, const void* down, int down_type, const float* latent,
+                       const int* ids, int tokens, float* outputs) {
+    if (tokens < 1 || tokens > max_expert_tokens || (down_type != q5_0 && down_type != q8_0) ||
+        !up || !down || !latent || !ids || !outputs)
+        throw std::invalid_argument("invalid Comet CPU expert tile");
+
+    Group groups[max_expert_tokens*selected];
+    int lookup[256]{}, count = 0;
+    LatentBlock inputs[max_expert_tokens][width / 256];
+    for (int t = 0; t < tokens; ++t) {
+        bool needed = false;
+        for (int slot = t*selected; slot < (t+1)*selected; ++slot) {
+            const int id = ids[slot];
+            if (id == -1) continue;
+            if (id < 0 || id >= 256) throw std::out_of_range("invalid Comet expert id");
+            if (!lookup[id] || groups[lookup[id]-1].count == max_expert_tokens) {
+                groups[count] = {id, 0, {}};
+                lookup[id] = ++count;
+            }
+            Group& g = groups[lookup[id]-1];
+            g.slot[g.count++] = slot;
+            needed = true;
+        }
+        if (needed)
+            for (int b = 0; b < width / 256; ++b)
+                quantize_latent(latent + t*width + b*256, inputs[t][b]);
+    }
+    if (!count) return;
+    // Keep the 16-token hidden workspace off worker stacks. Reuse it for
+    // later layers and tiles on the same calling thread.
+    thread_local std::unique_ptr<HiddenRow[]> storage(new HiddenRow[max_expert_tokens*selected]);
+    HiddenRow* rows = storage.get();
+#pragma omp parallel
+    {
+#pragma omp for schedule(dynamic, 8)
+        for (int tile = 0; tile < count*blocks; ++tile) {
+            const Group& g = groups[tile / blocks];
+            const int block = tile % blocks;
+            const auto* p = static_cast<const Byte*>(up) + (g.id*hidden + block*32)*up_stride;
+            float values[max_expert_tokens][32];
+            // Reuse each 576-byte Q4_K row in L1 before advancing through
+            // the matrix. Each token keeps its own exact reduction order.
+            for (int i = 0; i < 32; ++i, p += up_stride) {
+                for (int k = 0; k < g.count; ++k) {
+                    const float a = std::max(0.f, up_dot(p, inputs[g.slot[k] / selected]));
+                    values[k][i] = a*a;
+                }
+            }
+            for (int k = 0; k < g.count; ++k)
+                store_hidden(rows[g.slot[k]], block, values[k]);
+        }
+#pragma omp for schedule(dynamic, 8) nowait
+        for (int i = 0; i < count*width; i += 16) {
+            const Group& g = groups[i / width];
+            const int offset = (g.id*width + i % width)*blocks;
+            const auto* p = static_cast<const Byte*>(down);
+            if (down_type == q5_0) down_group<true>(p + offset*22, rows, outputs + i%width, g);
+            else down_group<false>(p + offset*34, rows, outputs + i%width, g);
         }
     }
 }
