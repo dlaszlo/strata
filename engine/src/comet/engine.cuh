@@ -31,7 +31,7 @@ struct Arena {
 struct Options {
     bool server=false;
     std::string model, trace, routes, profile;
-    int ctx=512, generate=1, cache_mib=0, peer_mib=0, tile=1, mtp=0, reuse=1;
+    int ctx=512, generate=1, cache_mib=0, peer_mib=0, tile=1, mtp=0, reuse=1, kv_lend=0;
     static int number(const std::string& val) {
         int n;
         auto r=std::from_chars(val.data(),val.data()+val.size(),n);
@@ -50,6 +50,7 @@ struct Options {
             else if (key=="--ctx") ctx=number(val);
             else if (key=="--generate") generate=number(val);
             else if (key=="--reuse") reuse=number(val);
+            else if (key=="--kv-lend") kv_lend=number(val);
             else if (key=="--mtp") mtp=number(val);
             else if (key=="--tile") tile=number(val);
             else if (key=="--cache-mib") cache_mib=number(val);
@@ -70,6 +71,8 @@ struct Options {
             (std::filesystem::equivalent(routes,model) ||
              (!profile.empty() && std::filesystem::equivalent(routes,profile))))
             throw std::invalid_argument("route output aliases an input file");
+        if (kv_lend>1 || (kv_lend && cache_mib<4))
+            throw std::invalid_argument("--kv-lend needs 0 or 1 and at least 4 MiB primary cache when enabled");
         if (reuse>1 || mtp>3 || tile<1 || tile>16 || model.empty() || ctx<1 || ctx>262144 || (server!=tokens.empty()) || generate<1 ||
             tokens.size()+size_t(generate)-1>size_t(ctx))
             throw std::runtime_error("usage: strata-comet --model FILE (--serve | --tokens ID,...) [--generate N] [--trace DIR]");
@@ -134,10 +137,18 @@ struct Engine {
         }
         if (o.server && o.reuse) saved_hidden=arena.allocate(4096*4);
         if (o.mtp) cache[88]=arena.allocate(kv_bytes(opts.ctx,true));
-        placement=std::make_unique<Placement>(model,o.cache_mib,o.peer_mib,o.profile);
+        std::vector<KvPlane> planes;
+        // The draft can run ahead of the target and is deliberately excluded.
+        if (o.kv_lend) for (int i=0;i<88;i++) if (cache[i]) {
+            const size_t bytes=kv_bytes(o.ctx,false)/2;
+            planes.push_back({cache[i],bytes});
+            planes.push_back({static_cast<unsigned char*>(cache[i])+bytes,bytes});
+        }
+        placement=std::make_unique<Placement>(model,o.cache_mib,o.peer_mib,o.profile,planes);
         reset();
     }
     void reset() {
+        placement->reset_loans();
         pos=offered=consumed=accepted=rejected=proposed=0;
         check(cudaMemset(previous,0,4096*4));
         for (auto s:state) if (s) check(cudaMemset(s,0,state_size*4));
@@ -230,6 +241,8 @@ struct Engine {
     // while repeated expert requests can share the same packed rows.
     void forward(const int* tokens,int n,bool last_only=false,bool tentative=false) {
         if (n<1 || n>limit || pos+n>opts.ctx) throw std::out_of_range("invalid context tile");
+        // Include speculative rows before the first append or expert lookup.
+        if (opts.kv_lend) placement->reserve_kv(kv_bytes(pos+n,false)/2);
         for (int t=0;t<n;t++) {
             if (tokens[t]<0 || tokens[t]>=131072) throw std::out_of_range("invalid token");
             load_row(t);

@@ -1,6 +1,8 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
+#include <vector>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -8,10 +10,16 @@
 namespace strata::comet {
 struct Model;
 
+// Non-owning target K or V allocation. Only its unused suffix can be lent.
+struct KvPlane {
+    void* data;
+    size_t bytes;
+};
+
 // Entries 0 and 1 refer to the corresponding CUDA devices, 2 to the host.
 // bytes counts requested packed bytes, including repeated uses.
 struct PlacementStats {
-    uint64_t calls = 0;
+    uint64_t calls = 0, loan_bytes = 0, loan_upload_bytes = 0;
     std::array<uint64_t,3> picks{}, bytes{}, distinct_bytes{}, resident{}, resident_bytes{};
 };
 
@@ -19,8 +27,13 @@ class Placement {
 public:
     // The model must outlive the placement. Budgets cover resident weights.
     // The optional profile contains one block number and 22 IDs per line.
-    Placement(Model&, int cache_mib, int peer_mib, const std::string& profile);
+    Placement(Model&, int cache_mib, int peer_mib, const std::string& profile,
+              const std::vector<KvPlane>& planes = {});
     ~Placement();
+
+    // Reload borrowed slots only when all target rows are disposable.
+    void reset_loans();
+    void reserve_kv(size_t used_per_plane);
 
     // Single caller. Arrays are on the host. Emit 22 unweighted 1024-float
     // rows in selection order and return with device 0 current.
