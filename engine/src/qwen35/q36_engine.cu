@@ -3536,6 +3536,7 @@ struct Engine {
             std::vector<int>& es = P.exp_in_slot[li];
             const int S = (int) es.size();
             if (S <= 0 || so.size() != (size_t) ne) continue;
+            if (H.slot_of.size() != (size_t) ne || H.score.size() != (size_t) ne) continue;   // a whole layer has no slot table
             // the most-routed experts neither card holds, most counted first (the ones the conversation keeps wanting
             // and that no GPU has a blob of)
             std::vector<int> cand;
@@ -4388,8 +4389,16 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
     // The tier is a device-1 allocation; card 0's headroom above reserves room for portable pinned mappings.
     // STRATA_Q36_PEER_VS_C0 (a check): the tier is given card 0's OWN experts instead, so both cards compute the same
     // (layer, expert) and the rows can be compared bit for bit (see peer_share and moe_hybrid_cpu).
+    // Only the MTP block hybrid (every main layer whole on card 0): the tier serves a hybrid MAIN layer's decode batch
+    // (peer_share; the MTP block's batch never reaches it), so it would hold copies of card 0's experts and compute
+    // nothing, and peer_rebalance would read the slot tables a whole layer never gets.  It stays closed, as when card 0
+    // holds every expert.
     const bool c0_check = std::getenv("STRATA_Q36_PEER_VS_C0") != nullptr;
-    if (!open_peer_tier(m, E, mtp_only || c0_check ? 0 : (int64_t) S, err)) return false;
+    if (mtp_only && E.peer_device >= 1)
+        std::fprintf(stderr, "strata-q36: CUDA%d: card 0 holds every main layer's expert (the tier serves main layers "
+                     "only), nothing to place on the second card\n", E.peer_device);
+    else if (!open_peer_tier(m, E, c0_check ? 0 : (int64_t) S, err))
+        return false;
     // the peer's rows start when card 0 has this layer's activation image: that event lives in card 0's context
     // (an event belongs to the device that created it, and these two cards may have no peer access to wait across)
     if (E.peer.comp != nullptr)
