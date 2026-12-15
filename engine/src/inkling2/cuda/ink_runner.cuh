@@ -3559,6 +3559,34 @@ struct InkCudaRunner {
             int vram_fit_ctx = (n_glob_g0 > 0)
                 ? (int)std::min<size_t>((size_t)max_ctx, (avail_glob / std::max<size_t>(1, per_pos_glob)) & ~(size_t)63)
                 : max_ctx;
+            // Layer split: each card holds the global K/V of its own visits, all at the one capacity kv_dev_ctx, so the device part is what the tightest card
+            // has room for. Above, only the first card was measured; a later card is counted the same way, with its own free memory, sliding-window rings,
+            // ShortConv state and the workspaces the runner allocates on it after the K/V (ls_stages, below), without the first card's drafter share.
+            if (m.ls_active && n_glob_g0 > 0) {
+                std::string ls_line;
+                char part[96];
+                std::snprintf(part, sizeof(part), "GPU%d %d", m.stage_gpu[0], vram_fit_ctx);
+                ls_line += part;
+                for (int s = 1; s < m.n_stages; ++s) {
+                    int n_swa_s = 0, n_glob_s = 0;
+                    for (int v = 0; v < kInkVisits; ++v) {
+                        const int ip = ink_visit_phys(v);
+                        if (m.layer_owner[ip] == s) { if (m.man.c.is_swa[ip]) ++n_swa_s; else ++n_glob_s; }
+                    }
+                    if (n_glob_s == 0) continue;
+                    size_t vf_s = 0, vt_s = 0;
+                    INK_CK(ink_cuda_mem_info(&vf_s, &vt_s, m.stage_gpu[s]));
+                    const size_t need_s = (size_t)n_swa_s * max_slots * swa_ring * per_visit_pos
+                                        + (size_t)(n_swa_s + n_glob_s) * max_slots * 3 * kInkSconvCh * 4
+                                        + strata::core::ink_runner_ws_reserve_bytes(max_slots, false) + InkCudaModel::wddm_safety_floor(vt_s) / 2;
+                    const size_t avail_s = vf_s > need_s ? vf_s - need_s : 0;
+                    const int fit_s = (int)std::min<size_t>((size_t)max_ctx, (avail_s / ((size_t)n_glob_s * max_slots * per_visit_pos)) & ~(size_t)63);
+                    std::snprintf(part, sizeof(part), ", GPU%d %d", m.stage_gpu[s], fit_s);
+                    ls_line += part;
+                    vram_fit_ctx = std::min(vram_fit_ctx, fit_s);
+                }
+                std::fprintf(stderr, "[InkCUDA] layer split: global K/V tokens each card has room for: %s (of %d)\n", ls_line.c_str(), max_ctx);
+            }
             if (m.all_sf4_vram || compact_resident) {
                 std::fprintf(stderr, "[Ink5060Ti] compact sizing%s: free %.0f MiB, swa %.1f MiB, sconv %.1f MiB, ws reserve %.1f MiB, %zu B per global position, device KV that fits %d tokens\n",
                              compact_resident ? " (compact trunk, all experts resident)" : "",
