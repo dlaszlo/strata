@@ -30,7 +30,7 @@ struct Arena {
 struct Options {
     bool server=false;
     std::string model, trace, routes, profile;
-    int ctx=512, generate=1, cache_mib=0, peer_mib=0, tile=1, mtp=0;
+    int ctx=512, generate=1, cache_mib=0, peer_mib=0, tile=1, mtp=0, reuse=1;
     static int number(const std::string& val) {
         int n;
         auto r=std::from_chars(val.data(),val.data()+val.size(),n);
@@ -48,6 +48,7 @@ struct Options {
             if (key=="--model") model=val;
             else if (key=="--ctx") ctx=number(val);
             else if (key=="--generate") generate=number(val);
+            else if (key=="--reuse") reuse=number(val);
             else if (key=="--mtp") mtp=number(val);
             else if (key=="--tile") tile=number(val);
             else if (key=="--cache-mib") cache_mib=number(val);
@@ -61,7 +62,7 @@ struct Options {
                 while (std::getline(input,id,',')) tokens.push_back(number(id));
             } else throw std::runtime_error("unknown option "+key);
         }
-        if (mtp>3 || tile<1 || tile>16 || model.empty() || ctx<1 || ctx>131072 || (server!=tokens.empty()) || generate<1 ||
+        if (reuse>1 || mtp>3 || tile<1 || tile>16 || model.empty() || ctx<1 || ctx>131072 || (server!=tokens.empty()) || generate<1 ||
             tokens.size()+size_t(generate)-1>size_t(ctx))
             throw std::runtime_error("usage: strata-comet --model FILE (--serve | --tokens ID,...) [--generate N] [--trace DIR]");
     }
@@ -75,6 +76,11 @@ struct Engine {
     int pos=0, row=0;
     float* state[89]{};
     float* snapshot[89]{};
+    float* boundary[89]{};
+    float* saved_hidden=nullptr;
+    std::vector<int> saved_prompt, history;
+    std::vector<float> saved_logits;
+    bool valid=false;
     float* previous=arena.allocate(4096*4);
     float* chain=arena.allocate(4096*4);
     std::array<int,4> verify{};
@@ -113,10 +119,12 @@ struct Engine {
             auto kind=model.blocks[i].kind;
             if (kind==Kind::Mamba) {
                 state[i]=arena.allocate(state_size*4);
+                if (o.server && o.reuse) boundary[i]=arena.allocate(state_size*4);
                 if (o.mtp) snapshot[i]=arena.allocate(o.mtp*state_size*4);
             }
             if (kind==Kind::Attention) cache[i]=arena.allocate(kv_bytes(opts.ctx,false));
         }
+        if (o.server && o.reuse) saved_hidden=arena.allocate(4096*4);
         if (o.mtp) cache[88]=arena.allocate(kv_bytes(opts.ctx,true));
         placement=std::make_unique<Placement>(model,o.cache_mib,o.peer_mib,o.profile);
         reset();
@@ -279,6 +287,56 @@ struct Engine {
         if (!std::isfinite(*top)) throw std::runtime_error("nonfinite MTP logits");
         return int(top-logits.begin());
     }
+    void discard_tentative() {
+        if (consumed<offered) {
+            for (int i=0;i<88;i++)
+                if (state[i]) copy(state[i],snapshot[i]+consumed*state_size,state_size);
+        }
+        consumed=offered=0;
+    }
+
+    // K/V rows before a boundary are immutable. Recurrent state is not:
+    // keep the last prompt boundary as well as the live committed suffix.
+    size_t begin(const std::vector<int>& prompt,const float*& cached) {
+        auto extends=[&](const std::vector<int>& prefix) {
+            return !prefix.empty() && prompt.size()>=prefix.size() &&
+                   std::equal(prefix.begin(),prefix.end(),prompt.begin());
+        };
+        bool can_reuse=valid && saved_hidden;
+        valid=false; // A failed request must not publish half-written state.
+        accepted=rejected=proposed=0;
+        if (can_reuse && prompt.size()>history.size() && extends(history)) {
+            discard_tentative();
+            return history.size();
+        }
+        if (can_reuse && extends(saved_prompt)) {
+            consumed=offered=0;
+            pos=int(saved_prompt.size());
+            for (int i=0;i<88;i++)
+                if (state[i]) copy(state[i],boundary[i],state_size);
+            copy(previous,saved_hidden,4096);
+            cached=saved_logits.data();
+            return saved_prompt.size();
+        }
+        reset();
+        return 0;
+    }
+    void checkpoint(const std::vector<int>& prompt,const float* last) {
+        if (!saved_hidden) return;
+        for (int i=0;i<88;i++)
+            if (state[i]) copy(boundary[i],state[i],state_size);
+        copy(saved_hidden,previous,4096);
+        if (last!=saved_logits.data()) saved_logits.assign(last,last+131072);
+        saved_prompt=history=prompt;
+    }
+    void finish(bool ok) {
+        valid=ok && saved_hidden && history.size()==size_t(pos);
+    }
+    const float* advance(int token,int remaining) {
+        const float* result=step(token,remaining);
+        if (saved_hidden) history.push_back(token);
+        return result;
+    }
     int tile_size() const { return opts.tile; }
     const float* prefill(const int* tokens,int n,bool last_only) {
         forward(tokens,n,last_only);
@@ -306,8 +364,7 @@ struct Engine {
                 return logits.data()+131072*consumed;
             }
             ++rejected;
-            for (int i=0;i<88;i++)
-                if (state[i]) copy(state[i],snapshot[i]+consumed*state_size,state_size);
+            discard_tentative();
         }
         offered=consumed=0;
         verify[0]=token;
