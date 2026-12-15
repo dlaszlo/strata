@@ -153,7 +153,7 @@ struct Engine {
         project(b.q,norm,proj);
         project(b.k,norm,proj+4096);
         project(b.v,norm,proj+4352);
-        attend(cache[i],opts.ctx,i==88?draft_pos:pos+row,i==88,proj,proj+4096,proj+4352,y,nullptr);
+        attend(cache[i],opts.ctx,i==88?draft_pos:pos+row,i==88,proj,proj+4096,proj+4352,y,nullptr,scratch);
         project(b.o,y,mixed);
         if (i==7) trace("attn_out-7",mixed);
     }
