@@ -1,5 +1,5 @@
-/* Rotation and quantization adapted from llama.cpp ggml-cuda/fwht.cu,
-   cpy-utils.cuh and fattn-common.cuh (2026-12-10).
+/* Attention, rotation and quantization adapted from llama.cpp ggml-cuda/fwht.cu,
+   cpy-utils.cuh, fattn-vec.cuh and fattn-common.cuh (2026-12-10).
 MIT License
 
 Copyright (c) 2023-2026 The ggml authors
@@ -28,6 +28,7 @@ SOFTWARE.
 #include <cuda_runtime.h>
 #include <math_constants.h>
 #include <cstring>
+#include <cfloat>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
@@ -75,7 +76,7 @@ __device__ inline float abs_scale(float amax) {
 #pragma unroll
     for (int i = Width / 2; i; i >>= 1)
         amax = fmaxf(amax, __shfl_xor_sync(mask, amax, i));
-    return __fdiv_rn(amax, 127.0f);
+    return __fdividef(amax, 127.0f);
 }
 
 // Contiguous K plane then V plane, each [capacity, 2, 128].
@@ -110,62 +111,127 @@ static __global__ void append(void *cache, int capacity, int pos, float *q,
                 float d = abs_scale<32>(fabsf(x[j]));
                 if (!lane) b.d = __float2half_rn(d);
                 // ggml rounds ties away from zero using the unrounded scale.
-                b.code[lane] = int8_t(roundf(x[j] * (d ? __fdiv_rn(1.f, d) : 0.f)));
+                b.code[lane] = int8_t(roundf(x[j] * (d ? __fdividef(1.f, d) : 0.f)));
             }
         }
     }
 }
 
-constexpr int warps = 8;
+// The Ada Q8 vector kernel in ggml-cuda/fattn-vec.cuh processes 128
+// positions per tile. A warp keeps one denominator per token lane and
+// accumulates its 32 value vectors in time order. Matching the two trees
+// matters because the next projection rounds the result to Q8_1.
+__device__ inline float warp_sum(float a) {
+#pragma unroll
+    for (int i = 16; i; i >>= 1) a += __shfl_xor_sync(mask, a, i);
+    return a;
+}
+
+static __global__ void target(const Q8 *cache, int capacity, int pos,
+                              const float *q, float *out) {
+    const int lane = threadIdx.x, w = threadIdx.y, head = blockIdx.x;
+    const int col = 4 * lane, split = w / 4;
+    const int count = blockDim.y / 4;
+    float query[4], peak = 0;
+    int packed = 0;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        query[j] = q[head * 128 + col + j] * scale;
+        peak = fmaxf(peak, fabsf(query[j]));
+    }
+    const float qd = abs_scale<8>(peak);
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+        reinterpret_cast<int8_t *>(&packed)[j] =
+            qd ? int8_t(roundf(__fdividef(query[j], qd))) : 0;
+
+    float hi = -FLT_MAX / 2.f, sum = 0.f, acc[4] = {};
+    const Q8 *keys = cache + 4 * (head / 16) + lane / 8;
+    const Q8 *values = keys + capacity * 8;
+    for (int t = 32 * w; t <= pos; t += 128 * count) {
+        const int n = min(32, pos - t + 1);
+        float score = -CUDART_INF_F, next = hi;
+        for (int i = 0; i < n; ++i) {
+            const Q8 &key = keys[8 * (t + i)];
+            int codes;
+            memcpy(&codes, key.code + col % 32, 4);
+            const float dot = warp_sum((__half2float(key.d) * qd) * __dp4a(codes, packed, 0));
+            if (i == lane) score = dot;
+            next = fmaxf(next, dot + 3.f * 0.6931f);
+        }
+        const float keep = expf(hi - next), weight = expf(score - next);
+        sum = sum * keep + weight;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) acc[j] *= keep;
+        for (int i = 0; i < n; ++i) {
+            const float a = __shfl_sync(mask, weight, i);
+            const Q8 &v = values[8 * (t + i)];
+#pragma unroll
+            for (int j = 0; j < 4; ++j)
+                acc[j] += a * (__half2float(v.d) * v.code[col % 32 + j]);
+        }
+        hi = next;
+    }
+
+    __shared__ float maxima[16], sums[16], parts[16][128];
+    if (!lane) maxima[w] = hi;
+    __syncthreads();
+    float top = maxima[4 * split];
+#pragma unroll
+    for (int i = 1; i < 4; ++i) top = fmaxf(top, maxima[4 * split + i]);
+    float factor = expf(hi - top);
+    sum = warp_sum(sum * factor);
+    if (!lane) sums[w] = sum;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) parts[w][col + j] = acc[j] * factor;
+    __syncthreads();
+    if (w) return;
+    float global = maxima[0];
+    for (int i = 1; i < 4 * count; ++i) global = fmaxf(global, maxima[i]);
+    float denom = 0.f, result[4] = {};
+    for (int s = 0; s < count; ++s) {
+        float local = maxima[4 * s], vec[4] = {};
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            local = fmaxf(local, maxima[4 * s + i]);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) vec[j] += parts[4 * s + i][32 * j + lane];
+        }
+        float weight = expf(local - global);
+        const float subtotal = warp_sum(lane < 4 ? sums[4 * s + lane] : 0.f);
+        denom += weight * subtotal;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) result[j] += weight * vec[j];
+    }
+#pragma unroll
+    for (int j = 0; j < 4; ++j) result[j] /= denom;
+    rotate<true>(result);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) out[128 * head + 32 * j + lane] = result[j];
+}
+
+constexpr int draft_warps = 8;
 
 // Each warp accumulates a disjoint sequence of tokens. The final warp
 // merge rescales both numerator and denominator to the global maximum.
-template<bool Draft>
-static __global__ void decode(const void *cache, int capacity, int pos,
+static __global__ void decode_draft(const void *cache, int capacity, int pos,
                               const float *q, float *out) {
     const int lane = threadIdx.x, w = threadIdx.y, head = blockIdx.x;
     const int col = 4 * lane;
-    float query[4], qd = 0;
-    int packed = 0;
+    float query[4];
 #pragma unroll
     for (int j = 0; j < 4; ++j) query[j] = q[head * 128 + col + j] * scale;
-    if constexpr (!Draft) {
-        // The Ada vector kernel uses Q8_1 queries with a float scale.
-        float amax = 0;
-#pragma unroll
-        for (int j = 0; j < 4; ++j) amax = fmaxf(amax, fabsf(query[j]));
-        qd = abs_scale<8>(amax);
-#pragma unroll
-        for (int j = 0; j < 4; ++j)
-            reinterpret_cast<int8_t *>(&packed)[j] =
-                qd ? int8_t(roundf(__fdiv_rn(query[j], qd))) : 0;
-    }
-
     float hi = -CUDART_INF_F, sum = 0, acc[4] = {};
-    for (int t = w; t <= pos; t += warps) {
+    for (int t = w; t <= pos; t += draft_warps) {
         const int row = t * 2 + head / 16;
         float score = 0, val[4];
-        if constexpr (Draft) {
-            const __half *key = static_cast<const __half *>(cache) + row * 128 + col;
+        const __half *key = static_cast<const __half *>(cache) + row * 128 + col;
 #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                score += query[j] * __half2float(key[j]);
-                val[j] = __half2float(key[capacity * 256 + j]);
-            }
-        } else {
-            const Q8 *key = static_cast<const Q8 *>(cache) + row * 4 + lane / 8;
-            const Q8 *value = key + capacity * 8;
-            // Adjacent blocks are only halfword-aligned.
-            int codes;
-            memcpy(&codes, key->code + col % 32, 4);
-            score = (__half2float(key->d) * qd) * __dp4a(codes, packed, 0);
-#pragma unroll
-            for (int j = 0; j < 4; ++j)
-                val[j] = __half2float(value->d) * value->code[col % 32 + j];
+        for (int j = 0; j < 4; ++j) {
+            score += query[j] * __half2float(key[j]);
+            val[j] = __half2float(key[capacity * 256 + j]);
         }
-#pragma unroll
-        for (int i = 16; i; i >>= 1)
-            score += __shfl_xor_sync(mask, score, i);
+        score = warp_sum(score);
         const float next = fmaxf(hi, score);
         const float keep = expf(hi - next), weight = expf(score - next);
         sum = sum * keep + weight;
@@ -174,7 +240,7 @@ static __global__ void decode(const void *cache, int capacity, int pos,
         hi = next;
     }
 
-    __shared__ float maxima[warps], sums[warps], values[warps][128];
+    __shared__ float maxima[draft_warps], sums[draft_warps], values[draft_warps][128];
     if (!lane) {
         maxima[w] = hi;
         sums[w] = sum;
@@ -185,9 +251,9 @@ static __global__ void decode(const void *cache, int capacity, int pos,
     if (w) return;
     float top = maxima[0], denom = 0, result[4] = {};
 #pragma unroll
-    for (int i = 1; i < warps; ++i) top = fmaxf(top, maxima[i]);
+    for (int i = 1; i < draft_warps; ++i) top = fmaxf(top, maxima[i]);
 #pragma unroll
-    for (int i = 0; i < warps; ++i) {
+    for (int i = 0; i < draft_warps; ++i) {
         float weight = expf(maxima[i] - top);
         denom += weight * sums[i];
 #pragma unroll
@@ -195,7 +261,6 @@ static __global__ void decode(const void *cache, int capacity, int pos,
     }
 #pragma unroll
     for (int j = 0; j < 4; ++j) result[j] /= denom;
-    if constexpr (!Draft) rotate<true>(result);
 #pragma unroll
     for (int j = 0; j < 4; ++j) out[128 * head + 32 * j + lane] = result[j];
 }
@@ -212,13 +277,18 @@ inline void attend(void *cache, int capacity, int position, bool draft,
                    float *q, float *k, float *v, float *out, cudaStream_t stream) {
     if (position < 0 || position >= capacity)
         throw std::out_of_range("Comet attention position outside KV cache");
-    const dim3 threads(32, attention_detail::warps);
     if (draft) {
+        const dim3 threads(32, attention_detail::draft_warps);
         attention_detail::append<true><<<4, 32, 0, stream>>>(cache, capacity, position, q, k, v);
-        attention_detail::decode<true><<<32, threads, 0, stream>>>(cache, capacity, position, q, out);
+        attention_detail::decode_draft<<<32, threads, 0, stream>>>(cache, capacity, position, q, out);
     } else {
         attention_detail::append<false><<<36, 32, 0, stream>>>(cache, capacity, position, q, k, v);
-        attention_detail::decode<false><<<32, threads, 0, stream>>>(cache, capacity, position, q, out);
+        // For 32 heads the reference dispatch on the 66-SM 4070 Ti Super
+        // fits two CTAs per SM and selects four partitions once the padded
+        // cache exceeds 256 rows. Omit a completely masked second partition.
+        const int splits = position < 128 ? 1 : position < 256 ? 2 : 4;
+        attention_detail::target<<<32, dim3(32, 4 * splits), 0, stream>>>(
+            static_cast<const attention_detail::Q8 *>(cache), capacity, position, q, out);
     }
 }
 } // namespace strata::comet
