@@ -306,6 +306,13 @@ struct InkCudaModel {
     bool layer_has_host[24] = {};
     bool layer_has_peer[24] = {};
     InkHybridEngine hybrid;
+    // Layer split, K/V before experts (load_from_model_file): each card keeps room for the global K/V of its own visits for ls_kv_ctx tokens before its
+    // experts are placed; the first card's coldest experts go to host RAM for it when needed. Set by the backend before the load; ls_kv_ctx = 0 keeps no room
+    // (--kv-offload on, STRATA_INK_LS_KV_FIRST=0). ls_kv_pos_bytes: one global visit, one position, all slots. ls_kv_init_ctx: the positions per global
+    // visit (8 visits) the backend's reserve (extra_reserve_bytes) already holds.
+    int ls_kv_ctx = 0;
+    size_t ls_kv_pos_bytes = 0;
+    int ls_kv_init_ctx = 0;
     // Elastic expert pool (ink_elastic_sec4.hpp): d_sec4 in virtual memory, the coldest tail goes to the K/V when it grows. The hybrid engine
     // is not started until the first expert leaves the card (elastic_arm); until then the card holds all 3072 experts exactly as before.
     InkElasticSec4Pool elastic_sec4;
@@ -1870,6 +1877,14 @@ struct InkCudaModel {
             eff_bytes[di] = need_sf4_repack[di] ? sf4_body_const : (size_t)e.body_bytes;
         }
 
+        // Layer split: the global K/V of layer il for the whole context (a looped core layer is visited num_passes times per token, each visit its own K/V).
+        auto ls_layer_kv_b = [&](int il) -> size_t {
+            if (ls_kv_ctx <= 0 || il < 0 || il >= man.c.n_phys || man.c.is_swa[il]) return 0;
+            const int visits = (il >= man.c.core_start && il < man.c.core_end) ? std::max(1, man.c.num_passes) : 1;
+            return (size_t)visits * (size_t)ls_kv_ctx * ls_kv_pos_bytes;
+        };
+        size_t ls_kv_room0 = 0;   // the room kept on the first card for its K/V (below), which the hybrid engine's spare-VRAM ring must not take
+        size_t ls_kv_kept[kMaxStages] = {};   // per stage: the K/V room kept before its experts (for the start-up line)
         // If Layer-Split is active, partition 24 physical layers across stages & upload compact per-stage trunks!
         if (ls_active) {
             std::vector<size_t> layer_exp_b(man.c.n_phys, 0);
@@ -1930,7 +1945,7 @@ struct InkCudaModel {
                 int fit = 0;
                 for (int k = 0; k < want && rem - 1 - k >= 0; ++k) {
                     const int il = rem - 1 - k;
-                    const size_t cost = layer_exp_b[il] + layer_trunk_b[il] + (48ull << 20);
+                    const size_t cost = layer_exp_b[il] + layer_trunk_b[il] + ls_layer_kv_b(il) + (48ull << 20);   // + the K/V of the whole context (ls_kv_ctx)
                     if (acc_b + cost <= max_b && acc_e + layer_exp_b[il] <= ls_user_cap) {
                         acc_b += cost; acc_e += layer_exp_b[il]; ++fit;
                     } else break;
@@ -2092,6 +2107,9 @@ struct InkCudaModel {
                     INK_CK(ink_cuda_mem_info(&sf, &st, stage_gpu[s]));
                     const size_t sres = peer_stage_reserve(st);
                     size_t bud = (sf > sres) ? (sf - sres) : 0;
+                    size_t kv_s = 0;
+                    for (int il = stage_l0[s]; il < stage_l1[s]; ++il) kv_s += ls_layer_kv_b(il);
+                    bud = (bud > kv_s) ? (bud - kv_s) : 0;   // the room kept for its K/V (the fill below does the same)
                     if (ls_user_cap < bud) bud = ls_user_cap;
                     size_t need = 0;
                     for (int il = stage_l0[s]; il < stage_l1[s]; ++il) need += layer_exp_b[il];
@@ -2193,6 +2211,33 @@ struct InkCudaModel {
                 INK_CK(ink_cuda_mem_info(&sf, &st, stage_gpu[s]));
                 const size_t sres = (s == 0) ? res0 : std::max<size_t>((size_t)(896ull << 20), wddm_safety_floor(st) + (size_t)(512ull << 20));
                 stage_bud[s] = (sf > sres) ? (sf - sres) : 0;
+                // K/V before experts (ls_kv_ctx): a later card keeps room for the global K/V of its visits (the partition gave it only layers whose experts
+                // fit beside it); the first card keeps room for the part its reserve res0 does not hold yet, and its coldest experts (the end of `order`)
+                // go to host RAM for it. The first card keeps at least half its expert bytes: with less the K/V that does not fit goes to host RAM as before.
+                size_t kv_s = 0, need_s = 0;
+                for (int il = 0; il < man.c.n_phys; ++il) {
+                    if (layer_owner[il] != s) continue;
+                    kv_s += ls_layer_kv_b(il);
+                    for (int r = 0; r < man.c.n_experts; ++r) need_s += eff_bytes[(size_t)il * man.c.n_experts + r];
+                }
+                if (s > 0) {
+                    stage_bud[s] = (stage_bud[s] > kv_s) ? (stage_bud[s] - kv_s) : 0;
+                    ls_kv_kept[s] = kv_s;
+                } else if (kv_s > 0) {
+                    size_t n_glob0 = 0;
+                    for (int il = 0; il < man.c.n_phys; ++il) if (layer_owner[il] == 0 && ls_layer_kv_b(il) > 0) n_glob0 += (il >= man.c.core_start && il < man.c.core_end) ? std::max(1, man.c.num_passes) : 1;
+                    const size_t held = (res0 > base_res0) ? n_glob0 * (size_t)std::max(0, std::min(ls_kv_init_ctx, ls_kv_ctx)) * ls_kv_pos_bytes : 0;   // res0 = extra_reserve_bytes + floor: holds the start K/V
+                    size_t room = (kv_s > held) ? (kv_s - held) : 0;
+                    const size_t bud_plain = stage_bud[0];
+                    // the hybrid engine's VRAM when experts go to the host: the prefill staging pair and the exact lane's top-k staging (allocated after this fill)
+                    const size_t hyb_vram = pf_bytes + (size_t)kInkTopK * ((max_body_all + 255ull) & ~255ull);
+                    const bool spills = need_s > std::min(user_vram_cap, bud_plain > room ? bud_plain - room : 0);
+                    const size_t keep = need_s / 2 + (spills ? hyb_vram : 0);
+                    if (bud_plain < room + keep) room = (bud_plain > keep) ? (bud_plain - keep) : 0;
+                    ls_kv_room0 = room;
+                    ls_kv_kept[0] = room + held;
+                    stage_bud[0] = (bud_plain > room + (spills ? hyb_vram : 0)) ? (bud_plain - room - (spills ? hyb_vram : 0)) : 0;
+                }
                 if (user_vram_cap < stage_bud[s]) stage_bud[s] = user_vram_cap;
             }
             for (uint16_t di : order) {
@@ -2221,6 +2266,16 @@ struct InkCudaModel {
                 }
             }
             u0 = stage_u[0];
+            if (ls_kv_ctx > 0) {
+                std::string kl;
+                char part[96];
+                for (int s = 0; s < n_stages; ++s) {
+                    std::snprintf(part, sizeof(part), "%sGPU%d %.0f MiB", s ? ", " : "", stage_gpu[s], (double)ls_kv_kept[s] / 1048576.0);
+                    kl += part;
+                }
+                std::fprintf(stderr, "[InkCUDA] layer split: room kept for the global K/V of %d tokens before the experts: %s; %zu experts of GPU%d in host RAM "
+                             "(STRATA_INK_LS_KV_FIRST=0: experts first)\n", ls_kv_ctx, kl.c_str(), n_host_experts, stage_gpu[0]);
+            }
             // #7093: host experts are computed ONLY on stage 0 (the hybrid branch of the MoE step needs cur_stage == 0). A host expert
             // on a peer stage would be read as if it sat in that card's VRAM and the output would be garbage, with no error.
             if (ls_peer_host_overflow > 0) {
@@ -2553,7 +2608,7 @@ struct InkCudaModel {
             hybrid.start_workers(cpu_threads);
             size_t vf_now = 0, vt_now = 0;
             INK_CK(ink_cuda_mem_info(&vf_now, &vt_now, primary_gpu));
-            const size_t avail = (vf_now > hyb_post_res) ? (vf_now - hyb_post_res) : 0;
+            const size_t avail = (vf_now > hyb_post_res + ls_kv_room0) ? (vf_now - hyb_post_res - ls_kv_room0) : 0;   // not the room kept for the K/V of a layer split
             hybrid.alloc_staging(max_exp_b, avail);
             hybrid.exact_prepare();
         }
