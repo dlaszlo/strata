@@ -55,7 +55,7 @@ class ChatTemplate:
 
     renderer_version = f"jinja2/{jinja2.__version__}"
 
-    def __init__(self, path: str | Path):
+    def __init__(self, path: str | Path | None = None, *, source: str | None = None, comet: bool = False):
         def raise_exception(message):
             raise TemplateRequestError(message)
 
@@ -66,8 +66,9 @@ class ChatTemplate:
                                             extensions=["jinja2.ext.loopcontrols", _GenerationExtension])
         env.filters["tojson"] = tojson
         env.globals["raise_exception"] = raise_exception
-        self.source_bytes = Path(path).read_bytes()
+        self.source_bytes = Path(path).read_bytes() if source is None else source.encode("utf-8")
         self.source = self.source_bytes.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+        self._is_comet = comet
         self._is_hy4 = "<tool_calls{}>" in self.source or "<\uff5creasoning_mode" in self.source
         self._is_inkling2 = "<|content_invoke_tool_json|>" in self.source or "tool_declare<|content_xml|>" in self.source
         from serve import toolformat as _toolformat
@@ -95,6 +96,11 @@ class ChatTemplate:
         elif self._is_ling32:                                    # the template thinks when `enable_thinking` is missing: it is always passed
             from serve import ling32_dialect
             kwargs = ling32_dialect.template_kwargs(kwargs)
+        elif self._is_comet:
+            # The GGUF uses a two-level thinking mode. The server preserves reasoning across turns,
+            # as does llama.cpp with preserve_reasoning=true.
+            kwargs.setdefault("medium_effort", kwargs.get("reasoning_effort") in ("low", "medium"))
+            kwargs.setdefault("truncate_history_thinking", False)
         calls = RENDER_CALLS.get()
         if calls is not None:
             calls.append({"add_generation_prompt": add_generation_prompt, **kwargs})
@@ -789,15 +795,26 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
     ctk = req.get("chat_template_kwargs") or {}
     if not isinstance(ctk, dict):
         raise ValueError("chat_template_kwargs must be an object")
-    for k, v in ctk.items():
-        if k == "enable_thinking" and not v:
+    if _FAMILY == "comet":
+        for key in ("reasoning_effort", "thinking_mode"):
+            if key in ctk:
+                kwargs.update(effort_kwargs(ctk[key]))
+                break
+        for key in ("enable_thinking", "medium_effort", "truncate_history_thinking"):
+            if key in ctk:
+                if type(ctk[key]) is not bool:
+                    raise ValueError(f"chat_template_kwargs.{key} must be a boolean")
+                kwargs[key] = ctk[key]
+    else:
+        for k, v in ctk.items():
+            if k == "enable_thinking" and not v:
+                kwargs = dict(_OFF_KWARGS)
+            elif k == "enable_thinking" and _FAMILY == "ling32":     # Ling's default is OFF (the launcher's --thinking), so a client's `true` has to reach the template
+                kwargs = {"enable_thinking": True}
+            elif k in ("reasoning_effort", "thinking_mode") and "enable_thinking" not in kwargs:
+                kwargs.update(effort_kwargs(v))
+        if ctk.get("enable_thinking") is False:
             kwargs = dict(_OFF_KWARGS)
-        elif k == "enable_thinking" and _FAMILY == "ling32":     # Ling's default is OFF (the launcher's --thinking), so a client's `true` has to reach the template
-            kwargs = {"enable_thinking": True}
-        elif k in ("reasoning_effort", "thinking_mode") and "enable_thinking" not in kwargs:
-            kwargs.update(effort_kwargs(v))
-    if (req.get("chat_template_kwargs") or {}).get("enable_thinking") is False:
-        kwargs = dict(_OFF_KWARGS)
     return _env_to_user(_late_system_to_user(messages)), tools, kwargs
 
 
