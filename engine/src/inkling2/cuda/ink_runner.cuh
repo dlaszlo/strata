@@ -355,6 +355,14 @@ struct InkCudaModel {
         expert_profile = std::move(p);
         return true;
     }
+    // Before tier_alloc (one card, the adaptive tier on): the slot pool in the elastic pool's virtual memory, so the global K/V can take chunks from it
+    // (hybrid.tier_shrink) instead of going to mapped host RAM. STRATA_INK_ELASTIC_EXPERTS=0 or STRATA_INK_KV_VMM=0 keeps one cudaMalloc.
+    void tier_pool_in_elastic_vmm() {
+        const char* kv_vmm_env_t = std::getenv("STRATA_INK_KV_VMM");
+        if (InkElasticSec4Pool::env_enabled() && InkElasticSec4Pool::slots_allowed(sm120_plan_slots_ref().load()) && !(kv_vmm_env_t && kv_vmm_env_t[0] == '0') &&
+            strata::core::vmm_available())
+            hybrid.tier_vmm = &elastic_sec4;
+    }
     // After tier_alloc: the tier's starting usage from the profile (STRATA_INK_PROFILE_SEED=0 leaves it at zero, the placement still follows the profile).
     void seed_tier_from_profile() {
         if (expert_profile.empty() || !hybrid.tier_on) return;
@@ -1254,9 +1262,7 @@ struct InkCudaModel {
                 }
             }
             if (tier_mode) {
-                // the slot pool in the elastic pool's virtual memory: the global K/V can then take chunks from it (hybrid.tier_shrink)
-                const char* kv_vmm_env_t = std::getenv("STRATA_INK_KV_VMM");
-                if (InkElasticSec4Pool::env_enabled() && InkElasticSec4Pool::slots_allowed(sm120_plan_slots_ref().load()) && !(kv_vmm_env_t && kv_vmm_env_t[0] == '0') && strata::core::vmm_available()) hybrid.tier_vmm = &elastic_sec4;
+                tier_pool_in_elastic_vmm();
                 if (hybrid.tier_alloc()) {
                     elastic_tier = hybrid.tier_vmm != nullptr;
                     seed_tier_from_profile();
@@ -2324,7 +2330,9 @@ struct InkCudaModel {
             }
         }
         if (tier_mode) {
+            tier_pool_in_elastic_vmm();   // a GGUF / safetensors load on one card: the K/V takes the coldest slots as it grows, as on a .strata load
             if (hybrid.tier_alloc()) {
+                elastic_tier = hybrid.tier_vmm != nullptr;
                 seed_tier_from_profile();
                 // every expert is now a host expert; the ones that start in a slot are copied into it below
                 int n_start = 0;
