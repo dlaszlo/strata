@@ -4,6 +4,7 @@
 #include "cpu_experts.hpp"
 #include "moe.cuh"
 #include <fstream>
+#include <charconv>
 #include <sstream>
 #include <iostream>
 
@@ -26,7 +27,14 @@ struct Arena {
 
 struct Options {
     std::string model, trace, routes;
-    int ctx=512;
+    int ctx=512, generate=1;
+    static int number(const std::string& val) {
+        int n;
+        auto r=std::from_chars(val.data(),val.data()+val.size(),n);
+        if (r.ec!=std::errc{} || r.ptr!=val.data()+val.size() || n<0)
+            throw std::invalid_argument("invalid nonnegative number "+val);
+        return n;
+    }
     std::vector<int> tokens;
     Options(int argc,char** argv) {
         for (int i=1;i<argc;i++) {
@@ -34,17 +42,19 @@ struct Options {
             if (++i==argc) throw std::runtime_error("missing value for "+key);
             std::string val=argv[i];
             if (key=="--model") model=val;
-            else if (key=="--ctx") ctx=std::stoi(val);
+            else if (key=="--ctx") ctx=number(val);
+            else if (key=="--generate") generate=number(val);
             else if (key=="--routes") routes=val;
             else if (key=="--trace") trace=val;
             else if (key=="--tokens") {
                 std::istringstream input(val);
                 std::string id;
-                while (std::getline(input,id,',')) tokens.push_back(std::stoi(id));
+                while (std::getline(input,id,',')) tokens.push_back(number(id));
             } else throw std::runtime_error("unknown option "+key);
         }
-        if (model.empty() || ctx<1 || ctx>131072 || tokens.empty())
-            throw std::runtime_error("usage: strata-comet --model FILE --tokens ID,... [--trace DIR]");
+        if (model.empty() || ctx<1 || ctx>131072 || tokens.empty() || generate<1 ||
+            tokens.size()+size_t(generate)-1>size_t(ctx))
+            throw std::runtime_error("usage: strata-comet --model FILE --tokens ID,... [--generate N] [--trace DIR]");
     }
 };
 
@@ -176,10 +186,16 @@ struct Engine {
 int main(int argc,char** argv) try {
     strata::comet::Options opts(argc,argv);
     strata::comet::Engine engine(opts);
-    for (int token:opts.tokens) {
+    const size_t prompt=opts.tokens.size();
+    for (size_t i=0;i<opts.tokens.size();i++) {
+        int token=opts.tokens[i];
         auto* logits=engine.step(token);
+        if (!std::all_of(logits,logits+131072,[](float x){ return std::isfinite(x); }))
+            throw std::runtime_error("nonfinite target logits");
         auto best=std::max_element(logits,logits+131072)-logits;
         std::cout << engine.pos-1 << " " << token << " " << best << " " << logits[best] << std::endl;
+        if (i+1>=prompt && i+2<prompt+opts.generate && best!=2 && best!=11)
+            opts.tokens.push_back(int(best));
     }
     strata::comet::check(cudaDeviceSynchronize());
 } catch(const std::exception& e) {
