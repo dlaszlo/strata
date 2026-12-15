@@ -33,7 +33,7 @@ Set `arch` to `comet` in the existing server configuration. Supply absolute file
   "exe": "/absolute/build/strata-comet",
   "gpu": [0, 1],
   "args": ["--model", "/absolute/Comet-60B-A12B-Q4_K_M.gguf",
-           "--ctx", "131072", "--tile", "8", "--mtp", "3",
+           "--ctx", "262144", "--tile", "8", "--mtp", "3",
            "--cache-mib", "6912", "--peer-mib", "6144"]
 }
 ```
@@ -47,7 +47,7 @@ The ready file gives the assigned port. The server reads the tokenizer and chat 
 
 ### Controls [C]
 
-* `--ctx` sets capacity from 1 through 131072. The default is 512.
+* `--ctx` sets capacity from 1 through 262144. The default is 512.
 * `--tile` groups 1 through 16 prompt positions to reuse expert rows. The default is 1. Dense projections keep single-token arithmetic.
 * `--cache-mib` and `--peer-mib` budget packed expert weights on logical devices 0 and 1. Both default to zero, with all selected experts evaluated from the mapped file on CPU. Keep RAM available for the file cache. A cold or evicted mapping can be much slower. Dense weights, K/V history and recurrent state also occupy device 0.
 * `--routes FILE` records a block number and 22 selected expert IDs per row. Use a fresh private file. `--profile FILE` prefers frequently selected experts from an earlier recording at startup. Without a profile the engine allocates cyclically across layers. The placement is static. Counters on stderr report resident bytes, selected bytes and distinct requested bytes per tile, summed over all tiles.

@@ -56,6 +56,17 @@ def test_native_profile_keeps_placement_and_uses_gen_protocol():
         list(engine.generate([10, 11], 4, {"logprobs": True}, threading.Event()))
 
 
+@pytest.mark.parametrize("ctx", ["0", "1", "131073", "262144", "262145", "1.5"])
+def test_comet_context_limit(ctx):
+    args = ["--model", "comet.gguf", "--ctx", ctx]
+    cfg = {"arch": "comet", "exe": "./strata-comet", "args": args}
+    if ctx in ("1", "131073", "262144"):
+        assert server.engine_args(cfg) == args
+    else:
+        with pytest.raises(ValueError, match="--ctx"):
+            server.engine_args(cfg)
+
+
 def test_comet_template_options_and_streaming_tools():
     source = "{{ medium_effort }}|{{ truncate_history_thinking }}|" \
              "{% if enable_thinking is not defined or enable_thinking %}<think>{% else %}<think></think>{% endif %}"
