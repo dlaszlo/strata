@@ -661,6 +661,17 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
           (mf.m.dspark.present || backend.dspark_ready()) ? "dspark" : "none",
           use_dspark ? "dspark" : "off",
           images_ok ? 1 : 0, c.image_token_id, kMaxParallelSlots, images_ok ? (vision_gpu ? "gpu" : "cpu") : "off", static_cast<int>(std::max<int64_t>(0, slot_cache_eff) / 1048576));
+    if (strata::core::device_evidence::measuring()) {
+        // T14: a measured run must show which cards the engine uses (server_parts/buildcheck.runtime_devices); measurement off prints nothing new
+        const std::string ev = strata::core::device_evidence::info_lines(backend.device_report());
+        size_t at = 0;
+        while (at < ev.size()) {
+            const size_t nl = ev.find('\n', at);
+            const size_t end = nl == std::string::npos ? ev.size() : nl;
+            proto("%s", ev.substr(at, end - at).c_str());
+            at = end + 1;
+        }
+    }
     proto("READY %d stop hold holdb", eff_max_ctx);
 
     std::vector<ActiveReq> reqs(P);

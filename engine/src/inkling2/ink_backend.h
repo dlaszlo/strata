@@ -10,6 +10,7 @@
 
 #include "ink_batch.h"
 #include "ink_manifest.h"
+#include "strata/core/device_evidence.hpp"
 
 namespace ink2 {
 
@@ -87,6 +88,9 @@ public:
 
     virtual const char* backend_name() const noexcept = 0;
     virtual std::string device_info() const = 0;
+    // T14: the cards this backend runs on, for a measured run (ink_serve.h prints them before READY when STRATA_MANIFEST is set): every visible card's
+    // PCI bus id and, for the ones given work, the stage, layers and resident experts (strata/core/device_evidence.hpp). Empty: the backend reports none.
+    virtual strata::core::device_evidence::Report device_report() const { return {}; }
     virtual BackendStats stats() const = 0;
     virtual int effective_max_ctx() const { return 0; }
     virtual int effective_chunk() const { return 0; }     // the prefill chunk the backend really runs with (0: opts.chunk)
