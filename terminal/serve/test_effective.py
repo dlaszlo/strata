@@ -125,3 +125,124 @@ class ExpertPlacementTests(unittest.TestCase):
 
     def test_vision_logs_do_not_supply_expert_placement(self):
         self.assertNotIn("placement.expert_counts", observe(*QWEN4_LOG, ready={"vision_reader": "other"}))
+
+
+class EngineReportedCardTests(unittest.TestCase):
+    """strata-inkling and the qwen35moe engine report their cards in INFO lines before READY (measured runs)."""
+
+    INKLING_SPLIT = [
+        "INFO device_pci_0=0000:05:00.0 device_stage_0=1 device_layers_0=14-23 device_experts_0=1280\n",
+        "INFO device_pci_1=0000:01:00.0 device_stage_1=0 device_layers_1=0-13 device_experts_1=1792\n",
+    ]
+    INKLING_SPLIT_INFO = {"device_pci_0": "0000:05:00.0", "device_stage_0": 1, "device_layers_0": "14-23",
+                          "device_experts_0": 1280, "device_pci_1": "0000:01:00.0", "device_stage_1": 0,
+                          "device_layers_1": "0-13", "device_experts_1": 1792}
+
+    def test_inkling_layer_split_counts_and_stages_from_info(self):
+        values = observe(info=self.INKLING_SPLIT_INFO, protocol=self.INKLING_SPLIT)
+        self.assertEqual(values["placement.expert_counts"]["effective"], {"CUDA0": 1280, "CUDA1": 1792})
+        self.assertEqual(values["placement.expert_counts"]["evidence"], [f"{PROTOCOL}:1", f"{PROTOCOL}:2"])
+        self.assertEqual(values["placement.stages"]["effective"], [
+            {"stage": 0, "layer_start": 0, "layer_end": 13, "engine_ordinal": 1},
+            {"stage": 1, "layer_start": 14, "layer_end": 23, "engine_ordinal": 0}])
+        self.assertEqual(values["placement.stages"]["evidence"], [f"{PROTOCOL}:2", f"{PROTOCOL}:1"])
+
+    def test_reported_counts_win_over_log_lines_and_keep_zeros(self):
+        # the qwen35moe peer whose compute buffers did not fit: the log names its resident experts, the engine reports 0
+        log = ("strata-q36: CUDA1: 1024 experts, 1.58 GiB on the second card "
+               "(32 of 256 per layer, 600 MiB kept free there, after card 0's first 64)")
+        protocol = ["INFO expert_slots=2560 experts=10240 expert_cache_mib=4000\n",
+                    "INFO device_pci_0=0000:01:00.0 device_stage_0=0 device_layers_0=0-39 device_experts_0=2560\n",
+                    "INFO device_pci_1=0000:05:00.0 device_experts_1=0\n"]
+        info = {"expert_slots": 2560, "experts": 10240, "expert_cache_mib": 4000, "device_pci_0": "0000:01:00.0",
+                "device_stage_0": 0, "device_layers_0": "0-39", "device_experts_0": 2560,
+                "device_pci_1": "0000:05:00.0", "device_experts_1": 0}
+        values = observe(log, info=info, protocol=protocol)
+        self.assertEqual(values["placement.expert_counts"]["effective"], {"CUDA0": 2560, "CUDA1": 0})
+        # (the log line named CUDA1 first; the reported value replaced it in place)
+        self.assertEqual(values["placement.expert_counts"]["evidence"], [f"{PROTOCOL}:3", f"{PROTOCOL}:2"])
+        self.assertNotIn("placement.stages", values)   # one card runs layers: no split plan
+
+    def test_counts_from_the_native_manifest_keys_too(self):
+        native = {"engine": {"device_stage_0": "0", "device_experts_0": "7", "device_experts_2": "0"},
+                  "budgets": {}, "paths": []}
+        values = observe(native=native)
+        self.assertEqual(values["placement.expert_counts"]["effective"], {"CUDA0": 7, "CUDA2": 0})
+        self.assertEqual(values["placement.expert_counts"]["evidence"], [NATIVE])
+
+    def test_malformed_counts_are_ignored(self):
+        values = observe(info={"device_experts_0": "-3", "device_experts_1": "many", "device_experts_x": 4})
+        self.assertNotIn("placement.expert_counts", values)
+        # the server's own INFO parser stores "-3" as the int -3: a negative count is still no count
+        values = observe(info={"device_experts_0": -3})
+        self.assertNotIn("placement.expert_counts", values)
+
+    def test_log_stage_plan_wins_over_reported_layers(self):
+        values = observe(*QWEN4_LOG, info={"device_stage_0": 0, "device_layers_0": "0-4",
+                                           "device_stage_1": 1, "device_layers_1": "5-39"})
+        self.assertEqual(values["placement.stages"]["evidence"], [f"{LOG}:8"])
+        self.assertEqual(values["placement.stages"]["effective"][0]["layer_end"], 9)
+
+
+class DeviceStagePlanTests(unittest.TestCase):
+    def parse(self, engine):
+        from serve.server_parts.engines import parse_device_stages
+        return parse_device_stages(engine)
+
+    def test_two_and_three_stages(self):
+        self.assertEqual(self.parse({"device_stage_1": 0, "device_layers_1": "0-13",
+                                     "device_stage_0": "1", "device_layers_0": "14-23"}),
+                         [{"stage": 0, "layer_start": 0, "layer_end": 13, "engine_ordinal": 1},
+                          {"stage": 1, "layer_start": 14, "layer_end": 23, "engine_ordinal": 0}])
+        three = {"device_stage_2": 0, "device_layers_2": "0-9", "device_stage_3": 1, "device_layers_3": "10-29",
+                 "device_stage_1": 2, "device_layers_1": "30-39", "device_pci_1": "0000:01:00.0"}
+        self.assertEqual([row["engine_ordinal"] for row in self.parse(three)], [2, 3, 1])
+
+    def test_not_a_plan(self):
+        for engine in (
+            {},
+            {"device_stage_0": 0, "device_layers_0": "0-23"},                                     # one card
+            {"device_stage_0": 0, "device_layers_0": "0-9", "device_stage_1": 1, "device_layers_1": "11-23"},   # gap
+            {"device_stage_0": 0, "device_layers_0": "0-9", "device_stage_1": 2, "device_layers_1": "10-23"},   # stage 1 missing
+            {"device_stage_0": 0, "device_layers_0": "0-9", "device_layers_1": "10-23"},          # no stage
+            {"device_stage_0": 1, "device_layers_0": "10-23", "device_layers_1": "0-9"},          # no stage, the only defect
+            {"device_stage_0": 0, "device_layers_0": "0-9", "device_stage_1": 1, "device_layers_1": "x"},       # no range
+            {"device_stage_0": 0, "device_layers_0": "0-9", "device_stage_1": 1, "device_layers_1": "12-10"},   # backwards
+            {"device_stage_0": 0, "device_layers_0": "1-9", "device_stage_1": 1, "device_layers_1": "10-23"},   # not from 0
+        ):
+            with self.subTest(engine=engine):
+                self.assertIsNone(self.parse(engine))
+
+
+class RuntimeDeviceInfoTests(unittest.TestCase):
+    """The INFO lines as the server's own parser stores them, read by the runtime device check."""
+
+    def info(self, *lines):
+        from serve.server import StrataEngine
+
+        holder = type("Holder", (), {"info": {}})()
+        for line in lines:
+            StrataEngine._update_info(holder, line.rstrip("\n"))
+        return holder.info
+
+    def test_inkling_two_card_split_maps_every_selected_ordinal(self):
+        from serve.server_parts.buildcheck import runtime_devices
+
+        info = self.info(*EngineReportedCardTests.INKLING_SPLIT, "INFO cuda_compile_version=13000 cuda_runtime_version=13000")
+        self.assertEqual(info, {**EngineReportedCardTests.INKLING_SPLIT_INFO,
+                                "cuda_compile_version": 13000, "cuda_runtime_version": 13000})
+        self.assertEqual(runtime_devices(info, ["strata-inkling", "--gpus", "1,0", "--layer-split", "auto"]), [
+            {"engine_index": 0, "pci_bus_id": "0000:05:00.0", "stage": 1, "role": "helper"},
+            {"engine_index": 1, "pci_bus_id": "0000:01:00.0", "stage": 0, "role": "main"}])
+
+    def test_qwen36_peer_without_work_is_visible_with_zero_experts(self):
+        from serve.server_parts.buildcheck import runtime_devices
+
+        lines = ("INFO device_pci_0=0000:01:00.0 device_stage_0=0 device_layers_0=0-39 device_experts_0=2560",
+                 "INFO device_pci_1=0000:05:00.0 device_experts_1=0")
+        info = self.info(*lines)
+        self.assertEqual(runtime_devices(info, ["strata", "--native", "m.gguf", "--peer-device", "1"]), [
+            {"engine_index": 0, "pci_bus_id": "0000:01:00.0", "stage": 0, "role": "main"},
+            {"engine_index": 1, "pci_bus_id": "0000:05:00.0", "stage": None, "role": "visible"}])
+        values = observe(info=info, protocol=[line + "\n" for line in lines])
+        self.assertEqual(values["placement.expert_counts"]["effective"], {"CUDA0": 2560, "CUDA1": 0})

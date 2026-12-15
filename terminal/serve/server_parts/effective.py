@@ -74,8 +74,20 @@ def _expert_placement(line: str, primary: str) -> list[tuple[str, int]]:
     return []
 
 
+def device_expert_counts(engine):
+    """Routed experts per card as the engine reports them (device_experts_<n>, strata-inkling and the qwen35moe engine
+    in a measured run): {ordinal: count}, explicit zeros included."""
+    counts = {}
+    for key, value in engine.items():
+        if match := re.fullmatch(r"device_experts_(\d+)", str(key)):
+            value = number(value)
+            if type(value) is int and value >= 0:
+                counts[int(match[1])] = value
+    return counts
+
+
 def observe_settings(info, ready, native, log_text, protocol, log_path, protocol_path, native_path):
-    from serve.server_parts.engines import parse_engine_stage_line
+    from serve.server_parts.engines import parse_device_stages, parse_engine_stage_line
 
     values, allocations = {}, []
     info_refs, ready_ref, q36_slots = {}, protocol_path, None
@@ -188,6 +200,13 @@ def observe_settings(info, ready, native, log_text, protocol, log_path, protocol
                 put("drafting", "mtp", evidence, eligible=True)
 
     if not vision:
+        # An engine that reports its cards itself wins over its log lines: its count is the card's share at READY,
+        # 0 for a card that was asked for and does no work (a peer tier whose compute share could not start).
+        for gpu, count in device_expert_counts(engine_info).items():
+            experts[f"CUDA{gpu}"] = (count, info_refs.get(f"device_experts_{gpu}", native_path or protocol_path))
+        if "placement.stages" not in values and (stage_plan := parse_device_stages(engine_info)):
+            put("placement.stages", stage_plan, list(dict.fromkeys(
+                info_refs.get(f"device_layers_{row['engine_ordinal']}", native_path or protocol_path) for row in stage_plan)))
         # The startup manifest's total combines multiple caches and omits the peer tier.
         # The primary count also covers an empty cache, which emits no allocation line.
         primary_slots = (native or {}).get("budgets", {}).get("expert_slots_primary")
