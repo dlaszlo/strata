@@ -1120,3 +1120,8 @@ if(STRATA_BUILD_TESTS)
 else()
   message(STATUS "strata tests: OFF (STRATA_BUILD_TESTS=OFF)")
 endif()
+
+option(STRATA_BUILD_COMET "Native Comet-60B-A12B Q4_K_M engine" OFF)
+if(STRATA_BUILD_COMET)
+  add_subdirectory(src/comet)
+endif()
