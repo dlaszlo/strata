@@ -761,6 +761,8 @@ public:
             strata::ink::ink_alloc_throws() = true;
             struct LoadGuard { ~LoadGuard() { strata::ink::ink_alloc_throws() = false; } } load_guard;
             try {
+                model_.expert_profile_path = opts.expert_profile;
+                model_.expert_profile_save_path = opts.expert_profile_save;
                 loaded_ok = model_.load_from_model_file(mf, gpu_id_, peer_gpu_id, (float)opts.ep_split, build_screen, err,
                                                         min_reserve_bytes, gguf_detail::gguf_dequant_row_f32, gguf_detail::gguf_row_bytes,
                                                         opts.vram_experts_gb, opts.ram_experts_gb, opts.ssd_experts,
