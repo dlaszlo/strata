@@ -1,0 +1,242 @@
+{
+  "llama_cpp_commit": "39e0748777b8a47d1cf513f5f094fe7fc27f62df",
+  "reference": "CPU vocab-only, preserve_reasoning=true, add_special=true for rendered prompts",
+  "messages": {
+    "system": {
+      "role": "system",
+      "content": "Egy rövid választ kérek."
+    },
+    "user": {
+      "role": "user",
+      "content": " Számold ki: 2 + 2.\t\n"
+    },
+    "assistant": {
+      "role": "assistant",
+      "content": "Négy.",
+      "reasoning_content": "Összeadok."
+    },
+    "followup": {
+      "role": "user",
+      "content": "És 3 + 4?"
+    },
+    "call": {
+      "role": "assistant",
+      "content": "",
+      "reasoning_content": "Ellenőrzöm.",
+      "tool_calls": [
+        {
+          "id": "sum-1",
+          "type": "function",
+          "function": {
+            "name": "összead",
+            "arguments": "{\"x\":\"árvíz\",\"y\":{\"z\":2}}"
+          }
+        }
+      ]
+    },
+    "result": {
+      "role": "tool",
+      "tool_call_id": "sum-1",
+      "content": "{\"válasz\":4}"
+    }
+  },
+  "tools": [
+    {
+      "type": "function",
+      "function": {
+        "name": "összead",
+        "description": "Két szám összege.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "x": {
+              "type": "string",
+              "enum": [
+                "árvíz",
+                "tükör"
+              ]
+            },
+            "y": {
+              "type": "object",
+              "properties": {
+                "z": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "required": [
+            "x",
+            "y"
+          ]
+        }
+      }
+    }
+  ],
+  "cases": [
+    {
+      "case": "case transitions",
+      "input": {
+        "text": "HTTPServer simpleXML helloWorld ABCdef ABCóé dÉL éÉ aÉAbb ÉAba",
+        "special": true
+      },
+      "tokens": 22,
+      "token_sha256": "c04e06378d21e48f7e7350d373c67f7c62730b29384ff72ee826e5f49faf7586"
+    },
+    {
+      "case": "Hungarian",
+      "input": {
+        "text": "Árvíztűrő TÜKÖRFÚRÓGÉP! SziaBudapest, ŐrÜlt HŰtőHáz 12345.",
+        "special": true
+      },
+      "tokens": 43,
+      "token_sha256": "72179c1c071d3142ce9e9d540b326aa355d082e577ef03101db4491daf991847"
+    },
+    {
+      "case": "whitespace",
+      "input": {
+        "text": "\n\n\r\n\t  hello  /\n\r\nXYZ   \t\r      world.  \t",
+        "special": true
+      },
+      "tokens": 25,
+      "token_sha256": "c82148a08a365db5f6d7d1d0d16616f3e7a583286c3ab4d3d75fb67cfe79c733"
+    },
+    {
+      "case": "mixed Unicode",
+      "input": {
+        "text": "é İzCi Ελληνικά İı 中文、हिन्दी สวัสดี𝔄𝔯 👩🏽‍💻 ١٢Ⅳ",
+        "special": true
+      },
+      "tokens": 45,
+      "token_sha256": "b1991af08e2e279d6aada30e75f8a897d4780afb54882c0fa1af7087acbff807"
+    },
+    {
+      "case": "specials on",
+      "input": {
+        "text": "<s></s><|im_start|>user\nÁrvíz<|im_end|><think></think><tool_call></tool_call>",
+        "special": true
+      },
+      "tokens": 13,
+      "token_sha256": "a13679ed0d75dba0edc227223c5a6c4f61b636707e7c201e81fba9e52ed9bafa"
+    },
+    {
+      "case": "specials off",
+      "input": {
+        "text": "<s></s><|im_start|>user\nÁrvíz<|im_end|><think></think><tool_call></tool_call>",
+        "special": false
+      },
+      "tokens": 25,
+      "token_sha256": "3da3419c51aa2ab48058fa04919dd01688420cdba268604333017ef5ea556726"
+    },
+    {
+      "case": "thinking on",
+      "input": {
+        "messages": [
+          "user"
+        ]
+      },
+      "tokens": 29,
+      "token_sha256": "f2f86d767452622f7ea932f370808f6938152a819cb80008a0fe0c43a1288213",
+      "prompt_sha256": "e6fb52752cbaed534c43efdbd7b1b4adfbbfb1f9ee3b3e4a76a6ede66b0eb129"
+    },
+    {
+      "case": "thinking off",
+      "input": {
+        "messages": [
+          "user"
+        ],
+        "thinking": false
+      },
+      "tokens": 29,
+      "token_sha256": "2fd4296f811ce38e0f1d9a500358c88c1daf8222d6bcc0c8cc2fb2ee5ddd9691",
+      "prompt_sha256": "bd5ac4bbc98d018ed1ebca2c2ab97320f667532e9873b4519e149cdcf693f59b"
+    },
+    {
+      "case": "medium effort",
+      "input": {
+        "messages": [
+          "user"
+        ],
+        "medium_effort": true
+      },
+      "tokens": 36,
+      "token_sha256": "6b9f37e410375d4fe4e1aa0eec745a0d2813f72aeb061febf712f7e90efd4ee8",
+      "prompt_sha256": "b77633fee2a9efa2fc26f81d8da200a02339220975bc66c1ce9da6fd05344061"
+    },
+    {
+      "case": "history reasoning",
+      "input": {
+        "messages": [
+          "system",
+          "user",
+          "assistant",
+          "followup"
+        ]
+      },
+      "tokens": 67,
+      "token_sha256": "b5069bb336725d6cc84d9bfbf2f25cfe4dd6bfaf3dff54e82f3768ad64cc9f88",
+      "prompt_sha256": "b79fba697b16cfad47a2f294f6c63b030431451251bcd79a511125698802d489"
+    },
+    {
+      "case": "history reasoning thinking off",
+      "input": {
+        "messages": [
+          "system",
+          "user",
+          "assistant",
+          "followup"
+        ],
+        "thinking": false
+      },
+      "tokens": 67,
+      "token_sha256": "d9e3e38d7c9433e55b8670e3e2ed08697bb23086317560dde9de9c2aadd1c91b",
+      "prompt_sha256": "91acbbb6f3be03fcb4a0865eb0cecf1307e85c633f176add2df94c37bdd9f6f0"
+    },
+    {
+      "case": "tool schema",
+      "input": {
+        "messages": [
+          "system",
+          "user"
+        ],
+        "tools": true
+      },
+      "tokens": 341,
+      "token_sha256": "edf1640537c03d807a0fca60d720ba5454a421ff6fd18ae7076cad3e6998a855",
+      "prompt_sha256": "dee32cbab6c8d9a943a5cbdbf06d1e1e83b6bc0c69be4ae9777396a69c7b644b"
+    },
+    {
+      "case": "tool history",
+      "input": {
+        "messages": [
+          "system",
+          "user",
+          "call",
+          "result",
+          "followup"
+        ],
+        "thinking": false,
+        "tools": true
+      },
+      "tokens": 423,
+      "token_sha256": "a5f9d16fcc400635b5ae80f1a7b2f4e7fdb46489fd212ec69e14d0ba206d5a0f",
+      "prompt_sha256": "d234b768499ac9cb053936fc748ed7b04408269726af761bef1601fba0c7e9ef"
+    },
+    {
+      "case": "tool result last",
+      "input": {
+        "messages": [
+          "system",
+          "user",
+          "call",
+          "result"
+        ],
+        "thinking": false,
+        "tools": true
+      },
+      "tokens": 410,
+      "token_sha256": "b304c3b2ce701baf9ee5b02379574baf5f2426461d728c50cb1a02e020a92e10",
+      "prompt_sha256": "aae43df9884b1434bd681de784adefb5d235bbba6488adfd6f6d670a25dda506"
+    }
+  ]
+}

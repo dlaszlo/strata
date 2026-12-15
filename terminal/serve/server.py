@@ -342,6 +342,7 @@ from serve.mcp import McpCancelled, hub_from_config, resolve_image_results  # no
 from serve import appendlog  # noqa: E402
 from serve.hy4_flash_pictures import Hy4FlashPictures
 from serve import runconfig  # noqa: E402
+from serve import comet_kind  # noqa: E402
 from serve import expert_heat  # noqa: E402
 from serve import commit_limit  # noqa: E402
 from serve import oomd_pacer  # noqa: E402
@@ -883,7 +884,7 @@ class StrataEngine:
     def __init__(self, exe: str, args: list[str], cwd: str | None = None, log: str | None = None,
                  env: dict | None = None, lazy: bool = False, cpus: list[int] | None = None, _attempt: int = 0,
                  retry_args: list[str] | None = None, retry_vram_args: list[str] | None = None,
-                 inkling: bool = False, *, measurement=None, engine_role=None, launch_reason=None):
+                 inkling: bool = False, *, comet: bool = False, measurement=None, engine_role=None, launch_reason=None):
         # #6984: the start retries below re-enter this __init__ with ten positional values, and restart() re-enters it
         # from self.spawn: this engine keeps the shape hint it was built with instead of losing it on the way.
         inkling = bool(inkling) or getattr(self, "_shape_inkling", False)
@@ -906,15 +907,16 @@ class StrataEngine:
         self.inkling_engine = inkling or inkling_kind.is_inkling_exe(exe)   # #6984: the config's arch (the model) says it too, not the exe name alone
         self._shape_inkling = inkling   # restart() and the retries below build again from this instance
         self.ling32_engine = ling32_kind.is_ling32_exe(exe)      # Ling-3.2-Air (serve/ling32_kind.py): one request at a time, a memory tier, no logprobs, no logit bias, no penalties
+        self.comet_engine = comet or getattr(self, "comet_engine", False)
         self.q4s_engine = qwen4_kind.is_strata_q4_exe(exe)       # the standalone strata-q4-lite (serve/qwen4_kind.py): Qwen4's .strata builds, the Ling line protocol, its own GEN keys, no logprobs / logit bias
         self.stat = {}                   # the last request's STAT line (Ling: lookahead hit rate, bytes per token, tok/s), see ling32_kind.parse_stat
         self.session_save_reclaim = '--session-save-reclaim' in args
-        paths = {k: v for k, v in zip(args, args[1:]) if k in ("--native", "--pack") or ((self.ling32_engine or self.q4s_engine) and k == "--model")}
+        paths = {k: v for k, v in zip(args, args[1:]) if k in ("--native", "--pack") or ((self.ling32_engine or self.q4s_engine or self.comet_engine) and k == "--model")}
         self.model_path = paths.get("--native") or paths.get("--model") or paths.get("--pack", "pack/full")
         self.log_path = log
         self.proc, self.pump, self.log = None, None, None
         self.ended, self.unloaded = True, True
-        ctx_flag = "--max-context" if "--max-context" in args else "--max-ctx" if "--max-ctx" in args else "--context"
+        ctx_flag = "--ctx" if self.comet_engine else "--max-context" if "--max-context" in args else "--max-ctx" if "--max-ctx" in args else "--context"
         self.max_context = int(args[args.index(ctx_flag) + 1]) if ctx_flag in args else 4096
         self.tail_role_token = inkling_dialect.tail_role_token_of(args)   # the engine's --tail-role-token (-1: none): where its prompt checkpoint sits (_slot_prefix)
         self.can_stop = False           # the engine honours a STOP line mid-request (READY <ctx> stop)
@@ -3057,8 +3059,17 @@ class StrataEngine:
         self.lp_lines = LPLines(cancel)
         carry = NO_LINE                  # a line read for a token's LP line, held until it is used
         # an image request takes the same sampling keys as text (#75: it used to decode greedily whatever was asked)
-        head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False), ling32=getattr(self, 'ling32_engine', False), split=getattr(self, 'split_engine', False), q4s=getattr(self, 'q4s_engine', False))} {embeddings}" if embeddings else \
-            f"GEN {int(max_new)}{self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False), ling32=getattr(self, 'ling32_engine', False), split=getattr(self, 'split_engine', False), q4s=getattr(self, 'q4s_engine', False))}"
+        if getattr(self, "comet_engine", False):
+            if embeddings or prefill_only:
+                raise ValueError("Comet serves text generation only")
+            keys = comet_kind.sampling_keys(sampling or {})
+        else:
+            keys = self.sampling_keys(sampling or {}, hy4=getattr(self, "hy4_engine", False),
+                                      inkling=getattr(self, "inkling_engine", False),
+                                      ling32=getattr(self, "ling32_engine", False),
+                                      split=getattr(self, "split_engine", False),
+                                      q4s=getattr(self, "q4s_engine", False))
+        head = f"GENI {int(max_new)}{keys} {embeddings}" if embeddings else f"GEN {int(max_new)}{keys}"
         if prefill_only:                                 # split serving (serve/split.py): read the prompt, make no token
             if embeddings or int(max_new) != 0:
                 raise ValueError("prefill_only is a text prompt and max_new 0")
@@ -4211,6 +4222,9 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True, dec
         if decisions is not None:
             decisions.append({"builder": builder})
 
+    if comet_kind.is_comet(cfg):
+        selected("comet")
+        return comet_kind.engine_args(cfg)
     if qwen4_kind.is_strata_build(cfg) and not cfg.get(qwen4_kind.SPLIT_MARK):        # a .strata build runs on the standalone strata-q4-lite: its own, short flag list (an unknown flag is exit 2)
         selected("qwen4_strata")
         return qwen4_kind.strata_engine_args(cfg, exe, announce=announce)
@@ -4512,6 +4526,8 @@ def ordered_gpus(cfg: dict, scores=None, vrams=None, archs=None, *, report=None)
 
     if len(gl) < 2:
         return result(gl, "fewer_than_two_cards")
+    if comet_kind.is_comet(cfg):
+        return result(gl, "configured_order")
     if cfg.get("gpu_order") == "as_given" or gpu_roles_active(cfg):
         return result(gl, "configured_order")
     args = cfg.get("args") or []
@@ -4792,6 +4808,8 @@ def refuse_for_split(engine, req: dict) -> None:
     inkling_kind.refuse(engine, req)
     ling32_kind.refuse(engine, req)
     qwen4_kind.refuse(engine, req)
+    if getattr(engine, "comet_engine", False) is True:
+        comet_kind.refuse(req)
     if not getattr(engine, "split_engine", False):
         return
     if top_logprobs(req) is not None:
@@ -4938,6 +4956,8 @@ class Service:
         self.images = None                                # serve/images.py's ImageGen when the config has "images"
         self.restore_after_load = None                    # a session file an image job saved before it unloaded
         self.stop_ids = end_token_ids(tokenizer)
+        if getattr(template, "_is_comet", False) is True:
+            self.stop_ids |= {tokenizer.special_ids["eos"], tokenizer.special_tokens["</s>"]}
         self.hy4 = getattr(engine, "hy4_engine", False) is True      # the Hy4-Flash engine: its end tokens, its tagged texts that stay text in a message
         self.inkling = getattr(engine, "inkling_engine", False) is True   # the Inkling-2-Mini engine: its end tokens & channel tags
         self.ling32 = getattr(engine, "ling32_engine", False) is True    # the Ling-3.2-Air engine: its end tokens, its tagged texts that stay text in a message
@@ -9801,9 +9821,12 @@ def start_engine_or_fallback(cfg: dict, exe: str, effort_end: list[str] | None, 
     """Start the run config's engine. A config written for the all-cards split engine (strata_control/split_engine.py) carries the
     normal layer-split config under "split_fallback": if that engine refuses or fails to come up, say so in one plain line and start the
     normal one instead, so a start never fails because of the option. Any other config starts exactly as before."""
+    observed = {"measurement": measurement} if measurement is not None else {}
+    if comet_kind.is_comet(cfg):
+        return StrataEngine(exe, measured_engine_args(cfg, exe, measurement, "main"), cwd=cfg.get("cwd"),
+                            log=cfg.get("log"), env=env, lazy=lazy, comet=True, **observed)
     fb = cfg.get("split_fallback")
     extra = [*(effort_end or []), *loop_think_id_args(cfg, exe, tok)]
-    observed = {"measurement": measurement} if measurement is not None else {}
     try:
         return StrataEngine(exe, measured_engine_args(cfg, exe, measurement, "main") + extra, cwd=cfg.get("cwd"), log=cfg.get("log"), env=env, lazy=lazy,
                             retry_args=mtp_retry_args(cfg, exe, extra or None), retry_vram_args=nodraft_retry_args(cfg, exe, extra or None),
@@ -10346,7 +10369,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     if _ds:                                             # DeepSeek: this Strata no longer runs it; stop before the engine starts (retired.py)
         print(retired.server_line(_ds), flush=True)
         return 2
-    if a.config and a.engine == "strata" and not hy4_kind.is_hy4(cfg) and not inkling_kind.is_inkling(cfg) and not ling32_kind.is_ling32(cfg):     # (custom shape engines have no Flash-Next tuning knobs)
+    native_comet = a.engine == "strata" and comet_kind.is_comet(cfg)
+    if a.config and a.engine == "strata" and not native_comet and not hy4_kind.is_hy4(cfg) and not inkling_kind.is_inkling(cfg) and not ling32_kind.is_ling32(cfg):     # (custom shape engines have no Flash-Next tuning knobs)
         cfg = apply_saved_tuning(cfg)
     if measurement is not None:
         measurement.normalized_config("saved_tuning", cfg)
@@ -10422,24 +10446,35 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         Server((a.host, a.port), BaseHTTPRequestHandler).server_close()
     except OSError as e:
         ap.error(listen_problem(a.host, a.port, e))
-    if cfg:
+    if cfg and not native_comet:
         _autocorrect_shape_config(cfg)
     if cfg.get("tokenizer"):
         a.tokenizer = cfg["tokenizer"]
     tok = ByteTokenizer()
     tcfg = {}
     tpath = Path(a.tokenizer)
-    if a.engine == "strata" and not (tpath / "vocab.json").exists():
+    template = None
+    if native_comet:
+        try:
+            args = comet_kind.engine_args(cfg)
+            tpath = Path(cfg.get("cwd") or ".") / args[args.index("--model") + 1]
+            if measurement is not None:
+                measurement.verify_inputs(["--model", str(tpath)], ".")
+            tok, template = comet_kind.load_assets(tpath)
+            tcfg = {"pre": tok.pre, "special_ids": tok.special_ids}
+        except (OSError, ValueError) as e:
+            ap.error(str(e))
+    if a.engine == "strata" and not native_comet and not (tpath / "vocab.json").exists():
         if measurement is None or measurement.build_context is None:
             _ensure_shape_tokenizer(cfg, tpath, **observed_launch)
-    if a.engine == "strata" and not (tpath / "vocab.json").exists():
+    if a.engine == "strata" and not native_comet and not (tpath / "vocab.json").exists():
         ap.error(f"the model's tokenizer is missing ({tpath / 'vocab.json'}); run setup again")
-    if measurement is not None and a.engine == "strata":
+    if measurement is not None and a.engine == "strata" and not native_comet:
         selected_template = tpath / "chat_template.jinja"
         if not selected_template.is_file():
             selected_template = ROOT / "serve/chat_template.jinja"
         measurement.verify_inputs(["--tokenizer", str(tpath), "--chat-template-file", str(selected_template)], ".")
-    if (tpath / "vocab.json").exists():
+    if not native_comet and (tpath / "vocab.json").exists():
         import strata_tokenizer as ST
         vocab = json.loads((tpath / "vocab.json").read_text(encoding="utf-8"))
         tokens = [None] * len(vocab)
@@ -10534,7 +10569,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                 ap.error("each hy4-flash replica needs one distinct GPU")
         if not groups:  # start_replicas checks the per-engine budget on its own card group
             warn_budget_over_ram(engine_args(cfg, announce=False) if "args" in cfg else [])
-        note = None if groups else card_note(cfg, env)
+        note = None if groups or native_comet else card_note(cfg, env)
         if note:
             print(note, flush=True)
         arch_line = engine_arch_note(cfg)
@@ -10543,7 +10578,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         igpu_line = igpu_split_warning(cfg)
         if igpu_line:
             print(igpu_line, flush=True)
-        if not groups and layer_split_of(cfg):
+        if native_comet:
+            print(f"[strata] Comet CUDA devices (engine order): {env.get('CUDA_VISIBLE_DEVICES', 'driver default')}", flush=True)
+        elif not groups and layer_split_of(cfg):
             try:
                 split = layer_split_value(cfg)          # #644: before the (minutes-long) start
             except ValueError as e:
@@ -10570,8 +10607,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         except ValueError as e:
             raise SystemExit(f"[strata] config {e}")
         try:
-            effort_end = effort_end_args(cfg, exe, tok)  # #458
-            loop_think = loop_think_id_args(cfg, exe, tok)
+            effort_end = None if native_comet else effort_end_args(cfg, exe, tok)  # #458
+            loop_think = [] if native_comet else loop_think_id_args(cfg, exe, tok)
         except ValueError as e:
             raise SystemExit(f"[strata] config {e}")
         from serve import split as split_mod
@@ -10607,7 +10644,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             delay_s=getattr(a, "script_delay", 0.0) or 0.0), None, {}
     # the model's own chat template (exported with its tokenizer), else the original model's
     tpl = tpath / "chat_template.jinja"
-    svc = Service(engine, tok, ChatTemplate(tpl if tpl.exists() else ROOT / "serve/chat_template.jinja"),
+    svc = Service(engine, tok, template or ChatTemplate(tpl if tpl.exists() else ROOT / "serve/chat_template.jinja"),
                   model_name=default_model_name(cfg), vision=vision,
                   sampling_defaults=sampling_defaults,
                   fit_max_tokens=a.fit_max_tokens or (not a.no_fit_max_tokens and cfg.get("fit_max_tokens") is not False),
@@ -10620,7 +10657,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     svc.queue_timeout_s = float(queue_timeout) if queue_timeout is not None else None
     if a.engine == "strata":                            # the model card's sampling when nothing else is said (see MODEL_CARD_SAMPLING)
         svc.model_arch = cfg.get("arch") or "qwen4exp"
-        svc.set_family("hy4" if svc.hy4 else "inkling2" if svc.inkling else "ling32" if svc.ling32 else "hy4-flash" if svc.model_arch == "hy4-flash"
+        svc.set_family("comet" if native_comet else "hy4" if svc.hy4 else "inkling2" if svc.inkling else "ling32" if svc.ling32 else "hy4-flash" if svc.model_arch == "hy4-flash"
                        else "qwen4" if (qwen4_kind.is_qwen4(cfg) or getattr(svc.template, "_is_qwen4", False)) else None)
         if svc.hy4:
             svc._force_text = hy4_dialect.force_text
