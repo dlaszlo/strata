@@ -58,6 +58,7 @@ struct Options {
             if (key=="--time-prefill") prompt.timing=toggle();
             else if (key=="--tc-dense") prompt.dense=toggle();
             else if (key=="--tc-moe") prompt.moe=toggle();
+            else if (key=="--tc-attn") prompt.attention=toggle();
             else if (key=="--model") model=val;
             else if (key=="--ctx") ctx=number(val);
             else if (key=="--generate") generate=number(val);
@@ -151,7 +152,7 @@ struct Engine {
             routes.open(o.routes);
             if (!routes) throw std::runtime_error("cannot open route trace");
         }
-        if (o.prompt.moe || o.prompt.dense) {
+        if (o.prompt.moe || o.prompt.dense || o.prompt.attention) {
             cudaDeviceProp prop{};
             check(cudaGetDeviceProperties(&prop,0));
             if (prop.major<8) throw std::invalid_argument("Comet Tensor Core prefill needs sm_80+");

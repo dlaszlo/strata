@@ -6,6 +6,7 @@
 #include "placement.hpp"
 #include "prompt_timing.hpp"
 #include "prompt_dense.cuh"
+#include "prompt_attention.cuh"
 #include "prompt_options.hpp"
 
 namespace strata::comet {
@@ -154,7 +155,9 @@ struct PromptBatch {
                 project(b.k,n,norm,proj+4096,4096,4608);
                 project(b.v,n,norm,proj+4352,4096,4608);
                 timing.boundary(PromptTiming::Attention);
-                attend_batch(e.cache[i],e.opts.ctx,e.pos,n,proj,proj+4096,proj+4352,y,
+                const auto attention=options.attention && n>=96 ?
+                    attention_detail::attend_flash : attend_batch;
+                attention(e.cache[i],e.opts.ctx,e.pos,n,proj,proj+4096,proj+4352,y,
                              4608,4608,4608,4096,nullptr);
                 timing.boundary(PromptTiming::Dense);
                 project(b.o,n,y,proj);
