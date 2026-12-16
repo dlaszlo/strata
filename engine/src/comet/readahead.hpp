@@ -1,6 +1,7 @@
 #pragma once
 #include "model.hpp"
 
+#include <algorithm>
 #include <fstream>
 #include <sys/mman.h>
 #include <thread>
@@ -26,11 +27,18 @@ inline std::jthread warm_mapping(const Model& model) {
     const auto total=file.file_size();
     if (room_for_model(total)) {
         return std::jthread([data,total](std::stop_token stop) {
-            constexpr uint64_t chunk=64ull<<20;
+            // Submit ahead of the synchronous mapping walk. A single
+            // fault at a time leaves the drive waiting for the CPU.
+            constexpr uint64_t chunk=64ull<<20, ahead=256ull<<20, request=128ull<<10;
+            uint64_t next=0;
             for (uint64_t off=0;off<total && !stop.stop_requested();off+=chunk) {
                 if (off%(1ull<<30)==0 && !room_for_model(total-off)) break;
-                if (madvise(const_cast<uint8_t*>(data+off),std::min(chunk,total-off),MADV_POPULATE_READ))
-                    break;
+                for (; next<std::min(total,off+ahead); next+=request) {
+                    if (madvise(const_cast<uint8_t*>(data+next),std::min(request,total-next),
+                                MADV_WILLNEED)) return;
+                }
+                if (madvise(const_cast<uint8_t*>(data+off),std::min(chunk,total-off),
+                            MADV_POPULATE_READ)) break;
             }
         });
     }
