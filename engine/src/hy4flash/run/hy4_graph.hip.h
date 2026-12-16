@@ -2487,6 +2487,7 @@ public:
         void* mws = T <= 8 ? moe_ws_dec : moe_ws;
         if (pf_active(T)) {
             const int ml = il - 1;
+            d_zcpu_dirty = true;  // the batches and the CPU part below leave partial sums in d_zcpu: a decode layer without host misses must clear it, not add them
             const bool do_pf_cpu = has_pf_cpu && !pf_use_gather(T);
             const bool need_cpu_pass = has_cold || do_pf_cpu;
             const bool need_idx_host = need_cpu_pass || pf_use_gather(T) || (vcache_nslots > 1 && !vcache_frozen);
