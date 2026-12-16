@@ -155,6 +155,7 @@ struct Engine {
     std::ofstream routes;
     std::unique_ptr<Placement> placement;
     std::unique_ptr<PromptBatch> wide;
+    PlacementStats decode_start{};
 
     explicit Engine(const Options& o) : opts(o),model(o.model) {
         if (!o.routes.empty()) {
@@ -390,6 +391,7 @@ struct Engine {
         return 0;
     }
     void checkpoint(const std::vector<int>& prompt,const float* last) {
+        if (opts.prompt.enabled()) decode_start=placement->stats();
         if (!saved_hidden) return;
         for (int i=0;i<88;i++)
             if (state[i]) copy(boundary[i],state[i],state_size);
@@ -399,6 +401,14 @@ struct Engine {
     }
     void finish(bool ok) {
         valid=ok && saved_hidden && history.size()==size_t(pos);
+        if (opts.prompt.enabled()) {
+            const auto& end=placement->stats();
+            std::fprintf(stderr,"comet_decode accepted=%d proposed=%d",accepted,proposed);
+            for (int d=0;d<3;d++)
+                std::fprintf(stderr," %s_picks=%llu",d==0?"gpu0":d==1?"gpu1":"host",
+                             static_cast<unsigned long long>(end.picks[d]-decode_start.picks[d]));
+            std::fputc('\n',stderr);
+        }
     }
     const float* advance(int token,int remaining) {
         const float* result=step(token,remaining);
