@@ -99,9 +99,19 @@ static __global__ void convolve_rows(const float* history, const float* z, const
 // Compute the time step and decay just once per head per row. The first
 // 40 blocks also update the history, including tiles shorter than three.
 static __global__ void prepare(float* history, const float* z, const float* dt_bias,
-                               const float* a, float2* steps, int n) {
+                               const float* a, float2* steps, int n, float* snapshots) {
     const int i=blockIdx.x*256+threadIdx.x;
     if (i<10240) {
+        // Keep the original three convolution rows available until the
+        // earlier speculative boundaries have been materialized.
+        if (snapshots) for (int end=1;end<n;end++) {
+            auto* dst=snapshots+(end-1)*state_size+8192*128;
+#pragma unroll
+            for (int j=0;j<3;j++) {
+                const int t=end-3+j;
+                dst[j*10240+i]=t<0 ? history[(t+3)*10240+i] : z[t*18560+8192+i];
+            }
+        }
 #pragma unroll
         for (int j=0;j<3;j++) {
             const int t=n-3+j;
@@ -122,7 +132,7 @@ static __global__ void prepare(float* history, const float* z, const float* dt_b
 // four-term lane reductions stay identical to the single-token scan.
 static __global__ void scan_rows(float* __restrict__ state, const float2* __restrict__ steps,
                                  const float* __restrict__ xbc, const float* d,
-                                 float* __restrict__ y, int n) {
+                                 float* __restrict__ y, int n, float* __restrict__ snapshots) {
     const int i=2*(blockIdx.x*8+threadIdx.x/32), lane=threadIdx.x%32;
     const int head=i/64;
     const float skip=d[head];
@@ -144,6 +154,10 @@ static __global__ void scan_rows(float* __restrict__ state, const float2* __rest
             const int k=lane+32*j;
             u[j]=__fmaf_rn(b[k],du,__fmul_rn(u[j],step.y));
             v[j]=__fmaf_rn(b[k],dv,__fmul_rn(v[j],step.y));
+            if (snapshots && t+1<n) {
+                snapshots[t*state_size+128*i+k]=u[j];
+                snapshots[t*state_size+128*(i+1)+k]=v[j];
+            }
             su+=u[j]*b[k+1024];
             sv+=v[j]*b[k+1024];
         }
@@ -160,20 +174,20 @@ static __global__ void scan_rows(float* __restrict__ state, const float2* __rest
 }
 } // namespace mamba_detail
 
-// Committed rows only. The caller supplies contiguous z, xbc, y and
+// The caller supplies contiguous z, xbc, y and
 // normalized matrices with respectively 18560, 10240, 8192 and 8192
 // columns. The beginning of normalized holds steps until scan_rows returns.
 inline void mamba_batch(float* state,const float* z,const float* conv,const float* bias,
                         const float* dt_bias,const float* a,const float* d,const float* group_norm,
-                        float* xbc,float* y,float* normalized,int n,cudaStream_t stream) {
+                        float* xbc,float* y,float* normalized,int n,cudaStream_t stream,float* snapshots=nullptr) {
     if (n<1 || n>2048) throw std::invalid_argument("invalid Comet Mamba batch");
     float* history=state+8192*128;
     auto* steps=reinterpret_cast<float2*>(normalized);
     constexpr int slice=mamba_detail::slice;
     mamba_detail::convolve_rows<<<dim3(40,(n+slice-1)/slice),256,0,stream>>>(
         history,z,conv,bias,xbc,n);
-    mamba_detail::prepare<<<n<80 ? 40 : (n+1)/2,256,0,stream>>>(history,z,dt_bias,a,steps,n);
-    mamba_detail::scan_rows<<<512,256,0,stream>>>(state,steps,xbc,d,y,n);
+    mamba_detail::prepare<<<n<80 ? 40 : (n+1)/2,256,0,stream>>>(history,z,dt_bias,a,steps,n,snapshots);
+    mamba_detail::scan_rows<<<512,256,0,stream>>>(state,steps,xbc,d,y,n,snapshots);
     gate<<<dim3(32,n),256,0,stream>>>(z,y);
     rms<<<dim3(8,n),256,0,stream>>>(y,group_norm,normalized);
 }

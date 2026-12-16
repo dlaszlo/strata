@@ -49,14 +49,24 @@ struct PromptBatch {
     }
 
     template<class Engine>
-    void experts(Engine& e,int i,int n) {
+    void experts(Engine& e,int i,int n,bool verify) {
         auto& b=e.model.blocks[i];
         constexpr int stride=sizeof(Routing)/sizeof(float);
         project(b.reduce,n,norm,routing->latent,4096,stride);
         project(b.router,n,norm,proj);
         route<<<n,32>>>(proj,b.correction.device,routing);
-        prompt_detail::gather_ids<<<n,32>>>(routing,device_ids);
-        ensure(cudaMemcpy(ids.data(),device_ids,size_t(n)*22*sizeof(int),cudaMemcpyDeviceToHost));
+        if (verify) {
+            // Small windows should keep both resident caches and the CPU
+            // lane. Only their dense projections and scan are batched here.
+            ensure(cudaMemcpy(e.host_routes.data(),routing,n*sizeof(Routing),cudaMemcpyDeviceToHost));
+            for (int t=0;t<n;t++) {
+                std::copy_n(e.host_routes[t].ids,22,ids.data()+t*22);
+                std::copy_n(e.host_routes[t].latent,1024,e.latent.data()+t*1024);
+            }
+        } else {
+            prompt_detail::gather_ids<<<n,32>>>(routing,device_ids);
+            ensure(cudaMemcpy(ids.data(),device_ids,size_t(n)*22*sizeof(int),cudaMemcpyDeviceToHost));
+        }
         if (e.routes.is_open()) {
             for (int t=0;t<n;t++) {
                 e.routes << i;
@@ -67,7 +77,12 @@ struct PromptBatch {
         project(b.shared_up,n,norm,tmp);
         relu_squared<<<21*n,256>>>(tmp);
         project(b.shared_down,n,tmp,mixed);
-        e.placement->run_prompt(i,n,routing->latent,stride,ids.data(),raw);
+        if (verify) {
+            e.placement->run_batch(i,n,e.latent.data(),ids.data(),e.rows.data());
+            ensure(cudaMemcpy(raw,e.rows.data(),size_t(n)*22*1024*sizeof(float),cudaMemcpyHostToDevice));
+        } else {
+            e.placement->run_prompt(i,n,routing->latent,stride,ids.data(),raw);
+        }
         combine<<<dim3(4,n),256>>>(raw,routing,y);
         project(b.expand,n,y,proj);
         add<<<16*n,256>>>(proj,mixed);
@@ -90,9 +105,13 @@ struct PromptBatch {
     }
 
     template<class Engine>
-    const float* run(Engine& e,const int* tokens,int n,bool last_only,bool final) {
+    const float* run(Engine& e,const int* tokens,int n,bool last_only,bool final,bool verify=false) {
         if (n<1 || n>e.opts.prefill || e.pos+n>e.opts.ctx || (!last_only && n>e.limit))
             throw std::out_of_range("invalid wide prompt tile");
+        if (verify && (n>e.opts.mtp+1 || last_only || !final))
+            throw std::out_of_range("invalid verification tile");
+        for (int t=0;t<n;t++) if (tokens[t]<0 || tokens[t]>=131072)
+            throw std::out_of_range("invalid token");
         if (e.opts.kv_lend) e.placement->reserve_kv(kv_bytes(e.pos+n,false)/2);
         for (int t=0;t<n;t++) embed(e.model.embedding.device,tokens[t],x+t*4096,nullptr);
         for (int i=0;i<88;i++) {
@@ -101,7 +120,7 @@ struct PromptBatch {
             if (b.kind==Kind::Mamba) {
                 project(b.in,n,norm,proj);
                 mamba_batch(e.state[i],proj,b.conv.device,b.bias.device,b.dt.device,b.a.device,b.d.device,
-                            b.group.device,mixed,y,tmp,n,nullptr);
+                            b.group.device,mixed,y,tmp,n,nullptr,verify ? e.snapshot[i] : nullptr);
                 project(b.out,n,tmp,proj);
             } else if (b.kind==Kind::Attention) {
                 project(b.q,n,norm,proj,4096,4608);
@@ -111,7 +130,7 @@ struct PromptBatch {
                              4608,4608,4608,4096,nullptr);
                 project(b.o,n,y,proj);
             } else {
-                experts(e,i,n);
+                experts(e,i,n,verify);
             }
             add<<<16*n,256>>>(x,proj);
             if (!e.opts.trace.empty()) for (int t=0;t<n;t++) {
@@ -120,7 +139,7 @@ struct PromptBatch {
             }
             ensure(cudaGetLastError());
         }
-        float* hidden=y+4096;
+        float* hidden=verify ? e.hidden : y+4096;
         rms<<<dim3(1,n),1024>>>(x,e.model.norm.device,hidden);
         if (final) {
             const int start=last_only ? n-1 : 0;
@@ -132,7 +151,7 @@ struct PromptBatch {
             }
             ensure(cudaMemcpy(e.logits.data(),e.scores,size_t(n-start)*131072*4,cudaMemcpyDeviceToHost));
         }
-        if (e.opts.mtp) seed_draft(e,tokens,n);
+        if (!verify && e.opts.mtp) seed_draft(e,tokens,n);
         ensure(cudaGetLastError());
         e.pos+=n;
         e.load_row(0);
