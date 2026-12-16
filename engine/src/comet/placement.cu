@@ -186,7 +186,7 @@ struct Card {
     }
 };
 
-// One entry per requested token/rank. Entries of the same expert stay
+// Group token/rank pairs by expert. Entries of the same expert stay
 // adjacent so consecutive blocks can reuse packed rows from L2. Each
 // upload stream owns its own weight slots, reused strictly in stream order.
 struct PromptWork {
@@ -258,17 +258,25 @@ struct PromptWork {
         if (up+down > max_body) throw std::logic_error("oversize prompt expert");
         plan.clear();
         std::vector<int> missing;
+        auto group=[&](int id,const Byte* a,const Byte* b) {
+            const auto& picks=slots[id];
+            for (size_t j=0;j<picks.size();j+=Job::batch) {
+                Job job{a,b,{}};
+                for (int k=0;k<Job::batch;k++)
+                    job.slots[k]=j+k<picks.size() ? picks[j+k] : -1;
+                plan.push_back(job);
+            }
+        };
         for (int id=0; id<experts; ++id) {
             if (slots[id].empty()) continue;
             if (owner[id]) missing.push_back(id);
-            else for (int i : slots[id])
-                plan.push_back({static_cast<const Byte*>(tables.up[layer][id]),
-                                static_cast<const Byte*>(tables.down[layer][id]),i});
+            else group(id,static_cast<const Byte*>(tables.up[layer][id]),
+                       static_cast<const Byte*>(tables.down[layer][id]));
         }
         int first = int(plan.size());
         for (size_t j=0; j<missing.size(); ++j) {
             const auto* p = stages[j/chunk%2].weights + (j%chunk)*(up+down);
-            for (int i : slots[missing[j]]) plan.push_back({p,p+up,i});
+            group(missing[j],p,p+up);
         }
         // The default stream has completed the router. Both independent
         // staging streams must see the same quantized activation and job list.
@@ -290,7 +298,7 @@ struct PromptWork {
                                           cudaMemcpyHostToDevice,stage.stream),"stream prompt up");
                     check(cudaMemcpyAsync(dst+up,static_cast<const Byte*>(b.down.host)+id*down,down,
                                           cudaMemcpyHostToDevice,stage.stream),"stream prompt down");
-                    last += int(slots[id].size());
+                    last += (int(slots[id].size())+Job::batch-1)/Job::batch;
                 }
                 launch(b.down.type,first,last,output,stage.stream);
                 first = last;
@@ -302,7 +310,7 @@ struct PromptWork {
             throw;
         }
         stats.prompt_upload_bytes += missing.size()*(up+down);
-        stats.prompt_slots += plan.size();
+        stats.prompt_slots += n*selected;
     }
 };
 
