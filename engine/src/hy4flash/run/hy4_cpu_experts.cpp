@@ -1499,6 +1499,71 @@ struct ColdStore {
     }
 };
 
+// Reader threads for CpuExperts::read_ranges_async: whole ranges of the .strata file into caller memory, split into pieces of at most
+// 1 MiB so the readers share a large range. A ticket counts its unfinished pieces; tickets are served in the order they were posted.
+struct RangeReader {
+    ColdStore* cs = nullptr;
+    std::mutex mu;
+    std::condition_variable cv_work, cv_done;
+    struct Piece { uint64_t off; uint8_t* dst; size_t len; int ticket; };
+    std::deque<Piece> q;
+    std::unordered_map<int, int> left;   // ticket -> pieces not yet read
+    std::unordered_map<int, bool> bad;   // ticket -> a piece failed
+    int next_ticket = 1;
+    bool stop = false;
+    std::vector<std::thread> th;
+    void start(ColdStore* c, int n) {
+        cs = c;
+        for (int i = 0; i < n; ++i)
+            th.emplace_back([this]() {
+                for (;;) {
+                    Piece p;
+                    {
+                        std::unique_lock<std::mutex> lk(mu);
+                        cv_work.wait(lk, [&]() { return stop || !q.empty(); });
+                        if (stop && q.empty()) return;
+                        p = q.front();
+                        q.pop_front();
+                    }
+                    const bool ok = cs->read_chunk(p.off, p.dst, p.len);
+                    std::lock_guard<std::mutex> lk(mu);
+                    if (!ok) bad[p.ticket] = true;
+                    if (--left[p.ticket] == 0) cv_done.notify_all();
+                }
+            });
+    }
+    int post(const std::vector<CpuExperts::FileRange>& rs) {
+        constexpr size_t kPiece = (size_t)1 << 20;
+        std::lock_guard<std::mutex> lk(mu);
+        const int t = next_ticket++;
+        int n = 0;
+        for (const auto& r : rs)
+            for (size_t o = 0; o < r.len; o += kPiece) {
+                q.push_back({r.off + o, r.dst + o, std::min(kPiece, r.len - o), t});
+                ++n;
+            }
+        left[t] = n;
+        cv_work.notify_all();
+        return t;
+    }
+    bool wait(int t) {
+        std::unique_lock<std::mutex> lk(mu);
+        cv_done.wait(lk, [&]() { auto it = left.find(t); return it == left.end() || it->second == 0; });
+        left.erase(t);
+        const bool failed = bad.count(t) != 0;
+        bad.erase(t);
+        return !failed;
+    }
+    ~RangeReader() {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            stop = true;
+        }
+        cv_work.notify_all();
+        for (auto& x : th) x.join();
+    }
+};
+
 struct CpuExperts::Impl {
     // ---- model
     int nlayers = 0;
@@ -1541,6 +1606,8 @@ struct CpuExperts::Impl {
     std::vector<DirE> dir;
     uint64_t s4_off = 0;
     std::unique_ptr<ColdStore> cs;
+    std::unique_ptr<RangeReader> rr;       // read_ranges_async readers (destroyed before cs: declared after it)
+    int cold_readers = 8;
     std::vector<const uint8_t*> act_body;    // body pointer per active expert (arena, or cold slot)
     std::vector<int> act_slot;               // cold slot per active expert (-1 = resident)
     bool cold_job = false, wave_finished = false;
@@ -2767,6 +2834,8 @@ bool CpuExperts::Impl::set_cold(const std::vector<std::vector<bool>>& cold, std:
         else if (!std::strcmp(e, "fadvise")) mode = 2;
     }
     const int nslots = (int)std::max<size_t>(2, (cache_mb << 20) / maxsz);
+    rr.reset();  // its readers use the old store
+    cold_readers = readers;
     cs.reset(new ColdStore);
     if (!cs->open(path, maxsz, nslots, readers, mode, err)) {
         cs.reset();
@@ -2791,6 +2860,27 @@ bool CpuExperts::set_cold_experts(const std::vector<std::vector<bool>>& cold, st
 }
 bool CpuExperts::cold_expert(int layer, int e) const {
     return layer >= 0 && layer < p_->nlayers && e >= 0 && e < E && p_->recs[(size_t)layer * E + e].cold;
+}
+bool CpuExperts::cold_span(int layer, int e, uint64_t& file_off, uint32_t& body_bytes) const {
+    if (!cold_expert(layer, e)) return false;
+    const Rec& r = p_->recs[(size_t)layer * E + e];
+    file_off = r.file_off;
+    body_bytes = r.body_bytes;
+    return true;
+}
+int CpuExperts::read_ranges_async(const std::vector<FileRange>& ranges) {
+    Impl& I = *p_;
+    if (!I.cs) return -1;
+    if (!I.rr) {
+        I.rr = std::make_unique<RangeReader>();
+        I.rr->start(I.cs.get(), I.cold_readers);
+    }
+    return I.rr->post(ranges);
+}
+bool CpuExperts::read_ranges_wait(int ticket) {
+    Impl& I = *p_;
+    if (ticket <= 0 || !I.rr) return false;
+    return I.rr->wait(ticket);
 }
 uint64_t CpuExperts::ram_budget_bytes() {
 #ifdef _WIN32

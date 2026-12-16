@@ -367,6 +367,12 @@ public:
     hipStream_t st_vprom = nullptr;  // dedicated stream for async vcache H2D promotions so they never block st2 PCIe miss-sharing DMAs
     hipEvent_t ev_pf_copy[2] = {nullptr, nullptr}, ev_pf_done[2] = {nullptr, nullptr};
     bool ev_pf_done_set[2] = {false, false};
+    // cold experts of a gathered prefill chunk on the GPU (pinned arena): read from the SSD into h_bounce[], DMA'd and run as more batches
+    bool pf_cold_gpu = true;  // HY4_PF_COLD_GPU=0: the CPU computes them (reads through its slot cache)
+    hipEvent_t ev_cold_copy[2] = {nullptr, nullptr};  // the DMA out of h_bounce[i] finished (the buffer may be refilled)
+    bool ev_cold_copy_set[2] = {false, false};
+    uint64_t pf_cold_gpu_experts = 0, pf_cold_gpu_bytes = 0;
+    double t_pf_cold_read_wait = 0;  // host time blocked waiting for the SSD reads of the cold batches (layer sum)
     bool d_zcpu_dirty = true;
     bool pf_stream = false;
     int pf_min_T = 128;
@@ -629,6 +635,7 @@ public:
         for (int b = 0; b < 2; ++b) {
             HCK(hipEventCreateWithFlags(&ev_pf_copy[b], hipEventDisableTiming));
             HCK(hipEventCreateWithFlags(&ev_pf_done[b], hipEventDisableTiming));
+            HCK(hipEventCreateWithFlags(&ev_cold_copy[b], hipEventDisableTiming));
         }
         if (!ev_cal_a) {
             HCK(hipEventCreate(&ev_cal_a));
@@ -642,8 +649,12 @@ public:
         else if (pf_bounce && cpu.n_threads() >= 12) pf_cpu_frac = 0.20;
         if (getenv("HY4_DEC_PCIE_SHARE")) dec_pcie_share = std::max(0.0, std::min(1.0, atof(getenv("HY4_DEC_PCIE_SHARE"))));
         if (getenv("HY4_DEC_PCIE_MIN_CNT")) dec_pcie_min_cnt = std::max(1, atoi(getenv("HY4_DEC_PCIE_MIN_CNT")));
+        if (getenv("HY4_PF_COLD_GPU")) pf_cold_gpu = atoi(getenv("HY4_PF_COLD_GPU")) != 0;
         pf_stream = true;
         pf_build_groups(true);
+        if (has_cold && !pf_bounce && pf_cold_gpu)
+            fprintf(stderr, "[hybrid] prefill: the cold experts of a chunk of %d..%d tokens are read from the SSD into the pinned ring and computed on the GPU (HY4_PF_COLD_GPU=0: on the CPU)\n",
+                    pf_min_T, pf_gather_max_T - 1);
     }
     void pf_begin_chunk() {
         if (pf_vcache_ver != vcache_ver) pf_build_groups(false);
@@ -2489,7 +2500,8 @@ public:
             const int ml = il - 1;
             d_zcpu_dirty = true;  // the batches and the CPU part below leave partial sums in d_zcpu: a decode layer without host misses must clear it, not add them
             const bool do_pf_cpu = has_pf_cpu && !pf_use_gather(T);
-            const bool need_cpu_pass = has_cold || do_pf_cpu;
+            const bool cold_gpu = has_cold && pf_cold_gpu && pf_use_gather(T) && !pf_bounce;  // see the gather below
+            const bool need_cpu_pass = (has_cold && !cold_gpu) || do_pf_cpu;
             const bool need_idx_host = need_cpu_pass || pf_use_gather(T) || (vcache_nslots > 1 && !vcache_frozen);
             if (need_idx_host) {
                 if (need_cpu_pass) {
@@ -2509,6 +2521,9 @@ public:
                 // overlap the transfers and the GPU work of the batches. Without it, pf_pool (8 threads) packs into the pinned bounce ring and pipelines
                 // batch bi+1 packing while GPU executes batch bi; the CPU experts then start after the last batch (the packing threads would compete with them).
                 // The sums are the same either way: the same batches into zout_f in the same order, the CPU part added after the last batch.
+                // With a pinned arena the cold experts (on the SSD) run on the GPU too (cold_gpu, unless HY4_PF_COLD_GPU=0): their bodies are read into the
+                // pinned bounce buffers, which the direct path leaves free, while the arena batches run, and follow them as more batches. Only where they are
+                // computed changes (docs/DETERMINISTIC.md: an expert that is not on the card computed on the card); the CPU would read and compute them far slower.
                 const double t_g0 = now_s();
                 HCK(hipEventSynchronize(ev_hyb));
                 int ecnt[512] = {};
@@ -2552,6 +2567,48 @@ public:
                 gbatches.back().total_bytes = cur_off;
                 const int nb = (int)gbatches.size();
                 const bool direct = !pf_bounce;
+                // cold batches: active cold experts in file order, at most pf_cap bytes each, read into h_bounce[cb % nhb] (adjacent bodies in one range)
+                const int nhb = h_bounce[1] ? 2 : 1;
+                std::vector<std::vector<std::pair<int, size_t>>> cold_eo;
+                std::vector<std::vector<CpuExperts::FileRange>> cold_rd;
+                std::vector<size_t> cold_bytes;
+                std::vector<int> cold_ticket;
+                if (cold_gpu) {
+                    std::vector<std::pair<uint64_t, int>> cn;
+                    for (int e = 0; e < 512; ++e) {
+                        uint64_t fo = 0;
+                        uint32_t bb = 0;
+                        if (ecnt[e] > 0 && cold_flag[(size_t)ml * 512 + e] && cpu.cold_span(ml, e, fo, bb)) cn.push_back({fo, e});
+                    }
+                    std::sort(cn.begin(), cn.end());
+                    size_t off = 0;
+                    for (const auto& ce : cn) {
+                        uint64_t fo = 0;
+                        uint32_t bb = 0;
+                        (void)cpu.cold_span(ml, ce.second, fo, bb);
+                        const size_t sz = al(bb);
+                        if (cold_eo.empty() || (off + sz > pf_cap && off > 0)) {
+                            if (!cold_eo.empty()) cold_bytes.push_back(off);
+                            cold_eo.emplace_back();
+                            cold_rd.emplace_back();
+                            off = 0;
+                        }
+                        uint8_t* dst = h_bounce[(cold_eo.size() - 1) % nhb] + off;
+                        auto& rd = cold_rd.back();
+                        if (!rd.empty() && rd.back().off + rd.back().len == fo) rd.back().len += sz;
+                        else rd.push_back({fo, dst, sz});
+                        cold_eo.back().push_back({ce.second, off});
+                        off += sz;
+                        pf_cold_gpu_bytes += bb;
+                    }
+                    if (!cold_eo.empty()) cold_bytes.push_back(off);
+                    pf_cold_gpu_experts += cn.size();
+                    cold_ticket.assign(cold_eo.size(), 0);
+                    for (int cb = 0; cb < (int)cold_eo.size() && cb < nhb; ++cb) {  // start the reads now: they overlap the arena batches
+                        if (ev_cold_copy_set[cb]) HCK(hipEventSynchronize(ev_cold_copy[cb]));
+                        cold_ticket[cb] = cpu.read_ranges_async(cold_rd[cb]);
+                    }
+                }
                 if (direct && need_cpu_pass) {
                     t_cpu0 = now_s();
                     for (size_t i = 0; i < (size_t)T * 16; ++i) {
@@ -2600,6 +2657,44 @@ public:
                     HCK(hipMemcpyAsync(d_pf_dyn_table[b], tbl, 512 * sizeof(ExpertDev), hipMemcpyHostToDevice, st));
                     { PS _q(this, "moe_experts(pf_gather)"); moe_experts(st, g.d_sec4, d_pf_dyn_table[b], z_h, moe_idx, moe_w, bi == 0 ? zout_f : d_zcpu, T, mws); }
                     if (bi > 0) hipLaunchKernelGGL(k_add_inplace, dim3((nz + 255) / 256), dim3(256), 0, st, zout_f, (const float*)d_zcpu, nz);
+                    HCK(hipEventRecord(ev_pf_done[b], st));
+                    ev_pf_done_set[b] = true;
+                }
+                for (int cb = 0; cb < (int)cold_eo.size(); ++cb) {
+                    const int bi = nb + cb, b = bi % pf_nbuf, hb = cb % nhb;
+                    const double t_r0 = now_s();
+                    if (!cpu.read_ranges_wait(cold_ticket[cb])) {
+                        fprintf(stderr, "[hybrid] prefill: a cold expert read from the .strata file failed (layer %d); this chunk's result is invalid\n", ml);
+                    }
+                    t_pf_cold_read_wait += now_s() - t_r0;
+                    if (ev_pf_done_set[b]) HCK(hipStreamWaitEvent(st2, ev_pf_done[b], 0));
+                    HCK(hipMemcpyAsync(d_scratch[b], h_bounce[hb], cold_bytes[cb], hipMemcpyHostToDevice, st2));
+                    HCK(hipEventRecord(ev_pf_copy[b], st2));
+                    ev_pf_copy_set[b] = true;
+                    HCK(hipEventRecord(ev_cold_copy[hb], st2));
+                    ev_cold_copy_set[hb] = true;
+                    HCK(hipStreamWaitEvent(st, ev_pf_copy[b], 0));
+                    if (cb + nhb < (int)cold_eo.size()) {  // more cold batches than buffers: refill this one once its DMA is done
+                        HCK(hipEventSynchronize(ev_cold_copy[hb]));
+                        cold_ticket[cb + nhb] = cpu.read_ranges_async(cold_rd[cb + nhb]);
+                    }
+                    if (ev_pf_done_set[b]) HCK(hipEventSynchronize(ev_pf_done[b]));  // safe to overwrite h_pf_dyn_table[b]
+                    ExpertDev* tbl = h_pf_dyn_table[b];
+                    for (int e = 0; e < 512; ++e) {
+                        tbl[e] = h_experts[ml * 512 + e];
+                        tbl[e].pad = 1;
+                    }
+                    for (const auto& eo : cold_eo[cb]) {
+                        const ExpertRef& er = g.experts[(size_t)ml * 512 + eo.first];
+                        tbl[eo.first].body_off = (uint64_t)(uintptr_t)(d_scratch[b] + eo.second) - (uint64_t)(uintptr_t)g.d_sec4;
+                        tbl[eo.first].dn_off = er.dn_off;
+                        tbl[eo.first].gu_code = er.gu_code;
+                        tbl[eo.first].dn_code = er.dn_code;
+                        tbl[eo.first].pad = 0;
+                    }
+                    HCK(hipMemcpyAsync(d_pf_dyn_table[b], tbl, 512 * sizeof(ExpertDev), hipMemcpyHostToDevice, st));
+                    { PS _q(this, "moe_experts(pf_cold)"); moe_experts(st, g.d_sec4, d_pf_dyn_table[b], z_h, moe_idx, moe_w, d_zcpu, T, mws); }
+                    hipLaunchKernelGGL(k_add_inplace, dim3((nz + 255) / 256), dim3(256), 0, st, zout_f, (const float*)d_zcpu, nz);
                     HCK(hipEventRecord(ev_pf_done[b], st));
                     ev_pf_done_set[b] = true;
                 }
