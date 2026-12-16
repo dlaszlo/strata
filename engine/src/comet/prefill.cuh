@@ -131,6 +131,78 @@ struct PromptBatch {
     }
 
     template<class Engine>
+    void layer(Engine& e,int i,float* residual,int position,int n,bool verify,bool final) {
+        auto& b=e.model.blocks[i];
+        timing.boundary(PromptTiming::Dense);
+        rms<<<dim3(1,n),1024>>>(residual,b.norm.device,norm);
+        if (b.kind==Kind::Mamba) {
+            project(b.in,n,norm,proj);
+            timing.boundary(PromptTiming::Scan);
+            if (ssd && !verify && n>=256) {
+                // The expert output buffer is idle in recurrent layers.
+                ssd_detail::run(*ssd,reinterpret_cast<ssd_detail::Workspace*>(raw),e.state[i],
+                    proj,b.conv.device,b.bias.device,b.dt.device,b.a.device,b.d.device,
+                    b.group.device,mixed,y,tmp,n,nullptr);
+            } else {
+                mamba_batch(e.state[i],proj,b.conv.device,b.bias.device,b.dt.device,b.a.device,b.d.device,
+                            b.group.device,mixed,y,tmp,n,nullptr,verify ? e.snapshot[i] : nullptr);
+            }
+            timing.boundary(PromptTiming::Dense);
+            project(b.out,n,tmp,proj);
+        } else if (b.kind==Kind::Attention) {
+            project(b.q,n,norm,proj,4096,4608);
+            project(b.k,n,norm,proj+4096,4096,4608);
+            project(b.v,n,norm,proj+4352,4096,4608);
+            timing.boundary(PromptTiming::Attention);
+            const auto attention=options.attention && n>=96 ?
+                attention_detail::attend_flash : attend_batch;
+            attention(e.cache[i],e.opts.ctx,position,n,proj,proj+4096,proj+4352,y,
+                         4608,4608,4608,4096,nullptr);
+            timing.boundary(PromptTiming::Dense);
+            project(b.o,n,y,proj);
+        } else {
+            experts(e,i,n,verify || (e.opts.server && n<=e.limit),final);
+        }
+        add<<<16*n,256>>>(residual,proj);
+        if (!e.opts.trace.empty()) for (int t=0;t<n;t++) {
+            e.row=t;
+            e.trace("nemotron_h_block_out-"+std::to_string(i),residual+4096*t);
+        }
+        ensure(cudaGetLastError());
+    }
+
+    // Only whole tiles reach this path. Preserve the order of every
+    // recurrent update and the causal attention frontier within each layer.
+    template<class Engine>
+    void run_layers(Engine& e,const int* tokens,int count) {
+        const int n=e.opts.prefill;
+        if (count<n || count%n || count>options.span || e.pos+count>e.opts.ctx)
+            throw std::out_of_range("invalid layer reuse extent");
+        for (int t=0;t<count;t++) if (tokens[t]<0 || tokens[t]>=131072)
+            throw std::out_of_range("invalid token");
+        if (e.opts.kv_lend) e.placement->reserve_kv(kv_bytes(e.pos+count,false)/2);
+        timing.begin(e.pos,count);
+        if (bounds) prompt_detail::set_bounds<<<1,1>>>(bounds,n);
+        e.placement->with_layers(count,[&](float* rows) {
+            for (int t=0;t<count;t++)
+                embed(e.model.embedding.device,tokens[t],rows+size_t(t)*4096,nullptr);
+            for (int i=0;i<88;i++)
+                for (int first=0;first<count;first+=n)
+                    layer(e,i,rows+size_t(first)*4096,e.pos+first,n,false,false);
+            timing.boundary(PromptTiming::Draft);
+            if (e.opts.mtp) for (int first=0;first<count;first+=n) {
+                rms<<<dim3(1,n),1024>>>(rows+size_t(first)*4096,e.model.norm.device,y+4096);
+                seed_draft(e,tokens+first,n);
+                e.pos+=n;
+            }
+            else e.pos+=count;
+            ensure(cudaGetLastError());
+            timing.boundary(PromptTiming::Replace);
+        });
+        timing.finish();
+    }
+
+    template<class Engine>
     const float* run(Engine& e,const int* tokens,int n,bool last_only,bool final,bool verify=false) {
         if (n<1 || n>e.opts.prefill || e.pos+n>e.opts.ctx || (!last_only && n>e.limit))
             throw std::out_of_range("invalid wide prompt tile");
@@ -144,45 +216,7 @@ struct PromptBatch {
         if (bounds && n>=96) prompt_detail::set_bounds<<<1,1>>>(bounds,n);
         if (e.opts.kv_lend) e.placement->reserve_kv(kv_bytes(e.pos+n,false)/2);
         for (int t=0;t<n;t++) embed(e.model.embedding.device,tokens[t],x+t*4096,nullptr);
-        for (int i=0;i<88;i++) {
-            auto& b=e.model.blocks[i];
-            timing.boundary(PromptTiming::Dense);
-            rms<<<dim3(1,n),1024>>>(x,b.norm.device,norm);
-            if (b.kind==Kind::Mamba) {
-                project(b.in,n,norm,proj);
-                timing.boundary(PromptTiming::Scan);
-                if (ssd && !verify && n>=256) {
-                    // The expert output buffer is idle in recurrent layers.
-                    ssd_detail::run(*ssd,reinterpret_cast<ssd_detail::Workspace*>(raw),e.state[i],
-                        proj,b.conv.device,b.bias.device,b.dt.device,b.a.device,b.d.device,
-                        b.group.device,mixed,y,tmp,n,nullptr);
-                } else {
-                    mamba_batch(e.state[i],proj,b.conv.device,b.bias.device,b.dt.device,b.a.device,b.d.device,
-                                b.group.device,mixed,y,tmp,n,nullptr,verify ? e.snapshot[i] : nullptr);
-                }
-                timing.boundary(PromptTiming::Dense);
-                project(b.out,n,tmp,proj);
-            } else if (b.kind==Kind::Attention) {
-                project(b.q,n,norm,proj,4096,4608);
-                project(b.k,n,norm,proj+4096,4096,4608);
-                project(b.v,n,norm,proj+4352,4096,4608);
-                timing.boundary(PromptTiming::Attention);
-                const auto attention=options.attention && n>=96 ?
-                    attention_detail::attend_flash : attend_batch;
-                attention(e.cache[i],e.opts.ctx,e.pos,n,proj,proj+4096,proj+4352,y,
-                             4608,4608,4608,4096,nullptr);
-                timing.boundary(PromptTiming::Dense);
-                project(b.o,n,y,proj);
-            } else {
-                experts(e,i,n,verify || (e.opts.server && n<=e.limit),final);
-            }
-            add<<<16*n,256>>>(x,proj);
-            if (!e.opts.trace.empty()) for (int t=0;t<n;t++) {
-                e.row=t;
-                e.trace("nemotron_h_block_out-"+std::to_string(i),x+4096*t);
-            }
-            ensure(cudaGetLastError());
-        }
+        for (int i=0;i<88;i++) layer(e,i,x,e.pos,n,verify,final);
         timing.boundary(PromptTiming::Other);
         float* hidden=verify ? e.hidden : y+4096;
         rms<<<dim3(1,n),1024>>>(x,e.model.norm.device,hidden);

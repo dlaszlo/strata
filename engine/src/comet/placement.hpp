@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <vector>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 
@@ -20,6 +21,8 @@ struct KvPlane {
 // bytes counts requested packed bytes, including repeated uses.
 struct PlacementStats {
     uint64_t prompt_upload_bytes = 0, prompt_slots = 0;
+    uint64_t restored_bytes = 0;
+    double restore_ms = 0;
     // Durations on overlapping worker streams and the submitting CPU.
     double stage_pack_ms=0, stage_wait_ms=0, stage_copy_ms=0, stage_compute_ms=0;
     uint64_t replacements = 0, replacement_bytes = 0;
@@ -38,6 +41,10 @@ public:
     // Reload borrowed slots only when all target rows are disposable.
     void reset_loans();
     void reserve_kv(size_t used_per_plane);
+    // The callback may only run wide tiles. Restore the primary arena
+    // before returning or propagating an error.
+    void with_layers(int rows,const std::function<void(float*)>& fn);
+    void require_restored() const;
 
     // Single caller. Arrays are on the host. Emit 22 unweighted 1024-float
     // rows in selection order and return with device 0 current.

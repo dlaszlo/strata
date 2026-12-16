@@ -5,6 +5,7 @@
 #include "prompt_experts.cuh"
 #include <type_traits>
 #include <chrono>
+#include <cstdio>
 
 #include <algorithm>
 #include <cstring>
@@ -285,7 +286,8 @@ struct PromptWork {
     }
 
     void run(const Block& b, int layer, int n, const float* latent, int stride, const int* ids,
-             float* output, const Byte* owner, const Byte* slot, const Tables& tables, PlacementStats& stats) {
+             float* output, const Byte* owner, const Byte* slot, const Tables& tables, PlacementStats& stats,
+             const Byte* layer_weights) {
         if (n < 1 || n > capacity || stride < width || !ids || !latent || !output)
             throw std::invalid_argument("invalid prompt expert batch");
         std::array<std::vector<int>,experts> slots;
@@ -308,7 +310,8 @@ struct PromptWork {
         };
         for (int id=0; id<experts; ++id) {
             if (slots[id].empty()) continue;
-            if (owner[id]) missing.push_back(id);
+            if (layer_weights) group(id,layer_weights+id*up,layer_weights+b.up.bytes+id*down);
+            else if (owner[id]) missing.push_back(id);
             else group(id,static_cast<const Byte*>(tables.up[layer][slot[id]]),
                        static_cast<const Byte*>(tables.down[layer][slot[id]]));
         }
@@ -379,6 +382,8 @@ struct Placement::Impl {
     bool loaned[layers][experts]{};
     Byte owner[layers][experts]{};
     Card cards[2];
+    size_t primary_bytes = 0, borrowed = 0;
+    int current_layer = -1;
     float cpu_rows[selected * width];
 
     struct Loan {
@@ -437,6 +442,7 @@ struct Placement::Impl {
             }
         }
 
+        primary_bytes=stats.resident_bytes[0];
         // Allocate on both cards before touching any expert pages. Upload
         // in file order within each matrix to keep host access sequential.
         for (int d = 0; d < host; ++d)
@@ -480,6 +486,59 @@ struct Placement::Impl {
             check(cudaStreamSynchronize(nullptr), "complete weight uploads");
         }
         restore.finish();
+    }
+
+    // One complete expert layer, followed by a device residual matrix.
+    static constexpr size_t layer_bytes=988*mib;
+    void stage_layer(int layer) {
+        if (layer==current_layer) return;
+        const auto& b=model.blocks[layer];
+        if (!borrowed || b.up.bytes+b.down.bytes>layer_bytes)
+            throw std::logic_error("invalid temporary expert layer");
+        auto* base=cards[0].arena;
+        check(cudaMemcpy(base,b.up.host,b.up.bytes,cudaMemcpyHostToDevice),"stage layer up");
+        check(cudaMemcpy(base+b.up.bytes,b.down.host,b.down.bytes,cudaMemcpyHostToDevice),"stage layer down");
+        stats.prompt_upload_bytes+=b.up.bytes+b.down.bytes;
+        current_layer=layer;
+    }
+
+    void restore_primary() {
+        if (!borrowed) return;
+        using Clock=std::chrono::steady_clock;
+        const auto start=Clock::now();
+        check(cudaSetDevice(0),"select primary for restore");
+        check(cudaStreamSynchronize(nullptr),"join layer processing");
+        size_t bytes=0;
+        // owner and slot also describe replacements made on earlier
+        // requests. KV loans never point into the fixed arena.
+        for (int i=0;i<layers;i++) {
+            const auto& b=model.blocks[i];
+            if (!b.up.host) continue;
+            auto restore_matrix=[&](const Weight& w,const void* const* table) {
+                const size_t size=w.bytes/experts;
+                for (int id=0;id<experts;id++) {
+                    if (owner[i][id]!=0 || loaned[i][id]) continue;
+                    auto* dst=static_cast<const Byte*>(table[slot[i][id]]);
+                    if (dst<cards[0].arena || dst>=cards[0].arena+primary_bytes)
+                        throw std::logic_error("invalid resident address");
+                    if (dst>=cards[0].arena+borrowed) continue;
+                    const auto* src=static_cast<const Byte*>(w.host)+id*size;
+                    check(cudaMemcpy(const_cast<Byte*>(dst),src,size,cudaMemcpyHostToDevice),
+                          "restore resident expert");
+                    bytes+=size;
+                }
+            };
+            restore_matrix(b.up,fixed[0].up[i]);
+            restore_matrix(b.down,fixed[0].down[i]);
+        }
+        check(cudaStreamSynchronize(nullptr),"publish restored primary cache");
+        const double ms=std::chrono::duration<double,std::milli>(Clock::now()-start).count();
+        stats.restored_bytes+=bytes;
+        stats.restore_ms+=ms;
+        std::fprintf(stderr,"comet_restore borrowed_bytes=%zu restored_bytes=%zu restore_ms=%.3f\n",
+                     borrowed,bytes,ms);
+        borrowed=0;
+        current_layer=-1;
     }
 
     void transfer(const Loan& slot, int from, int to) {
@@ -641,24 +700,46 @@ void Placement::run_prompt(int block, int tokens, const float* latent, int strid
     auto& p = *impl_;
     if ((!p.prompt && !p.tensor_prompt) || block<0 || block>=layers || !p.model.blocks[block].up.host)
         throw std::invalid_argument("invalid Comet prompt placement");
+    if (p.borrowed) p.stage_layer(block);
     auto submit=[&](auto& plan) {
         plan->run(p.model.blocks[block],block,tokens,latent,stride,ids,outputs,
-                  p.owner[block],p.slot[block],p.fixed[0],p.stats);
+                  p.owner[block],p.slot[block],p.fixed[0],p.stats,p.borrowed ? p.cards[0].arena : nullptr);
     };
     if (p.tensor_prompt) submit(p.tensor_prompt);
     else submit(p.prompt);
 }
 void Placement::retune(int block,int n,const int* ids,int limit) {
+    require_restored();
     impl_->retune(block,n,ids,limit);
 }
 void Placement::reset_loans() { impl_->reset_loans(); }
 void Placement::reserve_kv(size_t used) { impl_->reserve_kv(used); }
+void Placement::require_restored() const {
+    if (impl_->borrowed) throw std::runtime_error("primary expert cache was not restored");
+}
+void Placement::with_layers(int rows,const std::function<void(float*)>& fn) {
+    require_restored();
+    auto& p=*impl_;
+    const size_t bytes=Impl::layer_bytes+size_t(rows)*4096*sizeof(float);
+    if (rows<1 || rows>131072 || !p.tensor_prompt || bytes>p.primary_bytes)
+        throw std::invalid_argument("insufficient primary cache for Comet layer reuse");
+    p.borrowed=bytes;
+    try {
+        fn(reinterpret_cast<float*>(p.cards[0].arena+Impl::layer_bytes));
+    } catch (...) {
+        p.restore_primary();
+        throw;
+    }
+    p.restore_primary();
+}
 Placement::~Placement() = default;
 const PlacementStats& Placement::stats() const noexcept { return impl_->stats; }
 void Placement::run(int block, const float* latent, const int* ids, float* outputs) {
+    require_restored();
     impl_->run(block, 1, latent, ids, outputs);
 }
 void Placement::run_batch(int block, int count, const float* latent, const int* ids, float* outputs) {
+    require_restored();
     impl_->run(block, count, latent, ids, outputs);
 }
 

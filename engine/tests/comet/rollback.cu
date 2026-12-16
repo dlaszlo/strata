@@ -8,6 +8,29 @@ int main(int argc,char** argv) try {
     Options opts(argc,argv);
     if (opts.mtp!=3 || opts.ctx<12) throw std::invalid_argument("use --mtp 3 --tokens 3149");
     Engine engine(opts);
+    if (opts.prompt.span) {
+        // Simulate cancellation after the residual area has been overwritten.
+        // A later decode must see precisely the original resident bytes.
+        struct Interrupted {};
+        constexpr int count=64;
+        std::vector<float> before(4096*count),after(before.size());
+        const auto bytes=before.size()*sizeof(float);
+        try {
+            engine.placement->with_layers(count,[&](float* rows) {
+                check(cudaMemcpy(before.data(),rows,bytes,cudaMemcpyDeviceToHost));
+                check(cudaMemset(rows,0x55,bytes));
+                throw Interrupted{};
+            });
+            throw std::runtime_error("interruption was swallowed");
+        } catch (const Interrupted&) {}
+        engine.placement->require_restored();
+        engine.placement->with_layers(count,[&](float* rows) {
+            check(cudaMemcpy(after.data(),rows,bytes,cudaMemcpyDeviceToHost));
+        });
+        if (std::memcmp(before.data(),after.data(),bytes))
+            throw std::runtime_error("primary expert cache changed after interruption");
+        std::cout << "interrupted prompt restore exact\n";
+    }
     // With --ctx 11451 a Q4_K + Q5_0 expert fits at the end of
     // each plane. The first verification tile must evict all of them.
     const bool crossing=opts.kv_lend && opts.ctx==11451;
