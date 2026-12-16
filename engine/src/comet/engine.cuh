@@ -6,6 +6,7 @@
 #include "moe.cuh"
 #include "mtp.cuh"
 #include "prefill.cuh"
+#include "readahead.hpp"
 #include <fstream>
 #include <filesystem>
 #include <charconv>
@@ -32,7 +33,7 @@ struct Arena {
 struct Options {
     bool server=false;
     std::string model, trace, routes, profile;
-    int ctx=512, generate=1, cache_mib=0, peer_mib=0, tile=1, mtp=0, reuse=1, kv_lend=0, prefill=0;
+    int ctx=512, generate=1, cache_mib=0, peer_mib=0, tile=1, mtp=0, reuse=1, kv_lend=0, prefill=0, warm=0;
     static int number(const std::string& val) {
         int n;
         auto r=std::from_chars(val.data(),val.data()+val.size(),n);
@@ -53,6 +54,7 @@ struct Options {
             else if (key=="--reuse") reuse=number(val);
             else if (key=="--kv-lend") kv_lend=number(val);
             else if (key=="--mtp") mtp=number(val);
+            else if (key=="--warm-map") warm=number(val);
             else if (key=="--prefill") prefill=number(val);
             else if (key=="--tile") tile=number(val);
             else if (key=="--cache-mib") cache_mib=number(val);
@@ -73,6 +75,7 @@ struct Options {
             (std::filesystem::equivalent(routes,model) ||
              (!profile.empty() && std::filesystem::equivalent(routes,profile))))
             throw std::invalid_argument("route output aliases an input file");
+        if (warm>1) throw std::invalid_argument("--warm-map expects 0 or 1");
         if (prefill>2048 || (prefill && prefill<tile))
             throw std::invalid_argument("--prefill must be 0 or between --tile and 2048");
         if (kv_lend>1 || (kv_lend && cache_mib<4))
@@ -130,6 +133,7 @@ struct Engine {
             routes.open(o.routes);
             if (!routes) throw std::runtime_error("cannot open route trace");
         }
+        auto reader=o.warm ? warm_mapping(model) : std::jthread{};
         for (auto w:model.dense) w->device=arena.allocate(w->bytes,w->host);
         for (int i=0;i<88;i++) {
             auto kind=model.blocks[i].kind;
@@ -152,6 +156,7 @@ struct Engine {
         if (o.prefill) wide=std::make_unique<PromptBatch>(arena,o.prefill);
         placement=std::make_unique<Placement>(model,o.cache_mib,o.peer_mib,o.profile,planes,o.prefill);
         reset();
+        if (reader.joinable()) reader.join();
     }
     void reset() {
         placement->reset_loans();
