@@ -215,6 +215,18 @@ void down_group(const Byte* matrix, const HiddenRow* rows, float* out, const Gro
 
 } // namespace
 
+void stage_experts(const void* up, const void* down, size_t up_bytes, size_t down_bytes,
+                   const int* ids, int count, unsigned char* dst) {
+    // Both GGUF matrices are packed. Each worker writes entire pairs,
+    // with an implicit barrier before the caller queues the DMA.
+#pragma omp parallel for schedule(static)
+    for (int j = 0; j < count; ++j) {
+        auto* p = dst + j*(up_bytes+down_bytes);
+        std::memcpy(p, static_cast<const Byte*>(up) + ids[j]*up_bytes, up_bytes);
+        std::memcpy(p+up_bytes, static_cast<const Byte*>(down) + ids[j]*down_bytes, down_bytes);
+    }
+}
+
 void cpu_experts(const void* up, const void* down, int down_type, const float* latent,
                  const int* ids, int count, float* outputs) {
     if (count == 0) return;

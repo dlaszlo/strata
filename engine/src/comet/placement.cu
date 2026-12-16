@@ -196,12 +196,16 @@ struct PromptWork {
     static constexpr size_t max_body = 988*mib/experts;
     struct Stage {
         cudaStream_t stream = nullptr;
+        cudaEvent_t copied = nullptr;
+        Byte* pinned = nullptr;
         Byte* weights = nullptr;
         ~Stage() {
             if (stream) {
                 cudaStreamSynchronize(stream);
                 cudaStreamDestroy(stream);
             }
+            if (copied) cudaEventDestroy(copied);
+            if (pinned) cudaFreeHost(pinned);
             if (weights) cudaFree(weights);
         }
     };
@@ -222,6 +226,9 @@ struct PromptWork {
         for (auto& stage : stages) {
             check(cudaStreamCreateWithFlags(&stage.stream, cudaStreamNonBlocking), "create prompt stream");
             check(cudaMalloc(&stage.weights, chunk*max_body), "allocate prompt staging");
+            check(cudaEventCreateWithFlags(&stage.copied, cudaEventDisableTiming), "create upload event");
+            check(cudaHostAlloc(&stage.pinned, chunk*max_body, cudaHostAllocWriteCombined),
+                  "allocate prompt DMA buffer");
         }
     }
     void drain() noexcept {
@@ -291,15 +298,15 @@ struct PromptWork {
                 if (j<2*chunk) check(cudaStreamWaitEvent(stage.stream,ready), "wait for prompt inputs");
                 const size_t end = std::min(j+chunk,missing.size());
                 int last = first;
-                for (size_t k=j; k<end; ++k) {
-                    const int id = missing[k];
-                    auto* dst = stage.weights + (k-j)*(up+down);
-                    check(cudaMemcpyAsync(dst,static_cast<const Byte*>(b.up.host)+id*up,up,
-                                          cudaMemcpyHostToDevice,stage.stream),"stream prompt up");
-                    check(cudaMemcpyAsync(dst+up,static_cast<const Byte*>(b.down.host)+id*down,down,
-                                          cudaMemcpyHostToDevice,stage.stream),"stream prompt down");
-                    last += (int(slots[id].size())+Job::batch-1)/Job::batch;
-                }
+                for (size_t k=j; k<end; ++k)
+                    last += (int(slots[missing[k]].size())+Job::batch-1)/Job::batch;
+                // Refill the host buffer while its previous device copy is
+                // in use. Stream ordering protects the device buffer.
+                if (j>=2*chunk) check(cudaEventSynchronize(stage.copied), "wait for prompt DMA");
+                stage_experts(b.up.host,b.down.host,up,down,missing.data()+j,int(end-j),stage.pinned);
+                check(cudaMemcpyAsync(stage.weights,stage.pinned,(end-j)*(up+down),
+                                      cudaMemcpyHostToDevice,stage.stream),"stream prompt experts");
+                check(cudaEventRecord(stage.copied,stage.stream), "record prompt DMA");
                 launch(b.down.type,first,last,output,stage.stream);
                 first = last;
             }
