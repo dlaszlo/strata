@@ -7,12 +7,12 @@ This opt-in Strata engine runs the original Comet-60B-A12B Q4_K_M GGUF directly.
 From the engine directory, set B to an empty build directory, MODEL to the absolute GGUF path, CUDA_HOME to the CUDA toolkit and LOCK to the shared GPU lock. Use Ninja on PATH and a CUDA-compatible host compiler. For CUDA 13 on the test workstation use the following commands.
 
 ```bash
-nice -n 19 cmake -S . -B "$B" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+flock "$LOCK" nice -n 19 cmake -S . -B "$B" -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_COMET=ON -DSTRATA_BUILD_TESTS=ON \
   -DSTRATA_GEOMETRY=q4_lite -DCMAKE_CUDA_ARCHITECTURES=89 \
   -DCMAKE_CUDA_HOST_COMPILER=/usr/bin/g++-13 -DCMAKE_CUDA_COMPILER="$CUDA_HOME/bin/nvcc" \
   -DCUDAToolkit_ROOT="$CUDA_HOME"
-nice -n 19 cmake --build "$B" -j2 --target strata-comet comet-inspect comet-cpu-test comet-pipe-test comet-cuda-test comet-rollback
+flock "$LOCK" nice -n 19 cmake --build "$B" -j2 --target strata-comet comet-inspect comet-cpu-test comet-pipe-test comet-cuda-test comet-rollback
 export OMP_NUM_THREADS=4
 "$B/src/comet/comet-inspect" "$MODEL"
 ctest --test-dir "$B" -R '^comet-' --output-on-failure
@@ -48,10 +48,14 @@ The ready file gives the assigned port. The server reads the tokenizer and chat 
 ### Controls [C]
 
 * `--ctx` sets capacity from 1 through 262144. The default is 512.
-* `--tile` groups 1 through 16 prompt positions to reuse expert rows. The default is 1. Dense projections keep single-token arithmetic.
-* `--cache-mib` and `--peer-mib` budget packed expert weights on logical devices 0 and 1. Both default to zero, with all selected experts evaluated from the mapped file on CPU. Keep RAM available for the file cache. A cold or evicted mapping can be much slower. Dense weights, K/V history and recurrent state also occupy device 0.
+* `--tile` groups 1 through 16 prompt positions on the original path and sets the diagnostic CLI trace width. The default is 1.
+* `--prefill N` reserves a wider server tile on GPU 0. Choose 0 (default) or a value from `--tile` through 2048. At 2048 allow about 0.95 GiB extra device space [E], including both streaming buffers. Two additional pinned host buffers use about 124 MiB [C]. Server tiles with more than 16 rows group assignments by expert. With N at least 96, fewer than 96 remaining positions use compact expert batches up to 16 rows to avoid streaming most of the weights. The engine reads primary weights in place and streams each other selected expert once per layer per tile from the GGUF. It projects logits only for the final prompt position. Short tails retain the original placement. For a CLI trace, a nonzero value enables the same kernels at the smaller `--tile` width with all logits.
+* `--batch-verify 1` batches the target checks of MTP proposals, keeping a recurrent snapshot at each possible rejection point. Requires `--mtp` and at least `--mtp` plus one prefill rows. Disabled by default. Verification still uses CPU and both configured GPU caches.
+* `--warm-map 1` requests file-backed pages while loading the resident weights. The reader joins before readiness. It only starts if Linux reports enough available memory for the mapping and a 12 GiB reserve. This can move substantial latency into startup. Keep the default 0 when measuring without prefaulting.
+* `--cache-mib` and `--peer-mib` budget packed expert weights on logical devices 0 and 1. Both default to zero, with all selected experts evaluated from the mapped file on CPU during decode. Keep RAM available for the file cache. A cold or evicted mapping can be much slower. Dense weights, K/V history and recurrent state also occupy device 0.
 * `--kv-lend 1` lets device 0 use empty target K/V tails for extra experts beyond the fixed budgets. This is off by default and requires at least 4 MiB primary cache. The engine reclaims space before writes, including speculative tiles. A shorter prefix keeps reclaimed slots on CPU until the next complete reset. The draft K/V is separate. Check `loan_bytes` and cumulative `loan_upload_bytes` on stderr. Reloading after long requests costs host reads and transfers.
-* `--routes FILE` records a block number and 22 selected expert IDs per row. Use a fresh private file. `--profile FILE` prefers frequently selected experts from an earlier recording at startup. Without a profile the engine allocates cyclically across layers. The placement is static. Counters on stderr report resident bytes, selected bytes and distinct requested bytes per tile, summed over all tiles.
+* `--routes FILE` records a block number and 22 selected expert IDs per row. Use a fresh private file. `--profile FILE` prefers frequently selected experts from an earlier recording at startup. Without a profile the engine allocates cyclically across layers. The placement is static unless retuning or lending is enabled. Counters on stderr report resident bytes, selected bytes and distinct requested bytes per tile, summed over all tiles.
+* `--retune N` permits up to N replacements per layer when the last prompt tile contains at least 256 positions. The default is 0 and the maximum is 128. It uses only selections in that tile. More frequently selected host experts can replace less frequent fixed residents in the same layer. Loans remain separate. The new placement persists across requests until process exit, including when a prefix is invalidated. This trades more transfers before the first token for potentially cheaper decode. Monitor `replacements` and `replacement_bytes` on stderr.
 * `--mtp` enables 1 through 3 NextN proposals. The default is 0. Only target decisions are emitted. Rejected suffixes restore the corresponding scan and convolution state and hide uncommitted K/V rows.
 * `--reuse 1` is the server default. It keeps the last prompt boundary and the committed continuation in memory. An earlier edit causes a full reset. Use `--reuse 0` for repeated cold-prompt measurements.
 * `--trace DIR` writes raw F32 activations to an existing directory. Use it only with public test inputs. Speculative traces may include rejected positions.
@@ -64,8 +68,15 @@ The GPU tests need the same shared lock as the engine. Run on a free machine and
 flock "$LOCK" "$B/src/comet/comet-cuda-test"
 flock "$LOCK" "$B/src/comet/comet-rollback" --model "$MODEL" --mtp 3 --tokens 3149
 flock "$LOCK" "$B/src/comet/comet-rollback" --model "$MODEL" --mtp 3 --tokens 3149 \
-  --ctx 11451 --cache-mib 512 --kv-lend 1
+  --ctx 11451 --cache-mib 512 --kv-lend 1 --prefill 64 --batch-verify 1
 flock "$LOCK" python3 tests/comet/replay.py "$B/strata-comet" "$MODEL" --peer
+flock "$LOCK" python3 tests/comet/prompt.py "$B/strata-comet" "$MODEL"
+flock "$LOCK" python3 tests/comet/prompt.py "$B/strata-comet" "$MODEL" --retune
+for kind in dense attention mamba; do
+  flock "$LOCK" nice -n 19 "$CUDA_HOME/bin/nvcc" -ccbin g++-13 -arch=sm_89 -std=c++20 \
+    -O3 --use_fast_math -Isrc/comet "tests/comet/${kind}_batch.cu" -o "$B/comet-$kind-batch"
+  flock "$LOCK" "$B/comet-$kind-batch"
+done
 flock "$LOCK" env STRATA_TEST_COMET_EXE="$B/strata-comet" STRATA_TEST_COMET_GGUF="$MODEL" \
   python3 -m pytest -q ../terminal/serve/test_comet_live.py
 ```
@@ -73,7 +84,7 @@ flock "$LOCK" env STRATA_TEST_COMET_EXE="$B/strata-comet" STRATA_TEST_COMET_GGUF
 The optional standalone oracle uses llama.cpp revision 39e074877 and its own shared libraries. Set L to that checkout. Use a fresh output directory per run. These commands exercise single-token arithmetic even for the prompt.
 
 ```bash
-nice -n 19 g++ -O2 -std=c++17 tests/comet/oracle.cpp -I"$L/include" -I"$L/ggml/include" \
+flock "$LOCK" nice -n 19 g++ -O2 -std=c++17 tests/comet/oracle.cpp -I"$L/include" -I"$L/ggml/include" \
     -L"$L/build-cuda13/bin" -lllama -lggml -lggml-base -o "$B/comet-oracle"
 mkdir -p "$B/reference" "$B/native"
 flock "$LOCK" env LD_LIBRARY_PATH="$L/build-cuda13/bin:$CUDA_HOME/lib64" \
@@ -81,6 +92,10 @@ flock "$LOCK" env LD_LIBRARY_PATH="$L/build-cuda13/bin:$CUDA_HOME/lib64" \
 flock "$LOCK" "$B/strata-comet" --model "$MODEL" --tokens 3149,12333,4790,4244,1850 \
     --generate 6 --trace "$B/native"
 python3 tests/comet/compare.py "$B/reference" "$B/native" --rows "$(wc -l < "$B/tokens")" --exact
+mkdir -p "$B/wide"
+flock "$LOCK" "$B/strata-comet" --model "$MODEL" --tokens 3149,12333,4790,4244,1850 \
+    --generate 6 --trace "$B/wide" --tile 4 --prefill 2048 --mtp 3 --batch-verify 1
+python3 tests/comet/compare.py "$B/reference" "$B/wide" --rows "$(wc -l < "$B/tokens")" --exact
 ```
 
 A dash in place of the oracle trace directory disables callbacks to check the normal fused reference. See attention.cu for independent packed attention checks. Testing a cache reader at full capacity does not establish end-to-end accuracy or throughput for a full-length prompt.
