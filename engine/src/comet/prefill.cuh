@@ -49,7 +49,7 @@ struct PromptBatch {
     }
 
     template<class Engine>
-    void experts(Engine& e,int i,int n,bool compact) {
+    void experts(Engine& e,int i,int n,bool compact,bool final) {
         auto& b=e.model.blocks[i];
         constexpr int stride=sizeof(Routing)/sizeof(float);
         project(b.reduce,n,norm,routing->latent,4096,stride);
@@ -82,6 +82,10 @@ struct PromptBatch {
             ensure(cudaMemcpy(raw,e.rows.data(),size_t(n)*22*1024*sizeof(float),cudaMemcpyHostToDevice));
         } else {
             e.placement->run_prompt(i,n,routing->latent,stride,ids.data(),raw);
+            if (final && n>=256 && e.opts.retune) {
+                ensure(cudaStreamSynchronize(nullptr));
+                e.placement->retune(i,n,ids.data(),e.opts.retune);
+            }
         }
         combine<<<dim3(4,n),256>>>(raw,routing,y);
         project(b.expand,n,y,proj);
@@ -130,7 +134,7 @@ struct PromptBatch {
                              4608,4608,4608,4096,nullptr);
                 project(b.o,n,y,proj);
             } else {
-                experts(e,i,n,verify || (e.opts.server && n<=e.limit));
+                experts(e,i,n,verify || (e.opts.server && n<=e.limit),final);
             }
             add<<<16*n,256>>>(x,proj);
             if (!e.opts.trace.empty()) for (int t=0;t<n;t++) {
