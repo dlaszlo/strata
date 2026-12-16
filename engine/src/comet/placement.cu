@@ -253,7 +253,7 @@ struct PromptWork {
     }
 
     void run(const Block& b, int layer, int n, const float* latent, int stride, const int* ids,
-             float* output, const Byte* owner, const Tables& tables, PlacementStats& stats) {
+             float* output, const Byte* owner, const Byte* slot, const Tables& tables, PlacementStats& stats) {
         if (n < 1 || n > capacity || stride < width || !ids || !latent || !output)
             throw std::invalid_argument("invalid prompt expert batch");
         std::array<std::vector<int>,experts> slots;
@@ -277,8 +277,8 @@ struct PromptWork {
         for (int id=0; id<experts; ++id) {
             if (slots[id].empty()) continue;
             if (owner[id]) missing.push_back(id);
-            else group(id,static_cast<const Byte*>(tables.up[layer][id]),
-                       static_cast<const Byte*>(tables.down[layer][id]));
+            else group(id,static_cast<const Byte*>(tables.up[layer][slot[id]]),
+                       static_cast<const Byte*>(tables.down[layer][slot[id]]));
         }
         int first = int(plan.size());
         for (size_t j=0; j<missing.size(); ++j) {
@@ -327,7 +327,9 @@ struct Placement::Impl {
     Model& model;
     PlacementStats stats;
     std::unique_ptr<PromptWork> prompt;
-    Tables primary{};
+    Tables fixed[2]{};
+    Byte slot[layers][experts]{};
+    bool loaned[layers][experts]{};
     Byte owner[layers][experts]{};
     Card cards[2];
     float cpu_rows[selected * width];
@@ -350,6 +352,7 @@ struct Placement::Impl {
             const int where = c.bytes <= left[0] ? 0 : c.bytes <= left[1] ? 1 : host;
             if (where != host) left[where] -= c.bytes;
             owner[c.layer][c.id] = Byte(where);
+            slot[c.layer][c.id] = Byte(c.id);
             ++stats.resident[where];
             stats.resident_bytes[where] += c.bytes;
         }
@@ -369,6 +372,7 @@ struct Placement::Impl {
                 if (*end < c.bytes + padding) continue;
                 *end -= c.bytes + padding;
                 loans.push_back({c.layer, c.id, *end, base + *end});
+                loaned[c.layer][c.id] = true;
             }
             std::sort(loans.begin(), loans.end(), [](const Loan& a, const Loan& b) {
                 return a.offset > b.offset;
@@ -416,7 +420,7 @@ struct Placement::Impl {
                 tables->up[slot.layer][slot.id] = slot.ptr;
                 tables->down[slot.layer][slot.id] = slot.ptr + b.up.bytes / experts;
             }
-            if (d == 0) primary = *tables;
+            fixed[d] = *tables;
             check(cudaMemcpy(&card.work->tables, tables.get(), sizeof(Tables), cudaMemcpyHostToDevice),
                   "upload expert addresses");
             // Pageable host copies can return after staging. Join the default
@@ -466,6 +470,59 @@ struct Placement::Impl {
             transfer(loans[--active], 0, host);
     }
 
+    void retune(int layer, int n, const int* ids, int limit) {
+        if (layer<0 || layer>=layers || !model.blocks[layer].up.host || !ids ||
+            n<256 || n>2048 || limit<1 || limit>128)
+            throw std::invalid_argument("invalid Comet replacement request");
+        int hits[experts]{};
+        for (int j=0;j<n*selected;j++) {
+            if (ids[j]<0 || ids[j]>=experts) throw std::out_of_range("invalid prompt expert id");
+            ++hits[ids[j]];
+        }
+        std::vector<int> old, incoming;
+        auto* where=owner[layer];
+        auto* physical=slot[layer];
+        // A reclaimed loan may become resident again on reset. It must
+        // never be an eviction victim or acquire a second permanent slot.
+        for (int id=0;id<experts;id++) if (!loaned[layer][id]) {
+            if (where[id]!=host) old.push_back(id);
+            else if (hits[id]) incoming.push_back(id);
+        }
+        std::stable_sort(old.begin(),old.end(),[&](int a,int b){return hits[a]<hits[b];});
+        std::stable_sort(incoming.begin(),incoming.end(),[&](int a,int b){return hits[a]>hits[b];});
+        const auto& b=model.blocks[layer];
+        const auto up=b.up.bytes/experts, down=b.down.bytes/experts;
+        const int count=std::min({limit,int(old.size()),int(incoming.size())});
+        Restore restore;
+        for (int d=0;d<host;d++) {
+            if (!cards[d].arena) continue;
+            check(cudaSetDevice(d),"select replacement device");
+            for (int j=0;j<count;j++) {
+                const int src=incoming[j], dst=old[j];
+                if (hits[src]<=hits[dst]) break;
+                if (where[dst]!=d) continue;
+                // Only decode uses these streams, and it has not started yet.
+                // On an error leave both IDs on the host. A retry must
+                // never observe a partially overwritten expert.
+                where[dst]=host;
+                const int address=physical[dst];
+                const auto stream=cards[d].stream;
+                check(cudaMemcpyAsync(const_cast<void*>(fixed[d].up[layer][address]),
+                                 static_cast<const Byte*>(b.up.host)+src*up,up,cudaMemcpyHostToDevice,stream),
+                      "replace expert up");
+                check(cudaMemcpyAsync(const_cast<void*>(fixed[d].down[layer][address]),
+                                 static_cast<const Byte*>(b.down.host)+src*down,down,cudaMemcpyHostToDevice,stream),
+                      "replace expert down");
+                check(cudaStreamSynchronize(stream),"publish replacement");
+                physical[src]=Byte(address);
+                where[src]=Byte(d);
+                ++stats.replacements;
+                stats.replacement_bytes+=up+down;
+            }
+        }
+        restore.finish();
+    }
+
     void run(int block, int tokens, const float* latent, const int* ids, float* outputs) {
         Restore restore;
         if (block < 0 || block >= layers || !model.blocks[block].up.host || !latent || !ids || !outputs ||
@@ -486,7 +543,7 @@ struct Placement::Impl {
                 seen[id]=true;
                 ++distinct[where];
             }
-            if (where != host) batches[where][i / selected].add(id, i % selected);
+            if (where != host) batches[where][i / selected].add(slot[block][id], i % selected);
             else if (tokens == 1) cpu.add(id, i);
             tile_ids[i] = where == host ? id : -1;
         }
@@ -533,7 +590,10 @@ void Placement::run_prompt(int block, int tokens, const float* latent, int strid
     if (!p.prompt || block<0 || block>=layers || !p.model.blocks[block].up.host)
         throw std::invalid_argument("invalid Comet prompt placement");
     p.prompt->run(p.model.blocks[block],block,tokens,latent,stride,ids,outputs,
-                  p.owner[block],p.primary,p.stats);
+                  p.owner[block],p.slot[block],p.fixed[0],p.stats);
+}
+void Placement::retune(int block,int n,const int* ids,int limit) {
+    impl_->retune(block,n,ids,limit);
 }
 void Placement::reset_loans() { impl_->reset_loans(); }
 void Placement::reserve_kv(size_t used) { impl_->reserve_kv(used); }

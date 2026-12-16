@@ -20,6 +20,7 @@ struct KvPlane {
 // bytes counts requested packed bytes, including repeated uses.
 struct PlacementStats {
     uint64_t prompt_upload_bytes = 0, prompt_slots = 0;
+    uint64_t replacements = 0, replacement_bytes = 0;
     uint64_t calls = 0, loan_bytes = 0, loan_upload_bytes = 0;
     std::array<uint64_t,3> picks{}, bytes{}, distinct_bytes{}, resident{}, resident_bytes{};
 };
@@ -46,6 +47,8 @@ public:
     // output rows stay on device 0, ordered on its default stream.
     void run_prompt(int block, int tokens, const float* latent, int stride,
                     const int* ids, float* outputs);
+    // Replace at most limit fixed slots based on the completed prompt tile.
+    void retune(int block, int tokens, const int* ids, int limit);
     const PlacementStats& stats() const noexcept;
 
 private:

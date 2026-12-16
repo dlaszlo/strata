@@ -33,6 +33,7 @@ struct Arena {
 struct Options {
     bool server=false;
     std::string model, trace, routes, profile;
+    int retune=0;
     int ctx=512, generate=1, cache_mib=0, peer_mib=0, tile=1, mtp=0, reuse=1, kv_lend=0, prefill=0, warm=0, batch_verify=0;
     static int number(const std::string& val) {
         int n;
@@ -56,6 +57,7 @@ struct Options {
             else if (key=="--mtp") mtp=number(val);
             else if (key=="--batch-verify") batch_verify=number(val);
             else if (key=="--warm-map") warm=number(val);
+            else if (key=="--retune") retune=number(val);
             else if (key=="--prefill") prefill=number(val);
             else if (key=="--tile") tile=number(val);
             else if (key=="--cache-mib") cache_mib=number(val);
@@ -79,6 +81,8 @@ struct Options {
         if (batch_verify>1 || (batch_verify && (!mtp || prefill<mtp+1)))
             throw std::invalid_argument("--batch-verify 1 needs --mtp and enough --prefill rows for verification");
         if (warm>1) throw std::invalid_argument("--warm-map expects 0 or 1");
+        if (retune>128 || (retune && prefill<256))
+            throw std::invalid_argument("--retune needs 0..128 and at least 256 prefill rows when enabled");
         if (prefill>2048 || (prefill && prefill<tile))
             throw std::invalid_argument("--prefill must be 0 or between --tile and 2048");
         if (kv_lend>1 || (kv_lend && cache_mib<4))
