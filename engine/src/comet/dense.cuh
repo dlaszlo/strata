@@ -59,7 +59,9 @@ __device__ inline float warp_sum(float x) {
 
 // Q8_1 uses the unrounded scale for codes. The reference build uses
 // -use_fast_math, including the division immediately before roundf.
-static __global__ void quantize(const float *x, Activation *a) {
+static __global__ void quantize(const float *x, Activation *a, int xs) {
+    x += size_t(blockIdx.y) * xs;
+    a += size_t(blockIdx.y) * gridDim.x * 8;
     const int i = blockIdx.x * 256 + threadIdx.x;
     const int lane = threadIdx.x % 32;
     const float v = x[i];
@@ -97,7 +99,7 @@ __device__ inline void scale_min(const uint8_t *s, int group, int &scale, int &m
 
 // Each of 16 lanes handles two groups of eight values. Keep the two
 // contributions to the affine dot separate until the superblock scales.
-__device__ inline float dot(const Q4K &b, const Activation *a, int lane) {
+__device__ __forceinline__ float dot(const Q4K &b, const Activation *a, int lane) {
     const int group = 2 * (lane / 4), j = 4 * (lane % 4);
     const uint8_t *p = b.qs + 16 * group + j;
     const int lo = word(p), hi = word(p + 16);
@@ -118,7 +120,7 @@ __device__ inline float dot(const Q4K &b, const Activation *a, int lane) {
     return __half2float(b.d) * pos - __half2float(b.dmin) * neg;
 }
 
-__device__ inline float dot(const Q6K &b, const Activation *a, int lane) {
+__device__ __forceinline__ float dot(const Q6K &b, const Activation *a, int lane) {
     const int half_block = lane / 8, stripe = (lane / 4) % 2, j = 8 * (lane % 4);
     float total = 0.f;
 #pragma unroll
@@ -180,6 +182,97 @@ static __global__ void router(const T *weights, int cols, const float *x, float 
     }
 }
 
+// As in native_mmvq_multi_kernel, keep the same lane assignment and
+// accumulation order for each token. Unroll the token loop so the invariant
+// packed weights and their scales can stay in registers across the tile.
+template<int N, class Block>
+static __global__ void mmvq_batch(const Block *__restrict__ weights, int blocks,
+                                  const Activation *__restrict__ a, float *out,
+                                  int n, int ys) {
+    const int tid = threadIdx.x, first = N * blockIdx.y;
+    const Block *row = weights + size_t(blockIdx.x) * blocks;
+    float sum[N] = {};
+    for (int i = tid / 16; i < blocks; i += 8) {
+        const auto &w = row[i];
+#pragma unroll
+        for (int c = 0; c < N; ++c) {
+            // A partial final tile repeats a valid input for unused lanes.
+            // Keeping weight decoding unconditional helps common loads hoist.
+            const int token = first + c < n ? first + c : first;
+            sum[c] += dot(w, a + (size_t(token) * blocks + i) * 8, tid % 16);
+        }
+    }
+
+    // Give each warp its own columns to reduce. Add the four warp
+    // contributions in scalar order before the lane-wise XOR reduction.
+    __shared__ float partial[N][128];
+#pragma unroll
+    for (int c = 0; c < N; ++c) partial[c][tid] = sum[c];
+    __syncthreads();
+    const int lane = tid % 32;
+    for (int c = tid / 32; c < N && first + c < n; c += 4) {
+        float s = partial[c][lane];
+#pragma unroll
+        for (int k = 1; k < 4; ++k) s += partial[c][32 * k + lane];
+        s = warp_sum(s);
+        if (!lane) out[size_t(first + c) * ys + blockIdx.x] = s;
+    }
+}
+
+template<int N, class T>
+static __global__ void router_batch(const T *__restrict__ weights, int cols,
+                                    const float *__restrict__ x, float *out,
+                                    int n, int xs, int ys) {
+    const int tid = threadIdx.x, first = N * blockIdx.y;
+    const T *row = weights + size_t(blockIdx.x) * cols;
+    float sum[N] = {};
+    for (int j = 2 * tid; j < cols; j += 2 * blockDim.x) {
+        const float u = float(row[j]), v = float(row[j + 1]);
+#pragma unroll
+        for (int c = 0; c < N; ++c) {
+            if (first + c < n) {
+                const float *token = x + size_t(first + c) * xs;
+                sum[c] += u * token[j];
+                sum[c] += v * token[j + 1];
+            }
+        }
+    }
+    __shared__ float partial[N][8];
+#pragma unroll
+    for (int c = 0; c < N; ++c) {
+        const float s = warp_sum(sum[c]);
+        if (tid % 32 == 0) partial[c][tid / 32] = s;
+    }
+    __syncthreads();
+    const int lane = tid % 32, warps = blockDim.x / 32;
+    for (int c = tid / 32; c < N && first + c < n; c += warps) {
+        const float s = warp_sum(lane < warps ? partial[c][lane] : 0.f);
+        if (!lane) out[size_t(first + c) * ys + blockIdx.x] = s;
+    }
+}
+
+inline int router_threads(int cols) {
+    // Match MMVF's smallest warp multiple attaining the fewest passes.
+    const int passes = 1 + (cols - 1) / 512;
+    return 32 * (1 + (cols - 1) / (64 * passes));
+}
+
+template<int N>
+inline void launch_batch(const void *weights, int type, int cols, int rows, const float *x,
+                         float *y, Activation *a, cudaStream_t stream, int n, int xs, int ys) {
+    const dim3 grid(rows, (n + N - 1) / N);
+    if (type == 0)
+        router_batch<N><<<grid, router_threads(cols), 0, stream>>>(
+            static_cast<const float *>(weights), cols, x, y, n, xs, ys);
+    else if (type == 30)
+        router_batch<N><<<grid, router_threads(cols), 0, stream>>>(
+            static_cast<const __nv_bfloat16 *>(weights), cols, x, y, n, xs, ys);
+    else if (type == 12)
+        mmvq_batch<N><<<grid, 128, 0, stream>>>(static_cast<const Q4K *>(weights), cols / 256, a, y, n, ys);
+    else
+        mmvq_batch<N><<<grid, 128, 0, stream>>>(static_cast<const Q6K *>(weights), cols / 256, a, y, n, ys);
+}
+
 static __global__ void lookup(const Q4K *weights, int token, float *out) {
     const Q4K &b = weights[size_t(token) * 16 + blockIdx.x];
     const int j = threadIdx.x, group = j / 32;
@@ -200,9 +293,7 @@ inline void matvec(const void *weights, int type, int cols, int rows, const floa
     if (rows <= 0 || cols <= 0 || cols % 2)
         throw std::invalid_argument("invalid Comet matvec shape");
     if (type == 0 || type == 30) {
-        // Match MMVF's smallest warp multiple attaining the fewest passes.
-        const int passes = 1 + (cols - 1) / 512;
-        const int threads = 32 * (1 + (cols - 1) / (64 * passes));
+        const int threads = router_threads(cols);
         if (type == 0)
             router<<<rows, threads, 0, stream>>>(static_cast<const float *>(weights), cols, x, y);
         else
@@ -214,11 +305,33 @@ inline void matvec(const void *weights, int type, int cols, int rows, const floa
     if (cols % 256 || !scratch || size_t(cols / 32) * sizeof(Activation) > (1u << 20))
         throw std::invalid_argument("invalid Comet quantized shape or scratch");
     auto *a = static_cast<Activation *>(scratch);
-    quantize<<<cols / 256, 256, 0, stream>>>(x, a);
+    quantize<<<cols / 256, 256, 0, stream>>>(x, a, cols);
     if (type == 12)
         mmvq<<<rows, 128, 0, stream>>>(static_cast<const dense_detail::Q4K *>(weights), cols / 256, a, y);
     else
         mmvq<<<rows, 128, 0, stream>>>(static_cast<const dense_detail::Q6K *>(weights), cols / 256, a, y);
+}
+
+// Project n independent input rows. The caller supplies distinct input
+// and output buffers with token strides in floats. Q4_K and Q6_K require
+// n * (cols / 32) * sizeof(Activation) bytes of stream-ordered scratch.
+inline void matvec_batch(const void *weights, int type, int cols, int rows, const float *x,
+                         float *y, void *scratch, cudaStream_t stream, int n, int xs, int ys) {
+    if (n == 1) return matvec(weights, type, cols, rows, x, y, scratch, stream);
+    if (n < 1 || n > 2048 || xs < cols || ys < rows || rows <= 0 || cols <= 0 || cols % 2)
+        throw std::invalid_argument("invalid Comet matvec batch shape");
+    auto *a = static_cast<dense_detail::Activation *>(scratch);
+    if (type == 12 || type == 14) {
+        if (cols % 256 || !a || size_t(cols / 32) * sizeof(*a) > (1u << 20))
+            throw std::invalid_argument("invalid Comet quantized shape or scratch");
+        dense_detail::quantize<<<dim3(cols / 256, n), 256, 0, stream>>>(x, a, xs);
+    } else if (type != 0 && type != 30) {
+        throw std::invalid_argument("unsupported Comet matvec GGUF type");
+    }
+    if (n <= 4)
+        dense_detail::launch_batch<4>(weights, type, cols, rows, x, y, a, stream, n, xs, ys);
+    else
+        dense_detail::launch_batch<8>(weights, type, cols, rows, x, y, a, stream, n, xs, ys);
 }
 
 inline void embed(const void *weights, int token, float *out, cudaStream_t stream) {
