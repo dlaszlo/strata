@@ -5,7 +5,7 @@ namespace strata::comet {
 constexpr int state_size = 8192*128 + 3*10240;
 
 // Match the reference vectorized reduction. A block covers a single RMS group.
-__global__ void rms(const float* x, const float* w, float* out) {
+__global__ void rms(const float* x, const float* w, float* out, int stride=0) {
     const int tid=threadIdx.x, i=blockDim.x*blockIdx.x+tid;
     const int row=blockIdx.y*gridDim.x*blockDim.x;
     float4 v=reinterpret_cast<const float4*>(x)[row+i];
@@ -16,7 +16,7 @@ __global__ void rms(const float* x, const float* w, float* out) {
     sum=dense_detail::warp_sum(tid%32<blockDim.x/32 ? partial[tid%32] : 0.f);
     float s=rsqrtf(sum/(4*blockDim.x)+1e-5f);
     float4 g=reinterpret_cast<const float4*>(w)[i];
-    reinterpret_cast<float4*>(out)[row+i]={s*v.x*g.x,s*v.y*g.y,s*v.z*g.z,s*v.w*g.w};
+    reinterpret_cast<float4*>(out)[(stride ? blockIdx.y*(stride/4) : row)+i]={s*v.x*g.x,s*v.y*g.y,s*v.z*g.z,s*v.w*g.w};
 }
 
 __device__ inline float silu(float v) { return v/(1.f+expf(-v)); }

@@ -183,7 +183,7 @@ void run_request(Engine& engine, const Request& request, std::ostream& out) {
     auto last_progress = prefill_start;
     for (std::size_t first = reused; first < request.prompt.size();) {
         const int n = int(std::min<std::size_t>(engine.tile_size(), request.prompt.size() - first));
-        logits = engine.prefill(request.prompt.data() + first, n, true);
+        logits = engine.prefill(request.prompt.data() + first, n, true, first+n == request.prompt.size());
         first += n;
         const auto i = first - 1;
         const auto now = Clock::now();
