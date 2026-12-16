@@ -6,6 +6,7 @@
 #include "placement.hpp"
 #include "prompt_timing.hpp"
 #include "prompt_dense.cuh"
+#include "prompt_ssd.cuh"
 #include "prompt_attention.cuh"
 #include "prompt_options.hpp"
 
@@ -31,10 +32,12 @@ struct PromptBatch {
     std::vector<int> ids;
     PromptOptions options;
     PromptTiming timing;
+    std::unique_ptr<ssd_detail::Handle> ssd;
 
     template<class Arena>
     PromptBatch(Arena& arena,int n,PromptOptions opts) : ids(22*n),options(opts),timing(opts.timing) {
         auto rows=[&](size_t cols){ return arena.allocate(n*cols*sizeof(float)); };
+        if (opts.ssd) ssd=std::make_unique<ssd_detail::Handle>();
         x=rows(4096);
         norm=rows(4096);
         proj=rows(18560);
@@ -146,8 +149,15 @@ struct PromptBatch {
             if (b.kind==Kind::Mamba) {
                 project(b.in,n,norm,proj);
                 timing.boundary(PromptTiming::Scan);
-                mamba_batch(e.state[i],proj,b.conv.device,b.bias.device,b.dt.device,b.a.device,b.d.device,
-                            b.group.device,mixed,y,tmp,n,nullptr,verify ? e.snapshot[i] : nullptr);
+                if (ssd && !verify && n>=256) {
+                    // The expert output buffer is idle in recurrent layers.
+                    ssd_detail::run(*ssd,reinterpret_cast<ssd_detail::Workspace*>(raw),e.state[i],
+                        proj,b.conv.device,b.bias.device,b.dt.device,b.a.device,b.d.device,
+                        b.group.device,mixed,y,tmp,n,nullptr);
+                } else {
+                    mamba_batch(e.state[i],proj,b.conv.device,b.bias.device,b.dt.device,b.a.device,b.d.device,
+                                b.group.device,mixed,y,tmp,n,nullptr,verify ? e.snapshot[i] : nullptr);
+                }
                 timing.boundary(PromptTiming::Dense);
                 project(b.out,n,tmp,proj);
             } else if (b.kind==Kind::Attention) {
