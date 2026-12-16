@@ -156,6 +156,7 @@ struct Engine {
     std::unique_ptr<Placement> placement;
     std::unique_ptr<PromptBatch> wide;
     PlacementStats decode_start{};
+    void (*control)(int)=nullptr;
 
     explicit Engine(const Options& o) : opts(o),model(o.model) {
         if (!o.routes.empty()) {
@@ -391,6 +392,7 @@ struct Engine {
         return 0;
     }
     void checkpoint(const std::vector<int>& prompt,const float* last) {
+        if (control) control(0);
         if (opts.prompt.enabled()) decode_start=placement->stats();
         if (!saved_hidden) return;
         for (int i=0;i<88;i++)
@@ -411,12 +413,14 @@ struct Engine {
         }
     }
     const float* advance(int token,int remaining) {
+        if (control) control(0);
         const float* result=step(token,remaining);
         if (saved_hidden) history.push_back(token);
         return result;
     }
     int tile_size() const { return opts.prompt.span ? opts.prompt.span : wide ? opts.prefill : opts.tile; }
     const float* prefill(const int* tokens,int n,bool last_only,bool final=true) {
+        if (control) control(0);
         if (opts.prompt.span && last_only && n>opts.prefill) {
             if (n>opts.prompt.span || pos+n>opts.ctx) throw std::out_of_range("invalid layer span");
             // n is the new suffix after begin() has subtracted the reused prefix.

@@ -226,9 +226,10 @@ void run_request(Engine& engine, const Request& request, std::ostream& out) {
 } // namespace pipe
 
 template<class Engine>
-void serve(Engine& engine, int capacity, std::istream& in = std::cin, std::ostream& out = std::cout) {
+void serve(Engine& engine, int capacity, std::istream& in = std::cin, std::ostream& out = std::cout,
+           bool supports_stop = false) {
     if (capacity <= 0) throw std::invalid_argument("Comet context capacity must be positive");
-    out << "READY " << capacity << std::endl;
+    out << "READY " << capacity << (supports_stop ? " stop" : "") << std::endl;
     for (std::string line; std::getline(in, line);) {
         std::istringstream fields(line);
         std::string command;
