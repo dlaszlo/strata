@@ -19,6 +19,7 @@ struct KvPlane {
 // Entries 0 and 1 refer to the corresponding CUDA devices, 2 to the host.
 // bytes counts requested packed bytes, including repeated uses.
 struct PlacementStats {
+    uint64_t prompt_upload_bytes = 0, prompt_slots = 0;
     uint64_t calls = 0, loan_bytes = 0, loan_upload_bytes = 0;
     std::array<uint64_t,3> picks{}, bytes{}, distinct_bytes{}, resident{}, resident_bytes{};
 };
@@ -28,7 +29,7 @@ public:
     // The model must outlive the placement. Budgets cover resident weights.
     // The optional profile contains one block number and 22 IDs per line.
     Placement(Model&, int cache_mib, int peer_mib, const std::string& profile,
-              const std::vector<KvPlane>& planes = {});
+              const std::vector<KvPlane>& planes = {}, int prompt_capacity = 0);
     ~Placement();
 
     // Reload borrowed slots only when all target rows are disposable.
@@ -41,6 +42,10 @@ public:
     // 1..16 tokens. Per token the layout matches run(). Each token counts
     // as one call in stats, including when several use the same expert.
     void run_batch(int block, int count, const float* latent, const int* ids, float* outputs);
+    // Contiguous host IDs in token order. Latent inputs and unweighted
+    // output rows stay on device 0, ordered on its default stream.
+    void run_prompt(int block, int tokens, const float* latent, int stride,
+                    const int* ids, float* outputs);
     const PlacementStats& stats() const noexcept;
 
 private:
