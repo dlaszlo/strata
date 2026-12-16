@@ -49,13 +49,13 @@ struct PromptBatch {
     }
 
     template<class Engine>
-    void experts(Engine& e,int i,int n,bool verify) {
+    void experts(Engine& e,int i,int n,bool compact) {
         auto& b=e.model.blocks[i];
         constexpr int stride=sizeof(Routing)/sizeof(float);
         project(b.reduce,n,norm,routing->latent,4096,stride);
         project(b.router,n,norm,proj);
         route<<<n,32>>>(proj,b.correction.device,routing);
-        if (verify) {
+        if (compact) {
             // Small windows should keep both resident caches and the CPU
             // lane. Only their dense projections and scan are batched here.
             ensure(cudaMemcpy(e.host_routes.data(),routing,n*sizeof(Routing),cudaMemcpyDeviceToHost));
@@ -77,7 +77,7 @@ struct PromptBatch {
         project(b.shared_up,n,norm,tmp);
         relu_squared<<<21*n,256>>>(tmp);
         project(b.shared_down,n,tmp,mixed);
-        if (verify) {
+        if (compact) {
             e.placement->run_batch(i,n,e.latent.data(),ids.data(),e.rows.data());
             ensure(cudaMemcpy(raw,e.rows.data(),size_t(n)*22*1024*sizeof(float),cudaMemcpyHostToDevice));
         } else {
@@ -130,7 +130,7 @@ struct PromptBatch {
                              4608,4608,4608,4096,nullptr);
                 project(b.o,n,y,proj);
             } else {
-                experts(e,i,n,verify);
+                experts(e,i,n,verify || (e.opts.server && n<=e.limit));
             }
             add<<<16*n,256>>>(x,proj);
             if (!e.opts.trace.empty()) for (int t=0;t<n;t++) {
