@@ -45,6 +45,15 @@ struct Q8 {
 };
 static_assert(sizeof(Q8) == 34);
 
+// Same four Q8_0 scales and 128 codes per head. Put both heads'
+// scales at the end so each set of four key packets is 16-byte aligned.
+// K groups the four operands of a lane together. V stays in column order.
+struct alignas(16) Q8Row {
+    int codes[2][32];
+    __half d[2][4];
+};
+static_assert(sizeof(Q8Row) == 8 * sizeof(Q8));
+
 // A warp holds one head in stripes of 32. The two 64-wide V transforms
 // are independent and self-inverse. Scale before the first butterfly.
 template<bool Value>
@@ -108,11 +117,13 @@ __device__ inline void append_row(void *cache, int capacity, int pos, float *q,
             if (query) {
                 query_head[32 * j + lane] = x[j];
             } else {
-                Q8 &b = static_cast<Q8 *>(cache)[4 * dst + j];
+                Q8Row &b = static_cast<Q8Row *>(cache)[dst / 2];
                 float d = abs_scale<32>(fabsf(x[j]));
-                if (!lane) b.d = __float2half_rn(d);
+                if (!lane) b.d[dst % 2][j] = __float2half_rn(d);
                 // ggml rounds ties away from zero using the unrounded scale.
-                b.code[lane] = int8_t(roundf(x[j] * (d ? __fdividef(1.f, d) : 0.f)));
+                const int idx = value ? 32 * j + lane : 16 * (lane / 4) + 4 * j + lane % 4;
+                reinterpret_cast<int8_t *>(b.codes[dst % 2])[idx] =
+                    int8_t(roundf(x[j] * (d ? __fdividef(1.f, d) : 0.f)));
             }
         }
     }
@@ -142,7 +153,8 @@ __device__ inline float warp_sum(float a) {
     return a;
 }
 
-static __global__ void target(const Q8 *cache, int capacity, int pos,
+template<int Heads>
+static __global__ void target(const Q8Row *cache, int capacity, int pos,
                               const float *q, float *out, int qs, int os) {
     // Consecutive CTAs read the same K/V heads. Each query has its own
     // inclusive causal bound even after the whole tile has been appended.
@@ -152,87 +164,130 @@ static __global__ void target(const Q8 *cache, int capacity, int pos,
     const int lane = threadIdx.x, w = threadIdx.y, head = blockIdx.x;
     const int col = 4 * lane, split = w / 4;
     const int count = blockDim.y / 4;
-    float query[4], peak = 0;
-    int packed = 0;
+    int qp[Heads][4];
+    float qscale[Heads][4], hi[Heads], sum[Heads] = {}, acc[Heads][4] = {};
 #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        query[j] = q[head * 128 + col + j] * scale;
-        peak = fmaxf(peak, fabsf(query[j]));
+    for (int h = 0; h < Heads; ++h) {
+        hi[h] = -FLT_MAX / 2.f;
+        float query[4], peak = 0.f;
+        int packed = 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            query[j] = q[(head * Heads + h) * 128 + col + j] * scale;
+            peak = fmaxf(peak, fabsf(query[j]));
+        }
+        const float qd = abs_scale<8>(peak);
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+            reinterpret_cast<int8_t *>(&packed)[j] =
+                qd ? int8_t(roundf(__fdividef(query[j], qd))) : 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            qp[h][j] = __shfl_sync(mask, packed, 8 * j + lane % 8);
+            qscale[h][j] = __shfl_sync(mask, qd, 8 * j);
+        }
     }
-    const float qd = abs_scale<8>(peak);
-#pragma unroll
-    for (int j = 0; j < 4; ++j)
-        reinterpret_cast<int8_t *>(&packed)[j] =
-            qd ? int8_t(roundf(__fdividef(query[j], qd))) : 0;
-
-    float hi = -FLT_MAX / 2.f, sum = 0.f, acc[4] = {};
-    const Q8 *keys = cache + 4 * (head / 16) + lane / 8;
-    const Q8 *values = keys + capacity * 8;
+    const int kv = head * Heads / 16;
+    const Q8Row *values = cache + capacity;
     for (int t = 32 * w; t <= pos; t += 128 * count) {
         const int n = min(32, pos - t + 1);
-        float score = -CUDART_INF_F, next = hi;
-#pragma unroll 4
-        for (int i = 0; i < n; ++i) {
-            const Q8 &key = keys[8 * (t + i)];
-            int codes;
-            memcpy(&codes, key.code + col % 32, 4);
-            const float dot = warp_sum((__half2float(key.d) * qd) * __dp4a(codes, packed, 0));
-            if (i == lane) score = dot;
-            next = fmaxf(next, dot + 3.f * 0.6931f);
-        }
-        const float keep = expf(hi - next), weight = expf(score - next);
-        sum = sum * keep + weight;
-        // The reference CUDA compiler fuses the rescale with the first
-        // addition, rounding the first weighted V separately on each tile.
-#pragma unroll 4
-        for (int i = 0; i < n; ++i) {
-            const float a = __shfl_sync(mask, weight, i);
-            const Q8 &v = values[8 * (t + i)];
+        float score[Heads], next[Heads], keep[Heads], weight[Heads];
 #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const float val = __half2float(v.d) * v.code[col % 32 + j];
-                acc[j] = i == 0 ? __fmaf_rn(keep, acc[j], __fmul_rn(a, val))
-                                : __fmaf_rn(a, val, acc[j]);
+        for (int h = 0; h < Heads; ++h) {
+            score[h] = -CUDART_INF_F;
+            next[h] = hi[h];
+        }
+        // Eight lanes own a key. Fold the original XOR distances 16
+        // and 8 in registers before the remaining three shuffles.
+#pragma unroll 2
+        for (int i = 0; i < n; i += 4) {
+            const int r = i + lane / 8;
+            const Q8Row &key = cache[t + (r < n ? r : 0)];
+            int4 codes;
+            memcpy(&codes, key.codes[kv] + (lane % 8) * 4, sizeof(codes));
+            const int c[4] = {codes.x, codes.y, codes.z, codes.w};
+#pragma unroll
+            for (int h = 0; h < Heads; ++h) {
+                float a[4];
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
+                    a[j] = __fmul_rn(__half2float(key.d[kv][j]) * qscale[h][j], float(__dp4a(c[j], qp[h][j], 0)));
+                float dot = (a[0] + a[2]) + (a[1] + a[3]);
+#pragma unroll
+                for (int bit = 4; bit; bit >>= 1) dot += __shfl_xor_sync(mask, dot, bit);
+                const float mine = __shfl_sync(mask, dot, 8 * (lane % 4));
+                if (i == 4 * (lane / 4) && lane < n) score[h] = mine;
+                if (r < n) next[h] = fmaxf(next[h], dot + 3.f * 0.6931f);
             }
         }
-        hi = next;
+#pragma unroll
+        for (int h = 0; h < Heads; ++h) {
+            next[h] = fmaxf(next[h], __shfl_xor_sync(mask, next[h], 8));
+            next[h] = fmaxf(next[h], __shfl_xor_sync(mask, next[h], 16));
+            keep[h] = expf(hi[h] - next[h]);
+            weight[h] = expf(score[h] - next[h]);
+            sum[h] = sum[h] * keep[h] + weight[h];
+            hi[h] = next[h];
+        }
+        // Two heads can share the same dequantized values. Preserve
+        // the first separate product and each head's exact FMA chain.
+#pragma unroll 4
+        for (int i = 0; i < n; ++i) {
+            const Q8Row &v = values[t + i];
+            const float d = __half2float(v.d[kv][lane / 8]);
+            const int codes = v.codes[kv][lane];
+#pragma unroll
+            for (int h = 0; h < Heads; ++h) {
+                const float a = __shfl_sync(mask, weight[h], i);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float val = d * int8_t(codes >> (8 * j));
+                    acc[h][j] = i == 0 ? __fmaf_rn(keep[h], acc[h][j], __fmul_rn(a, val))
+                                       : __fmaf_rn(a, val, acc[h][j]);
+                }
+            }
+        }
     }
 
     __shared__ float maxima[16], sums[16], parts[16][128];
-    if (!lane) maxima[w] = hi;
-    __syncthreads();
-    float top = maxima[4 * split];
 #pragma unroll
-    for (int i = 1; i < 4; ++i) top = fmaxf(top, maxima[4 * split + i]);
-    float factor = expf(hi - top);
-    sum = warp_sum(sum * factor);
-    if (!lane) sums[w] = sum;
+    for (int h = 0; h < Heads; ++h) {
+        if (h) __syncthreads();
+        if (!lane) maxima[w] = hi[h];
+        __syncthreads();
+        float top = maxima[4 * split];
 #pragma unroll
-    for (int j = 0; j < 4; ++j) parts[w][col + j] = acc[j] * factor;
-    __syncthreads();
-    if (w) return;
-    float global = maxima[0];
-    for (int i = 1; i < 4 * count; ++i) global = fmaxf(global, maxima[i]);
-    float denom = 0.f, result[4] = {};
-    for (int s = 0; s < count; ++s) {
-        float local = maxima[4 * s], vec[4] = {};
+        for (int i = 1; i < 4; ++i) top = fmaxf(top, maxima[4 * split + i]);
+        float factor = expf(hi[h] - top);
+        const float subtotal_warp = warp_sum(sum[h] * factor);
+        if (!lane) sums[w] = subtotal_warp;
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            local = fmaxf(local, maxima[4 * s + i]);
+        for (int j = 0; j < 4; ++j) parts[w][col + j] = acc[h][j] * factor;
+        __syncthreads();
+        if (w) continue;
+        float global = maxima[0];
+        for (int i = 1; i < 4 * count; ++i) global = fmaxf(global, maxima[i]);
+        float denom = 0.f, result[4] = {};
+        for (int s = 0; s < count; ++s) {
+            float local = maxima[4 * s], vec[4] = {};
 #pragma unroll
-            for (int j = 0; j < 4; ++j) vec[j] += parts[4 * s + i][32 * j + lane];
+            for (int i = 0; i < 4; ++i) {
+                local = fmaxf(local, maxima[4 * s + i]);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) vec[j] += parts[4 * s + i][32 * j + lane];
+            }
+            float weight = expf(local - global);
+            const float subtotal = warp_sum(lane < 4 ? sums[4 * s + lane] : 0.f);
+            denom += weight * subtotal;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) result[j] += weight * vec[j];
         }
-        float weight = expf(local - global);
-        const float subtotal = warp_sum(lane < 4 ? sums[4 * s + lane] : 0.f);
-        denom += weight * subtotal;
 #pragma unroll
-        for (int j = 0; j < 4; ++j) result[j] += weight * vec[j];
+        for (int j = 0; j < 4; ++j) result[j] /= denom;
+        rotate<true>(result);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) out[128 * (head * Heads + h) + 32 * j + lane] = result[j];
     }
-#pragma unroll
-    for (int j = 0; j < 4; ++j) result[j] /= denom;
-    rotate<true>(result);
-#pragma unroll
-    for (int j = 0; j < 4; ++j) out[128 * head + 32 * j + lane] = result[j];
 }
 
 inline int target_splits(int position) {
@@ -242,9 +297,9 @@ inline int target_splits(int position) {
     return position < 128 ? 1 : position < 256 ? 2 : 4;
 }
 
-inline void decode_target(const Q8 *cache, int capacity, int position,
+inline void decode_target(const Q8Row *cache, int capacity, int position,
                           const float *q, float *out, cudaStream_t stream) {
-    target<<<32, dim3(32, 4 * target_splits(position)), 0, stream>>>(
+    target<1><<<32, dim3(32, 4 * target_splits(position)), 0, stream>>>(
         cache, capacity, position, q, out, 0, 0);
 }
 
@@ -553,9 +608,16 @@ inline void attend_batch(void *cache, int capacity, int start, int n,
         int rows = n - first;
         if (splits < 4 && rows > 128 * splits - position)
             rows = 128 * splits - position;
-        target<<<dim3(32, rows), dim3(32, 4 * splits), 0, stream>>>(
-            static_cast<const attention_detail::Q8 *>(cache), capacity, position,
-            q + size_t(first) * qstride, out + size_t(first) * ostride, qstride, ostride);
+        const auto *kv = static_cast<const attention_detail::Q8Row *>(cache);
+        const auto *query = q + size_t(first) * qstride;
+        auto *result = out + size_t(first) * ostride;
+        // Small speculative windows need head parallelism to fill the SMs.
+        if (rows <= 4)
+            target<1><<<dim3(32, rows), dim3(32, 4 * splits), 0, stream>>>(
+                kv, capacity, position, query, result, qstride, ostride);
+        else
+            target<2><<<dim3(16, rows), dim3(32, 4 * splits), 0, stream>>>(
+                kv, capacity, position, query, result, qstride, ostride);
         first += rows;
     }
 }
@@ -573,7 +635,7 @@ inline void attend(void *cache, int capacity, int position, bool draft,
         attention_detail::decode_draft(static_cast<const __half *>(cache), capacity, position, q, out, stream, scratch);
     } else {
         attention_detail::append<false><<<36, 32, 0, stream>>>(cache, capacity, position, q, k, v);
-        attention_detail::decode_target(static_cast<const attention_detail::Q8 *>(cache),
+        attention_detail::decode_target(static_cast<const attention_detail::Q8Row *>(cache),
                                         capacity, position, q, out, stream);
     }
 }
