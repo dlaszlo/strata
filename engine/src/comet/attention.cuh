@@ -171,6 +171,7 @@ static __global__ void target(const Q8 *cache, int capacity, int pos,
     for (int t = 32 * w; t <= pos; t += 128 * count) {
         const int n = min(32, pos - t + 1);
         float score = -CUDART_INF_F, next = hi;
+#pragma unroll 4
         for (int i = 0; i < n; ++i) {
             const Q8 &key = keys[8 * (t + i)];
             int codes;
@@ -183,6 +184,7 @@ static __global__ void target(const Q8 *cache, int capacity, int pos,
         sum = sum * keep + weight;
         // The reference CUDA compiler fuses the rescale with the first
         // addition, rounding the first weighted V separately on each tile.
+#pragma unroll 4
         for (int i = 0; i < n; ++i) {
             const float a = __shfl_sync(mask, weight, i);
             const Q8 &v = values[8 * (t + i)];
