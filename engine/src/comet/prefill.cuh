@@ -138,6 +138,8 @@ struct PromptBatch {
             throw std::out_of_range("invalid verification tile");
         for (int t=0;t<n;t++) if (tokens[t]<0 || tokens[t]>=131072)
             throw std::out_of_range("invalid token");
+        PlacementStats before{};
+        if (options.timing && n>=96) before=e.placement->stats();
         timing.begin(e.pos,n);
         if (bounds && n>=96) prompt_detail::set_bounds<<<1,1>>>(bounds,n);
         if (e.opts.kv_lend) e.placement->reserve_kv(kv_bytes(e.pos+n,false)/2);
@@ -198,6 +200,14 @@ struct PromptBatch {
         if (!verify && e.opts.mtp) seed_draft(e,tokens,n);
         ensure(cudaGetLastError());
         timing.finish();
+        if (options.timing && n>=96) {
+            const auto& end=e.placement->stats();
+            std::fprintf(stderr,"comet_staging start=%d rows=%d bytes=%llu cpu_pack_ms=%.3f "
+                         "cpu_wait_ms=%.3f dma_sum_ms=%.3f staged_kernel_sum_ms=%.3f\n",
+                         e.pos,n,static_cast<unsigned long long>(end.prompt_upload_bytes-before.prompt_upload_bytes),
+                         end.stage_pack_ms-before.stage_pack_ms,end.stage_wait_ms-before.stage_wait_ms,
+                         end.stage_copy_ms-before.stage_copy_ms,end.stage_compute_ms-before.stage_compute_ms);
+        }
         e.pos+=n;
         e.load_row(0);
         return final ? e.logits.data()+(last_only ? 0 : n-1)*131072 : nullptr;
