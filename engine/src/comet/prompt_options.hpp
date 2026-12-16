@@ -6,7 +6,8 @@ struct PromptOptions {
     bool dense=false;
     bool moe=false;
     bool attention=false;
+    bool ssd=false;
 
-    bool enabled() const { return timing || dense || moe || attention; }
+    bool enabled() const { return timing || dense || moe || attention || ssd; }
 };
 } // namespace strata::comet

@@ -59,6 +59,7 @@ struct Options {
             else if (key=="--tc-dense") prompt.dense=toggle();
             else if (key=="--tc-moe") prompt.moe=toggle();
             else if (key=="--tc-attn") prompt.attention=toggle();
+            else if (key=="--ssd") prompt.ssd=toggle();
             else if (key=="--model") model=val;
             else if (key=="--ctx") ctx=number(val);
             else if (key=="--generate") generate=number(val);
@@ -92,6 +93,8 @@ struct Options {
             throw std::invalid_argument("--batch-verify 1 needs --mtp and enough --prefill rows for verification");
         if (prompt.enabled() && (!server || prefill<96))
             throw std::invalid_argument("prompt experiments need --serve and --prefill >=96");
+        if (prompt.ssd && prefill<256)
+            throw std::invalid_argument("Comet SSD needs --prefill >=256");
         if (warm>1) throw std::invalid_argument("--warm-map expects 0 or 1");
         if (retune>128 || (retune && prefill<256))
             throw std::invalid_argument("--retune needs 0..128 and at least 256 prefill rows when enabled");
