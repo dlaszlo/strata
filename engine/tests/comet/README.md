@@ -60,7 +60,29 @@ The ready file gives the assigned port. The server reads the tokenizer and chat 
 * `--reuse 1` is the server default. It keeps the last prompt boundary and the committed continuation in memory. An earlier edit causes a full reset. Use `--reuse 0` for repeated cold-prompt measurements.
 * `--trace DIR` writes raw F32 activations to an existing directory. Use it only with public test inputs. Speculative traces may include rejected positions.
 
+### Experimental prompt controls [C]
+
+All switches below default to zero. The server requires at least 96 prefill rows. Use sm_80 or later for the Tensor Core paths. These change floating-point results, including the greedy answer in some cases. Keep an unmodified control and compare completed tasks before adopting a profile.
+
+* `--tc-dense 1` uses Strata's INT8 prompt matrix product for Q4_K and Q6_K projections. Activations have FP32 scales. The build links a private copy of the native prompt library.
+* `--tc-moe 1` groups up to sixteen routed assignments per expert job. Each job writes its results in original token and selection order.
+* `--tc-attn 1` reads the existing Q8 K/V planes with causal 64-query tiles, FP16 matrix inputs and FP32 accumulation.
+* `--ssd 1` uses cuBLAS and 128-row chunks for Mamba-2 at 256 or more positions. The recurrent state remains FP32. Short verification tiles use the original recurrence.
+* `--time-prefill 1` reports primary-stream spans and worker counters on stderr. Packing, transfer and computation overlap. Use an uninstrumented run for latency and throughput.
+
+With `--tc-moe 1`, `--layer-span N` groups whole prefill tiles into a section processed one layer at a time. N must be a multiple of the tile width, at least four tiles and at most 131072. The threshold is four tiles of **new** tokens after prefix reuse. Reserve at least 990 MiB plus 16 KiB per section row in the primary expert budget, allowing extra room for whole-slot rounding. The fixed primary arena temporarily holds one complete expert layer and the residuals. The K/V allocation and context limit do not change. Restoration uses current physical slots and runs before the usual final tile and retuning, including on interruption. The engine reports bytes and milliseconds on stderr. The measured first-token time includes this work. Layer reuse excludes route and activation traces.
+
+For example, add the following arguments to a two-card server profile with the original GGUF, sufficient primary cache and `--ctx 262144`.
+
+```text
+--prefill 2048 --tc-dense 1 --tc-moe 1 --tc-attn 1 --ssd 1 --layer-span 131072
+```
+
+In this mode the server advertises `READY 262144 stop` at that capacity. Layer progress uses INFO because the engine can finish a layer before committing any new token. STOP unwinds the current request and sends ERR after restoration. A failed restore prevents further decoding with incomplete weights.
+
 ## Validation
+
+The optional targets `comet-tensor-dense`, `comet-tensor-attention` and `comet-tensor-ssd` exercise projections with strides, partially filled attention tiles and recurrent continuation. The grouped expert comparison is in `comet-cuda-test`. With the layer profile and `--serve --mtp 3`, `comet-rollback` also tests restoration on a thrown exception. Run each under the shared lock. The test binary `comet-prompt-probe` reads one GEN line followed by whitespace-separated forced token IDs until EOF. Redirect stdout to a binary file. Use `python3 tests/comet/probe_compare.py base.bin candidate.bin` to compare logits on identical histories. A short logit comparison alone cannot establish task quality.
 
 The GPU tests need the same shared lock as the engine. Run on a free machine and release the lock after each check. The replay compares greedy and seeded outputs across cold and warm starts. The rollback test deliberately rejects each proposal slot.
 
