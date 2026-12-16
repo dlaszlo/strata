@@ -84,6 +84,21 @@ static int compare(ggml_backend_t backend, int len, std::mt19937 &rng, bool draf
     float *out;
     const auto bytes = ggml_nbytes(k) + ggml_nbytes(v);
     check(cudaMalloc(&cache, bytes));
+    // The oracle keeps its standard block layout. Only rearrange the
+    // identical Q8_0 bytes for the native reader, without requantizing.
+    std::vector<strata::comet::attention_detail::Q8Row> rows(draft ? 0 : 2 * n);
+    if (!draft) {
+        for (int i = 0; i < 2 * n; ++i) for (int h = 0; h < 2; ++h) {
+            auto *dst = reinterpret_cast<int8_t *>(rows[i].codes[h]);
+            for (int j = 0; j < 4; ++j) {
+                const auto &b = data[8 * i + 4 * h + j];
+                rows[i].d[h][j] = b.d;
+                for (int k = 0; k < 32; ++k)
+                    dst[i < n ? 16 * (k / 4) + 4 * j + k % 4 : 32 * j + k] = b.code[k];
+            }
+        }
+        packed = reinterpret_cast<const char *>(rows.data());
+    }
     check(cudaMemcpy(cache, packed, bytes, cudaMemcpyHostToDevice));
     check(cudaMalloc(&out, ggml_nbytes(y)));
     const auto *input = static_cast<const float *>(q->data);
@@ -92,7 +107,7 @@ static int compare(ggml_backend_t backend, int len, std::mt19937 &rng, bool draf
             static_cast<const __half *>(cache), n, len - 1, input, out, nullptr, scratch);
     else
         strata::comet::attention_detail::decode_target(
-            static_cast<const Q8 *>(cache), n, len - 1, input, out, nullptr);
+            static_cast<const strata::comet::attention_detail::Q8Row *>(cache), n, len - 1, input, out, nullptr);
     check(cudaGetLastError());
     std::vector<float> got(4096), ref(4096);
     ggml_backend_tensor_get(y, ref.data(), 0, ggml_nbytes(y));
