@@ -72,6 +72,16 @@ public:
     void prefetch_cold(int layer, const int32_t* experts, int n);
     /// Drop stale unstarted/in-flight cold prefetches for layers older than `current_layer`.
     void drop_stale_cold(int current_layer);
+    // Where a cold expert's body lies in the .strata file (false when the expert is not cold). file_off is 4 KiB aligned.
+    bool cold_span(int layer, int expert, uint64_t& file_off, uint32_t& body_bytes) const;
+    // Reads byte ranges of the .strata file into caller memory for a caller that computes cold experts itself (a prefill that runs
+    // them on the GPU), on reader threads of its own (STRATA_CPUEXP_COLD_READERS of them) that share the cold store's file handle but
+    // not its slot cache. off, dst and len must be 4 KiB aligned (O_DIRECT); a range past the end of the file reads as zeros.
+    // read_ranges_async returns a ticket at once; read_ranges_wait(ticket) blocks until all its ranges are in and returns false when
+    // one failed. Several tickets may be in flight; they are read in the order they were posted.
+    struct FileRange { uint64_t off; uint8_t* dst; size_t len; };
+    int read_ranges_async(const std::vector<FileRange>& ranges);
+    bool read_ranges_wait(int ticket);
     // RAM the process may use: min(MemTotal, cgroup memory.max / memory.limit_in_bytes) on Linux, total physical memory on Windows.
     static uint64_t ram_budget_bytes();
     // Currently available host RAM (Linux MemAvailable capped by cgroup free + reclaimable file cache; Windows ullAvailPhys).
