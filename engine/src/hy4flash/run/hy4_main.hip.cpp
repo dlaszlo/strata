@@ -784,6 +784,7 @@ int main(int argc, char** argv) {
     const double pf_wait0 = r.t_pf_cpu_block, pf_gather0 = r.t_pf_gather;
     const uint64_t pf_cg_e0 = r.pf_cold_gpu_experts, pf_cg_b0 = r.pf_cold_gpu_bytes;
     const double pf_cg_w0 = r.t_pf_cold_read_wait;
+    const uint64_t pf_ph0 = r.pf_pre_hit_bytes, pf_px0 = r.pf_pre_extra_bytes;
     double t0 = now_s();
     int done = 0;
     int V = r.c.vocab;
@@ -831,6 +832,9 @@ int main(int argc, char** argv) {
         fprintf(stderr, "[prefill] host: active-expert gather %.2f s, blocked waiting for the CPU experts %.2f s; CPU jobs %.2f s wall, %.2f M pairs (plan %.2f, quant %.2f, gate/up %.2f, down %.2f, combine %.2f s)\n",
                 r.t_pf_gather - pf_gather0, r.t_pf_cpu_block - pf_wait0, c1.wall_s - pf_cpu0.wall_s, (c1.pairs - pf_cpu0.pairs) / 1e6, c1.phase_s[0] - pf_cpu0.phase_s[0],
                 c1.phase_s[1] - pf_cpu0.phase_s[1], c1.phase_s[2] - pf_cpu0.phase_s[2], c1.phase_s[3] - pf_cpu0.phase_s[3], c1.phase_s[4] - pf_cpu0.phase_s[4]);
+        if (r.pf_pre_hit_bytes > pf_ph0)
+            fprintf(stderr, "[prefill] first batches: %.2f GB taken from the group prefetched during attention, %.2f GB DMA'd after the routing\n",
+                    (r.pf_pre_hit_bytes - pf_ph0) / 1e9, (r.pf_pre_extra_bytes - pf_px0) / 1e9);
         if (r.pf_cold_gpu_experts > pf_cg_e0)
             fprintf(stderr, "[prefill] cold on the GPU: %llu experts (%.2f GB read from the SSD), host blocked %.2f s waiting for the reads\n",
                     (unsigned long long)(r.pf_cold_gpu_experts - pf_cg_e0), (r.pf_cold_gpu_bytes - pf_cg_b0) / 1e9, r.t_pf_cold_read_wait - pf_cg_w0);

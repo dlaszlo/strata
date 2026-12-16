@@ -372,6 +372,12 @@ public:
     hipEvent_t ev_cold_copy[2] = {nullptr, nullptr};  // the DMA out of h_bounce[i] finished (the buffer may be refilled)
     bool ev_cold_copy_set[2] = {false, false};
     uint64_t pf_cold_gpu_experts = 0, pf_cold_gpu_bytes = 0;
+    // gathered chunk (pinned arena): the first full-layer group of a MoE layer is DMA'd into d_scratch[0] while the layer's attention runs (the link
+    // is idle then); the gather takes the experts of its first batch from there and DMAs only the others. HY4_PF_PREFETCH=0 turns it off.
+    bool pf_prefetch_on = true;
+    int pf_pre_layer = -1;                   // MoE layer whose group 0 is in d_scratch[0] (or on its way)
+    std::vector<int64_t> pf_g0_off;          // [41*512]: offset of the expert in its layer's group 0, -1 = not in it
+    uint64_t pf_pre_hit_bytes = 0, pf_pre_extra_bytes = 0;
     double t_pf_cold_read_wait = 0;  // host time blocked waiting for the SSD reads of the cold batches (layer sum)
     bool d_zcpu_dirty = true;
     bool pf_stream = false;
@@ -411,6 +417,17 @@ public:
     bool pf_active(int T) const { return pf_stream && T >= pf_min_T; }
     bool pf_use_gather(int T) const { return pf_stream && T >= pf_min_T && T < pf_gather_max_T && h_bounce[0] != nullptr; }
 
+    bool pf_pre_gather(int T) const { return pf_prefetch_on && pf_use_gather(T) && !pf_bounce; }
+    void pf_prefetch_g0(int ml) {
+        pf_pre_layer = -1;
+        if (ml < 0 || ml >= (int)pf_groups.size() || pf_groups[ml].empty() || pf_groups[ml][0].runs.empty()) return;
+        const PfGroup& G = pf_groups[ml][0];
+        if (ev_pf_done_set[0]) HCK(hipStreamWaitEvent(st2, ev_pf_done[0], 0));  // the last batch that read scratch[0] is done
+        for (const PfRun& r : G.runs) HCK(hipMemcpyAsync(d_scratch[0] + r.dev_off, r.host, r.bytes, hipMemcpyHostToDevice, st2));
+        HCK(hipEventRecord(ev_pf_copy[0], st2));
+        ev_pf_copy_set[0] = true;
+        pf_pre_layer = ml;
+    }
     void pf_pack_kick(int k) {
         if (!pf_bounce || k < 0 || k >= pf_nseq) return;
         const int b = k % pf_nbuf;
@@ -487,6 +504,8 @@ public:
             for (size_t gi = 0; gi < pf_groups[l].size(); ++gi) pf_groups[l][gi].seq = seq++;
         }
         pf_nseq = seq;
+        pf_g0_off.assign((size_t)41 * 512, -1);
+        pf_pre_layer = -1;  // the groups (and so scratch[0]'s layout) may have changed
         all.reserve((size_t)seq * 512);
         for (int l = 0; l < 41; ++l)
             for (size_t gi = 0; gi < pf_groups[l].size(); ++gi) {
@@ -499,6 +518,7 @@ public:
                     CpuExpertView vw = cpu.view(l, e);
                     in_group[e] = 1;
                     eoff[e] = off;
+                    if (gi == 0) pf_g0_off[(size_t)l * 512 + e] = (int64_t)off;
                     off += al(vw.body_bytes);
                 }
                 for (int e = 0; e < 512; ++e) {
@@ -650,6 +670,7 @@ public:
         if (getenv("HY4_DEC_PCIE_SHARE")) dec_pcie_share = std::max(0.0, std::min(1.0, atof(getenv("HY4_DEC_PCIE_SHARE"))));
         if (getenv("HY4_DEC_PCIE_MIN_CNT")) dec_pcie_min_cnt = std::max(1, atoi(getenv("HY4_DEC_PCIE_MIN_CNT")));
         if (getenv("HY4_PF_COLD_GPU")) pf_cold_gpu = atoi(getenv("HY4_PF_COLD_GPU")) != 0;
+        if (getenv("HY4_PF_PREFETCH")) pf_prefetch_on = atoi(getenv("HY4_PF_PREFETCH")) != 0;
         pf_stream = true;
         pf_build_groups(true);
         if (has_cold && !pf_bounce && pf_cold_gpu)
@@ -2623,10 +2644,52 @@ public:
                 if (!direct && !gbatches[0].runs.empty()) {
                     pf_pool.kick(0, h_bounce[0], &gbatches[0], ev_pf_copy_set[0] ? ev_pf_copy[0] : nullptr);
                 }
+                // batch 0 from the prefetched group 0 (pf_prefetch_g0): its experts that are there are used in place, the others are DMA'd to the top of
+                // scratch[1], above batch 1 when they fit, so that batch 1's DMA need not wait for batch 0. Only where the bytes sit in VRAM changes: the
+                // batches, and so the sums, are the same.
+                const bool pre = direct && pf_pre_layer == ml && pf_nbuf > 1;
+                pf_pre_layer = -1;
+                std::vector<uint8_t*> loc0;
+                bool pre_x_busy = false;  // the extras share scratch[1] with what follows: batch 0 must finish before it is written again
+                if (pre) {
+                    std::vector<PfRun> extra;
+                    std::vector<std::pair<size_t, size_t>> xat;  // (index in loc0, offset among the extras)
+                    size_t xo = 0;
+                    for (const auto& eo : batch_eo[0]) {
+                        const int64_t g0 = pf_g0_off[(size_t)ml * 512 + eo.first];
+                        CpuExpertView vw = cpu.view(ml, eo.first);
+                        const size_t sz = al(vw.body_bytes);
+                        if (g0 >= 0) {
+                            loc0.push_back(d_scratch[0] + g0);
+                            pf_pre_hit_bytes += sz;
+                            continue;
+                        }
+                        xat.push_back({loc0.size(), xo});
+                        loc0.push_back(nullptr);
+                        if (!extra.empty() && extra.back().host + extra.back().bytes == vw.body) extra.back().bytes += sz;
+                        else extra.push_back({vw.body, xo, sz});
+                        xo += sz;
+                        pf_pre_extra_bytes += sz;
+                    }
+                    const size_t base = pf_cap - xo;  // xo <= pf_cap: the extras are part of batch 0
+                    for (const auto& xa : xat) loc0[xa.first] = d_scratch[1] + base + xa.second;
+                    for (PfRun& r : extra) r.dev_off += base;
+                    pre_x_busy = !extra.empty() && (nb == 1 || gbatches[1].total_bytes > base);
+                    if (!extra.empty()) {
+                        if (ev_pf_done_set[1]) HCK(hipStreamWaitEvent(st2, ev_pf_done[1], 0));
+                        for (const PfRun& r : extra) HCK(hipMemcpyAsync(d_scratch[1] + r.dev_off, r.host, r.bytes, hipMemcpyHostToDevice, st2));
+                        HCK(hipEventRecord(ev_pf_copy[1], st2));
+                        ev_pf_copy_set[1] = true;
+                        HCK(hipStreamWaitEvent(st, ev_pf_copy[1], 0));
+                    }
+                    HCK(hipStreamWaitEvent(st, ev_pf_copy[0], 0));
+                }
                 // Group 0 runs all VRAM/vcache experts + first batch of active host experts; subsequent batches add into zout_f
                 for (int bi = 0; bi < nb; ++bi) {
                     const int b = bi % pf_nbuf;
-                    if (!gbatches[bi].runs.empty()) {
+                    if (bi == 0 && pre) {
+                        // the experts are in scratch[0] (prefetched) and scratch[1] (the rest): both are read by this batch
+                    } else if (!gbatches[bi].runs.empty()) {
                         pf_pool.wait();
                         if (ev_pf_done_set[b]) HCK(hipStreamWaitEvent(st2, ev_pf_done[b], 0));
                         if (direct) {
@@ -2650,8 +2713,10 @@ public:
                         tbl[e] = h_experts[gi];
                         if (bi > 0 || !vram_flag[gi]) tbl[e].pad = 1;
                     }
-                    for (const auto& eo : batch_eo[bi]) {
-                        tbl[eo.first].body_off = (uint64_t)(uintptr_t)(d_scratch[b] + eo.second) - (uint64_t)(uintptr_t)g.d_sec4;
+                    for (size_t j = 0; j < batch_eo[bi].size(); ++j) {
+                        const auto& eo = batch_eo[bi][j];
+                        uint8_t* at = (bi == 0 && pre) ? loc0[j] : d_scratch[b] + eo.second;
+                        tbl[eo.first].body_off = (uint64_t)(uintptr_t)at - (uint64_t)(uintptr_t)g.d_sec4;
                         tbl[eo.first].pad = 0;
                     }
                     HCK(hipMemcpyAsync(d_pf_dyn_table[b], tbl, 512 * sizeof(ExpertDev), hipMemcpyHostToDevice, st));
@@ -2659,6 +2724,10 @@ public:
                     if (bi > 0) hipLaunchKernelGGL(k_add_inplace, dim3((nz + 255) / 256), dim3(256), 0, st, zout_f, (const float*)d_zcpu, nz);
                     HCK(hipEventRecord(ev_pf_done[b], st));
                     ev_pf_done_set[b] = true;
+                    if (bi == 0 && pre_x_busy) {  // scratch[1] was read by this batch too (when batch 1 follows above the extras, its own event covers it)
+                        HCK(hipEventRecord(ev_pf_done[1], st));
+                        ev_pf_done_set[1] = true;
+                    }
                 }
                 for (int cb = 0; cb < (int)cold_eo.size(); ++cb) {
                     const int bi = nb + cb, b = bi % pf_nbuf, hb = cb % nhb;
@@ -3534,6 +3603,7 @@ public:
         const bool defer_eng = engram_ready;
         const bool pf_pipe = pf_active(T) && !pf_use_gather(T);
         if (pf_pipe) pf_begin_chunk();
+        else if (hyb && pf_pre_gather(T) && pf_vcache_ver != vcache_ver) pf_build_groups(false);  // group 0 of each layer follows the adaptive VRAM slots
         if (defer_eng) {
             bool already = false;
             for (int s = 0; s < 2; ++s)
@@ -3566,6 +3636,7 @@ public:
             }
             if (prof) { HCK(hipStreamSynchronize(st)); double tb = now_s(); p_eng += tb - ta; ta = tb; }
             if (il >= 1 && pf_pipe) pf_pump(pf_layer_first[il - 1] + pf_nbuf - 1);
+            if (il >= 1 && hyb && pf_pre_gather(T)) pf_prefetch_g0(il - 1);
             attention_layer(il, p0, T, tree);
             maybe_dump("x_L" + std::to_string(il) + "_attn", T, 4 * HID, x, 4);
             if (prof) { HCK(hipStreamSynchronize(st)); double tb = now_s(); (c.is_swa[il] ? p_attn_swa : p_attn_sp) += tb - ta; ta = tb; }
