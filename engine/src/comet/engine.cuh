@@ -56,6 +56,7 @@ struct Options {
                 return v==1;
             };
             if (key=="--time-prefill") prompt.timing=toggle();
+            else if (key=="--layer-span") prompt.span=number(val);
             else if (key=="--tc-dense") prompt.dense=toggle();
             else if (key=="--tc-moe") prompt.moe=toggle();
             else if (key=="--tc-attn") prompt.attention=toggle();
@@ -100,6 +101,11 @@ struct Options {
             throw std::invalid_argument("--retune needs 0..128 and at least 256 prefill rows when enabled");
         if (prefill>2048 || (prefill && prefill<tile))
             throw std::invalid_argument("--prefill must be 0 or between --tile and 2048");
+        if (prompt.span && (!prompt.moe || !prefill || prompt.span>131072 ||
+            prompt.span<4*prefill || prompt.span%prefill || !trace.empty() || !routes.empty() ||
+            cache_mib<990+(prompt.span+63)/64))
+            throw std::invalid_argument("--layer-span needs --tc-moe, 4 or more whole prefill tiles, "
+                                        "at most 131072 rows, enough primary cache and no traces");
         if (kv_lend>1 || (kv_lend && cache_mib<4))
             throw std::invalid_argument("--kv-lend needs 0 or 1 and at least 4 MiB primary cache when enabled");
         if (reuse>1 || mtp>3 || tile<1 || tile>16 || model.empty() || ctx<1 || ctx>262144 || (server!=tokens.empty()) || generate<1 ||
@@ -359,6 +365,7 @@ struct Engine {
     // K/V rows before a boundary are immutable. Recurrent state is not:
     // keep the last prompt boundary as well as the live committed suffix.
     size_t begin(const std::vector<int>& prompt,const float*& cached) {
+        placement->require_restored();
         auto extends=[&](const std::vector<int>& prefix) {
             return !prefix.empty() && prompt.size()>=prefix.size() &&
                    std::equal(prefix.begin(),prefix.end(),prompt.begin());
@@ -398,8 +405,25 @@ struct Engine {
         if (saved_hidden) history.push_back(token);
         return result;
     }
-    int tile_size() const { return wide ? opts.prefill : opts.tile; }
+    int tile_size() const { return opts.prompt.span ? opts.prompt.span : wide ? opts.prefill : opts.tile; }
     const float* prefill(const int* tokens,int n,bool last_only,bool final=true) {
+        if (opts.prompt.span && last_only && n>opts.prefill) {
+            if (n>opts.prompt.span || pos+n>opts.ctx) throw std::out_of_range("invalid layer span");
+            // n is the new suffix after begin() has subtracted the reused prefix.
+            // Leave the final tile on the normal path for its exact replacement policy.
+            int first=0;
+            if (n>=4*opts.prefill) {
+                first=((n-int(final))/opts.prefill)*opts.prefill;
+                wide->run_layers(*this,tokens,first);
+                if (first==n) return nullptr;
+            }
+            for (;first<n;first+=opts.prefill) {
+                const int rows=std::min(n-first,opts.prefill);
+                const bool end=first+rows==n;
+                const auto* out=prefill(tokens+first,rows,true,final && end);
+                if (end) return out;
+            }
+        }
         // A short chat or edit cannot amortize streaming most of the
         // expert bank. Keep the wide dense kernels and small expert tiles.
         if (wide && opts.server && last_only && opts.prefill>=96 && n>limit && n<96) {

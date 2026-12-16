@@ -2,6 +2,7 @@
 
 namespace strata::comet {
 struct PromptOptions {
+    int span=0;
     bool timing=false;
     bool dense=false;
     bool moe=false;
