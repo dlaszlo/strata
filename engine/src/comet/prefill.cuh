@@ -5,6 +5,7 @@
 #include "moe.cuh"
 #include "placement.hpp"
 #include "prompt_timing.hpp"
+#include "prompt_dense.cuh"
 #include "prompt_options.hpp"
 
 namespace strata::comet {
@@ -25,6 +26,7 @@ struct PromptBatch {
     float *x,*norm,*proj,*mixed,*y,*tmp,*raw,*scratch;
     Routing* routing;
     int* device_ids;
+    int* bounds=nullptr;
     std::vector<int> ids;
     PromptOptions options;
     PromptTiming timing;
@@ -39,7 +41,9 @@ struct PromptBatch {
         y=rows(8192);
         tmp=rows(8192);
         raw=rows(22*1024);
-        scratch=arena.allocate(size_t(n)*8192/32*sizeof(dense_detail::Activation));
+        if (opts.dense) bounds=reinterpret_cast<int*>(arena.allocate(2*sizeof(int)));
+        scratch=arena.allocate(opts.dense ? prompt_detail::pg::q8_bytes(n,8192) :
+                              size_t(n)*8192/32*sizeof(dense_detail::Activation));
         routing=reinterpret_cast<Routing*>(arena.allocate(n*sizeof(Routing)));
         device_ids=reinterpret_cast<int*>(arena.allocate(ids.size()*sizeof(int)));
     }
@@ -48,6 +52,11 @@ struct PromptBatch {
         if (status!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
     }
     void project(const Weight& w,int n,const float* in,float* out,int xs=0,int ys=0) {
+        if (bounds && n>=96 && (w.type==Q4K || w.type==Q6K)) {
+            prompt_detail::project_tc(w.device,w.type,w.cols,w.rows,in,out,
+                xs ? xs : w.cols,ys ? ys : w.rows,n,bounds,scratch,nullptr);
+            return;
+        }
         matvec_batch(w.device,w.type,w.cols,w.rows,in,out,scratch,nullptr,n,
                      xs ? xs : w.cols,ys ? ys : w.rows);
     }
@@ -126,6 +135,7 @@ struct PromptBatch {
         for (int t=0;t<n;t++) if (tokens[t]<0 || tokens[t]>=131072)
             throw std::out_of_range("invalid token");
         timing.begin(e.pos,n);
+        if (bounds && n>=96) prompt_detail::set_bounds<<<1,1>>>(bounds,n);
         if (e.opts.kv_lend) e.placement->reserve_kv(kv_bytes(e.pos+n,false)/2);
         for (int t=0;t<n;t++) embed(e.model.embedding.device,tokens[t],x+t*4096,nullptr);
         for (int i=0;i<88;i++) {
