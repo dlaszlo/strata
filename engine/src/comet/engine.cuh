@@ -376,7 +376,17 @@ struct Engine {
     }
     int tile_size() const { return wide ? opts.prefill : opts.tile; }
     const float* prefill(const int* tokens,int n,bool last_only,bool final=true) {
-        if (wide && (n>limit || !opts.server))
+        // A short chat or edit cannot amortize streaming most of the
+        // expert bank. Keep the wide dense kernels and small expert tiles.
+        if (wide && opts.server && last_only && opts.prefill>=96 && n>limit && n<96) {
+            for (int first=0;first<n;first+=opts.tile) {
+                const int rows=std::min(n-first,opts.tile);
+                const bool end=first+rows==n;
+                const auto* out=wide->run(*this,tokens+first,rows,true,final && end);
+                if (end) return out;
+            }
+        }
+        if (wide)
             return wide->run(*this,tokens,n,last_only,final);
         forward(tokens,n,last_only);
         if (opts.mtp) {
