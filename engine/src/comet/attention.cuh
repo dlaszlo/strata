@@ -82,8 +82,8 @@ __device__ inline float abs_scale(float amax) {
 
 // Contiguous K plane then V plane, each [capacity, 2, 128].
 template<bool Draft>
-static __global__ void append(void *cache, int capacity, int pos, float *q,
-                              const float *k, const float *v) {
+__device__ inline void append_row(void *cache, int capacity, int pos, float *q,
+                                  const float *k, const float *v) {
     const int lane = threadIdx.x;
     const int row = blockIdx.x;
     const bool value = row >= 2;
@@ -118,6 +118,20 @@ static __global__ void append(void *cache, int capacity, int pos, float *q,
     }
 }
 
+template<bool Draft>
+static __global__ void append(void *cache, int capacity, int pos, float *q,
+                              const float *k, const float *v) {
+    append_row<Draft>(cache, capacity, pos, q, k, v);
+}
+
+static __global__ void append_target_batch(void *cache, int capacity, int start,
+                                           float *q, const float *k, const float *v,
+                                           int qs, int ks, int vs) {
+    const int t = blockIdx.y;
+    append_row<false>(cache, capacity, start + t, q + size_t(t) * qs,
+                      k + size_t(t) * ks, v + size_t(t) * vs);
+}
+
 // The Ada Q8 vector kernel in ggml-cuda/fattn-vec.cuh processes 128
 // positions per tile. A warp keeps one denominator per token lane and
 // accumulates its 32 value vectors in time order. Matching the two trees
@@ -129,7 +143,12 @@ __device__ inline float warp_sum(float a) {
 }
 
 static __global__ void target(const Q8 *cache, int capacity, int pos,
-                              const float *q, float *out) {
+                              const float *q, float *out, int qs, int os) {
+    // Consecutive CTAs read the same K/V heads. Each query has its own
+    // inclusive causal bound even after the whole tile has been appended.
+    pos += blockIdx.y;
+    q += size_t(blockIdx.y) * qs;
+    out += size_t(blockIdx.y) * os;
     const int lane = threadIdx.x, w = threadIdx.y, head = blockIdx.x;
     const int col = 4 * lane, split = w / 4;
     const int count = blockDim.y / 4;
@@ -214,14 +233,17 @@ static __global__ void target(const Q8 *cache, int capacity, int pos,
     for (int j = 0; j < 4; ++j) out[128 * head + 32 * j + lane] = result[j];
 }
 
-inline void decode_target(const Q8 *cache, int capacity, int position,
-                          const float *q, float *out, cudaStream_t stream) {
+inline int target_splits(int position) {
     // For 32 heads the reference dispatch on the 66-SM 4070 Ti Super
     // fits two CTAs per SM and selects four partitions once the padded
     // cache exceeds 256 rows. Omit a completely masked second partition.
-    const int splits = position < 128 ? 1 : position < 256 ? 2 : 4;
-    target<<<32, dim3(32, 4 * splits), 0, stream>>>(
-        cache, capacity, position, q, out);
+    return position < 128 ? 1 : position < 256 ? 2 : 4;
+}
+
+inline void decode_target(const Q8 *cache, int capacity, int position,
+                          const float *q, float *out, cudaStream_t stream) {
+    target<<<32, dim3(32, 4 * target_splits(position)), 0, stream>>>(
+        cache, capacity, position, q, out, 0, 0);
 }
 
 // The Ada F16 vector kernel uses four groups of eight lanes per warp.
@@ -504,6 +526,36 @@ inline void decode_draft(const __half *cache, int capacity, int position,
 inline size_t kv_bytes(int capacity, bool draft) {
     if (capacity < 0) throw std::invalid_argument("negative Comet KV capacity");
     return size_t(capacity) * (draft ? 512 * sizeof(__half) : 16 * sizeof(attention_detail::Q8));
+}
+
+// Target prompt or verification tile. Strides are in floats. The caller
+// reserves all n K/V positions, including any speculative suffix, before
+// this call. Rows before start must be valid. Q is rotated in place.
+inline void attend_batch(void *cache, int capacity, int start, int n,
+                         float *q, float *k, float *v, float *out,
+                         int qstride, int kstride, int vstride, int ostride,
+                         cudaStream_t stream) {
+    using namespace attention_detail;
+    if (start < 0 || start >= capacity || n < 1 || n > capacity - start)
+        throw std::out_of_range("Comet attention tile outside KV cache");
+    if (n > 2048 || qstride < 4096 || kstride < 256 || vstride < 256 || ostride < 4096)
+        throw std::invalid_argument("invalid Comet attention tile shape");
+    append_target_batch<<<dim3(36, n), 32, 0, stream>>>(
+        cache, capacity, start, q, k, v, qstride, kstride, vstride);
+
+    // The partition count changes the reduction tree. Split only at the
+    // scalar dispatch boundaries and keep all heads and queries parallel.
+    for (int first = 0; first < n;) {
+        const int position = start + first;
+        const int splits = target_splits(position);
+        int rows = n - first;
+        if (splits < 4 && rows > 128 * splits - position)
+            rows = 128 * splits - position;
+        target<<<dim3(32, rows), dim3(32, 4 * splits), 0, stream>>>(
+            static_cast<const attention_detail::Q8 *>(cache), capacity, position,
+            q + size_t(first) * qstride, out + size_t(first) * ostride, qstride, ostride);
+        first += rows;
+    }
 }
 
 // One layer, one sequence. Positions [0, position) must already be valid.
