@@ -96,52 +96,66 @@ __device__ inline int scale6(const Byte* s, int group, bool minimum) {
 struct Job {
     const Byte* up;
     const Byte* down;
-    int slot;
+    static constexpr int batch = 4;
+    int slots[batch];
 };
 
 template<bool Grouped>
 static __global__ void up_kernel(const void* const* matrices, const int* ids, Scratch* work,
                                  const Job* jobs) {
-    __shared__ float values[32];
+    constexpr int n = Grouped ? Job::batch : 1;
+    __shared__ float values[n][32];
     const int lane = threadIdx.x % 8;
     const int row = threadIdx.x / 8;
-    const int slot = Grouped ? jobs[blockIdx.y].slot : int(blockIdx.y);
-    const int rank = slot % 22;
-    work += slot / 22;
-    const auto* base = Grouped ? jobs[blockIdx.y].up : static_cast<const Byte*>(matrices[ids[rank]]);
+    const int rank = blockIdx.y;
+    const auto* base = Grouped ? jobs[rank].up : static_cast<const Byte*>(matrices[ids[rank]]);
     const auto* p = base + (blockIdx.x * 32 + row) * 576;
-    float acc = 0, mins = 0;
+    float acc[n]{}, mins[n]{};
+    int slot[n];
+#pragma unroll
+    for (int k=0;k<n;k++) slot[k]=Grouped ? jobs[rank].slots[k] : rank;
 #pragma unroll
     for (int b = 0; b < 4; ++b, p += 144) {
-        const auto& y = work->input[b];
         const auto* s = p + 4;
-        int dot = 0;
+        const int g = 2 * (lane & 3);
+        int dot[n]{};
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const unsigned v = reinterpret_cast<const unsigned*>(p + 16)[8*j + lane];
             const int lo = int(v & 0x0f0f0f0f);
             const int hi = int((v >> 4) & 0x0f0f0f0f);
-            dot += scale6(s, 2*j, false) * __dp4a(lo, y.q[2*j][lane], 0);
-            dot += scale6(s, 2*j+1, false) * __dp4a(hi, y.q[2*j+1][lane], 0);
+            const int sl=scale6(s,2*j,false), sh=scale6(s,2*j+1,false);
+#pragma unroll
+            for (int k=0;k<n;k++) {
+                const auto& y = work[max(0,slot[k])/22].input[b];
+                dot[k] += sl * __dp4a(lo, y.q[2*j][lane], 0);
+                dot[k] += sh * __dp4a(hi, y.q[2*j+1][lane], 0);
+            }
         }
-        const int g = 2 * (lane & 3);
-        const int correction = scale6(s, g, true)*y.sums[g] + scale6(s, g+1, true)*y.sums[g+1];
-        mins = __fmaf_rn(__fmul_rn(-y.scale, read_half(p + 2)), float(correction), mins);
-        acc = __fmaf_rn(__fmul_rn(y.scale, read_half(p)), float(dot), acc);
+#pragma unroll
+        for (int k=0;k<n;k++) {
+            const auto& y = work[max(0,slot[k])/22].input[b];
+            const int correction = scale6(s,g,true)*y.sums[g] + scale6(s,g+1,true)*y.sums[g+1];
+            mins[k] = __fmaf_rn(__fmul_rn(-y.scale, read_half(p + 2)), float(correction), mins[k]);
+            acc[k] = __fmaf_rn(__fmul_rn(y.scale, read_half(p)), float(dot[k]), acc[k]);
+        }
     }
-    const float a = fmaxf(0.f, __fadd_rn(reduce<4>(acc), reduce<2>(mins)));
-    if (!lane) values[row] = __fmul_rn(a, a);
+#pragma unroll
+    for (int k=0;k<n;k++) {
+        const float a = fmaxf(0.f, __fadd_rn(reduce<4>(acc[k]), reduce<2>(mins[k])));
+        if (!lane) values[k][row] = __fmul_rn(a, a);
+    }
     __syncthreads();
-    if (threadIdx.x < 32) {
-        auto& dst = work->activation[rank][blockIdx.x];
-        const float v = values[threadIdx.x];
+    const int k=threadIdx.x/32, t=threadIdx.x%32;
+    if (k<n && slot[k]>=0) {
+        auto& dst = work[slot[k]/22].activation[slot[k]%22][blockIdx.x];
+        const float v = values[k][t];
         const float peak = warp_max(v);
-        if (!threadIdx.x)
-            dst.scale = __half2float(__float2half_rn(__fdiv_rn(peak, 127.f)));
-        const int q = quantize(v, peak ? __fdiv_rn(127.f, peak) : 0.f);
-        const int pair = q | (__shfl_down_sync(mask, q, 1) << 8);
-        const int packed = pair | (__shfl_down_sync(mask, pair, 2) << 16);
-        if (threadIdx.x % 4 == 0) dst.q[threadIdx.x/4] = packed;
+        if (!t) dst.scale = __half2float(__float2half_rn(__fdiv_rn(peak,127.f)));
+        const int q = quantize(v, peak ? __fdiv_rn(127.f,peak) : 0.f);
+        const int pair = q | (__shfl_down_sync(mask,q,1) << 8);
+        const int packed = pair | (__shfl_down_sync(mask,pair,2) << 16);
+        if (t%4==0) dst.q[t/4]=packed;
     }
 }
 
@@ -165,22 +179,33 @@ template<bool Q5, bool Grouped = false>
 static __global__ void down_kernel(const void* const* matrices, const int* ids,
                                   const Scratch* work, float* out, const Job* jobs) {
     constexpr int stride = Q5 ? 22 : 34;
-    const int slot = Grouped ? jobs[blockIdx.y].slot : int(blockIdx.y);
-    const int rank = slot % 22;
-    work += slot / 22;
+    constexpr int n = Grouped ? Job::batch : 1;
+    const int rank = blockIdx.y;
     const int row = blockIdx.x * 16 + threadIdx.x / 8;
     const int lane = threadIdx.x % 8;
-    const auto* base = Grouped ? jobs[blockIdx.y].down : static_cast<const Byte*>(matrices[ids[rank]]);
+    const auto* base = Grouped ? jobs[rank].down : static_cast<const Byte*>(matrices[ids[rank]]);
     const auto* p = base + row*blocks*stride;
-    float acc = 0;
+    float acc[n]{};
+    int slot[n];
+#pragma unroll
+    for (int k=0;k<n;k++) slot[k]=Grouped ? jobs[rank].slots[k] : rank;
 #pragma unroll 4
     for (int j = 0; j < blocks; ++j, p += stride) {
-        const auto& y = work->activation[rank][j];
-        const int dot = __dp4a(weights<Q5>(p, lane), y.q[lane], 0);
-        acc = __fmaf_rn(__fmul_rn(read_half(p), y.scale), float(dot), acc);
+        const int w=weights<Q5>(p,lane);
+        const float d=read_half(p);
+#pragma unroll
+        for (int k=0;k<n;k++) {
+            const int i=slot[k]<0 ? slot[0] : slot[k];
+            const auto& y = work[i/22].activation[i%22][j];
+            const int dot = __dp4a(w,y.q[lane],0);
+            acc[k] = __fmaf_rn(__fmul_rn(d,y.scale),float(dot),acc[k]);
+        }
     }
-    const float result = reduce<4>(acc);
-    if (!lane) out[slot*width + row] = result;
+#pragma unroll
+    for (int k=0;k<n;k++) {
+        const float result = reduce<4>(acc[k]);
+        if (!lane && slot[k]>=0) out[slot[k]*width+row] = result;
+    }
 }
 
 } // namespace expert_detail
