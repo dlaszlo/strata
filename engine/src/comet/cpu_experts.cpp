@@ -172,7 +172,9 @@ struct Group {
 template<bool Q5, int Capacity = 1>
 void down_rows(const Byte* matrix, const HiddenRow* rows, float* out, const Group* group = nullptr) {
     constexpr int stride = Q5 ? 22 : 34;
-    const int count = Capacity == 1 ? 1 : group->count;
+    // The usual MTP windows are short. A constant count lets the
+    // compiler keep every FMA chain in a register across the block loop.
+    const int count = Capacity == max_expert_tokens ? group->count : Capacity;
     for (int i = 0; i < 16; ++i) {
         __m256 acc[Capacity]{};
         for (int j = 0; j < blocks; ++j, matrix += stride) {
@@ -200,10 +202,15 @@ void down_rows(const Byte* matrix, const HiddenRow* rows, float* out, const Grou
 
 template<bool Q5>
 void down_group(const Byte* matrix, const HiddenRow* rows, float* out, const Group& group) {
-    if (group.count == 1)
+    switch (group.count) {
+    case 1:
         down_rows<Q5>(matrix, rows + group.slot[0], out + group.slot[0]*width);
-    else
-        down_rows<Q5, max_expert_tokens>(matrix, rows, out, &group);
+        break;
+    case 2: down_rows<Q5, 2>(matrix, rows, out, &group); break;
+    case 3: down_rows<Q5, 3>(matrix, rows, out, &group); break;
+    case 4: down_rows<Q5, 4>(matrix, rows, out, &group); break;
+    default: down_rows<Q5, max_expert_tokens>(matrix, rows, out, &group);
+    }
 }
 
 } // namespace
