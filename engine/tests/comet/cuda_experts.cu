@@ -3,6 +3,9 @@
 #include "../../src/comet/cpu_experts.hpp"
 #include "../../src/comet/cuda_experts.cuh"
 
+#include "../../src/comet/prompt_experts.cuh"
+#include <cmath>
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -40,6 +43,52 @@ std::vector<Byte> weights(int stride, std::mt19937& random) {
         if (stride == 144) data[offset + 3] = Byte(0x14 + random()%8);
     }
     return data;
+}
+
+bool tensor_groups(int type,const std::vector<Byte>& up,const std::vector<Byte>& down,
+                   const Byte* u,const Byte* d,std::mt19937& random) {
+    namespace ed = strata::comet::expert_detail;
+    constexpr int tokens=17, stride=1024+44;
+    std::vector<float> x(tokens*stride), actual(tokens*n*1024,-777.f), expected(actual);
+    for (auto& f:x) f=(int(random()%2048)-1024)/512.f;
+    std::vector<ed::TensorJob> jobs;
+    for (int id=0;id<3;id++) {
+        const int count=id==0 ? 17 : id==1 ? 9 : 1;
+        for (int first=0;first<count;first+=16) {
+            ed::TensorJob job{u+id*(up.size()/n),d+id*(down.size()/n),{}};
+            std::fill_n(job.slots,16,-1);
+            for (int col=0;col<16 && first+col<count;col++) {
+                const int t=(7*(first+col)+3)%tokens;
+                const int rank=(id+5*t)%n;
+                const int slot=t*n+rank;
+                job.slots[col]=slot;
+                strata::comet::cpu_experts(up.data(),down.data(),type,x.data()+t*stride,
+                                            &id,1,expected.data()+slot*1024);
+            }
+            jobs.push_back(job);
+        }
+    }
+    Device<float> in(x.size(),x.data()),out(actual.size(),actual.data());
+    Device<ed::TensorJob> list(jobs.size(),jobs.data());
+    Device<ed::Scratch> scratch(tokens);
+    ed::quantize_input<<<dim3(4,tokens),32>>>(in.p,scratch.p,stride);
+    ed::tc::launch(type,list.p,int(jobs.size()),scratch.p,out.p,nullptr);
+    check(cudaGetLastError());
+    check(cudaMemcpy(actual.data(),out.p,actual.size()*sizeof(float),cudaMemcpyDeviceToHost));
+    double worst=0;
+    for (int slot=0;slot<n*tokens;slot++) {
+        double err=0,norm=0;
+        for (int j=0;j<1024;j++) {
+            const int pos=slot*1024+j;
+            const double a=actual[pos],b=expected[pos];
+            if (!std::isfinite(a) || (b==-777. && a!=b)) return false;
+            err+=(a-b)*(a-b);
+            norm+=b*b;
+        }
+        worst=std::max(worst,std::sqrt(err/std::max(norm,1e-30)));
+    }
+    std::printf("type %d grouped tensor path worst relative L2 %.8g\n",type,worst);
+    return worst<0.02; // kernel smoke threshold only, never a quality verdict
 }
 
 bool compare(int type) {
@@ -83,7 +132,7 @@ bool compare(int type) {
         }
         std::printf("type %d count %d matches CPU bitwise\n", type, count);
     }
-    return true;
+    return tensor_groups(type,up,down,u.p,d.p,random);
 }
 
 } // namespace

@@ -2,6 +2,8 @@
 #include "model.hpp"
 #include "cpu_experts.hpp"
 #include "cuda_experts.cuh"
+#include "prompt_experts.cuh"
+#include <type_traits>
 
 #include <algorithm>
 #include <cstring>
@@ -189,8 +191,8 @@ struct Card {
 // Group token/rank pairs by expert. Entries of the same expert stay
 // adjacent so consecutive blocks can reuse packed rows from L2. Each
 // upload stream owns its own weight slots, reused strictly in stream order.
+template<class Job>
 struct PromptWork {
-    using Job = expert_detail::Job;
     using Scratch = expert_detail::Scratch;
     static constexpr int chunk = 16;
     static constexpr size_t max_body = 988*mib/experts;
@@ -243,12 +245,16 @@ struct PromptWork {
     void launch(int type, int first, int last, float* output, cudaStream_t stream) {
         if (last == first) return;
         namespace ed = expert_detail;
-        const dim3 up(ed::blocks,last-first), down(width/16,last-first);
-        ed::up_kernel<true><<<up,256,0,stream>>>(nullptr,nullptr,work,jobs+first);
-        if (type == 6)
-            ed::down_kernel<true,true><<<down,128,0,stream>>>(nullptr,nullptr,work,output,jobs+first);
-        else
-            ed::down_kernel<false,true><<<down,128,0,stream>>>(nullptr,nullptr,work,output,jobs+first);
+        if constexpr (std::is_same_v<Job,ed::TensorJob>) {
+            ed::tc::launch(type,jobs+first,last-first,work,output,stream);
+        } else {
+            const dim3 up(ed::blocks,last-first), down(width/16,last-first);
+            ed::up_kernel<true><<<up,256,0,stream>>>(nullptr,nullptr,work,jobs+first);
+            if (type == 6)
+                ed::down_kernel<true,true><<<down,128,0,stream>>>(nullptr,nullptr,work,output,jobs+first);
+            else
+                ed::down_kernel<false,true><<<down,128,0,stream>>>(nullptr,nullptr,work,output,jobs+first);
+        }
         check(cudaGetLastError(), "launch prompt experts");
     }
 
@@ -326,7 +332,8 @@ struct PromptWork {
 struct Placement::Impl {
     Model& model;
     PlacementStats stats;
-    std::unique_ptr<PromptWork> prompt;
+    std::unique_ptr<PromptWork<expert_detail::Job>> prompt;
+    std::unique_ptr<PromptWork<expert_detail::TensorJob>> tensor_prompt;
     Tables fixed[2]{};
     Byte slot[layers][experts]{};
     bool loaned[layers][experts]{};
@@ -343,7 +350,7 @@ struct Placement::Impl {
     size_t active = 0;
 
     Impl(Model& model_, int cache_mib, int peer_mib, const std::string& profile,
-         const std::vector<KvPlane>& planes, int prompt_capacity) : model(model_) {
+         const std::vector<KvPlane>& planes, int prompt_capacity, bool tensor) : model(model_) {
         Restore restore;
         if (cache_mib < 0 || peer_mib < 0) throw std::invalid_argument("negative Comet cache budget");
         size_t left[] = {size_t(cache_mib)*mib, size_t(peer_mib)*mib};
@@ -381,8 +388,13 @@ struct Placement::Impl {
 
         if (prompt_capacity) {
             check(cudaSetDevice(0), "select primary for prompt");
-            prompt = std::make_unique<PromptWork>();
-            prompt->allocate(prompt_capacity);
+            if (tensor) {
+                tensor_prompt = std::make_unique<PromptWork<expert_detail::TensorJob>>();
+                tensor_prompt->allocate(prompt_capacity);
+            } else {
+                prompt = std::make_unique<PromptWork<expert_detail::Job>>();
+                prompt->allocate(prompt_capacity);
+            }
         }
 
         // Allocate on both cards before touching any expert pages. Upload
@@ -583,14 +595,18 @@ struct Placement::Impl {
 };
 
 Placement::Placement(Model& model, int cache_mib, int peer_mib, const std::string& profile,
-                     const std::vector<KvPlane>& planes, int prompt_capacity)
-    : impl_(std::make_unique<Impl>(model, cache_mib, peer_mib, profile, planes, prompt_capacity)) {}
+                     const std::vector<KvPlane>& planes, int prompt_capacity, bool tensor)
+    : impl_(std::make_unique<Impl>(model, cache_mib, peer_mib, profile, planes, prompt_capacity, tensor)) {}
 void Placement::run_prompt(int block, int tokens, const float* latent, int stride, const int* ids, float* outputs) {
     auto& p = *impl_;
-    if (!p.prompt || block<0 || block>=layers || !p.model.blocks[block].up.host)
+    if ((!p.prompt && !p.tensor_prompt) || block<0 || block>=layers || !p.model.blocks[block].up.host)
         throw std::invalid_argument("invalid Comet prompt placement");
-    p.prompt->run(p.model.blocks[block],block,tokens,latent,stride,ids,outputs,
+    auto submit=[&](auto& plan) {
+        plan->run(p.model.blocks[block],block,tokens,latent,stride,ids,outputs,
                   p.owner[block],p.slot[block],p.fixed[0],p.stats);
+    };
+    if (p.tensor_prompt) submit(p.tensor_prompt);
+    else submit(p.prompt);
 }
 void Placement::retune(int block,int n,const int* ids,int limit) {
     impl_->retune(block,n,ids,limit);
