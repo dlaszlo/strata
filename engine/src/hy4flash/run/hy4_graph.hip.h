@@ -2504,7 +2504,10 @@ public:
             double t_cpu0 = 0.0;
             if (pf_use_gather(T)) {
                 // Active-expert gather (pf_min_T <= T < pf_gather_max_T): only DMA host experts with cnt[e] > 0 that are NOT already in VRAM/vcache!
-                // Uses pf_pool (8 threads) for DDR5 -> pinned bounce packing and pipelines batch bi+1 packing while GPU executes batch bi!
+                // With a pinned arena the runs are DMA'd straight from it and the CPU experts (cold) start before the first batch, so their SSD reads and compute
+                // overlap the transfers and the GPU work of the batches. Without it, pf_pool (8 threads) packs into the pinned bounce ring and pipelines
+                // batch bi+1 packing while GPU executes batch bi; the CPU experts then start after the last batch (the packing threads would compete with them).
+                // The sums are the same either way: the same batches into zout_f in the same order, the CPU part added after the last batch.
                 const double t_g0 = now_s();
                 HCK(hipEventSynchronize(ev_hyb));
                 int ecnt[512] = {};
@@ -2547,9 +2550,19 @@ public:
                 }
                 gbatches.back().total_bytes = cur_off;
                 const int nb = (int)gbatches.size();
+                const bool direct = !pf_bounce;
+                if (direct && need_cpu_pass) {
+                    t_cpu0 = now_s();
+                    for (size_t i = 0; i < (size_t)T * 16; ++i) {
+                        const int e = h_idx[i];
+                        h_use[i] = (e >= 0 && e < 512 && has_cold) ? cold_flag[(size_t)ml * 512 + (size_t)e] : 0;
+                    }
+                    cpu.submit(ml, T, h_z, h_idx, h_w, h_use.data(), h_zcpu);
+                    cpu_submitted = true;
+                }
                 pf_pool.wait();
                 pf_packed_seq[0] = pf_packed_seq[1] = -1;
-                if (!gbatches[0].runs.empty()) {
+                if (!direct && !gbatches[0].runs.empty()) {
                     pf_pool.kick(0, h_bounce[0], &gbatches[0], ev_pf_copy_set[0] ? ev_pf_copy[0] : nullptr);
                 }
                 // Group 0 runs all VRAM/vcache experts + first batch of active host experts; subsequent batches add into zout_f
@@ -2558,13 +2571,17 @@ public:
                     if (!gbatches[bi].runs.empty()) {
                         pf_pool.wait();
                         if (ev_pf_done_set[b]) HCK(hipStreamWaitEvent(st2, ev_pf_done[b], 0));
-                        HCK(hipMemcpyAsync(d_scratch[b], h_bounce[b], gbatches[bi].total_bytes, hipMemcpyHostToDevice, st2));
+                        if (direct) {
+                            for (const PfRun& r : gbatches[bi].runs) HCK(hipMemcpyAsync(d_scratch[b] + r.dev_off, r.host, r.bytes, hipMemcpyHostToDevice, st2));
+                        } else {
+                            HCK(hipMemcpyAsync(d_scratch[b], h_bounce[b], gbatches[bi].total_bytes, hipMemcpyHostToDevice, st2));
+                        }
                         HCK(hipEventRecord(ev_pf_copy[b], st2));
                         ev_pf_copy_set[b] = true;
                         HCK(hipStreamWaitEvent(st, ev_pf_copy[b], 0));
                     }
                     // Lookahead parallel pack of batch bi+1 into the alternate bounce buffer while GPU executes batch bi
-                    if (pf_nbuf > 1 && bi + 1 < nb && !gbatches[bi + 1].runs.empty()) {
+                    if (!direct && pf_nbuf > 1 && bi + 1 < nb && !gbatches[bi + 1].runs.empty()) {
                         const int bn = (bi + 1) % pf_nbuf;
                         pf_pool.kick(bn, h_bounce[bn], &gbatches[bi + 1], ev_pf_copy_set[bn] ? ev_pf_copy[bn] : nullptr);
                     }
