@@ -186,11 +186,133 @@ struct Card {
     }
 };
 
+// One entry per requested token/rank. Entries of the same expert stay
+// adjacent so consecutive blocks can reuse packed rows from L2. Each
+// upload stream owns its own weight slots, reused strictly in stream order.
+struct PromptWork {
+    using Job = expert_detail::Job;
+    using Scratch = expert_detail::Scratch;
+    static constexpr int chunk = 16;
+    static constexpr size_t max_body = 988*mib/experts;
+    struct Stage {
+        cudaStream_t stream = nullptr;
+        Byte* weights = nullptr;
+        ~Stage() {
+            if (stream) {
+                cudaStreamSynchronize(stream);
+                cudaStreamDestroy(stream);
+            }
+            if (weights) cudaFree(weights);
+        }
+    };
+    Stage stages[2];
+    cudaEvent_t ready = nullptr;
+    Job* jobs = nullptr;
+    Scratch* work = nullptr;
+    std::vector<Job> plan;
+    int capacity = 0;
+
+    void allocate(int n) {
+        if (n < 1 || n > 2048) throw std::invalid_argument("invalid Comet prefill capacity");
+        capacity = n;
+        plan.reserve(n * selected);
+        check(cudaEventCreateWithFlags(&ready, cudaEventDisableTiming), "create prompt event");
+        check(cudaMalloc(&jobs, n*selected*sizeof(Job)), "allocate prompt assignments");
+        check(cudaMalloc(&work, n*sizeof(Scratch)), "allocate prompt scratch");
+        for (auto& stage : stages) {
+            check(cudaStreamCreateWithFlags(&stage.stream, cudaStreamNonBlocking), "create prompt stream");
+            check(cudaMalloc(&stage.weights, chunk*max_body), "allocate prompt staging");
+        }
+    }
+    void drain() noexcept {
+        for (auto& stage : stages) if (stage.stream) cudaStreamSynchronize(stage.stream);
+    }
+    ~PromptWork() {
+        drain();
+        if (ready) cudaEventDestroy(ready);
+        if (jobs) cudaFree(jobs);
+        if (work) cudaFree(work);
+    }
+    void launch(int type, int first, int last, float* output, cudaStream_t stream) {
+        if (last == first) return;
+        namespace ed = expert_detail;
+        const dim3 up(ed::blocks,last-first), down(width/16,last-first);
+        ed::up_kernel<true><<<up,256,0,stream>>>(nullptr,nullptr,work,jobs+first);
+        if (type == 6)
+            ed::down_kernel<true,true><<<down,128,0,stream>>>(nullptr,nullptr,work,output,jobs+first);
+        else
+            ed::down_kernel<false,true><<<down,128,0,stream>>>(nullptr,nullptr,work,output,jobs+first);
+        check(cudaGetLastError(), "launch prompt experts");
+    }
+
+    void run(const Block& b, int layer, int n, const float* latent, int stride, const int* ids,
+             float* output, const Byte* owner, const Tables& tables, PlacementStats& stats) {
+        if (n < 1 || n > capacity || stride < width || !ids || !latent || !output)
+            throw std::invalid_argument("invalid prompt expert batch");
+        std::array<std::vector<int>,experts> slots;
+        for (int i=0; i<n*selected; ++i) {
+            if (ids[i]<0 || ids[i]>=experts) throw std::out_of_range("invalid prompt expert id");
+            slots[ids[i]].push_back(i);
+        }
+        const size_t up = b.up.bytes / experts, down = b.down.bytes / experts;
+        if (up+down > max_body) throw std::logic_error("oversize prompt expert");
+        plan.clear();
+        std::vector<int> missing;
+        for (int id=0; id<experts; ++id) {
+            if (slots[id].empty()) continue;
+            if (owner[id]) missing.push_back(id);
+            else for (int i : slots[id])
+                plan.push_back({static_cast<const Byte*>(tables.up[layer][id]),
+                                static_cast<const Byte*>(tables.down[layer][id]),i});
+        }
+        int first = int(plan.size());
+        for (size_t j=0; j<missing.size(); ++j) {
+            const auto* p = stages[j/chunk%2].weights + (j%chunk)*(up+down);
+            for (int i : slots[missing[j]]) plan.push_back({p,p+up,i});
+        }
+        // The default stream has completed the router. Both independent
+        // staging streams must see the same quantized activation and job list.
+        expert_detail::quantize_input<<<dim3(4,n),32>>>(latent,work,stride);
+        check(cudaMemcpyAsync(jobs,plan.data(),plan.size()*sizeof(Job),cudaMemcpyHostToDevice),
+              "upload prompt assignments");
+        check(cudaEventRecord(ready), "record prompt inputs");
+        launch(b.down.type,0,first,output,nullptr);
+        try {
+            for (size_t j=0; j<missing.size(); j+=chunk) {
+                auto& stage = stages[j/chunk%2];
+                if (j<2*chunk) check(cudaStreamWaitEvent(stage.stream,ready), "wait for prompt inputs");
+                const size_t end = std::min(j+chunk,missing.size());
+                int last = first;
+                for (size_t k=j; k<end; ++k) {
+                    const int id = missing[k];
+                    auto* dst = stage.weights + (k-j)*(up+down);
+                    check(cudaMemcpyAsync(dst,static_cast<const Byte*>(b.up.host)+id*up,up,
+                                          cudaMemcpyHostToDevice,stage.stream),"stream prompt up");
+                    check(cudaMemcpyAsync(dst+up,static_cast<const Byte*>(b.down.host)+id*down,down,
+                                          cudaMemcpyHostToDevice,stage.stream),"stream prompt down");
+                    last += int(slots[id].size());
+                }
+                launch(b.down.type,first,last,output,stage.stream);
+                first = last;
+            }
+            for (auto& stage : stages)
+                check(cudaStreamSynchronize(stage.stream), "join prompt stream");
+        } catch (...) {
+            drain();
+            throw;
+        }
+        stats.prompt_upload_bytes += missing.size()*(up+down);
+        stats.prompt_slots += plan.size();
+    }
+};
+
 } // namespace
 
 struct Placement::Impl {
     Model& model;
     PlacementStats stats;
+    std::unique_ptr<PromptWork> prompt;
+    Tables primary{};
     Byte owner[layers][experts]{};
     Card cards[2];
     float cpu_rows[selected * width];
@@ -204,7 +326,7 @@ struct Placement::Impl {
     size_t active = 0;
 
     Impl(Model& model_, int cache_mib, int peer_mib, const std::string& profile,
-         const std::vector<KvPlane>& planes) : model(model_) {
+         const std::vector<KvPlane>& planes, int prompt_capacity) : model(model_) {
         Restore restore;
         if (cache_mib < 0 || peer_mib < 0) throw std::invalid_argument("negative Comet cache budget");
         size_t left[] = {size_t(cache_mib)*mib, size_t(peer_mib)*mib};
@@ -236,6 +358,12 @@ struct Placement::Impl {
             std::sort(loans.begin(), loans.end(), [](const Loan& a, const Loan& b) {
                 return a.offset > b.offset;
             });
+        }
+
+        if (prompt_capacity) {
+            check(cudaSetDevice(0), "select primary for prompt");
+            prompt = std::make_unique<PromptWork>();
+            prompt->allocate(prompt_capacity);
         }
 
         // Allocate on both cards before touching any expert pages. Upload
@@ -273,6 +401,7 @@ struct Placement::Impl {
                 tables->up[slot.layer][slot.id] = slot.ptr;
                 tables->down[slot.layer][slot.id] = slot.ptr + b.up.bytes / experts;
             }
+            if (d == 0) primary = *tables;
             check(cudaMemcpy(&card.work->tables, tables.get(), sizeof(Tables), cudaMemcpyHostToDevice),
                   "upload expert addresses");
             // Pageable host copies can return after staging. Join the default
@@ -382,8 +511,15 @@ struct Placement::Impl {
 };
 
 Placement::Placement(Model& model, int cache_mib, int peer_mib, const std::string& profile,
-                     const std::vector<KvPlane>& planes)
-    : impl_(std::make_unique<Impl>(model, cache_mib, peer_mib, profile, planes)) {}
+                     const std::vector<KvPlane>& planes, int prompt_capacity)
+    : impl_(std::make_unique<Impl>(model, cache_mib, peer_mib, profile, planes, prompt_capacity)) {}
+void Placement::run_prompt(int block, int tokens, const float* latent, int stride, const int* ids, float* outputs) {
+    auto& p = *impl_;
+    if (!p.prompt || block<0 || block>=layers || !p.model.blocks[block].up.host)
+        throw std::invalid_argument("invalid Comet prompt placement");
+    p.prompt->run(p.model.blocks[block],block,tokens,latent,stride,ids,outputs,
+                  p.owner[block],p.primary,p.stats);
+}
 void Placement::reset_loans() { impl_->reset_loans(); }
 void Placement::reserve_kv(size_t used) { impl_->reserve_kv(used); }
 Placement::~Placement() = default;

@@ -53,7 +53,9 @@ __device__ inline int quantize(float v, float mul) {
     return __float2int_rn(__fmul_rn(v, mul)) & 255;
 }
 
-static __global__ void quantize_input(const float* latent, Scratch* work) {
+static __global__ void quantize_input(const float* latent, Scratch* work, int stride) {
+    latent += blockIdx.y * stride;
+    work += blockIdx.y;
     const int lane = threadIdx.x;
     const auto* x = latent + blockIdx.x * 256;
     auto& dst = work->input[blockIdx.x];
@@ -91,12 +93,22 @@ __device__ inline int scale6(const Byte* s, int group, bool minimum) {
 
 // One 256-thread block computes 32 up rows, then quantizes their
 // squared ReLU results together. Each group of eight lanes owns one row.
-static __global__ void up_kernel(const void* const* matrices, const int* ids, Scratch* work) {
+struct Job {
+    const Byte* up;
+    const Byte* down;
+    int slot;
+};
+
+template<bool Grouped>
+static __global__ void up_kernel(const void* const* matrices, const int* ids, Scratch* work,
+                                 const Job* jobs) {
     __shared__ float values[32];
     const int lane = threadIdx.x % 8;
     const int row = threadIdx.x / 8;
-    const int rank = blockIdx.y;
-    const auto* base = static_cast<const Byte*>(matrices[ids[rank]]);
+    const int slot = Grouped ? jobs[blockIdx.y].slot : int(blockIdx.y);
+    const int rank = slot % 22;
+    work += slot / 22;
+    const auto* base = Grouped ? jobs[blockIdx.y].up : static_cast<const Byte*>(matrices[ids[rank]]);
     const auto* p = base + (blockIdx.x * 32 + row) * 576;
     float acc = 0, mins = 0;
 #pragma unroll
@@ -149,14 +161,17 @@ __device__ inline int weights(const Byte* p, int lane) {
     return int(lo | ((bits ^ 0x01010101u) * 0xf0u));
 }
 
-template<bool Q5>
+template<bool Q5, bool Grouped = false>
 static __global__ void down_kernel(const void* const* matrices, const int* ids,
-                                  const Scratch* work, float* out) {
+                                  const Scratch* work, float* out, const Job* jobs) {
     constexpr int stride = Q5 ? 22 : 34;
-    const int rank = blockIdx.y;
+    const int slot = Grouped ? jobs[blockIdx.y].slot : int(blockIdx.y);
+    const int rank = slot % 22;
+    work += slot / 22;
     const int row = blockIdx.x * 16 + threadIdx.x / 8;
     const int lane = threadIdx.x % 8;
-    const auto* p = static_cast<const Byte*>(matrices[ids[rank]]) + row*blocks*stride;
+    const auto* base = Grouped ? jobs[blockIdx.y].down : static_cast<const Byte*>(matrices[ids[rank]]);
+    const auto* p = base + row*blocks*stride;
     float acc = 0;
 #pragma unroll 4
     for (int j = 0; j < blocks; ++j, p += stride) {
@@ -165,7 +180,7 @@ static __global__ void down_kernel(const void* const* matrices, const int* ids,
         acc = __fmaf_rn(__fmul_rn(read_half(p), y.scale), float(dot), acc);
     }
     const float result = reduce<4>(acc);
-    if (!lane) out[rank*width + row] = result;
+    if (!lane) out[slot*width + row] = result;
 }
 
 } // namespace expert_detail
@@ -183,11 +198,11 @@ inline void gpu_experts(const void* const* up, const void* const* down, int down
         !up || !down || !latent || !ids || !outputs || !scratch)
         throw std::invalid_argument("invalid Comet CUDA expert arguments");
     auto* work = static_cast<ed::Scratch*>(scratch);
-    ed::quantize_input<<<4, 32, 0, stream>>>(latent, work);
-    ed::up_kernel<<<dim3(ed::blocks, count), 256, 0, stream>>>(up, ids, work);
+    ed::quantize_input<<<4, 32, 0, stream>>>(latent, work, 1024);
+    ed::up_kernel<false><<<dim3(ed::blocks, count), 256, 0, stream>>>(up, ids, work, nullptr);
     const dim3 grid(ed::width / 16, count);
-    if (down_type == 6) ed::down_kernel<true><<<grid, 128, 0, stream>>>(down, ids, work, outputs);
-    else ed::down_kernel<false><<<grid, 128, 0, stream>>>(down, ids, work, outputs);
+    if (down_type == 6) ed::down_kernel<true><<<grid, 128, 0, stream>>>(down, ids, work, outputs, nullptr);
+    else ed::down_kernel<false><<<grid, 128, 0, stream>>>(down, ids, work, outputs, nullptr);
 }
 
 } // namespace strata::comet
