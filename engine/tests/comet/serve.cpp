@@ -18,7 +18,7 @@ struct StubEngine {
     void checkpoint(const std::vector<int>&, const float*) {}
     void finish(bool) {}
     int tile_size() const { return 1; }
-    const float* prefill(const int* tokens, int, bool) { return advance(*tokens, 1); }
+    const float* prefill(const int* tokens, int, bool, bool) { return advance(*tokens, 1); }
     const float* advance(int token, int) {
         input.push_back(token);
         logits[5] = logits[11] = -100;

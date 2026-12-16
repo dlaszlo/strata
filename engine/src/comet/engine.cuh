@@ -5,6 +5,7 @@
 #include "placement.hpp"
 #include "moe.cuh"
 #include "mtp.cuh"
+#include "prefill.cuh"
 #include <fstream>
 #include <filesystem>
 #include <charconv>
@@ -31,7 +32,7 @@ struct Arena {
 struct Options {
     bool server=false;
     std::string model, trace, routes, profile;
-    int ctx=512, generate=1, cache_mib=0, peer_mib=0, tile=1, mtp=0, reuse=1, kv_lend=0;
+    int ctx=512, generate=1, cache_mib=0, peer_mib=0, tile=1, mtp=0, reuse=1, kv_lend=0, prefill=0;
     static int number(const std::string& val) {
         int n;
         auto r=std::from_chars(val.data(),val.data()+val.size(),n);
@@ -52,6 +53,7 @@ struct Options {
             else if (key=="--reuse") reuse=number(val);
             else if (key=="--kv-lend") kv_lend=number(val);
             else if (key=="--mtp") mtp=number(val);
+            else if (key=="--prefill") prefill=number(val);
             else if (key=="--tile") tile=number(val);
             else if (key=="--cache-mib") cache_mib=number(val);
             else if (key=="--peer-mib") peer_mib=number(val);
@@ -71,6 +73,8 @@ struct Options {
             (std::filesystem::equivalent(routes,model) ||
              (!profile.empty() && std::filesystem::equivalent(routes,profile))))
             throw std::invalid_argument("route output aliases an input file");
+        if (prefill>2048 || (prefill && prefill<tile))
+            throw std::invalid_argument("--prefill must be 0 or between --tile and 2048");
         if (kv_lend>1 || (kv_lend && cache_mib<4))
             throw std::invalid_argument("--kv-lend needs 0 or 1 and at least 4 MiB primary cache when enabled");
         if (reuse>1 || mtp>3 || tile<1 || tile>16 || model.empty() || ctx<1 || ctx>262144 || (server!=tokens.empty()) || generate<1 ||
@@ -119,6 +123,7 @@ struct Engine {
     std::array<int,limit*22> ids;
     std::ofstream routes;
     std::unique_ptr<Placement> placement;
+    std::unique_ptr<PromptBatch> wide;
 
     explicit Engine(const Options& o) : opts(o),model(o.model) {
         if (!o.routes.empty()) {
@@ -144,7 +149,8 @@ struct Engine {
             planes.push_back({cache[i],bytes});
             planes.push_back({static_cast<unsigned char*>(cache[i])+bytes,bytes});
         }
-        placement=std::make_unique<Placement>(model,o.cache_mib,o.peer_mib,o.profile,planes);
+        if (o.prefill) wide=std::make_unique<PromptBatch>(arena,o.prefill);
+        placement=std::make_unique<Placement>(model,o.cache_mib,o.peer_mib,o.profile,planes,o.prefill);
         reset();
     }
     void reset() {
@@ -360,8 +366,10 @@ struct Engine {
         if (saved_hidden) history.push_back(token);
         return result;
     }
-    int tile_size() const { return opts.tile; }
-    const float* prefill(const int* tokens,int n,bool last_only) {
+    int tile_size() const { return wide ? opts.prefill : opts.tile; }
+    const float* prefill(const int* tokens,int n,bool last_only,bool final=true) {
+        if (wide && (n>limit || !opts.server))
+            return wide->run(*this,tokens,n,last_only,final);
         forward(tokens,n,last_only);
         if (opts.mtp) {
             for (int t=0;t<n;t++)

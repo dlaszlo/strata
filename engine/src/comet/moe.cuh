@@ -11,6 +11,8 @@ struct Routing {
 // Bias changes the selected set only. The sigmoid probabilities, without
 // bias, are normalized in the same lane order as the CUDA top-k operation.
 __global__ void route(const float* logits,const float* bias,Routing* out) {
+    logits+=256*blockIdx.x;
+    out+=blockIdx.x;
     constexpr unsigned mask=0xffffffff;
     int lane=threadIdx.x;
     float p[8], score[8];
@@ -64,6 +66,9 @@ __global__ void relu_squared(float* x) {
 
 __global__ void combine(const float* experts,const Routing* r,float* result) {
     int i=blockIdx.x*256+threadIdx.x;
+    experts+=22*1024*blockIdx.y;
+    r+=blockIdx.y;
+    result+=1024*blockIdx.y;
     float sum=0;
 #pragma unroll
     for (int j=0;j<22;j++) sum+=__fmul_rn(experts[j*1024+i],r->weights[j]);

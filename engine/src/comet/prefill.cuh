@@ -1,0 +1,142 @@
+#pragma once
+#include "model.hpp"
+#include "mamba.cuh"
+#include "attention.cuh"
+#include "moe.cuh"
+#include "placement.hpp"
+
+namespace strata::comet {
+namespace prompt_detail {
+static __global__ void gather_ids(const Routing* routes,int* ids) {
+    if (threadIdx.x<22) ids[blockIdx.x*22+threadIdx.x]=routes[blockIdx.x].ids[threadIdx.x];
+}
+
+static __global__ void append_draft(void* cache,int capacity,int start,const float* kv) {
+    const int t=blockIdx.y;
+    attention_detail::append_row<true>(cache,capacity,start+t,nullptr,kv+t*512,kv+t*512+256);
+}
+} // namespace prompt_detail
+
+// Scratch lifetimes are per layer. No vocabulary-sized matrix is allocated
+// per prompt position. The diagnostic CLI still requests all its small rows.
+struct PromptBatch {
+    float *x,*norm,*proj,*mixed,*y,*tmp,*raw,*scratch;
+    Routing* routing;
+    int* device_ids;
+    std::vector<int> ids;
+
+    template<class Arena>
+    PromptBatch(Arena& arena,int n) : ids(22*n) {
+        auto rows=[&](size_t cols){ return arena.allocate(n*cols*sizeof(float)); };
+        x=rows(4096);
+        norm=rows(4096);
+        proj=rows(18560);
+        mixed=rows(10240);
+        y=rows(8192);
+        tmp=rows(8192);
+        raw=rows(22*1024);
+        scratch=arena.allocate(size_t(n)*8192/32*sizeof(dense_detail::Activation));
+        routing=reinterpret_cast<Routing*>(arena.allocate(n*sizeof(Routing)));
+        device_ids=reinterpret_cast<int*>(arena.allocate(ids.size()*sizeof(int)));
+    }
+
+    static void ensure(cudaError_t status) {
+        if (status!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+    }
+    void project(const Weight& w,int n,const float* in,float* out,int xs=0,int ys=0) {
+        matvec_batch(w.device,w.type,w.cols,w.rows,in,out,scratch,nullptr,n,
+                     xs ? xs : w.cols,ys ? ys : w.rows);
+    }
+
+    template<class Engine>
+    void experts(Engine& e,int i,int n) {
+        auto& b=e.model.blocks[i];
+        constexpr int stride=sizeof(Routing)/sizeof(float);
+        project(b.reduce,n,norm,routing->latent,4096,stride);
+        project(b.router,n,norm,proj);
+        route<<<n,32>>>(proj,b.correction.device,routing);
+        prompt_detail::gather_ids<<<n,32>>>(routing,device_ids);
+        ensure(cudaMemcpy(ids.data(),device_ids,size_t(n)*22*sizeof(int),cudaMemcpyDeviceToHost));
+        if (e.routes.is_open()) {
+            for (int t=0;t<n;t++) {
+                e.routes << i;
+                for (int j=0;j<22;j++) e.routes << ' ' << ids[t*22+j];
+                e.routes << '\n';
+            }
+        }
+        project(b.shared_up,n,norm,tmp);
+        relu_squared<<<21*n,256>>>(tmp);
+        project(b.shared_down,n,tmp,mixed);
+        e.placement->run_prompt(i,n,routing->latent,stride,ids.data(),raw);
+        combine<<<dim3(4,n),256>>>(raw,routing,y);
+        project(b.expand,n,y,proj);
+        add<<<16*n,256>>>(proj,mixed);
+    }
+
+    template<class Engine>
+    void seed_draft(Engine& e,const int* tokens,int n) {
+        auto& b=e.model.blocks[88];
+        // y[0] belongs to the preceding tile, y[1..n] to the current tile.
+        Engine::copy(y,e.previous,4096);
+        for (int t=0;t<n;t++) embed(e.model.embedding.device,tokens[t],x+t*4096,nullptr);
+        rms<<<dim3(1,n),1024>>>(x,b.enorm.device,tmp,8192);
+        rms<<<dim3(1,n),1024>>>(y,b.hnorm.device,tmp+4096,8192);
+        project(b.fusion,n,tmp,x);
+        rms<<<dim3(1,n),1024>>>(x,b.norm.device,norm);
+        project(b.k,n,norm,proj,4096,512);
+        project(b.v,n,norm,proj+256,4096,512);
+        prompt_detail::append_draft<<<dim3(4,n),32>>>(e.cache[88],e.opts.ctx,e.pos,proj);
+        Engine::copy(e.previous,y+4096*n,4096);
+    }
+
+    template<class Engine>
+    const float* run(Engine& e,const int* tokens,int n,bool last_only,bool final) {
+        if (n<1 || n>e.opts.prefill || e.pos+n>e.opts.ctx || (!last_only && n>e.limit))
+            throw std::out_of_range("invalid wide prompt tile");
+        if (e.opts.kv_lend) e.placement->reserve_kv(kv_bytes(e.pos+n,false)/2);
+        for (int t=0;t<n;t++) embed(e.model.embedding.device,tokens[t],x+t*4096,nullptr);
+        for (int i=0;i<88;i++) {
+            auto& b=e.model.blocks[i];
+            rms<<<dim3(1,n),1024>>>(x,b.norm.device,norm);
+            if (b.kind==Kind::Mamba) {
+                project(b.in,n,norm,proj);
+                mamba_batch(e.state[i],proj,b.conv.device,b.bias.device,b.dt.device,b.a.device,b.d.device,
+                            b.group.device,mixed,y,tmp,n,nullptr);
+                project(b.out,n,tmp,proj);
+            } else if (b.kind==Kind::Attention) {
+                project(b.q,n,norm,proj,4096,4608);
+                project(b.k,n,norm,proj+4096,4096,4608);
+                project(b.v,n,norm,proj+4352,4096,4608);
+                attend_batch(e.cache[i],e.opts.ctx,e.pos,n,proj,proj+4096,proj+4352,y,
+                             4608,4608,4608,4096,nullptr);
+                project(b.o,n,y,proj);
+            } else {
+                experts(e,i,n);
+            }
+            add<<<16*n,256>>>(x,proj);
+            if (!e.opts.trace.empty()) for (int t=0;t<n;t++) {
+                e.row=t;
+                e.trace("nemotron_h_block_out-"+std::to_string(i),x+4096*t);
+            }
+            ensure(cudaGetLastError());
+        }
+        float* hidden=y+4096;
+        rms<<<dim3(1,n),1024>>>(x,e.model.norm.device,hidden);
+        if (final) {
+            const int start=last_only ? n-1 : 0;
+            project(e.model.head,n-start,hidden+4096*start,e.scores);
+            if (!e.opts.trace.empty()) for (int t=start;t<n;t++) {
+                e.row=t;
+                e.trace("result_norm",hidden+4096*t);
+                e.trace("logits",e.scores+131072*(t-start),131072);
+            }
+            ensure(cudaMemcpy(e.logits.data(),e.scores,size_t(n-start)*131072*4,cudaMemcpyDeviceToHost));
+        }
+        if (e.opts.mtp) seed_draft(e,tokens,n);
+        ensure(cudaGetLastError());
+        e.pos+=n;
+        e.load_row(0);
+        return final ? e.logits.data()+(last_only ? 0 : n-1)*131072 : nullptr;
+    }
+};
+} // namespace strata::comet
