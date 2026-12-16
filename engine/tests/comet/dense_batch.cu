@@ -3,6 +3,9 @@
 // nice -n 19 "$CUDA_HOME/bin/nvcc" -ccbin g++-13 -arch=sm_89 -std=c++20 -O3 --use_fast_math -Isrc/comet tests/comet/dense_batch.cu -o "$B/comet-dense-batch"
 // flock "$LOCK" "$B/comet-dense-batch"
 #include "dense.cuh"
+#ifdef COMET_TEST_TC_DENSE
+#include "prompt_dense.cuh"
+#endif
 
 #include <cmath>
 #include <cstdio>
@@ -80,6 +83,32 @@ void compare(int type, int cols, int n, int padding, cudaStream_t stream) {
             throw std::runtime_error("dense batch mismatch");
         }
     }
+#ifdef COMET_TEST_TC_DENSE
+    if (n>=96 && (type==12 || type==14)) {
+        Device<int> bounds(2);
+        Device<uint8_t> image(prompt_detail::pg::q8_bytes(n,cols));
+        check(cudaMemsetAsync(batch.p,0x5a,got.size()*sizeof(float),stream));
+        prompt_detail::set_bounds<<<1,1,0,stream>>>(bounds.p,n);
+        prompt_detail::project_tc(device_w.p,type,cols,rows,device_x.p,batch.p,
+                                  xs,ys,n,bounds.p,image.p,stream);
+        check(cudaGetLastError());
+        check(cudaMemcpyAsync(got.data(),batch.p,got.size()*sizeof(float),cudaMemcpyDeviceToHost,stream));
+        check(cudaStreamSynchronize(stream));
+        double err=0,norm=0;
+        for (size_t i=0;i<ref.size();i++) {
+            if (i%ys>=rows) {
+                if (got[i]!=ref[i]) throw std::runtime_error("MMA output stride mismatch");
+                continue;
+            }
+            const double delta=double(got[i])-ref[i];
+            err+=delta*delta;
+            norm+=double(ref[i])*ref[i];
+        }
+        const double ratio=std::sqrt(err/norm);
+        std::printf("type %d cols %d n %d dense MMA relative L2 %.8g\n",type,cols,n,ratio);
+        if (!std::isfinite(ratio) || ratio>0.01) throw std::runtime_error("MMA projection smoke failure");
+    }
+#endif
 }
 } // namespace
 
@@ -91,7 +120,13 @@ int main() try {
             compare(type, 4096, n, n % 2 ? 3 : 0, stream);
         for (int cols : {1024, 5376, 8192}) compare(type, cols, 13, 5, stream);
         compare(type, 256, 2048, 1, stream);
-        std::printf("type %d exact\n", type);
+#ifdef COMET_TEST_TC_DENSE
+        if (type==12 || type==14) {
+            compare(type,5376,96,7,stream);
+            compare(type,8192,129,9,stream);
+        }
+#endif
+        std::printf("type %d scalar vs original batch exact\n", type);
     }
     check(cudaStreamDestroy(stream));
 } catch (const std::exception &e) {
