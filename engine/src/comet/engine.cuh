@@ -56,6 +56,7 @@ struct Options {
                 return v==1;
             };
             if (key=="--time-prefill") prompt.timing=toggle();
+            else if (key=="--tc-dense") prompt.dense=toggle();
             else if (key=="--model") model=val;
             else if (key=="--ctx") ctx=number(val);
             else if (key=="--generate") generate=number(val);
@@ -87,7 +88,7 @@ struct Options {
             throw std::invalid_argument("route output aliases an input file");
         if (batch_verify>1 || (batch_verify && (!mtp || prefill<mtp+1)))
             throw std::invalid_argument("--batch-verify 1 needs --mtp and enough --prefill rows for verification");
-        if (prompt.timing && (!server || prefill<96))
+        if (prompt.enabled() && (!server || prefill<96))
             throw std::invalid_argument("prompt experiments need --serve and --prefill >=96");
         if (warm>1) throw std::invalid_argument("--warm-map expects 0 or 1");
         if (retune>128 || (retune && prefill<256))
