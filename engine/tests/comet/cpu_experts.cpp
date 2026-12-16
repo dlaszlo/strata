@@ -52,9 +52,9 @@ bool grouped(const Bytes& up, const Bytes& down, int type, const float* latent) 
         strata::comet::cpu_experts(up.data(), down.data(), type, x.data() + t*1024,
                                    ids + t*22, 22, reference.data() + t*22*1024);
     }
-    for (int count : {n, 4, 1}) {
+    for (int count : {n, 4, 3, 2, 5, 1}) {
         // Preserve GPU-owned slots, including a token with no CPU work.
-        if (count != n) {
+        if (count == 5 || count == 1) {
             for (int i = 0; i < count*22; ++i)
                 if (i/22 == 2 || i%3 == 0) ids[i] = -1;
         }
