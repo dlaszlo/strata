@@ -1056,6 +1056,8 @@ public:
         return fr >= need_free;
     }
     double t_cpu_wait = 0;  // host time spent waiting for the CPU experts after the GPU work was queued (layer sum)
+    double t_pf_gather = 0;  // host time in the active-expert gather of prefill chunks (packing, DMA issue and the waits between batches; layer sum)
+    double t_pf_cpu_block = 0;  // host time blocked in cpu.wait() for the CPU experts of prefill chunks (layer sum)
 
     // Multi-GPU expert-parallel peer state (secondary GPUs holding hot experts via --gpus 0,1,...)
     struct PeerRun {
@@ -2503,6 +2505,7 @@ public:
             if (pf_use_gather(T)) {
                 // Active-expert gather (pf_min_T <= T < pf_gather_max_T): only DMA host experts with cnt[e] > 0 that are NOT already in VRAM/vcache!
                 // Uses pf_pool (8 threads) for DDR5 -> pinned bounce packing and pipelines batch bi+1 packing while GPU executes batch bi!
+                const double t_g0 = now_s();
                 HCK(hipEventSynchronize(ev_hyb));
                 int ecnt[512] = {};
                 for (size_t i = 0; i < (size_t)T * 16; ++i) {
@@ -2583,6 +2586,7 @@ public:
                     ev_pf_done_set[b] = true;
                 }
                 pf_pool.wait();
+                t_pf_gather += now_s() - t_g0;
             } else {
                 // Full-layer pipelined streaming (T >= pf_gather_max_T, e.g. Tc=4096/8192): DMA overlaps attention + earlier groups, skipping VRAM/vcache experts!
                 const std::vector<PfGroup>& gs = pf_groups[ml];
@@ -2635,7 +2639,9 @@ public:
                     }
                     cpu.submit(ml, T, h_z, h_idx, h_w, h_use.data(), h_zcpu);
                 }
+                const double t_w0 = now_s();
                 cpu.wait();
+                t_pf_cpu_block += now_s() - t_w0;
                 t_cpu_wait += now_s() - t_cpu0;
                 HCK(hipMemcpyAsync(d_zcpu, h_zcpu, nz * 4, hipMemcpyHostToDevice, st));
                 hipLaunchKernelGGL(k_add_inplace, dim3((nz + 255) / 256), dim3(256), 0, st, zout_f, (const float*)d_zcpu, nz);
