@@ -1,5 +1,23 @@
 #include "engine.cuh"
 #include "serve.hpp"
+#include <poll.h>
+#include <unistd.h>
+
+// Only the standalone server reads stdin. Leave a queued GEN or QUIT
+// untouched. A STOP unwinds the prompt through the cache restore guard.
+static void check_control(int layer) {
+    pollfd input{STDIN_FILENO,POLLIN,0};
+    if (std::cin.rdbuf()->in_avail()>0 || (poll(&input,1,0)>0 && (input.revents&POLLIN))) {
+        if (std::cin.peek()=='S') {
+            std::string command;
+            std::getline(std::cin,command);
+            if (command=="STOP" || command=="STOP\r") throw std::runtime_error("request stopped");
+            throw std::runtime_error("invalid control command");
+        }
+    }
+    // A layer is not a committed token prefix. Report it separately.
+    if (layer && !(layer%16)) std::cout << "INFO comet_layer=" << layer << std::endl;
+}
 
 static void generate(strata::comet::Engine& engine) {
     const auto& opts=engine.opts;
@@ -30,7 +48,13 @@ static void generate(strata::comet::Engine& engine) {
 int main(int argc,char** argv) try {
     strata::comet::Options opts(argc,argv);
     strata::comet::Engine engine(opts);
-    if (opts.server) strata::comet::serve(engine,opts.ctx);
+    if (opts.server) {
+        if (opts.prompt.span) {
+            std::ios::sync_with_stdio(false);
+            engine.control=check_control;
+        }
+        strata::comet::serve(engine,opts.ctx,std::cin,std::cout,engine.control!=nullptr);
+    }
     else generate(engine);
     strata::comet::check(cudaDeviceSynchronize());
     const auto& stats=engine.placement->stats();

@@ -186,9 +186,12 @@ struct PromptBatch {
         e.placement->with_layers(count,[&](float* rows) {
             for (int t=0;t<count;t++)
                 embed(e.model.embedding.device,tokens[t],rows+size_t(t)*4096,nullptr);
-            for (int i=0;i<88;i++)
-                for (int first=0;first<count;first+=n)
+            for (int i=0;i<88;i++) {
+                for (int first=0;first<count;first+=n) {
                     layer(e,i,rows+size_t(first)*4096,e.pos+first,n,false,false);
+                    if (e.control) e.control(first+n==count ? i+1 : 0);
+                }
+            }
             timing.boundary(PromptTiming::Draft);
             if (e.opts.mtp) for (int first=0;first<count;first+=n) {
                 rms<<<dim3(1,n),1024>>>(rows+size_t(first)*4096,e.model.norm.device,y+4096);
