@@ -30,7 +30,7 @@ public:
     // The model must outlive the placement. Budgets cover resident weights.
     // The optional profile contains one block number and 22 IDs per line.
     Placement(Model&, int cache_mib, int peer_mib, const std::string& profile,
-              const std::vector<KvPlane>& planes = {}, int prompt_capacity = 0);
+              const std::vector<KvPlane>& planes = {}, int prompt_capacity = 0, bool tensor = false);
     ~Placement();
 
     // Reload borrowed slots only when all target rows are disposable.

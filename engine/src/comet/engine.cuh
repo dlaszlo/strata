@@ -57,6 +57,7 @@ struct Options {
             };
             if (key=="--time-prefill") prompt.timing=toggle();
             else if (key=="--tc-dense") prompt.dense=toggle();
+            else if (key=="--tc-moe") prompt.moe=toggle();
             else if (key=="--model") model=val;
             else if (key=="--ctx") ctx=number(val);
             else if (key=="--generate") generate=number(val);
@@ -150,6 +151,11 @@ struct Engine {
             routes.open(o.routes);
             if (!routes) throw std::runtime_error("cannot open route trace");
         }
+        if (o.prompt.moe || o.prompt.dense) {
+            cudaDeviceProp prop{};
+            check(cudaGetDeviceProperties(&prop,0));
+            if (prop.major<8) throw std::invalid_argument("Comet Tensor Core prefill needs sm_80+");
+        }
         auto reader=o.warm ? warm_mapping(model) : std::jthread{};
         for (auto w:model.dense) w->device=arena.allocate(w->bytes,w->host);
         for (int i=0;i<88;i++) {
@@ -171,7 +177,7 @@ struct Engine {
             planes.push_back({static_cast<unsigned char*>(cache[i])+bytes,bytes});
         }
         if (o.prefill) wide=std::make_unique<PromptBatch>(arena,o.prefill,o.prompt);
-        placement=std::make_unique<Placement>(model,o.cache_mib,o.peer_mib,o.profile,planes,o.prefill);
+        placement=std::make_unique<Placement>(model,o.cache_mib,o.peer_mib,o.profile,planes,o.prefill,o.prompt.moe);
         reset();
         if (reader.joinable()) reader.join();
     }
