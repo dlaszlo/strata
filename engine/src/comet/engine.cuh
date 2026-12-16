@@ -181,7 +181,7 @@ struct Engine {
             planes.push_back({static_cast<unsigned char*>(cache[i])+bytes,bytes});
         }
         if (o.prefill) wide=std::make_unique<PromptBatch>(arena,o.prefill,o.prompt);
-        placement=std::make_unique<Placement>(model,o.cache_mib,o.peer_mib,o.profile,planes,o.prefill,o.prompt.moe);
+        placement=std::make_unique<Placement>(model,o.cache_mib,o.peer_mib,o.profile,planes,o.prefill,o.prompt.moe,o.prompt.timing);
         reset();
         if (reader.joinable()) reader.join();
     }

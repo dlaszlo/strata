@@ -4,6 +4,7 @@
 #include "cuda_experts.cuh"
 #include "prompt_experts.cuh"
 #include <type_traits>
+#include <chrono>
 
 #include <algorithm>
 #include <cstring>
@@ -211,16 +212,41 @@ struct PromptWork {
             if (weights) cudaFree(weights);
         }
     };
+    struct Times {
+        cudaEvent_t start=nullptr, copied=nullptr, done=nullptr;
+        void init() {
+            check(cudaEventCreate(&start),"time copy start");
+            check(cudaEventCreate(&copied),"time copy end");
+            check(cudaEventCreate(&done),"time compute end");
+        }
+        void collect(PlacementStats& stats) const {
+            float ms=0;
+            check(cudaEventElapsedTime(&ms,start,copied),"time staged copy");
+            stats.stage_copy_ms+=ms;
+            check(cudaEventElapsedTime(&ms,copied,done),"time staged compute");
+            stats.stage_compute_ms+=ms;
+        }
+        ~Times() {
+            if (start) cudaEventDestroy(start);
+            if (copied) cudaEventDestroy(copied);
+            if (done) cudaEventDestroy(done);
+        }
+    };
     Stage stages[2];
+    std::unique_ptr<Times[]> times;
     cudaEvent_t ready = nullptr;
     Job* jobs = nullptr;
     Scratch* work = nullptr;
     std::vector<Job> plan;
     int capacity = 0;
 
-    void allocate(int n) {
+    void allocate(int n,bool timing) {
         if (n < 1 || n > 2048) throw std::invalid_argument("invalid Comet prefill capacity");
         capacity = n;
+        if (timing) {
+            times=std::make_unique<Times[]>(experts/chunk);
+            for (int i=0;i<experts/chunk;i++) times[i].init();
+        }
         plan.reserve(n * selected);
         check(cudaEventCreateWithFlags(&ready, cudaEventDisableTiming), "create prompt event");
         check(cudaMalloc(&jobs, n*selected*sizeof(Job)), "allocate prompt assignments");
@@ -308,12 +334,23 @@ struct PromptWork {
                     last += (int(slots[missing[k]].size())+Job::batch-1)/Job::batch;
                 // Refill the host buffer while its previous device copy is
                 // in use. Stream ordering protects the device buffer.
+                using Clock=std::chrono::steady_clock;
+                const auto before=times ? Clock::now() : Clock::time_point{};
                 if (j>=2*chunk) check(cudaEventSynchronize(stage.copied), "wait for prompt DMA");
+                const auto acquired=times ? Clock::now() : Clock::time_point{};
                 stage_experts(b.up.host,b.down.host,up,down,missing.data()+j,int(end-j),stage.pinned);
+                if (times) {
+                    using Ms=std::chrono::duration<double,std::milli>;
+                    stats.stage_wait_ms+=Ms(acquired-before).count();
+                    stats.stage_pack_ms+=Ms(Clock::now()-acquired).count();
+                    check(cudaEventRecord(times[j/chunk].start,stage.stream),"record staged copy start");
+                }
                 check(cudaMemcpyAsync(stage.weights,stage.pinned,(end-j)*(up+down),
                                       cudaMemcpyHostToDevice,stage.stream),"stream prompt experts");
                 check(cudaEventRecord(stage.copied,stage.stream), "record prompt DMA");
+                if (times) check(cudaEventRecord(times[j/chunk].copied,stage.stream),"record staged copy end");
                 launch(b.down.type,first,last,output,stage.stream);
+                if (times) check(cudaEventRecord(times[j/chunk].done,stage.stream),"record staged compute end");
                 first = last;
             }
             for (auto& stage : stages)
@@ -322,6 +359,9 @@ struct PromptWork {
             drain();
             throw;
         }
+        // The staging streams have already joined. These elapsed times
+        // overlap each other and primary-resident work by design.
+        if (times) for (size_t j=0;j<missing.size();j+=chunk) times[j/chunk].collect(stats);
         stats.prompt_upload_bytes += missing.size()*(up+down);
         stats.prompt_slots += n*selected;
     }
@@ -350,7 +390,7 @@ struct Placement::Impl {
     size_t active = 0;
 
     Impl(Model& model_, int cache_mib, int peer_mib, const std::string& profile,
-         const std::vector<KvPlane>& planes, int prompt_capacity, bool tensor) : model(model_) {
+         const std::vector<KvPlane>& planes, int prompt_capacity, bool tensor, bool timing) : model(model_) {
         Restore restore;
         if (cache_mib < 0 || peer_mib < 0) throw std::invalid_argument("negative Comet cache budget");
         size_t left[] = {size_t(cache_mib)*mib, size_t(peer_mib)*mib};
@@ -390,10 +430,10 @@ struct Placement::Impl {
             check(cudaSetDevice(0), "select primary for prompt");
             if (tensor) {
                 tensor_prompt = std::make_unique<PromptWork<expert_detail::TensorJob>>();
-                tensor_prompt->allocate(prompt_capacity);
+                tensor_prompt->allocate(prompt_capacity,timing);
             } else {
                 prompt = std::make_unique<PromptWork<expert_detail::Job>>();
-                prompt->allocate(prompt_capacity);
+                prompt->allocate(prompt_capacity,timing);
             }
         }
 
@@ -595,8 +635,8 @@ struct Placement::Impl {
 };
 
 Placement::Placement(Model& model, int cache_mib, int peer_mib, const std::string& profile,
-                     const std::vector<KvPlane>& planes, int prompt_capacity, bool tensor)
-    : impl_(std::make_unique<Impl>(model, cache_mib, peer_mib, profile, planes, prompt_capacity, tensor)) {}
+                     const std::vector<KvPlane>& planes, int prompt_capacity, bool tensor, bool timing)
+    : impl_(std::make_unique<Impl>(model, cache_mib, peer_mib, profile, planes, prompt_capacity, tensor, timing)) {}
 void Placement::run_prompt(int block, int tokens, const float* latent, int stride, const int* ids, float* outputs) {
     auto& p = *impl_;
     if ((!p.prompt && !p.tensor_prompt) || block<0 || block>=layers || !p.model.blocks[block].up.host)

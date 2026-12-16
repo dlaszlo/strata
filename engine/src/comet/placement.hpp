@@ -20,6 +20,8 @@ struct KvPlane {
 // bytes counts requested packed bytes, including repeated uses.
 struct PlacementStats {
     uint64_t prompt_upload_bytes = 0, prompt_slots = 0;
+    // Durations on overlapping worker streams and the submitting CPU.
+    double stage_pack_ms=0, stage_wait_ms=0, stage_copy_ms=0, stage_compute_ms=0;
     uint64_t replacements = 0, replacement_bytes = 0;
     uint64_t calls = 0, loan_bytes = 0, loan_upload_bytes = 0;
     std::array<uint64_t,3> picks{}, bytes{}, distinct_bytes{}, resident{}, resident_bytes{};
@@ -30,7 +32,7 @@ public:
     // The model must outlive the placement. Budgets cover resident weights.
     // The optional profile contains one block number and 22 IDs per line.
     Placement(Model&, int cache_mib, int peer_mib, const std::string& profile,
-              const std::vector<KvPlane>& planes = {}, int prompt_capacity = 0, bool tensor = false);
+              const std::vector<KvPlane>& planes = {}, int prompt_capacity = 0, bool tensor = false, bool timing = false);
     ~Placement();
 
     // Reload borrowed slots only when all target rows are disposable.
