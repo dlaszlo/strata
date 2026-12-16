@@ -33,6 +33,7 @@ struct Arena {
 struct Options {
     bool server=false;
     std::string model, trace, routes, profile;
+    PromptOptions prompt;
     int retune=0;
     int ctx=512, generate=1, cache_mib=0, peer_mib=0, tile=1, mtp=0, reuse=1, kv_lend=0, prefill=0, warm=0, batch_verify=0;
     static int number(const std::string& val) {
@@ -49,7 +50,13 @@ struct Options {
             if (key=="--serve") { server=true; continue; }
             if (++i==argc) throw std::runtime_error("missing value for "+key);
             std::string val=argv[i];
-            if (key=="--model") model=val;
+            auto toggle=[&] {
+                const int v=number(val);
+                if (v>1) throw std::invalid_argument(key+" expects 0 or 1");
+                return v==1;
+            };
+            if (key=="--time-prefill") prompt.timing=toggle();
+            else if (key=="--model") model=val;
             else if (key=="--ctx") ctx=number(val);
             else if (key=="--generate") generate=number(val);
             else if (key=="--reuse") reuse=number(val);
@@ -80,6 +87,8 @@ struct Options {
             throw std::invalid_argument("route output aliases an input file");
         if (batch_verify>1 || (batch_verify && (!mtp || prefill<mtp+1)))
             throw std::invalid_argument("--batch-verify 1 needs --mtp and enough --prefill rows for verification");
+        if (prompt.timing && (!server || prefill<96))
+            throw std::invalid_argument("prompt experiments need --serve and --prefill >=96");
         if (warm>1) throw std::invalid_argument("--warm-map expects 0 or 1");
         if (retune>128 || (retune && prefill<256))
             throw std::invalid_argument("--retune needs 0..128 and at least 256 prefill rows when enabled");
@@ -160,7 +169,7 @@ struct Engine {
             planes.push_back({cache[i],bytes});
             planes.push_back({static_cast<unsigned char*>(cache[i])+bytes,bytes});
         }
-        if (o.prefill) wide=std::make_unique<PromptBatch>(arena,o.prefill);
+        if (o.prefill) wide=std::make_unique<PromptBatch>(arena,o.prefill,o.prompt);
         placement=std::make_unique<Placement>(model,o.cache_mib,o.peer_mib,o.profile,planes,o.prefill);
         reset();
         if (reader.joinable()) reader.join();

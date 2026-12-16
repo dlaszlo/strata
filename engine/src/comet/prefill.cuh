@@ -4,6 +4,8 @@
 #include "attention.cuh"
 #include "moe.cuh"
 #include "placement.hpp"
+#include "prompt_timing.hpp"
+#include "prompt_options.hpp"
 
 namespace strata::comet {
 namespace prompt_detail {
@@ -24,9 +26,11 @@ struct PromptBatch {
     Routing* routing;
     int* device_ids;
     std::vector<int> ids;
+    PromptOptions options;
+    PromptTiming timing;
 
     template<class Arena>
-    PromptBatch(Arena& arena,int n) : ids(22*n) {
+    PromptBatch(Arena& arena,int n,PromptOptions opts) : ids(22*n),options(opts),timing(opts.timing) {
         auto rows=[&](size_t cols){ return arena.allocate(n*cols*sizeof(float)); };
         x=rows(4096);
         norm=rows(4096);
@@ -52,6 +56,7 @@ struct PromptBatch {
     void experts(Engine& e,int i,int n,bool compact,bool final) {
         auto& b=e.model.blocks[i];
         constexpr int stride=sizeof(Routing)/sizeof(float);
+        timing.boundary(PromptTiming::Route);
         project(b.reduce,n,norm,routing->latent,4096,stride);
         project(b.router,n,norm,proj);
         route<<<n,32>>>(proj,b.correction.device,routing);
@@ -74,19 +79,23 @@ struct PromptBatch {
                 e.routes << '\n';
             }
         }
+        timing.boundary(PromptTiming::Shared);
         project(b.shared_up,n,norm,tmp);
         relu_squared<<<21*n,256>>>(tmp);
         project(b.shared_down,n,tmp,mixed);
+        timing.boundary(PromptTiming::Experts);
         if (compact) {
             e.placement->run_batch(i,n,e.latent.data(),ids.data(),e.rows.data());
             ensure(cudaMemcpy(raw,e.rows.data(),size_t(n)*22*1024*sizeof(float),cudaMemcpyHostToDevice));
         } else {
             e.placement->run_prompt(i,n,routing->latent,stride,ids.data(),raw);
             if (final && n>=256 && e.opts.retune) {
+                timing.boundary(PromptTiming::Replace);
                 ensure(cudaStreamSynchronize(nullptr));
                 e.placement->retune(i,n,ids.data(),e.opts.retune);
             }
         }
+        timing.boundary(PromptTiming::Dense);
         combine<<<dim3(4,n),256>>>(raw,routing,y);
         project(b.expand,n,y,proj);
         add<<<16*n,256>>>(proj,mixed);
@@ -116,22 +125,28 @@ struct PromptBatch {
             throw std::out_of_range("invalid verification tile");
         for (int t=0;t<n;t++) if (tokens[t]<0 || tokens[t]>=131072)
             throw std::out_of_range("invalid token");
+        timing.begin(e.pos,n);
         if (e.opts.kv_lend) e.placement->reserve_kv(kv_bytes(e.pos+n,false)/2);
         for (int t=0;t<n;t++) embed(e.model.embedding.device,tokens[t],x+t*4096,nullptr);
         for (int i=0;i<88;i++) {
             auto& b=e.model.blocks[i];
+            timing.boundary(PromptTiming::Dense);
             rms<<<dim3(1,n),1024>>>(x,b.norm.device,norm);
             if (b.kind==Kind::Mamba) {
                 project(b.in,n,norm,proj);
+                timing.boundary(PromptTiming::Scan);
                 mamba_batch(e.state[i],proj,b.conv.device,b.bias.device,b.dt.device,b.a.device,b.d.device,
                             b.group.device,mixed,y,tmp,n,nullptr,verify ? e.snapshot[i] : nullptr);
+                timing.boundary(PromptTiming::Dense);
                 project(b.out,n,tmp,proj);
             } else if (b.kind==Kind::Attention) {
                 project(b.q,n,norm,proj,4096,4608);
                 project(b.k,n,norm,proj+4096,4096,4608);
                 project(b.v,n,norm,proj+4352,4096,4608);
+                timing.boundary(PromptTiming::Attention);
                 attend_batch(e.cache[i],e.opts.ctx,e.pos,n,proj,proj+4096,proj+4352,y,
                              4608,4608,4608,4096,nullptr);
+                timing.boundary(PromptTiming::Dense);
                 project(b.o,n,y,proj);
             } else {
                 experts(e,i,n,verify || (e.opts.server && n<=e.limit),final);
@@ -143,6 +158,7 @@ struct PromptBatch {
             }
             ensure(cudaGetLastError());
         }
+        timing.boundary(PromptTiming::Other);
         float* hidden=verify ? e.hidden : y+4096;
         rms<<<dim3(1,n),1024>>>(x,e.model.norm.device,hidden);
         if (final) {
@@ -155,8 +171,10 @@ struct PromptBatch {
             }
             ensure(cudaMemcpy(e.logits.data(),e.scores,size_t(n-start)*131072*4,cudaMemcpyDeviceToHost));
         }
+        timing.boundary(PromptTiming::Draft);
         if (!verify && e.opts.mtp) seed_draft(e,tokens,n);
         ensure(cudaGetLastError());
+        timing.finish();
         e.pos+=n;
         e.load_row(0);
         return final ? e.logits.data()+(last_only ? 0 : n-1)*131072 : nullptr;
