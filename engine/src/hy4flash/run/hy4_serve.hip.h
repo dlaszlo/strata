@@ -400,6 +400,7 @@ inline int hy4_serve_main(const ServeOpts& o) {
         }
         in.stop.store(false);
         // HY4-VISION (protocol 1.6b): image=<path> keys, one per image-pad token of the ids. Decode + resize the pictures (CPU), expand each pad to its run, tell serve with IMG lines.
+        r.drain_engram();  // a prefetch issued before the previous request was cancelled may still read tok, r.vis and vctx.mask
         r.vis = nullptr;
         vctx.release();
         const bool has_images = !q.images.empty();
