@@ -11,7 +11,7 @@ static void check_control(int layer) {
         if (std::cin.peek()=='S') {
             std::string command;
             std::getline(std::cin,command);
-            if (command=="STOP" || command=="STOP\r") throw std::runtime_error("request stopped");
+            if (command=="STOP" || command=="STOP\r") throw strata::comet::pipe::RequestStopped{};
             throw std::runtime_error("invalid control command");
         }
     }
@@ -49,11 +49,11 @@ int main(int argc,char** argv) try {
     strata::comet::Options opts(argc,argv);
     strata::comet::Engine engine(opts);
     if (opts.server) {
-        if (opts.prompt.span) {
+        if (opts.prompt.span || opts.hold) {
             std::ios::sync_with_stdio(false);
             engine.control=check_control;
         }
-        strata::comet::serve(engine,opts.ctx,std::cin,std::cout,engine.control!=nullptr);
+        strata::comet::serve(engine,opts.ctx,std::cin,std::cout,engine.control!=nullptr,opts.hold);
     }
     else generate(engine);
     strata::comet::check(cudaDeviceSynchronize());
