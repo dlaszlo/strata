@@ -2474,8 +2474,75 @@ struct InkCudaModel {
                 std::fprintf(stderr, "[InkTier] off: the card has no room for the slot pool (%.2f GiB)\n", (double)hybrid.tier_pool_bytes / 1073741824.0);
             }
         }
-        sec4_bytes = u0;
-        INK_CK(cudaMalloc(&d_sec4, std::max<size_t>(256, sec4_bytes)));
+        // STRATA_INK_LS_KV_GROW=1 (ls_kv_grow) with every expert of the first card on it: those experts go into the elastic expert pool (InkElasticSec4Pool: one virtual
+        // address range in the pack's load order, as a one-card .strata load), so when the first card's global K/V grows past what the card has free, whole chunks of the
+        // coldest tail go to it and their experts are served from a host copy made as they leave (reclaim_experts_for_kv); they come back when the context ends. The later
+        // cards are not touched. The pool's keys are 0..N-1 (the first card holds layers 0..stage_l1[0]-1), all of them in it.
+        std::vector<int64_t> pool_off;   // per directory index: the expert's offset in the pool (-1: not in it)
+        if (ls_active && ls_kv_grow && !tier_mode && n_host_experts == 0 && stage_gpu[0] == primary_gpu && InkElasticSec4Pool::env_enabled() &&
+            InkElasticSec4Pool::slots_allowed(sm120_plan_slots_ref().load())) {
+            const char* kv_vmm_env_ls = std::getenv("STRATA_INK_KV_VMM");
+            const int E = man.c.n_experts;
+            std::vector<uint16_t> key_order, pool_di;
+            std::vector<InkElasticSlot> eslots;
+            bool plain = !(kv_vmm_env_ls && kv_vmm_env_ls[0] == '0');
+            if (plain) {
+                INK_CK(cudaSetDevice(primary_gpu));
+                plain = strata::core::vmm_available() && strata::core::vmm_device() == primary_gpu;
+            }
+            uint64_t pack_off = 0;
+            for (uint16_t di : order) {
+                if (!plain) break;
+                const int il = (int)di / E;
+                if (layer_owner[il] != 0) continue;
+                if (target_tier[di] != 0 || need_sf4_repack[di]) { plain = false; break; }
+                const auto& e = dir[di];
+                InkElasticSlot sl{};
+                sl.key        = il * E + e.expert_id;
+                sl.body_off   = pack_off;
+                sl.body_bytes = (uint32_t)eff_bytes[di];
+                sl.gu_code    = e.gu_code_id;
+                sl.dn_code    = e.dn_code_id;
+                sl.resident   = true;
+                key_order.push_back((uint16_t)sl.key);
+                eslots.push_back(sl);
+                pool_di.push_back(di);
+                pack_off += eff_bytes[di];
+            }
+            if (plain && (int)eslots.size() == stage_l1[0] * E) {
+                elastic_sec4.heat().init(man.c.n_phys, E, man.c.core_start, man.c.core_end, key_order);
+                if (elastic_sec4.init_vmm(pack_off, pack_off, eslots)) {
+                    const auto& placed = elastic_sec4.slots();   // placed[i] is the expert of pool_di[i]
+                    pool_off.assign((size_t)n_total, -1);
+                    elastic_src.assign((size_t)n_total, {});
+                    elastic_max_body = 0;
+                    for (size_t i = 0; i < placed.size(); ++i) {
+                        const auto& e = dir[pool_di[i]];
+                        pool_off[pool_di[i]] = (int64_t)placed[i].body_off;
+                        auto& src = elastic_src[(size_t)placed[i].key];   // the layout facts of the expert (its host copy is made when it leaves the card)
+                        src.body_bytes = placed[i].body_bytes;
+                        src.dn_off     = e.dn_offset;
+                        src.gu_code    = e.gu_code_id;
+                        src.dn_code    = e.dn_code_id;
+                        elastic_max_body = std::max<size_t>(elastic_max_body, placed[i].body_bytes);
+                    }
+                    d_sec4 = elastic_sec4.base();
+                    sec4_bytes = (size_t)pack_off;
+                    std::fprintf(stderr, "[InkElastic] layer split, STRATA_INK_LS_KV_GROW=1: the %zu experts of GPU%d (%.2f GiB) are an elastic pool; up to %.2f GiB of the coldest can make room for its K/V\n",
+                                 eslots.size(), primary_gpu, (double)pack_off / 1073741824.0, (double)elastic_sec4.reclaimable_bytes() / 1073741824.0);
+                } else {
+                    elastic_sec4.release();
+                    std::fprintf(stderr, "[InkElastic] layer split: the elastic pool could not be made; the experts of GPU%d are placed as before\n", primary_gpu);
+                }
+            } else {
+                std::fprintf(stderr, "[InkElastic] layer split, STRATA_INK_LS_KV_GROW=1: no elastic pool (%s); the K/V grows into free memory, then a host K/V tail\n",
+                             !plain ? "no CUDA virtual memory on the first card, or an expert repacked or off the card" : "not every expert of the first card is on it");
+            }
+        }
+        if (!elastic_sec4.active()) {
+            sec4_bytes = u0;
+            INK_CK(cudaMalloc(&d_sec4, std::max<size_t>(256, sec4_bytes)));
+        }
         stage_d_sec4[0] = d_sec4;
         stage_sec4_bytes[0] = sec4_bytes;
         if (ls_active) {
@@ -2518,6 +2585,7 @@ struct InkCudaModel {
                 else if (target_tier[di] == 1)   { dst_off[di] = c1; c1 += eff_bytes[di]; }
                 else                             { dst_off[di] = ch; ch += (eff_bytes[di] + 63ull) & ~63ull; }
             }
+            for (int di = 0; di < (int)pool_off.size(); ++di) if (pool_off[(size_t)di] >= 0) dst_off[di] = (size_t)pool_off[(size_t)di];   // the elastic pool's own placement
         }
 
         std::vector<InkExpertDev> h_exp0(n_total), h_exp1(n_total);
@@ -2621,6 +2689,10 @@ struct InkCudaModel {
                 d0.gu_code = d1.gu_code = layer_gu_code[r];
                 d0.dn_code = d1.dn_code = layer_dn_code[r];
                 if (target_tier[di] == 0) {
+                    if (!pool_off.empty() && pool_off[(size_t)di] >= 0 && body.size() != elastic_src[(size_t)key].body_bytes) {
+                        err = "elastic expert pool: expert " + std::to_string(key) + " has " + std::to_string(body.size()) + " bytes, its slot " + std::to_string(elastic_src[(size_t)key].body_bytes);
+                        return false;
+                    }
                     INK_CK(cudaSetDevice(own_gpu));
                     INK_CK(cudaMemcpy(own_sec4 + dst_off[di], body.data(), body.size(), cudaMemcpyHostToDevice));
                     d0.body_off = dst_off[di]; d0.tier = 0;
@@ -2671,6 +2743,10 @@ struct InkCudaModel {
             }
         }
         INK_CK(cudaSetDevice(primary_gpu));
+        if (elastic_sec4.active()) {   // (the layer split's elastic pool) the table the evictions rewrite, and the CPU threads arming starts the hybrid engine with
+            h_exp_shadow = h_exp0;
+            elastic_cpu_threads = cpu_threads;
+        }
         if (n_host_experts > 0) {
             hybrid.start_workers(cpu_threads);
             size_t vf_now = 0, vt_now = 0;
@@ -3175,6 +3251,7 @@ struct InkCudaRunner {
     // STRATA_INK_LS_KV_GROW=1 on a layer split (m.ls_kv_grow): kv_vmm holds the global visits of the first card only; a later card's global visits are allocated for the
     // whole context at the start (their capacity stays max_ctx), so kv_dev_ctx / kv_alloc_ctx are the first card's capacity
     bool ls_kv_vmm = false;
+    int kv_vmm_keep_ctx = 8192;   // what the K/V keeps when a context ends and experts come back (a split: the capacity it started with, so short requests stay as fast)
     // the global visits whose K/V is in virtual memory when kv_vmm is on: every global visit on one card, the first card's on a layer split
     bool kv_vmm_visit(int v) const { return !kv_desc[v].is_swa && (!ls_kv_vmm || m.layer_owner[ink_visit_phys(v)] == 0); }
     // the first card can hold the split's global K/V in virtual memory (strata/core/vmm.hpp opens its ranges on one device: it must be this one)
@@ -4049,8 +4126,19 @@ struct InkCudaRunner {
                 kv_host_ctx = 0;
                 kv_alloc_ctx = kv_dev_ctx;
                 ls_kv_vmm = true;
+                kv_vmm_keep_ctx = kv_dev_ctx;
                 std::fprintf(stderr, "[InkCUDA] layer split, STRATA_INK_LS_KV_GROW=1: global K/V of GPU%d starts at %d tokens (virtual memory, grows to %d), the later cards hold %d\n",
                              m.stage_gpu[0], kv_dev_ctx, max_ctx, max_ctx);
+                if (m.elastic_sec4.active()) {
+                    // the first card's elastic pool (load_from_model_file): what the K/V of the whole context needs beyond what is free comes from the coldest experts;
+                    // the host copy of the ones that leave is reserved at the first eviction, sized here (as the one-card elastic branch below)
+                    const size_t room = elastic_free_room(avail_glob);
+                    const size_t need_evict = (size_t)max_ctx * per_pos_glob > room ? (size_t)max_ctx * per_pos_glob - room : 0;
+                    m.elastic_arena_plan = std::min<uint64_t>(m.elastic_sec4.reclaimable_bytes(), (uint64_t)need_evict + need_evict / 8 + (96ull << 20));
+                    std::fprintf(stderr, "[InkCUDA] layer split elastic pool: at most %.2f GiB of GPU%d's coldest experts leave the card for the K/V of %d tokens (%.2f GiB may)%s\n",
+                                 (double)need_evict / 1073741824.0, m.stage_gpu[0], max_ctx, (double)m.elastic_sec4.reclaimable_bytes() / 1073741824.0,
+                                 elastic_fits_max_ctx(avail_glob, per_pos_glob, max_ctx) ? "" : "; that is not enough: the end of the context goes to a host K/V tail");
+                }
             } else if (max_slots == 1 && !m.ls_active && !m.ep2_active && m.all_sf4_vram && kv_offload_mode == 0 && m.elastic_sec4.active() && m.n_host_experts == 0 &&
                        strata::core::vmm_available() && elastic_fits_max_ctx(avail_glob, per_pos_glob, max_ctx)) {
                 // COMPACT elastic pool (16 GB RTX 50, every expert on the card as SF4): the global K/V is no longer in the slab. It starts small (what the 128 MiB-free rule leaves, at most
@@ -4864,7 +4952,9 @@ struct InkCudaRunner {
     }
 
     bool ensure_global_kv_cap(int needed_pos) {
-        if (m.elastic_sec4.active() && max_slots == 1) elastic_guard_poll();   // other programs' memory: shed or take back experts (cheap: one clock read between samples)
+        // other programs' memory: shed or take back experts (cheap: one clock read between samples). Not on a layer split: its first card starts with about 130 MiB free
+        // by plan (the drafter beside the K/V), below the guard's low mark, so the guard would shed experts at its first poll
+        if (m.elastic_sec4.active() && max_slots == 1 && !m.ls_active) elastic_guard_poll();
         if (elastic_kv.enabled) return elastic_kv.ensure_cap(*this, needed_pos);
         if (needed_pos <= kv_alloc_ctx) return true;
         if (needed_pos > max_ctx) return false;
@@ -4991,8 +5081,8 @@ struct InkCudaRunner {
 
     void reset_slot(int slot) {
         elastic_kv.reset_slot(slot);
-        if (slot == 0 && max_slots == 1 && kv_vmm && m.elastic_sec4.active() && kv_dev_ctx > 8192) {
-            kv_vmm_trim_and_regrow_experts(8192);
+        if (slot == 0 && max_slots == 1 && kv_vmm && m.elastic_sec4.active() && kv_dev_ctx > kv_vmm_keep_ctx) {
+            kv_vmm_trim_and_regrow_experts(kv_vmm_keep_ctx);
         }
         constexpr int c_off[4] = {0, kInkKVDim, 2 * kInkKVDim, 2 * kInkKVDim + kInkHidden};
         constexpr int c_len[4] = {kInkKVDim, kInkKVDim, kInkHidden, kInkHidden};
