@@ -52,6 +52,15 @@ def test_native_profile_keeps_placement_and_uses_gen_protocol():
     assert list(engine.generate([10, 11], 4, sampling, threading.Event())) == [None, 1033, 11]
     assert engine.proc.stdin.getvalue() == "GEN 4 temperature=0.3 top_p=0.9 min_p=0 top_k=0 seed=19 10,11\n"
     assert engine.last["finish"] == "eos"
+    for offered in (False, True):
+        engine.can_hold = offered
+        engine.lines.put("T 1010")
+        engine.lines.put("DONE 1 2 1 4 hold 0 0 0")
+        params = {server.HOLD_KEY: (1, 13)}
+        assert list(engine.generate([10, 11], 4, params, threading.Event())) == [1010]
+        key = " hold=1:13" if offered else ""
+        assert engine.proc.stdin.getvalue().endswith(f"GEN 4{key} 10,11\n")
+        assert engine.last["finish"] == "hold"
     with pytest.raises(ValueError, match="logprobs"):
         list(engine.generate([10, 11], 4, {"logprobs": True}, threading.Event()))
 
@@ -113,6 +122,38 @@ def test_local_gguf_prompt(local_comet):
     assert svc.encode_prompt(messages, None, {"enable_thinking": False}) == [
         10, 25708, 1010, 11, 1010, 10, 3263, 1010, 22177, 1046, 11, 1010, 10, 1503, 19464, 1010, 12, 13,
     ]
+
+
+def test_comet_generated_token_history(local_comet):
+    tok, template = local_comet
+    svc = server.Service(server.MockEngine(tok, "hello"), tok, template)
+    memo = svc.comet_history = comet_kind.AssistantHistory(tok, 4096)
+    messages = [{"role": "user", "content": "Hello."}]
+    start = svc.encode_prompt(messages, None, {"enable_thinking": True})
+    # Two real, noncanonical generated IDs from a reasoning-budget event.
+    split = [1343, 8957]
+    canonical = tok.encode(tok.decode(split))
+    assert canonical != split
+    memo.remember(start, split + [13] + split + [11])
+    incoming = start + canonical + [13] + canonical + [11, 1010]
+    restored = start + split + [13] + split + [11, 1010]
+    assert memo.restore(incoming) == restored
+    assert tok.decode(incoming) == tok.decode(restored)
+    assert memo.restore(restored) == restored
+    for idx in (0, len(start), len(start) + len(canonical)):
+        edited = incoming.copy()
+        edited[idx] += 1
+        assert memo.restore(edited) == edited
+    # An edited answer can still share the identical reasoning segment.
+    assert memo.restore(incoming[:-3] + [1046, 11]) == start + split + [13, 1046, 11]
+    assert memo.restore(incoming + [1]*4096) == incoming + [1]*4096
+    svc._clear_prompt_caches()
+    assert memo.restore(incoming) == incoming
+    # A different role or a literal control token must not
+    # create a replacement for the assistant's text.
+    memo.remember([10, 11], split + [13])
+    memo.remember(start, [10] + split + [13])
+    assert not memo.entries
 
 
 @pytest.mark.parametrize("case", ORACLE_FIXTURE["cases"], ids=lambda case: case["case"])
