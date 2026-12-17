@@ -1885,7 +1885,7 @@ bool CpuExperts::Impl::load(const std::string& path, int n_threads, const std::v
     if (cursor == 0) cursor = 4096;
     if (!alloc_arena(cursor, err)) return false;
     // read runs of adjacent resident bodies
-    struct Run { uint64_t file_off, arena_off, bytes; };
+    struct Run { uint64_t file_off, arena_off, bytes, need; };  // bytes: 4 KiB padded read; need: up to the end of the last body
     std::vector<Run> runs;
     for (size_t i = 0; i < ndir; ++i) {
         if (slot[i] == ~0ull) continue;
@@ -1894,11 +1894,12 @@ bool CpuExperts::Impl::load(const std::string& path, int n_threads, const std::v
         if (!runs.empty()) {
             Run& r = runs.back();
             if (r.file_off + r.bytes == fo && r.arena_off + r.bytes == slot[i] && r.bytes + len <= (128ull << 20)) {
+                r.need = r.bytes + d.body_bytes;
                 r.bytes += len;
                 continue;
             }
         }
-        runs.push_back({fo, slot[i], len});
+        runs.push_back({fo, slot[i], len, (uint64_t)d.body_bytes});
     }
     hy4::AlignedFile f;
     if (!f.open(path, true)) { err = "cannot open " + path + " for body reads"; return false; }
@@ -1909,9 +1910,13 @@ bool CpuExperts::Impl::load(const std::string& path, int n_threads, const std::v
             const size_t k = next.fetch_add(1);
             if (k >= runs.size() || fail.load()) return;
             const Run& r = runs[k];
-            size_t want = (size_t)r.bytes, got = f.read_at(r.file_off, arena + r.arena_off, want);
-            // the very last body of the file may be clipped at EOF (padding stays zero)
-            if (got < want && r.file_off + got < f.size()) fail.store(true);
+            const size_t got = f.read_at(r.file_off, arena + r.arena_off, (size_t)r.bytes);
+            // only the 4 KiB padding after the last body may be missing (a file that ends there); a body cut short fails the load
+            if (got < r.need) {
+                std::fprintf(stderr, "[cpuexp] short read of expert bodies at offset %llu: wanted %llu bytes, got %zu\n",
+                             (unsigned long long)r.file_off, (unsigned long long)r.need, got);
+                fail.store(true);
+            }
         }
     };
     const int nr = (int)std::min<size_t>(4, std::max<size_t>(1, runs.size()));
