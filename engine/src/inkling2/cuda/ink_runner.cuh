@@ -3370,6 +3370,36 @@ struct InkCudaRunner {
         graph_cache.clear();
         for (auto& e : prefix_core_graph_cache) if (e.exec) cudaGraphExecDestroy(e.exec);
         prefix_core_graph_cache.clear();
+        ls_drop_plans();
+    }
+    // Layer split, opt-in (STRATA_INK_LS_GRAPH=1, read by the backend; off by default): the one-token decode step is recorded once per step shape as one CUDA graph per
+    // stage segment (the visits one card runs between two hand-offs) and the list of hand-off copies between them. The hand-offs stay outside the graphs and run exactly as
+    // in the eager step (copy_between_stages), so a replay is one graph launch per segment plus the same copies, instead of every kernel launch of the 48 visits.
+    // Graph-safe for the reasons the one-card decode graph is: every kernel of a decode step reads its position from d_pos, the stage buffers never move, and the global
+    // K/V of a split is allocated for the whole context at the start; whatever changes a baked pointer (K/V growth, a placement change) calls drop_all_graphs().
+    struct LsStep {
+        int kind = 0;                    // 0: launch `exec` on stage s; 1: copy_between_stages(s, t, src, dst, bytes); 2: stage t waits for what stage s has queued (a P2P pair)
+        int s = 0, t = 0;
+        cudaGraphExec_t exec = nullptr;
+        const void* src = nullptr;
+        void* dst = nullptr;
+        size_t bytes = 0;
+    };
+    struct LsPlan {
+        GraphKey key{};
+        std::vector<LsStep> steps;
+    };
+    bool ls_graph = false;
+    std::vector<LsPlan> ls_plans;
+    LsPlan* ls_rec = nullptr;            // set while a step is recorded: the segments are captured and the hand-offs are listed, nothing runs
+    bool ls_rec_ok = true;
+    static void ls_free_plan(LsPlan& p) {
+        for (auto& x : p.steps) if (x.kind == 0 && x.exec) { cudaGraphExecDestroy(x.exec); x.exec = nullptr; }
+        p.steps.clear();
+    }
+    void ls_drop_plans() {
+        for (auto& p : ls_plans) ls_free_plan(p);
+        ls_plans.clear();
     }
     bool use_cuda_graph = true;
     // Mode-3 batched multi-slot speculative staging pointers (owned by Rtx5090BatchedSpec when active)
@@ -3491,6 +3521,12 @@ struct InkCudaRunner {
 
     void copy_between_stages(int from_s, int to_s, const void* src, void* dst, size_t bytes) {
         if (from_s == to_s || bytes == 0) return;
+        if (ls_rec) {   // a step being recorded: the copy is listed and runs at every replay, between the graphs of the two stages
+            LsStep x{};
+            x.kind = 1; x.s = from_s; x.t = to_s; x.src = src; x.dst = dst; x.bytes = bytes;
+            ls_rec->steps.push_back(x);
+            return;
+        }
         const int g_from = m.stage_gpu[from_s];
         const int g_to   = m.stage_gpu[to_s];
         if (m.stage_p2p[from_s][to_s]) {
@@ -3516,11 +3552,15 @@ struct InkCudaRunner {
         const size_t hbytes = (size_t)M * kInkHidden * sizeof(float);
         StageExec& sf = ls_stages[from_s];
         StageExec& st_to = ls_stages[to_s];
+        if (ls_rec) ls_rec_close(from_s);   // the segment of the stage being left ends here
         if (m.stage_p2p[from_s][to_s]) {
-            INK_CK(cudaSetDevice(m.stage_gpu[from_s]));
-            INK_CK(cudaEventRecord(sf.ev_done, sf.st));
-            INK_CK(cudaSetDevice(m.stage_gpu[to_s]));
-            INK_CK(cudaStreamWaitEvent(st_to.st, sf.ev_done, 0));
+            if (ls_rec) {
+                LsStep x{};
+                x.kind = 2; x.s = from_s; x.t = to_s;
+                ls_rec->steps.push_back(x);
+            } else {
+                ls_join(from_s, to_s);
+            }
         }
         copy_between_stages(from_s, to_s, sf.d_cur, st_to.d_cur, hbytes);
         for (int b = 0; b < n_blocks; ++b) {
@@ -3540,6 +3580,58 @@ struct InkCudaRunner {
             copy_between_stages(from_s, to_s, sf.d_slots, st_to.d_slots, (size_t)M * sizeof(int32_t));
         }
         bind_stage(to_s);
+        if (ls_rec) ls_rec_open(to_s);      // and the segment of the stage entered starts
+    }
+
+    // Stage t waits for everything stage s has queued (the P2P pair's join before its direct copies).
+    void ls_join(int s, int t) {
+        INK_CK(cudaSetDevice(m.stage_gpu[s]));
+        INK_CK(cudaEventRecord(ls_stages[s].ev_done, ls_stages[s].st));
+        INK_CK(cudaSetDevice(m.stage_gpu[t]));
+        INK_CK(cudaStreamWaitEvent(ls_stages[t].st, ls_stages[s].ev_done, 0));
+    }
+    // Recording (STRATA_INK_LS_GRAPH=1): the capture of a later segment begins here, on its stage's device. The first segment is begun by forward_seq, which can still run the
+    // step eagerly if that is refused. Here the earlier segments have been captured and not run, so the step cannot go on eagerly: a refusal ends the engine like any CUDA error of a step.
+    void ls_rec_open(int s) {
+        INK_CK(cudaStreamBeginCapture(ls_stages[s].st, cudaStreamCaptureModeThreadLocal));
+    }
+    void ls_rec_close(int s) {
+        cudaGraph_t g = nullptr;
+        cudaGraphExec_t ex = nullptr;
+        cudaError_t e = cudaStreamEndCapture(ls_stages[s].st, &g);
+        if (e == cudaSuccess && g) e = pdl::instantiate(&ex, g, "layer-split decode segment");
+        if (g) cudaGraphDestroy(g);
+        if (e != cudaSuccess || !ex) {
+            (void)cudaGetLastError();
+            ls_rec_ok = false;   // the later segments are still captured (nothing of this step may run yet); forward_seq drops the plan and runs the step eagerly
+            return;
+        }
+        LsStep x{};
+        x.kind = 0; x.s = s; x.exec = ex;
+        ls_rec->steps.push_back(x);
+    }
+    // One recorded step: the segment graphs on their stages' streams and the hand-offs between them, in the order the eager step queues them.
+    // false: the first graph launch was refused (nothing has run; the caller runs the step eagerly).
+    bool ls_replay(const LsPlan& p) {
+        for (size_t i = 0; i < p.steps.size(); ++i) {
+            const LsStep& x = p.steps[i];
+            if (x.kind == 0) {
+                INK_CK(cudaSetDevice(m.stage_gpu[x.s]));
+                const cudaError_t le = cudaGraphLaunch(x.exec, ls_stages[x.s].st);
+                if (le != cudaSuccess) {
+                    if (i != 0) INK_CK(le);
+                    (void)cudaGetLastError();
+                    INK_CK(cudaSetDevice(m.stage_gpu[cur_stage]));
+                    return false;
+                }
+            } else if (x.kind == 1) {
+                copy_between_stages(x.s, x.t, x.src, x.dst, x.bytes);
+            } else {
+                ls_join(x.s, x.t);
+            }
+        }
+        INK_CK(cudaSetDevice(m.stage_gpu[cur_stage]));
+        return true;
     }
 
     template <typename T>
@@ -7664,6 +7756,45 @@ struct InkCudaRunner {
             if (dbg_hash_on) dbg_hash_print("fwd", M, h_pos, nullptr, tok_ids, nullptr, -1);
             return;
         }
+        // Layer split, opt-in (STRATA_INK_LS_GRAPH=1): the one-token step as one graph per stage segment with the hand-offs between them (LsPlan). Recorded at the first
+        // such step (nothing runs while it is recorded), then replayed; a refusal anywhere before the first replay runs the step eagerly and turns the switch off.
+        if (ls_graph && m.ls_active && cur_stage == 0 && !has_img_step && max_passes_override == 0 && M == 1 && slot0 == 0 && !want_taps &&
+            m.n_host_experts == 0 && !dbg_hash_on && !prof_enabled && !elastic_kv.needs_eager_for_pos(cur_max_pos)) {
+            const GraphKey key{M, 40, 0, (int)kv_dtype};
+            const LsPlan* plan = nullptr;
+            for (const auto& p : ls_plans) if (p.key == key) { plan = &p; break; }
+            if (!plan) {
+                LsPlan np;
+                np.key = key;
+                ls_rec = &np;
+                ls_rec_ok = true;
+                const cudaError_t ge = cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal);
+                if (ge == cudaSuccess) {
+                    emit_48_visits(M, 0, slot0, p0, false);
+                    ls_rec_close(cur_stage);   // the last segment (the output mix on stage 0)
+                }
+                ls_rec = nullptr;
+                if (ge != cudaSuccess || !ls_rec_ok) {
+                    (void)cudaGetLastError();
+                    ls_free_plan(np);
+                    ls_graph = false;
+                    std::fprintf(stderr, "[InkCUDA] layer split: the decode step could not be captured as CUDA graphs (begin err=%d, a segment %s): eager launches as before\n",
+                                 (int)ge, ls_rec_ok ? "not reached" : "refused");
+                } else {
+                    int n_gr = 0, n_cp = 0;
+                    for (const auto& x : np.steps) { if (x.kind == 0) ++n_gr; else if (x.kind == 1) ++n_cp; }
+                    std::fprintf(stderr, "[InkCUDA] layer split: decode step recorded as %d stage graphs and %d hand-off copies (STRATA_INK_LS_GRAPH=1)\n", n_gr, n_cp);
+                    ls_plans.push_back(std::move(np));
+                    plan = &ls_plans.back();
+                }
+            }
+            if (plan) {
+                if (ls_replay(*plan)) return;
+                ls_drop_plans();
+                ls_graph = false;
+                std::fprintf(stderr, "[InkCUDA] layer split: decode graph launch refused: eager launches as before\n");
+            }
+        }
         emit_48_visits(M, 0, slot0, p0, want_taps);
         if (m.hybrid.active && m.n_host_experts > 0) m.hybrid.step_after(M <= 16 ? M : 0, m.d_sec4, m.d_experts, st);
         if (dbg_hash_on) dbg_hash_print("fwd", M, h_pos, nullptr, tok_ids, nullptr, -1);
@@ -8345,6 +8476,7 @@ struct InkCudaRunner {
         if (m.ls_active && cur_stage != 0) bind_stage(0);
         for (auto& e : graph_cache) if (e.exec) cudaGraphExecDestroy(e.exec);
         graph_cache.clear();
+        ls_drop_plans();
         if (m.ls_active) {
             auto fr = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
             if (ls_stages[0].ev_done) { cudaEventDestroy(ls_stages[0].ev_done); ls_stages[0].ev_done = nullptr; }

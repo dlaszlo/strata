@@ -348,6 +348,7 @@ public:
         // the CUDA graphs of the one-token step carry the old arguments: drop them so the next step captures the new ones
         for (auto& e : runner_->graph_cache) if (e.exec) cudaGraphExecDestroy(e.exec);
         runner_->graph_cache.clear();
+        runner_->ls_drop_plans();   // the layer split's recorded step (STRATA_INK_LS_GRAPH=1) carries them too
         return true;
     }
 
@@ -865,6 +866,17 @@ public:
                     static_cast<strata::ink::InkCudaRunner*>(ctx)->prof_mark_end(8 + tag);
                 };
                 std::fprintf(stderr, "[InkCUDA] STRATA_INK_PROF=1: eager launches, per-phase timing (runner phases every 50 batched steps, host phases every 32)\n");
+            }
+            if (const char* lg = std::getenv("STRATA_INK_LS_GRAPH"); model_.ls_active && lg && lg[0] == '1') {
+                // opt-in, off by default: the layer split's one-token decode step as one CUDA graph per stage segment, the hand-offs between the cards as before
+                // (ink_runner.cuh, LsPlan). STRATA_INK_NO_GRAPH=1 and STRATA_INK_PROF keep it off; every stage's card must pass the rule the one-card graph has.
+                const char* ng = std::getenv("STRATA_INK_NO_GRAPH");
+                bool ok = !(ng && ng[0] == '1') && !runner_->prof_enabled;
+                for (int s = 0; ok && s < model_.n_stages; ++s) {
+                    ok = strata::core::allow_1024_thread_cuda_graphs(model_.stage_cc[s] / 10, model_.stage_cc[s] % 10, strata::core::volta_forever_active());
+                }
+                runner_->ls_graph = ok;
+                std::fprintf(stderr, "[InkCUDA] STRATA_INK_LS_GRAPH=1: layer-split decode step as CUDA graphs per stage %s\n", ok ? "on" : "off (NO_GRAPH, PROF or a card's graph rule)");
             }
             try {
                 runner_->init(max_slots_, std::max(256, opts.max_ctx), chunk_try, cuda_kvd, kv_offload_mode);
