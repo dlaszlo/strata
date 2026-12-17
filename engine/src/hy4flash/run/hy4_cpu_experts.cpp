@@ -1334,6 +1334,8 @@ struct ColdStore {
     // without reading, to test what the engine does after a failed read. STRATA_HY4_COLD_FAIL_JOB_AT counts only the reads of the
     // CPU expert jobs (decode and verify steps, prefill chunks that do not stream their cold experts to the GPU), so that a failure
     // can be placed in decoding without knowing how many reads the prompt took.
+    // STRATA_HY4_COLD_SHORT_AT / STRATA_HY4_COLD_SHORT_JOB_AT (debug, same numbering): those reads stop after half of the request
+    // (rounded down to the I/O alignment) as if the file ended there, to test that a short read fails instead of giving zeros.
     static std::vector<uint64_t> fail_list(const char* name) {
         std::vector<uint64_t> v;
         if (const char* e = std::getenv(name))
@@ -1346,12 +1348,12 @@ struct ColdStore {
             }
         return v;
     }
-    static bool fail_hit(const std::vector<uint64_t>& at, std::atomic<uint64_t>& calls, const char* name) {
+    static bool fail_hit(const std::vector<uint64_t>& at, std::atomic<uint64_t>& calls, const char* name, const char* what = "reports a failure") {
         if (at.empty()) return false;
         const uint64_t k = calls.fetch_add(1) + 1;
         for (uint64_t n : at)
             if (n == k) {
-                std::fprintf(stderr, "[cpuexp] %s: cold read %llu reports a failure\n", name, (unsigned long long)k);
+                std::fprintf(stderr, "[cpuexp] %s: cold read %llu %s\n", name, (unsigned long long)k, what);
                 return true;
             }
         return false;
@@ -1362,6 +1364,12 @@ struct ColdStore {
         if (fail_hit(all, n_all, "STRATA_HY4_COLD_FAIL_AT")) return true;
         return job_read && fail_hit(job, n_job, "STRATA_HY4_COLD_FAIL_JOB_AT");
     }
+    static bool injected_short(bool job_read) {
+        static const std::vector<uint64_t> all = fail_list("STRATA_HY4_COLD_SHORT_AT"), job = fail_list("STRATA_HY4_COLD_SHORT_JOB_AT");
+        static std::atomic<uint64_t> n_all{0}, n_job{0};
+        if (fail_hit(all, n_all, "STRATA_HY4_COLD_SHORT_AT", "is cut short")) return true;
+        return job_read && fail_hit(job, n_job, "STRATA_HY4_COLD_SHORT_JOB_AT", "is cut short");
+    }
 
     // job_read: issued for a CPU expert job (the slot scheduler), not for read_ranges_async
     // Every byte of [off, off + len) that lies inside the file must arrive, or the read fails (logged, false): weights that were
@@ -1371,18 +1379,19 @@ struct ColdStore {
     bool read_chunk(uint64_t off, uint8_t* dst, size_t len, bool job_read) {
         if (injected_failure(job_read)) return false;
         const size_t need = off >= file_size ? 0 : (size_t)std::min<uint64_t>((uint64_t)len, file_size - off);
+        const size_t lim = injected_short(job_read) ? (len / 2) & ~(std::max<size_t>(4096u, sector_align) - 1u) : len;
         size_t got = 0;
 #ifdef _WIN32
         HANDLE ev = CreateEventA(nullptr, TRUE, FALSE, nullptr);
         bool ok = true;
-        while (got < len) {
+        while (got < lim) {
             OVERLAPPED ov{};
             const uint64_t o = off + got;
             ov.Offset = (DWORD)(o & 0xFFFFFFFFu);
             ov.OffsetHigh = (DWORD)(o >> 32);
             ov.hEvent = ev;
             if (ev) ResetEvent(ev);
-            const DWORD chunk = (DWORD)((len - got) > (1u << 30) ? (1u << 30) : (len - got));
+            const DWORD chunk = (DWORD)((lim - got) > (1u << 30) ? (1u << 30) : (lim - got));
             DWORD n = 0;
             if (!ReadFile(h, dst + got, chunk, &n, &ov)) {
                 const DWORD le = GetLastError();
@@ -1405,8 +1414,8 @@ struct ColdStore {
         if (ev) CloseHandle(ev);
         if (!ok) return false;
 #else
-        while (got < len) {
-            const ssize_t n = ::pread(fd, dst + got, len - got, (off_t)(off + got));
+        while (got < lim) {
+            const ssize_t n = ::pread(fd, dst + got, lim - got, (off_t)(off + got));
             if (n < 0) {
                 if (errno == EINTR) continue;
                 return false;
