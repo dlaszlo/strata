@@ -10,6 +10,7 @@
 #include <fstream>
 #include <filesystem>
 #include <charconv>
+#include <chrono>
 #include <sstream>
 #include <iostream>
 
@@ -31,7 +32,7 @@ struct Arena {
 };
 
 struct Options {
-    bool server=false;
+    bool server=false, time_decode=false;
     std::string model, trace, routes, profile;
     PromptOptions prompt;
     int retune=0;
@@ -56,6 +57,7 @@ struct Options {
                 return v==1;
             };
             if (key=="--time-prefill") prompt.timing=toggle();
+            else if (key=="--time-decode") time_decode=toggle();
             else if (key=="--layer-span") prompt.span=number(val);
             else if (key=="--tc-dense") prompt.dense=toggle();
             else if (key=="--tc-moe") prompt.moe=toggle();
@@ -90,6 +92,7 @@ struct Options {
             (std::filesystem::equivalent(routes,model) ||
              (!profile.empty() && std::filesystem::equivalent(routes,profile))))
             throw std::invalid_argument("route output aliases an input file");
+        if (time_decode && !server) throw std::invalid_argument("--time-decode needs --serve");
         if (batch_verify>1 || (batch_verify && (!mtp || prefill<mtp+1)))
             throw std::invalid_argument("--batch-verify 1 needs --mtp and enough --prefill rows for verification");
         if (prompt.enabled() && (!server || prefill<96))
@@ -156,6 +159,12 @@ struct Engine {
     std::unique_ptr<Placement> placement;
     std::unique_ptr<PromptBatch> wide;
     PlacementStats decode_start{};
+    using Clock=std::chrono::steady_clock;
+    struct DecodeTiming {
+        int cycles=0, rows=0;
+        Clock::duration draft{}, verify{};
+        uint64_t draft_host=0, verify_host=0;
+    } timing;
     void (*control)(int)=nullptr;
 
     explicit Engine(const Options& o) : opts(o),model(o.model) {
@@ -393,6 +402,7 @@ struct Engine {
     }
     void checkpoint(const std::vector<int>& prompt,const float* last) {
         if (control) control(0);
+        timing={};
         if (opts.prompt.enabled()) decode_start=placement->stats();
         if (!saved_hidden) return;
         for (int i=0;i<88;i++)
@@ -403,6 +413,15 @@ struct Engine {
     }
     void finish(bool ok) {
         valid=ok && saved_hidden && history.size()==size_t(pos);
+        if (opts.time_decode) {
+            using Ms=std::chrono::duration<double,std::milli>;
+            std::fprintf(stderr,"comet_phases cycles=%d rows=%d drafts=%d draft_ms=%.3f verify_ms=%.3f"
+                         " draft_host_bytes=%llu verify_host_bytes=%llu\n",
+                         timing.cycles,timing.rows,proposed,
+                         Ms(timing.draft).count(),Ms(timing.verify).count(),
+                         static_cast<unsigned long long>(timing.draft_host),
+                         static_cast<unsigned long long>(timing.verify_host));
+        }
         if (opts.prompt.enabled()) {
             const auto& end=placement->stats();
             std::fprintf(stderr,"comet_decode accepted=%d proposed=%d",accepted,proposed);
@@ -481,16 +500,38 @@ struct Engine {
         verify[0]=token;
         const int depth=std::min({opts.mtp,remaining-1,opts.ctx-pos-1});
         if (opts.mtp && depth<=0) draft(token,pos,previous,false);
+        // Both proposal and target evaluation already read logits back.
+        // Measure wall time at those boundaries without adding GPU fences.
+        auto start=Clock::time_point{};
+        uint64_t host=0;
+        if (opts.time_decode) {
+            host=placement->stats().distinct_bytes[2];
+            start=Clock::now();
+        }
         for (int j=0;j<depth;j++) {
             int id=draft(verify[j],pos+j,j?chain:previous,true);
             ++proposed;
             if (id==2 || id==11) break;
             verify[++offered]=id;
         }
+        if (opts.time_decode) {
+            const auto now=Clock::now();
+            const auto bytes=placement->stats().distinct_bytes[2];
+            timing.draft+=now-start;
+            timing.draft_host+=bytes-host;
+            ++timing.cycles;
+            timing.rows+=offered+1;
+            start=now;
+            host=bytes;
+        }
         if (opts.batch_verify && offered)
             wide->run(*this,verify.data(),offered+1,false,true,true);
         else
             forward(verify.data(),offered+1,false,true);
+        if (opts.time_decode) {
+            timing.verify+=Clock::now()-start;
+            timing.verify_host+=placement->stats().distinct_bytes[2]-host;
+        }
         // K/V beyond pos is invisible and overwritten on the next append.
         pos-=offered;
         if (opts.mtp) copy(previous,hidden,4096);
