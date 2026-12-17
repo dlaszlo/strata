@@ -2372,7 +2372,8 @@ public:
             for (int s = 0; s < 16; ++s) {
                 const size_t i = (size_t)t * 16 + s;
                 const int e = hidx_p[i];
-                uint8_t u = (e >= 0 && e < 512 && !gpu_shared[e] && !(vcache_nslots > 0 && vram_flag[ml * 512 + e]) && g.experts[(size_t)ml * 512 + e].tier >= 2) ? 1 : 0;
+                uint8_t u = (e >= 0 && e < 512 && !gpu_shared[e] && !(vcache_nslots > 0 && vram_flag[ml * 512 + e]) && (g.experts[(size_t)ml * 512 + e].tier == 2 || g.experts[(size_t)ml * 512 + e].tier == 3)) ? 1 : 0;  // CPU (2) or cold SSD (3) only: a peer-GPU expert (4) is
+                // computed on its peer card; the CPU pool skipped it anyway (hy4_cpu_experts.cpp), so counting it only woke the pool and scanned pairs for nothing
                 if (u && do_tail && minr[e] >= tail_skip) {
                     u = 0;
                     ++tail_skipped_pairs;
