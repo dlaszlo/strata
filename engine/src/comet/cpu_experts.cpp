@@ -27,6 +27,8 @@ SOFTWARE.
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <immintrin.h>
 #include <memory>
@@ -169,6 +171,52 @@ struct Group {
     int slot[max_expert_tokens];
 };
 
+// Diagnostic only. One set of counters per calling thread, outside the
+// OpenMP region. Count a column once per distinct expert in a tile, even
+// when several tokens selected it. Never retain or print activation data.
+struct ColumnStats {
+    struct Bin {
+        unsigned long long groups{}, zeros{}, pairs{}, quads{}, empty_blocks{};
+    } bins[2][2][max_expert_tokens+1]{};
+
+    void add(bool batch, int type, const HiddenRow* rows, int n, const int* slots) {
+        auto& b = bins[batch][type == q8_0][n];
+        ++b.groups;
+        for (int j = 0; j < blocks; ++j) {
+            __m256i active = rows[slots[0]].q[j];
+            for (int k = 1; k < n; ++k)
+                active = _mm256_or_si256(active, rows[slots[k]].q[j]);
+            const uint32_t z = _mm256_movemask_epi8(_mm256_cmpeq_epi8(active, _mm256_setzero_si256()));
+            const uint32_t pairs = z & (z >> 1);
+            b.zeros += __builtin_popcount(z);
+            b.pairs += __builtin_popcount(pairs & 0x55555555u);
+            b.quads += __builtin_popcount(pairs & (pairs >> 2) & 0x11111111u);
+            b.empty_blocks += z == UINT32_MAX;
+        }
+    }
+
+    ~ColumnStats() {
+        for (int batch = 0; batch < 2; ++batch)
+            for (int fmt = 0; fmt < 2; ++fmt)
+                for (int n = 1; n <= max_expert_tokens; ++n) {
+                    const auto& b = bins[batch][fmt][n];
+                    if (b.groups)
+                        std::fprintf(stderr, "comet_columns batch=%d type=%d rows=%d groups=%llu zeros=%llu pairs=%llu quads=%llu empty_blocks=%llu\n",
+                                     batch, fmt ? q8_0 : q5_0, n, b.groups, b.zeros, b.pairs, b.quads, b.empty_blocks);
+                }
+    }
+};
+
+ColumnStats* column_stats() {
+    static const bool enabled = [] {
+        const char* s = std::getenv("STRATA_COMET_COUNT_COLUMNS");
+        return s && std::strcmp(s, "1") == 0;
+    }();
+    if (!enabled) return nullptr;
+    thread_local ColumnStats stats;
+    return &stats;
+}
+
 template<bool Q5, int Capacity = 1>
 void down_rows(const Byte* matrix, const HiddenRow* rows, float* out, const Group* group = nullptr) {
     constexpr int stride = Q5 ? 22 : 34;
@@ -265,6 +313,8 @@ void cpu_experts(const void* up, const void* down, int down_type, const float* l
             else down_rows<false>(p + offset*34, rows + rank, outputs + i);
         }
     }
+    if (auto* stats = column_stats())
+        for (int i = 0; i < count; ++i) stats->add(false, down_type, rows, 1, &i);
 }
 
 void cpu_experts_batch(const void* up, const void* down, int down_type, const float* latent,
@@ -327,6 +377,9 @@ void cpu_experts_batch(const void* up, const void* down, int down_type, const fl
             else down_group<false>(p + offset*34, rows, outputs + i%width, g);
         }
     }
+    if (auto* stats = column_stats())
+        for (int i = 0; i < count; ++i)
+            stats->add(true, down_type, rows, groups[i].count, groups[i].slot);
 }
 
 } // namespace strata::comet
