@@ -597,8 +597,12 @@ public:
         const bool force_arena  = b_env && atoi(b_env) == 0;
         // #6614: allow pinning the host expert arena on Linux when >= 12 GiB OS headroom remains (e.g. 56 GB SQ-64 on 92 GB Linux) so PCIe DMA is zero-copy;
         // hipHostRegister still safely falls back to the pinned bounce ring if ulimit -l / driver refuses.
-        const double ram_bytes = ram_limit_gb() * 1e9;
-        const bool safe_to_pin  = ((double)arena_span < 0.70 * ram_bytes) && ((double)arena_span + (double)(12ull << 30) < ram_bytes);
+        const double ram_bytes = ram_limit_gb() * 1073741824.0;  // ram_limit_gb() is GiB; * 1e9 understated the machine by 7 %
+        // ... and the machine is not short of memory now: the arena is already allocated (it is no longer in MemAvailable, pinning does not
+        // take more), but locked pages cannot be swapped, so keep the 8 GiB free floor the owner runs with
+        const double avail_bytes = ram_avail_gb() * 1073741824.0;
+        const bool safe_to_pin  = ((double)arena_span < 0.70 * ram_bytes) && ((double)arena_span + (double)(12ull << 30) < ram_bytes)
+                               && avail_bytes > (double)(8ull << 30);
         if (!force_bounce && (force_arena || safe_to_pin)) {
             if (hipHostRegister((void*)lo, arena_span, 0) == hipSuccess) pinned_arena = true;
             else (void)hipGetLastError();
