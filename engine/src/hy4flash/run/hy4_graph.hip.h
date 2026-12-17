@@ -379,7 +379,10 @@ public:
     std::vector<int64_t> pf_g0_off;          // [41*512]: offset of the expert in its layer's group 0, -1 = not in it
     uint64_t pf_pre_hit_bytes = 0, pf_pre_extra_bytes = 0;
     double t_pf_cold_read_wait = 0;  // host time blocked waiting for the SSD reads of the cold batches (layer sum)
-    bool d_zcpu_dirty = true;
+    // Floats at the start of d_zcpu that may hold partial sums: the widest write since the last clear. One flag was not enough:
+    // a wide write, then a narrow clear, left stale rows that a later wide call without host misses added.
+    size_t d_zcpu_dirty_n = SIZE_MAX;
+    size_t d_zcpu_cap = 0;  // floats allocated for d_zcpu
     bool pf_stream = false;
     int pf_min_T = 128;
     int pf_gather_max_T = 4096;  // below this T, gather only cnt[e] > 0 experts; at/above, stream full layer overlapped with attention
@@ -1606,7 +1609,8 @@ public:
             d_hyb_pack = dalloc<uint32_t>((size_t)16 * 1568);
             d_zcpu = dalloc<float>(nz);
             HCK(hipMemset(d_zcpu, 0, nz * 4));
-            d_zcpu_dirty = false;
+            d_zcpu_cap = nz;
+            d_zcpu_dirty_n = 0;
             HCK(hipEventCreateWithFlags(&ev_hyb, hipEventDisableTiming));
             int nth = getenv("HY4_CPU_THREADS") ? atoi(getenv("HY4_CPU_THREADS")) : CpuExperts::default_threads();
             if (!cpu.init(g.path, nth, &g.cpu_mask, err)) return false;
@@ -2303,9 +2307,9 @@ public:
         // Zero-cliff fast path when 0 host/cold misses occur on this layer (e.g. 90-99% VRAM partial spill!)
         if (nc == 0 && !has_cold_miss) {
             if (vcache_nslots > 0) vcache_note_decode(ml, T, hidx_p, nullptr, nullptr, hw_p);
-            if (d_zcpu_dirty) {
-                HCK(hipMemsetAsync(d_zcpu, 0, nz * 4, st));
-                d_zcpu_dirty = false;
+            if (d_zcpu_dirty_n) {  // clear the widest extent written since the last clear, not only this call's T rows
+                HCK(hipMemsetAsync(d_zcpu, 0, std::min(d_zcpu_dirty_n, d_zcpu_cap) * 4, st));
+                d_zcpu_dirty_n = 0;
             }
             return;
         }
@@ -2499,12 +2503,12 @@ public:
                 cpu.prefetch_experts(ml + 1, prev_cpu_miss[ml + 1], prev_cpu_miss_n[ml + 1]);
             }
             HCK(hipMemcpyAsync(d_zcpu, h_zcpu, nz * 4, hipMemcpyHostToDevice, st));
-            d_zcpu_dirty = true;
+            d_zcpu_dirty_n = std::max(d_zcpu_dirty_n == SIZE_MAX ? 0 : d_zcpu_dirty_n, nz);
         } else {
             (void)n_cpu_experts;
-            if (d_zcpu_dirty) {
-                HCK(hipMemsetAsync(d_zcpu, 0, nz * 4, st));
-                d_zcpu_dirty = false;
+            if (d_zcpu_dirty_n) {  // clear the widest extent written since the last clear, not only this call's T rows
+                HCK(hipMemsetAsync(d_zcpu, 0, std::min(d_zcpu_dirty_n, d_zcpu_cap) * 4, st));
+                d_zcpu_dirty_n = 0;
             }
         }
         (void)w_tot;
@@ -2519,7 +2523,7 @@ public:
         void* mws = T <= 8 ? moe_ws_dec : moe_ws;
         if (pf_active(T)) {
             const int ml = il - 1;
-            d_zcpu_dirty = true;  // the batches and the CPU part below leave partial sums in d_zcpu: a decode layer without host misses must clear it, not add them
+            d_zcpu_dirty_n = std::max(d_zcpu_dirty_n == SIZE_MAX ? 0 : d_zcpu_dirty_n, nz);  // the batches and the CPU part below leave partial sums in d_zcpu: a decode layer without host misses must clear it, not add them
             const bool do_pf_cpu = has_pf_cpu && !pf_use_gather(T);
             const bool cold_gpu = has_cold && pf_cold_gpu && pf_use_gather(T) && !pf_bounce;  // see the gather below
             const bool need_cpu_pass = (has_cold && !cold_gpu) || do_pf_cpu;
