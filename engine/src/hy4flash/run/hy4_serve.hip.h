@@ -521,9 +521,15 @@ inline int hy4_serve_main(const ServeOpts& o) {
         skd::measured_cublas_captures = 0;
 #endif
         r.prefetch_engram(tok.data(), done, std::min(r.Tc, T0 - done));
+        bool cold_retried = false;  // a failed cold expert read is retried once: the reads are idempotent and the chunk rewrites its K/V positions
         while (done < T0) {
             int T = std::min(r.Tc, T0 - done);
             if (!r.forward_chunk(tok.data(), done, T, err)) {
+                if (!cold_retried && err.find("cold expert read") != std::string::npos) {
+                    cold_retried = true;
+                    fprintf(stderr, "[serve] %s; reading the chunk at %d again\n", err.c_str(), done);
+                    continue;
+                }
                 failed = true;
                 break;
             }
@@ -551,7 +557,14 @@ inline int hy4_serve_main(const ServeOpts& o) {
 #endif
         if (failed) {
             proto("ERR forward: %s", err.c_str());
-            return 1;
+            if (err.find("cold expert read") == std::string::npos) return 1;
+            // a read that failed twice ends this request, not the engine: nothing from position start on is valid any more, so the
+            // next request reads its prompt from the beginning and no checkpoint of this conversation is used
+            r.drain_engram();
+            fwd = 0;
+            dirty = false;
+            cc.ck_pos = -1;
+            continue;
         }
         const double prompt_ms = (now_s() - t0) * 1000.0;
         int made = 0;
