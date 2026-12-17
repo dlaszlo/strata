@@ -415,7 +415,7 @@ def clean_shared_defaults(d, hy4: bool = False, qwen4: bool = False, ling32: boo
     return out
 
 
-def split_joined_args(cfg: dict) -> None:
+def split_joined_args(cfg: dict, *, announce: bool = True) -> None:
     """#2267: an engine option written as ONE element of the config's "args" - "--ple-io mmap" or "--ple-io=mmap" - reaches
     the engine as a single argument ("unknown argument: --ple-io mmap"; the usual form is two elements, "--ple-io",
     "mmap").  Recommend, never force: such an element is split into the flag and its value, and said at startup.  Only an
@@ -436,6 +436,7 @@ def split_joined_args(cfg: dict) -> None:
         changed.append(a)
     if changed:
         cfg["args"] = out
+    if changed and announce:
         print("[strata] the config's args hold " + ", ".join(repr(c) for c in changed) + " as one element each: split into the "
               'flag and its value (write them as two elements, e.g. "--ple-io", "mmap")', flush=True)
 

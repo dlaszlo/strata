@@ -375,6 +375,47 @@ public:
 
     std::string device_info() const override { return dev_info_; }
 
+    // T14: the cards of this load as the model placed them (InkCudaModel: one card, a layer split's stages, or the EP2 expert peer), read once at READY
+    // from host fields the load already set; the bus ids come from the runtime. A card in --gpus that the plan left out reports 0 experts.
+    strata::core::device_evidence::Report device_report() const override {
+        namespace de = strata::core::device_evidence;
+        de::Report r;
+        if (!initialized_) return r;
+        de::add_visible(r, [] {
+            int n = 0;
+            if (cudaGetDeviceCount(&n) == cudaSuccess) return n;
+            (void)cudaGetLastError();
+            return -1;
+        }, [](int dev, char* bdf, int len) {
+            if (cudaDeviceGetPCIBusId(bdf, len, dev) == cudaSuccess) return true;
+            (void)cudaGetLastError();
+            return false;
+        });
+        const auto& m = model_;
+        de::InklingPlacement p;   // the decision itself is de::place_inkling (host-tested in device_evidence_test)
+        p.layer_split = m.ls_active;
+        for (int s = 0; m.ls_active && s < m.n_stages && s < strata::ink::InkCudaModel::kMaxStages; ++s) {
+            p.stage_gpu.push_back(m.stage_gpu[s]);
+            p.stage_l0.push_back(m.stage_l0[s]);
+            p.stage_l1.push_back(m.stage_l1[s]);
+            p.stage_experts.push_back((long long)m.stage_n_experts[s]);
+        }
+        p.primary_gpu = m.primary_gpu;
+        p.n_layers = m.man.c.n_phys;
+        p.vram_experts = (long long)m.n_vram_experts;
+        p.ep2 = m.ep2_active;
+        p.peer_gpu = m.peer_gpu;
+        p.peer_experts = (long long)m.n_peer_experts;
+        p.requested = requested_gpus_;
+        de::place_inkling(r, p);
+        r.cuda_compile_version = CUDART_VERSION;
+        if (cudaRuntimeGetVersion(&r.cuda_runtime_version) != cudaSuccess) {
+            (void)cudaGetLastError();
+            r.cuda_runtime_version = 0;
+        }
+        return r;
+    }
+
     size_t primary_device_bytes() const override { return primary_mem_bytes_; }
 
     // The GPU picture reader (ink_vision_cuda.cuh).  It is put on the card with the first picture and, with one GPU, taken off again after
@@ -466,6 +507,7 @@ public:
             all_gpus.push_back(gpu_id_);
         }
         const int peer_gpu_id = (all_gpus.size() >= 2) ? all_gpus[1] : -1;
+        requested_gpus_ = all_gpus;   // T14: device_report() names a card that was asked for and got no work
 
         ce = cudaSetDevice(gpu_id_);
         if (ce != cudaSuccess) {
@@ -3009,6 +3051,7 @@ private:
     int dspark_slot_ = -1;
     KvDtype kv_dtype_ = KvDtype::FP16;
     std::string dev_info_;
+    std::vector<int> requested_gpus_;   // the CUDA ordinals init() was given (--gpus), primary first
 
     strata::ink::InkCudaModel model_;
     size_t primary_mem_bytes_ = 0;

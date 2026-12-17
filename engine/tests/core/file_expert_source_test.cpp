@@ -1169,6 +1169,10 @@ void test_replace_resident(bool pin) {
 
 int main(int argc, char** argv) {
     try {
+        if (argc == 2 && std::string(argv[1]) == "--request-io") {   // the io path's counters alone (the per-request
+            test_io_prefetch();                                          // samples: request_io_test)
+            return 0;
+        }
         test_complement_plan();
         test_resident_lend_region();
         test_split_lend_regions();

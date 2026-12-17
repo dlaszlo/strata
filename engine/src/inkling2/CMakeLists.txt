@@ -306,6 +306,18 @@ if(EXISTS "${_ink_engine_root}/tests/core/ink_host_simd_bench.cpp")
 endif()
 
 install(TARGETS strata-inkling RUNTIME DESTINATION bin COMPONENT inkling2)
+# The install rule above makes CMake link the build tree's binary with an empty last RUNPATH entry ("<cuda>/lib64:"), so that `cmake --install`
+# can rewrite it in place. To the loader an empty entry is the current directory, and a measured run's library policy refuses it. So the build
+# tree's binary is linked with its final RUNPATH: the directories of the libraries it links outside the system ones (the toolkit's lib64, as
+# `strata` has). With Ninja there is no way to keep that RUNPATH in the build tree and drop it from the installed copy (a BUILD_RPATH is padded
+# the same way, and Ninja cannot relink at install), so a `cmake --install --component inkling2` copy now carries the toolkit directory as well,
+# where before it had no RUNPATH. Nothing in this repository installs it that way: the package scripts (tools/docker/Dockerfile.src,
+# tools/release_grid/build/metal_inner.sh) copy the build tree's binary.
+# A configure that sets its own install RPATH (the package builds: CMAKE_BUILD_WITH_INSTALL_RPATH=ON, CMAKE_INSTALL_RPATH=$ORIGIN) is left
+# alone, so its RUNPATH stays $ORIGIN only: the link path added to it would be a build-machine folder that package_engine.py refuses.
+if(UNIX AND NOT APPLE AND NOT CMAKE_BUILD_WITH_INSTALL_RPATH AND "${CMAKE_INSTALL_RPATH}" STREQUAL "")
+  set_target_properties(strata-inkling PROPERTIES BUILD_WITH_INSTALL_RPATH ON INSTALL_RPATH_USE_LINK_PATH ON)
+endif()
 
 option(STRATA_INK_BUILD_PREFIX_TESTS "Build the GPU-free shared-prefix protocol regression" OFF)
 if(STRATA_INK_BUILD_PREFIX_TESTS)

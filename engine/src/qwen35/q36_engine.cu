@@ -18,6 +18,7 @@
 // [--force IDS] [--dump-full-logits F] (tools/qwen35/kl.py's reference interface), --bench-pp N / --bench-tg N.
 #include "strata/artifact/dequant.hpp"
 #include "strata/artifact/gguf_reader.hpp"
+#include "strata/core/device_evidence.hpp"
 #include "strata/core/family_layout.hpp"
 #include "strata/kernels/fused_gdn.hpp"
 #include "strata/kernels/iq_kernels.hpp"
@@ -3536,6 +3537,7 @@ struct Engine {
             std::vector<int>& es = P.exp_in_slot[li];
             const int S = (int) es.size();
             if (S <= 0 || so.size() != (size_t) ne) continue;
+            if (H.slot_of.size() != (size_t) ne || H.score.size() != (size_t) ne) continue;   // a whole layer has no slot table
             // the most-routed experts neither card holds, most counted first (the ones the conversation keeps wanting
             // and that no GPU has a blob of)
             std::vector<int> cand;
@@ -4388,8 +4390,16 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
     // The tier is a device-1 allocation; card 0's headroom above reserves room for portable pinned mappings.
     // STRATA_Q36_PEER_VS_C0 (a check): the tier is given card 0's OWN experts instead, so both cards compute the same
     // (layer, expert) and the rows can be compared bit for bit (see peer_share and moe_hybrid_cpu).
+    // Only the MTP block hybrid (every main layer whole on card 0): the tier serves a hybrid MAIN layer's decode batch
+    // (peer_share; the MTP block's batch never reaches it), so it would hold copies of card 0's experts and compute
+    // nothing, and peer_rebalance would read the slot tables a whole layer never gets.  It stays closed, as when card 0
+    // holds every expert.
     const bool c0_check = std::getenv("STRATA_Q36_PEER_VS_C0") != nullptr;
-    if (!open_peer_tier(m, E, mtp_only || c0_check ? 0 : (int64_t) S, err)) return false;
+    if (mtp_only && E.peer_device >= 1)
+        std::fprintf(stderr, "strata-q36: CUDA%d: card 0 holds every main layer's expert (the tier serves main layers "
+                     "only), nothing to place on the second card\n", E.peer_device);
+    else if (!open_peer_tier(m, E, c0_check ? 0 : (int64_t) S, err))
+        return false;
     // the peer's rows start when card 0 has this layer's activation image: that event lives in card 0's context
     // (an event belongs to the device that created it, and these two cards may have no peer access to wait across)
     if (E.peer.comp != nullptr)
@@ -4716,6 +4726,48 @@ struct Slot {
     bool draft_ready = false;
     long long offered = 0, accepted = 0;
 };
+
+/// T14: the cards this engine runs on, for a measured run (strata/core/device_evidence.hpp).  The current device (card 0 of this process) holds the
+/// trunk, every main layer and the VRAM expert slots; --peer-device N is an expert tier on another card, counted only when it computes
+/// (de::q36_peer_works: open, buffers fitted, experts held, and a hybrid main layer to serve): otherwise that card reports 0.
+/// Host fields the placement already set, and the runtime's bus ids; printed once, before READY.
+static std::string device_lines(const Engine& E) {
+    namespace de = strata::core::device_evidence;
+    de::Report r;
+    de::add_visible(r, [] {
+        int n = 0;
+        if (cudaGetDeviceCount(&n) == cudaSuccess) return n;
+        (void) cudaGetLastError();
+        return -1;
+    }, [](int dev, char* bdf, int len) {
+        if (cudaDeviceGetPCIBusId(bdf, len, dev) == cudaSuccess) return true;
+        (void) cudaGetLastError();
+        return false;
+    });
+    int primary = 0;
+    if (cudaGetDevice(&primary) != cudaSuccess) {
+        (void) cudaGetLastError();
+        primary = 0;
+    }
+    de::Q36Placement p;   // the decision itself is de::place_q36 (host-tested in device_evidence_test)
+    p.primary = primary;
+    p.n_layers = E.m != nullptr ? (int) E.m->layers.size() : 0;
+    p.vram_slots = E.expert_info.slots;
+    p.peer_flag = E.peer_device;
+    p.peer_device = E.peer.device;
+    p.peer_compute = E.peer.comp != nullptr;
+    p.peer_resident = (long long) E.peer.resident;
+    p.main_hybrid = E.main_hybrid;
+    de::place_q36(r, p);
+#if defined(CUDART_VERSION) && !defined(STRATA_USE_HIP)
+    r.cuda_compile_version = CUDART_VERSION;
+    if (cudaRuntimeGetVersion(&r.cuda_runtime_version) != cudaSuccess) {
+        (void) cudaGetLastError();
+        r.cuda_runtime_version = 0;
+    }
+#endif
+    return de::info_lines(r);
+}
 
 /// The engine protocol (serve/server.py).  One request at a time on the control lines: GEN / GENI (alone: speculative
 /// steps with the MTP block), or with --batch N BGEN / BGENI <slot> (the request's prompt is read into that slot's
@@ -5281,6 +5333,7 @@ struct Serve {
     int run() {
         if (E.n_sess > 1) std::printf("INFO batch_slots=%d slot_cache=1\n", E.n_sess);
         if (E.expert_info.experts > 0) std::fputs(strata::qwen35::expert_info_line(E.expert_info).c_str(), stdout);   // #5012
+        if (strata::core::device_evidence::measuring()) std::fputs(device_lines(E).c_str(), stdout);   // T14: measurement off prints nothing new
         std::printf("READY %d stop\n", E.ctx);
         std::fflush(stdout);
         std::thread reader([&] {

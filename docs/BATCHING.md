@@ -830,5 +830,27 @@ On top of `GEN` / `GENI`:
 | `YIELDED <slot> <tokens>` | out | before the `DONE cancel` of a read that gave way: the request is sent again later and goes on from there |
 | `INFO ... batch_slots=N` | out | the slots the engine runs (only with `--batch`) |
 
+Storage figures. With `STRATA_MEASURE_STORAGE` set, the file tier (experts read from the expert files) and no
+`--batch`, `DONE` ends with `storage_os_bytes=`, `storage_major_faults=`, `storage_expert_bytes=` and, with io prefetch
+on, `storage_decode_wait_us=`. Each one is the difference from the request's entry (before its prompt is read) to its
+`DONE`, so it holds that request and no startup I/O. The read-ahead queue outlives a `DONE`: it is cleared only when io
+prefetch stops. Read-ahead that one request queued and that is still unread when the next request enters is counted in
+the next request. Reads after a `DONE` and before the next request's entry are in no request's figures: the read-ahead
+finished in that gap, the asynchronous adaptive round, the park pools' upkeep. The sum over the requests can therefore be
+smaller than the process's reads.
+
+With `--batch` the `DONE` carries no storage tags, because the counters are process-wide and the slots run at the same
+time. The stderr lines `file tier I/O ...` and `cold reads ...` name their window. `this request:` holds one request and
+no other request's work: a request without `--batch`, or a plain `GEN` while no slot decodes. A line whose window holds
+other work starts with `batch window`:
+
+- an admission: `batch window of slot N's admission (...)`. It holds the slot's prompt read up to its first token or a
+  yield, the `BADM` work after its `DONE`, and the other slots' batch windows that ran during the read. It does not
+  hold the slot's decode, which runs in later batch windows that no line covers;
+- a plain `GEN` while slots decode: `batch window of a plain request (...)`. It holds the request's prompt read and
+  decode, and the other slots' batch windows that ran during its prompt read.
+
+A parser that wants one request's figures takes only the lines with `file tier I/O this request: `.
+
 `terminal/tools/batch_test.py` drives the engine directly: the same prompts alone, then together, compared token by token,
 and the aggregate rate.

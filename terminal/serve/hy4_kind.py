@@ -87,6 +87,10 @@ def probe(exe: str | None, args: list, cfg: dict | None = None, timeout: float =
     if dirs:
         var = "PATH" if os.name == "nt" else ("DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH")
         env[var] = os.pathsep.join(dirs + ([env[var]] if env.get(var) else []))
+    if os.environ.get("STRATA_MEASUREMENT_RUN_DIR"):
+        from serve.server_parts.measurement import preflight_probe
+
+        preflight_probe(exe, env)
     try:
         done = subprocess.run([str(exe), "--info", str(model)], capture_output=True, text=True, errors="replace", timeout=timeout, env=env, cwd=str(Path(str(exe)).parent))
         info = parse_info(done.stdout) if done.returncode == 0 else None
@@ -101,7 +105,7 @@ def drafter_args(cfg: dict, info: dict | None = None) -> list[str]:
     return ["--draft", "dfly2"] if wants_drafter(cfg) and (info or {}).get("drafter") == "dfly2" else []
 
 
-def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> list[str]:
+def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True, decisions=None) -> list[str]:
     """The arguments of a Hy4-Flash start: the config's (setup wrote --native, --engram, --vision, --max-context, ...), the options the person set by hand over them, `--gpus`
     for multi-GPU expert parallelism (Main first, Helpers after, matching child_env's Helper..Main visibility order), the drafter (on by default, when the engine has it) and
     nothing else.  What the engine says it cannot do (`--info`) is left out with one line: no drafter yet, no image reader yet: a start never fails because of them."""
@@ -136,6 +140,8 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     if n_gpus >= 2 and "--gpus" not in args:
         local_order = [str(n_gpus - 1)] + [str(i) for i in range(n_gpus - 1)]
         args += ["--gpus", ",".join(local_order)]
+        if decisions is not None:
+            decisions.append({"local_gpu_order": local_order, "reason_code": "main_first"})
     if n_gpus >= 2 and "--layer-split" not in args and cfg.get("layer_split"):
         args += ["--layer-split", str(cfg["layer_split"])]
     if "--session-reuse" not in args:            # the engine keeps the longest common prefix of a conversation: on unless the config says 0
@@ -143,6 +149,9 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     wants_images = "--vision" in args
     need_draft = "--draft" not in args and wants_drafter(cfg)
     info = probe(exe, args, cfg) if (exe and (wants_images or need_draft)) else None
+    if decisions is not None:
+        decisions.append({"user_args": mine, "probe_attempted": bool(exe and (wants_images or need_draft)),
+                          "probe_info": info})
     if need_draft:
         add = drafter_args(cfg, info)
         args += add
