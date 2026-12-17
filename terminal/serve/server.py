@@ -920,6 +920,7 @@ class StrataEngine:
         self.can_stop = False           # the engine honours a STOP line mid-request (READY <ctx> stop)
         self.can_hold = False            # the engine takes GEN hold=N:ID (READY <ctx> ... hold)
         self.can_hold_batch = False      # ... and its --batch slots end at the hold too, BDONE hold (READY ... holdb)
+        self.can_hold_close = False      # Inkling cancels a hold after an earlier end_message, including in speculative steps
         self.last = {}
         self.info = {}                   # INFO key=value facts (engine 0.1.8+): kv, expert slots, ... (Monitor tab)
         self.terminal_stages: list[dict] = []  # final layer ranges from this engine start's bounded stderr log
@@ -1037,6 +1038,7 @@ class StrataEngine:
                 self.can_stop = "stop" in f[2:]
                 self.can_hold = "hold" in f[2:]
                 self.can_hold_batch = "holdb" in f[2:]
+                self.can_hold_close = "holdclose" in f[2:]
                 break
         loading.set()
         if self.max_context <= 0:
@@ -1709,7 +1711,7 @@ class StrataEngine:
             keys += f" seed={seed}"
         # the thinking budget's hold (HOLD_KEY): set by the server for an engine that says "hold", never by a client
         hold = sampling.get(HOLD_KEY)
-        if (not inkling and isinstance(hold, tuple) and len(hold) == 2 and all(isinstance(x, int) and not isinstance(x, bool) for x in hold)
+        if (isinstance(hold, tuple) and len(hold) == 2 and all(isinstance(x, int) and not isinstance(x, bool) for x in hold)
                 and hold[0] > 0 and hold[1] >= 0):
             keys += f" hold={hold[0]}:{hold[1]}"
         if hy4 or inkling:
@@ -6960,10 +6962,12 @@ class Service:
                     hold_end = None
                     if (budget and getattr(self.engine, "can_hold", False) is True
                             and (not getattr(self.engine, "batch", 0) or getattr(self.engine, "can_hold_batch", False) is True)
-                            and getattr(self.engine, "split_engine", False) is not True):
-                        # Native Hy4 uses its own single-token close marker. Older engines
-                        # omit hold in READY and keep the server-side budget fallback.
-                        te = self.tok.encode(self.think_end, parse_special=True)
+                            and getattr(self.engine, "split_engine", False) is not True
+                            and (not self.inkling or (thinking and getattr(self.engine, "can_hold_close", False) is True))):
+                        # Older Inkling engines only check the token at the budget, which
+                        # could cut an answer even if the thinking ended much earlier.
+                        tag = inkling_dialect.END_MSG if self.inkling else self.think_end
+                        te = self.tok.encode(tag, parse_special=True)
                         hold_end = te[0] if len(te) == 1 else None
                     for ev in opening:
                         yield "event", ev
@@ -6971,10 +6975,17 @@ class Service:
                     while True:
                         segment_before = getattr(self.engine, "last", None)
                         segments_before = len(segments)     # (#879: a pass sent again leaves no segment)
-                        held = hold_end is not None and budget is not None
+                        # Inkling can answer directly or start a new message after a wrap.
+                        # Keep the parser fallback on those passes. Only re-arm a hold
+                        # when the first reasoning block itself still needs a clean cut.
+                        held = (hold_end is not None and budget is not None and
+                                (not self.inkling or not pass_n or (not wraps and parser.reasoning_now)))
                         if held:   # the reasoning tokens left before the budget (at least one: a cut not yet clean)
                             pass_sampling = {k: v for k, v in (sampling or {}).items() if k != HOLD_KEY}   # (a copy: the hold is this pass's own)
-                            pass_sampling[HOLD_KEY] = (max(1, int(budget) - thought), int(hold_end))
+                            # Inkling emits message_model first. The parser starts counting
+                            # at content_thinking, the following token.
+                            prefix = int(self.inkling and not pass_n)
+                            pass_sampling[HOLD_KEY] = (max(1, int(budget) - thought) + prefix, int(hold_end))
                         elif sampling and HOLD_KEY in sampling:   # (never a client's: strip it from a copy)
                             pass_sampling = {k: v for k, v in sampling.items() if k != HOLD_KEY}
                         else:

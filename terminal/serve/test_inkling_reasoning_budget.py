@@ -18,7 +18,7 @@ sys.path.insert(0, str(ROOT))
 
 from serve import inkling_dialect  # noqa: E402
 from serve.frontend import ChatTemplate, InklingOutputParser  # noqa: E402
-from serve.server import ByteTokenizer, Service  # noqa: E402
+from serve.server import HOLD_KEY, ByteTokenizer, Service, StrataEngine  # noqa: E402
 
 TEMPLATE = ROOT / "tests" / "data" / "inkling" / "chat_template.jinja"
 
@@ -56,6 +56,7 @@ class ThinkingEngine:
     def generate(self, ids, max_new, sampling, cancel, embeddings=None):
         out = self._script(list(ids))
         row = {"prompt": len(ids), "sent": 0, "finish": "length"}
+        hold = row["hold"] = (sampling or {}).get(HOLD_KEY)
         self.passes.append(row)
         for t in out:
             if row["sent"] >= max_new:
@@ -64,6 +65,13 @@ class ThinkingEngine:
                 row["finish"] = "cancel"
                 return
             row["sent"] += 1
+            if hold and t == hold[1]:
+                hold = None
+            if hold and row["sent"] == hold[0]:
+                row["finish"] = "hold"
+                self.last = dict(row)
+                yield t
+                return
             if t in self.end:
                 row["finish"] = "stop"
                 self.last = dict(row)
@@ -98,6 +106,46 @@ class BudgetCase(unittest.TestCase):
 
 
 class InklingBudget(BudgetCase):
+    def test_native_hold_includes_opener_and_leaves_wrap_unarmed(self):
+        self.start()
+        self.engine.can_hold = self.engine.can_hold_close = True
+        content, _, done = self.run_request(reasoning_budget_tokens=60)
+        first, wrap = self.engine.passes
+        close, = self.tok.encode(inkling_dialect.END_MSG, parse_special=True)
+        self.assertEqual(first["hold"], (61, close))
+        self.assertEqual((first["sent"], first["finish"]), (61, "hold"))
+        keys = StrataEngine.sampling_keys({HOLD_KEY: first["hold"]}, inkling=True)
+        self.assertIn(f"hold=61:{close}", keys.split())
+        self.assertIsNone(wrap["hold"])
+        self.assertEqual((content, done["finish"]), ("The answer is 4.", "stop"))
+
+    def test_native_hold_early_close_and_legacy_fallback(self):
+        for close_cap, thinking in ((True, True), (False, True), (True, False)):
+            with self.subTest(close_cap=close_cap, thinking=thinking):
+                self.start(thought="ok")
+                self.engine.can_hold = True
+                self.engine.can_hold_close = close_cap
+                content, _, done = self.run_request(thinking=thinking, reasoning_budget_tokens=8)
+                first, = self.engine.passes
+                self.assertEqual(first["hold"] is not None, close_cap and thinking)
+                self.assertGreater(first["sent"], 9)
+                self.assertEqual((content, done["finish"]), ("The answer is 4.", "stop"))
+
+    def test_direct_answer_resumes_after_one_hold_without_wrapping(self):
+        self.start()
+        self.engine.can_hold = self.engine.can_hold_close = True
+        answer = "word " * 40
+        out = (self.tok.encode("<|message_model|><|content_text|>", parse_special=True)
+               + self.tok.encode(answer) + self.tok.encode("<|end_message|>", parse_special=True)
+               + self.engine.end)
+        self.engine._script = lambda ids: out[sum(row["sent"] for row in self.engine.passes):]
+        content, _, done = self.run_request(reasoning_budget_tokens=20)
+        first, rest = self.engine.passes
+        self.assertEqual((first["sent"], first["finish"]), (21, "hold"))
+        self.assertIsNone(rest["hold"])
+        self.assertEqual(rest["prompt"], first["prompt"] + first["sent"])
+        self.assertEqual((content, done["finish"], done["reasoning_tokens"]), (answer, "stop", 0))
+
     def test_the_parser_says_where_the_thinking_is(self):
         p = InklingOutputParser(thinking=False, tools=None, stream_tools=True)
         self.assertFalse(p.reasoning_now)
