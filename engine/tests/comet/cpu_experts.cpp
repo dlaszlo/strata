@@ -41,13 +41,13 @@ Bytes matrix(int stride, int scales) {
     return data;
 }
 
-bool grouped(const Bytes& up, const Bytes& down, int type, const float* latent) {
+bool grouped(const Bytes& up, const Bytes& down, int type, const float* latent, int q5_hits) {
     constexpr int n = strata::comet::max_expert_tokens;
     std::vector<float> x(n*1024), actual(n*22*1024), reference(actual.size());
     int ids[n*22];
-    // At most six packed Q8 experts. Exercise mixed cached, uncached
+    // At most six packed experts. Exercise mixed cached, uncached
     // and GPU-owned slots, including the all-zero activation row.
-    strata::comet::SparseDown cache(0, 16);
+    strata::comet::SparseDown cache(0, 16, q5_hits);
     for (int t = 0; t < n; ++t) {
         for (int j = 0; j < 1024; ++j)
             x[t*1024+j] = t == 5 ? 0.f : latent[(j + 173*t)%1024];
@@ -78,7 +78,8 @@ bool grouped(const Bytes& up, const Bytes& down, int type, const float* latent) 
             }
         }
     }
-    if (cache.packed() > 6 || (type == 6 && cache.packed())) return false;
+    const bool enabled = type == 8 || q5_hits == 8;
+    if (cache.capacity() > 6 || cache.packed() != (enabled ? cache.capacity() : 0)) return false;
     std::printf("type %d sparse packed %zu\n", type, cache.packed());
     return true;
 }
@@ -125,7 +126,9 @@ bool check(int type, uint64_t expected) {
         hash = (hash ^ bits)*1099511628211ULL;
     }
     std::printf("type %d hash %016llx\n", type, static_cast<unsigned long long>(hash));
-    if (!grouped(up, down, type, latent)) return false;
+    if (!grouped(up, down, type, latent, 0)) return false;
+    if (type == 6 && (!grouped(up, down, type, latent, 8) ||
+                      !grouped(up, down, type, latent, 9))) return false;
     std::fill_n(latent, 1024, 0.f);
     strata::comet::cpu_experts(up.data(), down.data(), type, latent, ids, 1, out);
     for (int i = 0; i < 1024; ++i) if (out[i] != 0.f) return false;

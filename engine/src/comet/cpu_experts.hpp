@@ -22,10 +22,11 @@ inline constexpr int max_expert_tokens = 16;
 // mapping must stay valid for the lifetime of the cache.
 class SparseDown {
 public:
-    explicit SparseDown(size_t file_bytes, int limit_mib = -1);
+    explicit SparseDown(size_t file_bytes, int limit_mib = -1, int q5_hits = -1);
     ~SparseDown();
     void allow_pack(bool enable);
     size_t packed() const;
+    size_t capacity() const;
 private:
     struct Impl;
     std::unique_ptr<Impl> impl;

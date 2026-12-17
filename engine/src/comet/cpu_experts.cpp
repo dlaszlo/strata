@@ -265,8 +265,9 @@ void down_group(const Byte* matrix, const HiddenRow* rows, float* out, const Gro
     }
 }
 
-// Pack the exact Q8_0 data by four adjacent hidden units. One 128-row
-// tile reads eight complete cache lines for each active group of four.
+// Group four adjacent hidden units. Decode Q5_0 to its exact signed bytes
+// once at admission. Both formats keep the original FP16 block scales and
+// charge the same number of bytes to the single shared cache.
 struct alignas(64) PackedDown {
     uint16_t scale[blocks][width];
     int32_t q[hidden/4][width];
@@ -333,6 +334,40 @@ uint64_t available_ram() {
     return 0;
 }
 
+int sparse_setting(const char* key) {
+    const char* text = std::getenv(key);
+    if (!text) return 0;
+    int value;
+    const char* end = text + std::strlen(text);
+    const auto result = std::from_chars(text, end, value);
+    if (result.ec != std::errc{} || result.ptr != end)
+        throw std::invalid_argument(std::string("invalid ") + key);
+    return value;
+}
+
+template<bool Q5>
+bool pack_expert(PackedDown& p, const Byte* data) {
+    constexpr int stride = Q5 ? 22 : 34;
+    int invalid = 0;
+#pragma omp parallel for schedule(static) reduction(|:invalid)
+    for (int j = 0; j < blocks; ++j) {
+        for (int i = 0; i < width; ++i) {
+            const Byte* w = data + (i*blocks+j)*stride;
+            std::memcpy(&p.scale[j][i], w, 2);
+            invalid |= (p.scale[j][i] & 0x7c00) == 0x7c00;
+            if constexpr (Q5) {
+                int32_t values[8];
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(values), unpack_q5(w));
+                for (int k = 0; k < 8; ++k) p.q[8*j+k][i] = values[k];
+            } else {
+                for (int k = 0; k < 8; ++k)
+                    std::memcpy(&p.q[8*j+k][i], w+2+4*k, 4);
+            }
+        }
+    }
+    return !invalid;
+}
+
 } // namespace
 
 struct SparseDown::Impl {
@@ -344,18 +379,23 @@ struct SparseDown::Impl {
     size_t count = 0, limit = 0;
     bool admit = true;
     uint64_t hits = 0, requests = 0;
+    unsigned q5_threshold = 0;
+    uint64_t q5_packed = 0, q5_hits = 0, q5_requests = 0;
     double pack_ms = 0;
     using Clock = std::chrono::steady_clock;
 
-    const PackedDown* lookup(const Byte* data) {
+    const PackedDown* lookup(const Byte* data, bool q5) {
         ++requests;
+        q5_requests += q5;
         auto& slot = slots[data];
         if (slot.data) {
             ++hits;
+            q5_hits += q5;
             return slot.data.get();
         }
-        // Avoid cold experts and cap initial uploads on short requests.
-        if (!admit || count >= limit || ++slot.uses != 8) return nullptr;
+        // Q5 costs less to read directly. A higher threshold leaves
+        // more slots available for Q8 without increasing the RAM cap.
+        if (!admit || count >= limit || ++slot.uses != (q5 ? q5_threshold : 8u)) return nullptr;
         if (count%32 == 0 && available_ram() < (13ull<<30)) {
             limit = count;
             return nullptr;
@@ -366,34 +406,21 @@ struct SparseDown::Impl {
             limit = count;
             return nullptr;
         }
-        int invalid = 0;
-#pragma omp parallel for schedule(static) reduction(|:invalid)
-        for (int j = 0; j < blocks; ++j) {
-            for (int i = 0; i < width; ++i) {
-                const Byte* w = data + (i*blocks+j)*34;
-                std::memcpy(&p->scale[j][i], w, 2);
-                invalid |= (p->scale[j][i] & 0x7c00) == 0x7c00;
-                for (int k = 0; k < 8; ++k)
-                    std::memcpy(&p->q[8*j+k][i], w+2+4*k, 4);
-            }
-        }
+        const bool ok = q5 ? pack_expert<true>(*p,data) : pack_expert<false>(*p,data);
         pack_ms += std::chrono::duration<double,std::milli>(Clock::now()-start).count();
-        if (invalid) return nullptr;
+        if (!ok) return nullptr;
         ++count;
+        q5_packed += q5;
         slot.data = std::move(p);
         return slot.data.get();
     }
 };
 
-SparseDown::SparseDown(size_t file_bytes, int limit_mib) {
-    if (limit_mib == -1) {
-        const char* text = std::getenv("STRATA_COMET_SPARSE_MIB");
-        if (!text) return;
-        const char* end = text + std::strlen(text);
-        const auto result = std::from_chars(text, end, limit_mib);
-        if (result.ec != std::errc{} || result.ptr != end)
-            throw std::invalid_argument("invalid STRATA_COMET_SPARSE_MIB");
-    }
+SparseDown::SparseDown(size_t file_bytes, int limit_mib, int q5_hits) {
+    if (limit_mib == -1) limit_mib = sparse_setting("STRATA_COMET_SPARSE_MIB");
+    if (q5_hits == -1) q5_hits = sparse_setting("STRATA_COMET_SPARSE_Q5_HITS");
+    if (q5_hits < 0 || q5_hits > 65535 || (q5_hits && !limit_mib))
+        throw std::invalid_argument("STRATA_COMET_SPARSE_Q5_HITS needs 0..65535 and an enabled sparse cache");
     if (limit_mib < 0 || limit_mib > 8192)
         throw std::invalid_argument("STRATA_COMET_SPARSE_MIB needs 0..8192");
     if (!limit_mib) return;
@@ -403,16 +430,22 @@ SparseDown::SparseDown(size_t file_bytes, int limit_mib) {
     const uint64_t reserve = file_bytes + (13ull<<30);
     const uint64_t budget = available > reserve ? available-reserve : 0;
     impl = std::make_unique<Impl>();
+    impl->q5_threshold = unsigned(q5_hits);
     impl->limit = std::min<uint64_t>(budget, uint64_t(limit_mib)<<20)/sizeof(PackedDown);
     std::fprintf(stderr, "comet_sparse limit=%zu expert_bytes=%zu\n", impl->limit, sizeof(PackedDown));
 }
 
 size_t SparseDown::packed() const { return impl ? impl->count : 0; }
+size_t SparseDown::capacity() const { return impl ? impl->limit : 0; }
 void SparseDown::allow_pack(bool enable) { if (impl) impl->admit = enable; }
 SparseDown::~SparseDown() {
     if (impl)
         std::fprintf(stderr, "comet_sparse packed=%zu hits=%llu requests=%llu pack_ms=%.3f\n",
                      impl->count, (unsigned long long)impl->hits, (unsigned long long)impl->requests, impl->pack_ms);
+    if (impl && impl->q5_threshold)
+        std::fprintf(stderr, "comet_sparse_q5 threshold=%u packed=%llu hits=%llu requests=%llu\n",
+                     impl->q5_threshold, (unsigned long long)impl->q5_packed,
+                     (unsigned long long)impl->q5_hits, (unsigned long long)impl->q5_requests);
 }
 
 void stage_experts(const void* up, const void* down, size_t up_bytes, size_t down_bytes,
@@ -504,9 +537,12 @@ void cpu_experts_batch(const void* up, const void* down, int down_type, const fl
     const PackedDown* packed[max_expert_tokens*selected];
     bool sparse = false;
     ActiveQuads* active = nullptr;
-    if (cache && cache->impl && (cache->impl->admit || cache->impl->count) && down_type == q8_0) {
+    if (cache && cache->impl && (cache->impl->admit || cache->impl->count) &&
+        (down_type == q8_0 || cache->impl->q5_threshold)) {
+        const int stride = down_type == q5_0 ? 22 : 34;
         for (int i = 0; i < count; ++i) {
-            packed[i] = cache->impl->lookup(static_cast<const Byte*>(down) + groups[i].id*sizeof(PackedDown));
+            const auto* p = static_cast<const Byte*>(down) + groups[i].id*width*blocks*stride;
+            packed[i] = cache->impl->lookup(p, down_type == q5_0);
             sparse |= packed[i] != nullptr;
         }
         if (sparse) {
@@ -550,6 +586,10 @@ void cpu_experts_batch(const void* up, const void* down, int down_type, const fl
                         const int s = g.slot[k];
                         sparse_down(*packed[idx], rows[s], active[s], off, outputs+s*width);
                     }
+                } else if (down_type == q5_0) {
+                    const auto* p = static_cast<const Byte*>(down) + (g.id*width+off)*blocks*22;
+                    for (int j = 0; j < stripe; j += 16)
+                        down_group<true>(p+j*blocks*22, rows, outputs+off+j, g);
                 } else {
                     const auto* p = static_cast<const Byte*>(down) + (g.id*width+off)*blocks*34;
                     for (int j = 0; j < stripe; j += 16)
