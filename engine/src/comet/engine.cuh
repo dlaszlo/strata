@@ -35,7 +35,7 @@ struct Options {
     bool server=false, time_decode=false, hold=false;
     std::string model, trace, routes, profile;
     PromptOptions prompt;
-    int retune=0;
+    int retune=0, adapt=0;
     int ctx=512, generate=1, cache_mib=0, peer_mib=0, tile=1, mtp=0, reuse=1, kv_lend=0, prefill=0, warm=0, batch_verify=0;
     static int number(const std::string& val) {
         int n;
@@ -73,6 +73,7 @@ struct Options {
             else if (key=="--batch-verify") batch_verify=number(val);
             else if (key=="--warm-map") warm=number(val);
             else if (key=="--retune") retune=number(val);
+            else if (key=="--adapt") adapt=number(val);
             else if (key=="--prefill") prefill=number(val);
             else if (key=="--tile") tile=number(val);
             else if (key=="--cache-mib") cache_mib=number(val);
@@ -95,6 +96,8 @@ struct Options {
             throw std::invalid_argument("route output aliases an input file");
         if (time_decode && !server) throw std::invalid_argument("--time-decode needs --serve");
         if (hold && !server) throw std::invalid_argument("--hold needs --serve");
+        if (adapt>32 || (adapt && (!server || !cache_mib)))
+            throw std::invalid_argument("--adapt needs 0..32, --serve and a primary cache");
         if (batch_verify>1 || (batch_verify && (!mtp || prefill<mtp+1)))
             throw std::invalid_argument("--batch-verify 1 needs --mtp and enough --prefill rows for verification");
         if (prompt.enabled() && (!server || prefill<96))
@@ -380,6 +383,7 @@ struct Engine {
     // keep the last prompt boundary as well as the live committed suffix.
     size_t begin(const std::vector<int>& prompt,const float*& cached) {
         placement->require_restored();
+        if (opts.adapt) placement->end_decode();
         auto extends=[&](const std::vector<int>& prefix) {
             return !prefix.empty() && prompt.size()>=prefix.size() &&
                    std::equal(prefix.begin(),prefix.end(),prompt.begin());
@@ -408,7 +412,8 @@ struct Engine {
     void checkpoint(const std::vector<int>& prompt,const float* last) {
         if (control) control(0);
         timing={};
-        if (opts.prompt.enabled()) decode_start=placement->stats();
+        if (opts.adapt) placement->begin_decode(opts.adapt);
+        if (opts.prompt.enabled() || opts.adapt) decode_start=placement->stats();
         if (!saved_hidden) return;
         boundary_valid=false;
         for (int i=0;i<88;i++)
@@ -421,6 +426,13 @@ struct Engine {
     void finish(bool ok) {
         valid=ok && saved_hidden && history.size()==size_t(pos);
         if (!ok) boundary_valid=false;
+        if (opts.adapt) {
+            placement->end_decode();
+            const auto& end=placement->stats();
+            std::fprintf(stderr,"comet_adapt bytes=%llu ms=%.3f\n",
+                         static_cast<unsigned long long>(end.adapted_bytes-decode_start.adapted_bytes),
+                         end.adapt_ms-decode_start.adapt_ms);
+        }
         if (opts.time_decode) {
             using Ms=std::chrono::duration<double,std::milli>;
             std::fprintf(stderr,"comet_phases cycles=%d rows=%d drafts=%d draft_ms=%.3f verify_ms=%.3f"
@@ -505,6 +517,7 @@ struct Engine {
             discard_tentative();
         }
         offered=consumed=0;
+        if (opts.adapt) placement->before_verify();
         verify[0]=token;
         const int depth=std::min({opts.mtp,remaining-1,opts.ctx-pos-1});
         if (opts.mtp && depth<=0) draft(token,pos,previous,false);

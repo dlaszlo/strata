@@ -385,6 +385,9 @@ struct Placement::Impl {
     size_t primary_bytes = 0, borrowed = 0;
     int current_layer = -1;
     float cpu_rows[selected * width];
+    int adapt_limit=0, windows=0;
+    using Frequencies=std::array<float,experts>;
+    std::vector<Frequencies> recent;
 
     struct Loan {
         int layer, id;
@@ -585,19 +588,24 @@ struct Placement::Impl {
         if (layer<0 || layer>=layers || !model.blocks[layer].up.host || !ids ||
             n<256 || n>2048 || limit<1 || limit>128)
             throw std::invalid_argument("invalid Comet replacement request");
-        int hits[experts]{};
+        Frequencies hits{};
         for (int j=0;j<n*selected;j++) {
             if (ids[j]<0 || ids[j]>=experts) throw std::out_of_range("invalid prompt expert id");
             ++hits[ids[j]];
         }
+        replace(layer,hits,limit,false);
+    }
+
+    void replace(int layer,const Frequencies& hits,int limit,bool primary_only) {
         std::vector<int> old, incoming;
         auto* where=owner[layer];
         auto* physical=slot[layer];
         // A reclaimed loan may become resident again on reset. It must
         // never be an eviction victim or acquire a second permanent slot.
         for (int id=0;id<experts;id++) if (!loaned[layer][id]) {
-            if (where[id]!=host) old.push_back(id);
-            else if (hits[id]) incoming.push_back(id);
+            if (where[id]==host) {
+                if (hits[id]) incoming.push_back(id);
+            } else if (!primary_only || where[id]==0) old.push_back(id);
         }
         std::stable_sort(old.begin(),old.end(),[&](int a,int b){return hits[a]<hits[b];});
         std::stable_sort(incoming.begin(),incoming.end(),[&](int a,int b){return hits[a]>hits[b];});
@@ -606,13 +614,13 @@ struct Placement::Impl {
         const int count=std::min({limit,int(old.size()),int(incoming.size())});
         Restore restore;
         for (int d=0;d<host;d++) {
-            if (!cards[d].arena) continue;
+            if (!cards[d].arena || (primary_only && d!=0)) continue;
             check(cudaSetDevice(d),"select replacement device");
             for (int j=0;j<count;j++) {
                 const int src=incoming[j], dst=old[j];
-                if (hits[src]<=hits[dst]) break;
+                if (hits[src]<=hits[dst]+(primary_only ? 2 : 0)) break;
                 if (where[dst]!=d) continue;
-                // Only decode uses these streams, and it has not started yet.
+                // No decode work can overlap a replacement.
                 // On an error leave both IDs on the host. A retry must
                 // never observe a partially overwritten expert.
                 where[dst]=host;
@@ -634,6 +642,21 @@ struct Placement::Impl {
         restore.finish();
     }
 
+    void before_verify() {
+        if (!adapt_limit || ++windows<=32) return;
+        windows=1;
+        using Clock=std::chrono::steady_clock;
+        const auto start=Clock::now();
+        const auto before=stats.replacement_bytes;
+        for (int layer=0;layer<88;layer++) if (model.blocks[layer].up.host) {
+            auto& hits=recent[layer];
+            replace(layer,hits,adapt_limit,true);
+            for (float& v:hits) v=v<0.25f ? 0.0f : v*0.5f;
+        }
+        stats.adapted_bytes+=stats.replacement_bytes-before;
+        stats.adapt_ms+=std::chrono::duration<double,std::milli>(Clock::now()-start).count();
+    }
+
     void run(int block, int tokens, const float* latent, const int* ids, float* outputs) {
         Restore restore;
         if (block < 0 || block >= layers || !model.blocks[block].up.host || !latent || !ids || !outputs ||
@@ -653,6 +676,7 @@ struct Placement::Impl {
             if (!seen[id]) {
                 seen[id]=true;
                 ++distinct[where];
+                if (adapt_limit && block!=88) ++recent[block][id];
             }
             if (where != host) batches[where][i / selected].add(slot[block][id], i % selected);
             else if (tokens == 1) cpu.add(id, i);
@@ -712,6 +736,17 @@ void Placement::retune(int block,int n,const int* ids,int limit) {
     require_restored();
     impl_->retune(block,n,ids,limit);
 }
+void Placement::begin_decode(int limit) {
+    if (limit<0 || limit>32) throw std::invalid_argument("invalid Comet adaptation limit");
+    if (limit) impl_->recent.assign(layers,{});
+    impl_->windows=0;
+    impl_->adapt_limit=limit;
+}
+void Placement::before_verify() {
+    require_restored();
+    impl_->before_verify();
+}
+void Placement::end_decode() { impl_->adapt_limit=0; }
 void Placement::reset_loans() { impl_->reset_loans(); }
 void Placement::reserve_kv(size_t used) { impl_->reserve_kv(used); }
 void Placement::require_restored() const {

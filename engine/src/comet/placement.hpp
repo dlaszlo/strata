@@ -26,6 +26,8 @@ struct PlacementStats {
     // Durations on overlapping worker streams and the submitting CPU.
     double stage_pack_ms=0, stage_wait_ms=0, stage_copy_ms=0, stage_compute_ms=0;
     uint64_t replacements = 0, replacement_bytes = 0;
+    uint64_t adapted_bytes = 0;
+    double adapt_ms = 0;
     uint64_t calls = 0, loan_bytes = 0, loan_upload_bytes = 0;
     std::array<uint64_t,3> picks{}, bytes{}, distinct_bytes{}, resident{}, resident_bytes{};
 };
@@ -58,6 +60,11 @@ public:
                     const int* ids, float* outputs);
     // Replace at most limit fixed slots based on the completed prompt tile.
     void retune(int block, int tokens, const int* ids, int limit);
+    // Count each target expert at most once per verification window.
+    // Replacements run between windows, after both device streams joined.
+    void begin_decode(int adapt_limit);
+    void before_verify();
+    void end_decode();
     const PlacementStats& stats() const noexcept;
 
 private:
