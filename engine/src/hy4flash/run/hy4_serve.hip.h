@@ -3,10 +3,13 @@
 // serve (terminal/serve/server.py StrataEngine) starts the engine as `strata-hy4 --serve <args>` with text pipes and talks to it in lines; tokenizer, chat template, tool-call
 // parsing and the HTTP APIs stay in Python. The protocol is written down in phaseA-tests/hy4/HY4-INTEGRATION-DESIGN.md section 1:
 //
-//   stdout, at start:        INFO engine=... arch=hy4flash ...   then exactly one   READY <max_context> stop
+//   stdout, at start:        INFO engine=... arch=hy4flash ...   then exactly one   READY <max_context> stop hold
 //   stdin, per request:      GEN <max_new> [temperature=F top_p=F top_k=N min_p=F penalty_repeat=F penalty_freq=F penalty_present=F penalty_last_n=N seed=N] id,id,...
 //   stdout, per request:     [RESUME n]  PP <read> <total> <ms> <tok/s> (per prefill chunk)  T <id> (per token)  DONE <generated> <prompt_tokens> <prompt_ms> <decode_ms> <finish>
 //   stdin, any time:         STOP (end the running request at the next token / chunk boundary: DONE ... cancel)   QUIT (or EOF: free the GPU and exit)
+//   GEN key hold=N:ID:       the thinking budget (READY advertises "hold"): unless token ID came first, the request ends after N generated tokens with finish "hold";
+//                            the resident K/V then ends at the last emitted token or just before it (as after STOP or at the token limit), so with --session-reuse 1
+//                            a continuation that extends prompt + generated tokens reads only its new part
 //
 // Only protocol lines go to stdout; everything else goes to stderr. v1 keeps no session between requests (each GEN reads its whole prompt) unless --session-reuse 1: then a
 // prompt that extends the tokens whose KV is resident exactly (no rollback) reads only the rest and says RESUME n. Rollback to a shorter common prefix is not attempted (the SWA ring
@@ -131,6 +134,7 @@ struct GenReq {
     SampleOpts s;
     std::vector<int32_t> ids;
     bool prefill_only = false;
+    int hold_after = 0, hold_end = -1;  // hold=N:ID (the thinking budget): end with finish "hold" after N generated tokens unless token ID came first
     std::vector<std::string> images;  // HY4-VISION: image=<path> keys (percent-decoded), one per picture in prompt order (protocol 1.6b)
 };
 
@@ -178,6 +182,19 @@ inline bool parse_gen(const std::string& line, GenReq& r, std::string& err) {
         else if (key == "seed") r.s.seed = (uint64_t)strtoull(val.c_str(), nullptr, 10);
         else if (key == "prefill") r.prefill_only = d != 0;
         else if (key == "image") r.images.push_back(pct_decode(val));  // HY4-VISION
+        else if (key == "hold") {
+            const size_t colon = val.find(':');
+            char* e1 = nullptr;
+            char* e2 = nullptr;
+            const long n = colon == std::string::npos ? 0 : strtol(val.c_str(), &e1, 10);
+            const long id = colon == std::string::npos ? -1 : strtol(val.c_str() + colon + 1, &e2, 10);
+            if (r.hold_after != 0 || colon == std::string::npos || e1 != val.c_str() + colon || *e2 || n <= 0 || id < 0) {
+                err = "invalid hold";
+                return false;
+            }
+            r.hold_after = (int)n;
+            r.hold_end = (int)id;
+        }
         else if (key == "pcie_frac" || key == "spec_min_p" || key == "prefill_pipe") continue;  // tuning keys of the Strata engine: not ours
         else {
             err = "unsupported key " + key;
@@ -339,6 +356,18 @@ inline int hy4_serve_main(const ServeOpts& o) {
     }
     std::unique_ptr<Spec> spec;
     if (use_spec) spec.reset(new Spec(r, df, o.spec));
+    // HY4_FREEZE_PLACEMENT=1: every expert keeps the device it has once loading is done: no promotions into the adaptive VRAM slots and no PCIe miss lane
+    // (Runner::vcache_frozen, as --spec-check uses it). The CPU and the GPU expert kernels round differently, so with placement that follows timing the greedy
+    // output differs from run to run; frozen, two runs of one request can be compared ID for ID. Slots still go back to the K/V as it grows (by position, not by time).
+    {
+        const char* fz = std::getenv("HY4_FREEZE_PLACEMENT");
+        if (fz && atoi(fz) != 0) {
+            r.vcache_flush();
+            r.vcache_frozen = true;
+            fprintf(stderr, "[serve] HY4_FREEZE_PLACEMENT=1: expert placement frozen after load (%d adaptive VRAM slots keep their experts; no promotions, no PCIe miss lane)\n",
+                    r.vcache_nslots);
+        }
+    }
 #ifdef STRATA_HY4_DISTRIBUTED
     if (o.remote_experts) o.remote_experts->start(r.Tc);
 #endif
@@ -384,7 +413,7 @@ inline int hy4_serve_main(const ServeOpts& o) {
             proto("INFO cuda_compile_version=%d cuda_runtime_version=%d", CUDART_VERSION, runtime_version);
 #endif
     }
-    proto("READY %d stop", max_ctx);
+    proto("READY %d stop hold", max_ctx);
 
     LineInput in;
     in.start();
@@ -400,6 +429,7 @@ inline int hy4_serve_main(const ServeOpts& o) {
         }
         in.stop.store(false);
         // HY4-VISION (protocol 1.6b): image=<path> keys, one per image-pad token of the ids. Decode + resize the pictures (CPU), expand each pad to its run, tell serve with IMG lines.
+        r.drain_engram();  // a prefetch issued before the previous request was cancelled may still read tok, r.vis and vctx.mask
         r.vis = nullptr;
         vctx.release();
         const bool has_images = !q.images.empty();
@@ -444,6 +474,10 @@ inline int hy4_serve_main(const ServeOpts& o) {
             proto("ERR prefill=1 is not supported");
             continue;
         }
+        if (q.hold_after > 0 && q.hold_end >= V) {
+            proto("ERR invalid hold");
+            continue;
+        }
         // HY4-VISION: encode the pictures now (loads the shard on first use); the runner hooks fill the prompt's image rows. No KV reuse across picture requests.
         if (has_images) {
             std::string ierr;
@@ -472,6 +506,9 @@ inline int hy4_serve_main(const ServeOpts& o) {
         if (!has_images && reuse && fwd > 0 && (int)tok.size() >= fwd) {
             const int n = ConvCache::common(tok.data(), fwd, q.ids);
             if (n == fwd && fwd < T0) start = fwd;
+            // the prompt is exactly the resident tokens (a DFly2 window stopped inside its accepted rows by STOP, the token limit or a hold, and the
+            // request continues from there): its last token is read again for the logits, as a verify step rewrites a position, instead of everything
+            else if (n == fwd && fwd == T0 && fwd > 1) start = fwd - 1;
             else if (cc.on && n > 0) {
                 const int s_live = cc.start_for(n, fwd, T0);
                 const int s_ck = (cc.ck_pos > 0 && cc.ck_pos <= fwd) ? cc.start_for(n, cc.ck_pos, T0) : -1;
@@ -520,9 +557,15 @@ inline int hy4_serve_main(const ServeOpts& o) {
         skd::measured_cublas_captures = 0;
 #endif
         r.prefetch_engram(tok.data(), done, std::min(r.Tc, T0 - done));
+        bool cold_retried = false;  // a failed cold expert read is retried once: the reads are idempotent and the chunk rewrites its K/V positions
         while (done < T0) {
             int T = std::min(r.Tc, T0 - done);
             if (!r.forward_chunk(tok.data(), done, T, err)) {
+                if (!cold_retried && Runner::cold_read_error(err)) {
+                    cold_retried = true;
+                    fprintf(stderr, "[serve] %s; reading the chunk at %d again\n", err.c_str(), done);
+                    continue;
+                }
                 failed = true;
                 break;
             }
@@ -548,9 +591,19 @@ inline int hy4_serve_main(const ServeOpts& o) {
 #if HY4_CUDA
         skd::measure_cublas_prefill = false;
 #endif
+        // a cold expert read that failed twice ends this request, not the engine: nothing this request computed is trusted any more,
+        // so the next request reads its prompt from the beginning and no checkpoint of this conversation is used
+        auto drop_conversation = [&]() {
+            r.drain_engram();
+            fwd = 0;
+            dirty = false;
+            cc.ck_pos = -1;
+        };
         if (failed) {
             proto("ERR forward: %s", err.c_str());
-            return 1;
+            if (!Runner::cold_read_error(err)) return 1;
+            drop_conversation();
+            continue;
         }
         const double prompt_ms = (now_s() - t0) * 1000.0;
         int made = 0;
@@ -561,22 +614,41 @@ inline int hy4_serve_main(const ServeOpts& o) {
             fwd = 0;
             continue;
         }
+        // decode statistics of this request (printed after DONE): the counters before the first decode step
+        const double st_wait0 = r.t_cpu_wait;
+        const uint64_t st_steps0 = r.small_steps, st_rows0 = r.small_rows, st_prom0 = r.vc_promotes;
+        const uint64_t st_p0[5] = {r.pairs_vram, r.pairs_peer, r.pairs_pcie, r.pairs_cpu, r.pairs_cold};
+        const CpuExpertStats st_cpu0 = r.cpu.stats();
         const int room = max_ctx - T0 - 1;
         const int limit = std::min(q.max_new, std::max(0, room));
         bool nonfinite = false;
         // the logits of the last prompt position are on the device now
         const bool greedy_fast = q.s.greedy() && !q.s.penalties();
         bool first = true;
+        bool holding = q.hold_after > 0, held = false;  // hold=N:ID: holding until token ID is generated; held: the request ended at the hold point
         const bool spec_path = use_spec && limit > 0;
         if (spec_path) {
             // DFly2 lossless greedy + exact probabilistic rejection sampling: tokens are emitted as they are accepted
             std::string fin, e2;
-            fwd = spec->run(tok, limit, max_ctx, EOS, EOT, [&](int t) { proto("T %d", t); return !in.stop.load(); }, fin, e2, made, &q.s, &rng);
+            int emitted = 0;
+            fwd = spec->run(tok, limit, max_ctx, EOS, EOT, [&](int t) {
+                proto("T %d", t);
+                ++emitted;
+                if (t == q.hold_end) holding = false;
+                // the hold point: stop after this token; the spec loop keeps the K/V of the emitted tokens it verified, as after STOP (fwd <= tok.size())
+                if (holding && emitted == q.hold_after && t != EOS && t != EOT && emitted < limit) {
+                    held = true;
+                    return false;
+                }
+                return !in.stop.load();
+            }, fin, e2, made, &q.s, &rng);
             if (fin == "error") {
                 proto("ERR spec: %s", e2.c_str());
-                return 1;
+                if (!Runner::cold_read_error(e2)) return 1;
+                drop_conversation();
+                continue;
             }
-            finish = fin == "stop" ? "stop" : fin == "cancel" ? "cancel" : "length";
+            finish = held ? "hold" : fin == "stop" ? "stop" : fin == "cancel" ? "cancel" : "length";
             spec->report(stderr, (now_s() - t1) * 1000.0);
         }
         while (!spec_path && made < limit) {
@@ -603,13 +675,19 @@ inline int hy4_serve_main(const ServeOpts& o) {
                 finish = "stop";
                 break;
             }
+            if (next == q.hold_end) holding = false;
             if (in.stop.load()) {
                 finish = "cancel";
                 break;
             }
             if (made >= limit) break;
+            if (holding && made == q.hold_after) {
+                held = true;
+                finish = "hold";
+                break;
+            }
             int pos = (int)tok.size() - 1;
-            if (!r.forward_chunk(tok.data(), pos, 1, err)) {
+            if (!r.forward_step(tok.data(), pos, 1, err)) {
                 failed = true;
                 break;
             }
@@ -620,7 +698,9 @@ inline int hy4_serve_main(const ServeOpts& o) {
         }
         if (failed) {
             proto("ERR forward: %s", err.c_str());
-            return 1;
+            if (!Runner::cold_read_error(err)) return 1;
+            drop_conversation();
+            continue;
         }
         if (nonfinite) finish = "nonfinite";
         if (!reuse || has_images) fwd = 0;
@@ -634,6 +714,25 @@ inline int hy4_serve_main(const ServeOpts& o) {
         } else
 #endif
         proto("DONE %d %d %.1f %.1f %s 0 0 %d", made, T0, prompt_ms, decode_ms, finish, start);
+        // where the decode time of this request went (stderr; the same quantities the command-line mode prints): per step the host's wait for the CPU experts,
+        // per verified row the routed pairs by the device that computed them, and the SSD reads of the cold experts
+        const uint64_t st_steps = r.small_steps - st_steps0, st_rows = r.small_rows - st_rows0;
+        if (st_steps > 0) {
+            const uint64_t st_p[5] = {r.pairs_vram - st_p0[0], r.pairs_peer - st_p0[1], r.pairs_pcie - st_p0[2], r.pairs_cpu - st_p0[3], r.pairs_cold - st_p0[4]};
+            const double rows = (double)std::max<uint64_t>(st_rows, 1);
+            const uint64_t all = st_p[0] + st_p[1] + st_p[2] + st_p[3] + st_p[4];
+            fprintf(stderr, "[serve] decode: %d tokens, %llu steps of %.2f rows, %.1f ms per step, host waited %.2f ms per step for the CPU experts; "
+                            "routed pairs per row: primary VRAM %.1f, peer %.1f, PCIe lane %.1f, CPU %.1f, SSD %.1f (%.1f%% on a card); %llu promotions%s\n",
+                    made, (unsigned long long)st_steps, st_rows / (double)st_steps, decode_ms / (double)st_steps, (r.t_cpu_wait - st_wait0) * 1000.0 / (double)st_steps,
+                    st_p[0] / rows, st_p[1] / rows, st_p[2] / rows, st_p[3] / rows, st_p[4] / rows, all ? 100.0 * (st_p[0] + st_p[1] + st_p[2]) / (double)all : 0.0,
+                    (unsigned long long)(r.vc_promotes - st_prom0), r.vcache_frozen ? " (placement frozen)" : "");
+            if (r.hyb && r.has_cold) {
+                const CpuExpertStats c1 = r.cpu.stats();
+                fprintf(stderr, "[serve] decode cold: %.2f SSD reads per row (%.2f MB), %.2f cache hits per row, pool waited %.3f ms per step for reads\n",
+                        (c1.cold_reads - st_cpu0.cold_reads) / rows, (c1.cold_bytes - st_cpu0.cold_bytes) / 1e6 / rows, (c1.cold_hits - st_cpu0.cold_hits) / rows,
+                        (c1.cold_wait_s - st_cpu0.cold_wait_s) * 1000.0 / (double)st_steps);
+            }
+        }
     }
     if (cc.on && dirty && fwd >= cc.min_tokens) cc.park(r, tok, fwd);
     HCK(hipDeviceSynchronize());

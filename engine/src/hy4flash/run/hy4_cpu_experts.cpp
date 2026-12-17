@@ -1312,6 +1312,7 @@ struct ColdStore {
     int fd = -1;
 #endif
     int io_mode = 0;  // 0 = direct (O_DIRECT / FILE_FLAG_NO_BUFFERING), 1 = buffered, 2 = buffered + POSIX_FADV_DONTNEED
+    uint64_t file_size = 0;  // size of the file when it was opened: a read may come back short only past this point
     size_t slot_bytes = 0;
     size_t sector_align = 4096;
     int nslots = 0;
@@ -1323,26 +1324,74 @@ struct ColdStore {
     uint64_t gen = 1;
     strata::core::TwoPriorityExpertScheduler sched;
     std::atomic<int64_t> last_done_ns{0};
-    std::atomic<bool> err{false};
     std::atomic<uint64_t> short_reads{0};
 
     static int64_t now_ns() {
         return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
     }
 
-    bool read_chunk(uint64_t off, uint8_t* dst, size_t len) {
+    // STRATA_HY4_COLD_FAIL_AT=<n>[,<n>...] (debug): the cold reads (counted from 1 over the process) that report a failure
+    // without reading, to test what the engine does after a failed read. STRATA_HY4_COLD_FAIL_JOB_AT counts only the reads of the
+    // CPU expert jobs (decode and verify steps, prefill chunks that do not stream their cold experts to the GPU), so that a failure
+    // can be placed in decoding without knowing how many reads the prompt took.
+    // STRATA_HY4_COLD_SHORT_AT / STRATA_HY4_COLD_SHORT_JOB_AT (debug, same numbering): those reads stop after half of the request
+    // (rounded down to the I/O alignment) as if the file ended there, to test that a short read fails instead of giving zeros.
+    static std::vector<uint64_t> fail_list(const char* name) {
+        std::vector<uint64_t> v;
+        if (const char* e = std::getenv(name))
+            for (const char* p = e; *p;) {
+                char* end = nullptr;
+                const unsigned long long n = std::strtoull(p, &end, 10);
+                if (end == p) break;
+                if (n) v.push_back(n);
+                p = *end == ',' ? end + 1 : end;
+            }
+        return v;
+    }
+    static bool fail_hit(const std::vector<uint64_t>& at, std::atomic<uint64_t>& calls, const char* name, const char* what = "reports a failure") {
+        if (at.empty()) return false;
+        const uint64_t k = calls.fetch_add(1) + 1;
+        for (uint64_t n : at)
+            if (n == k) {
+                std::fprintf(stderr, "[cpuexp] %s: cold read %llu %s\n", name, (unsigned long long)k, what);
+                return true;
+            }
+        return false;
+    }
+    static bool injected_failure(bool job_read) {
+        static const std::vector<uint64_t> all = fail_list("STRATA_HY4_COLD_FAIL_AT"), job = fail_list("STRATA_HY4_COLD_FAIL_JOB_AT");
+        static std::atomic<uint64_t> n_all{0}, n_job{0};
+        if (fail_hit(all, n_all, "STRATA_HY4_COLD_FAIL_AT")) return true;
+        return job_read && fail_hit(job, n_job, "STRATA_HY4_COLD_FAIL_JOB_AT");
+    }
+    static bool injected_short(bool job_read) {
+        static const std::vector<uint64_t> all = fail_list("STRATA_HY4_COLD_SHORT_AT"), job = fail_list("STRATA_HY4_COLD_SHORT_JOB_AT");
+        static std::atomic<uint64_t> n_all{0}, n_job{0};
+        if (fail_hit(all, n_all, "STRATA_HY4_COLD_SHORT_AT", "is cut short")) return true;
+        return job_read && fail_hit(job, n_job, "STRATA_HY4_COLD_SHORT_JOB_AT", "is cut short");
+    }
+
+    // job_read: issued for a CPU expert job (the slot scheduler), not for read_ranges_async
+    // Every byte of [off, off + len) that lies inside the file must arrive, or the read fails (logged, false): weights that were
+    // not read must never reach the computation as zeros. Only a tail past the end of the file may be missing: a request is
+    // rounded up to the I/O alignment, so the last body of a file that is not padded to it ends before the request does; that
+    // tail is padding and is set to zero. set_cold checks that every cold body ends inside the file.
+    bool read_chunk(uint64_t off, uint8_t* dst, size_t len, bool job_read) {
+        if (injected_failure(job_read)) return false;
+        const size_t need = off >= file_size ? 0 : (size_t)std::min<uint64_t>((uint64_t)len, file_size - off);
+        const size_t lim = injected_short(job_read) ? (len / 2) & ~(std::max<size_t>(4096u, sector_align) - 1u) : len;
         size_t got = 0;
 #ifdef _WIN32
         HANDLE ev = CreateEventA(nullptr, TRUE, FALSE, nullptr);
         bool ok = true;
-        while (got < len) {
+        while (got < lim) {
             OVERLAPPED ov{};
             const uint64_t o = off + got;
             ov.Offset = (DWORD)(o & 0xFFFFFFFFu);
             ov.OffsetHigh = (DWORD)(o >> 32);
             ov.hEvent = ev;
             if (ev) ResetEvent(ev);
-            const DWORD chunk = (DWORD)((len - got) > (1u << 30) ? (1u << 30) : (len - got));
+            const DWORD chunk = (DWORD)((lim - got) > (1u << 30) ? (1u << 30) : (lim - got));
             DWORD n = 0;
             if (!ReadFile(h, dst + got, chunk, &n, &ov)) {
                 const DWORD le = GetLastError();
@@ -1363,22 +1412,26 @@ struct ColdStore {
             got += (size_t)n;
         }
         if (ev) CloseHandle(ev);
-        if (!ok) { err.store(true); return false; }
-        if (got < len) std::memset(dst + got, 0, len - got);
+        if (!ok) return false;
 #else
-        while (got < len) {
-            const ssize_t n = ::pread(fd, dst + got, len - got, (off_t)(off + got));
+        while (got < lim) {
+            const ssize_t n = ::pread(fd, dst + got, lim - got, (off_t)(off + got));
             if (n < 0) {
                 if (errno == EINTR) continue;
-                err.store(true);
                 return false;
             }
             if (n == 0) break;
             got += (size_t)n;
         }
-        if (got < len) std::memset(dst + got, 0, len - got);
         if (io_mode == 2) posix_fadvise(fd, (off_t)off, (off_t)len, POSIX_FADV_DONTNEED);
 #endif
+        if (got < need) {
+            short_reads.fetch_add(1, std::memory_order_relaxed);
+            std::fprintf(stderr, "[cpuexp] cold: short read of the .strata file at offset %llu: wanted %zu bytes, got %zu\n",
+                         (unsigned long long)off, need, got);
+            return false;
+        }
+        if (got < len) std::memset(dst + got, 0, len - got);
         const int64_t t = now_ns();
         int64_t prev = last_done_ns.load(std::memory_order_relaxed);
         while (prev < t && !last_done_ns.compare_exchange_weak(prev, t, std::memory_order_relaxed)) {}
@@ -1400,6 +1453,11 @@ struct ColdStore {
             h = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, fl, nullptr);
         }
         if (h == INVALID_HANDLE_VALUE) { e = "cannot open " + path + " for cold reads"; return false; }
+        {
+            LARGE_INTEGER sz{};
+            if (!GetFileSizeEx(h, &sz)) { CloseHandle(h); h = INVALID_HANDLE_VALUE; e = "cannot get the size of " + path; return false; }
+            file_size = (uint64_t)sz.QuadPart;
+        }
         {
             FILE_STORAGE_INFO fsi{};
             if (GetFileInformationByHandleEx(h, FileStorageInfo, &fsi, sizeof(fsi))) {
@@ -1423,6 +1481,11 @@ struct ColdStore {
         }
         if (fd < 0) fd = ::open(path.c_str(), O_RDONLY);
         if (fd < 0) { e = "cannot open " + path + " for cold reads"; return false; }
+        {
+            const off_t sz = ::lseek(fd, 0, SEEK_END);
+            if (sz < 0) { e = "cannot get the size of " + path; return false; }
+            file_size = (uint64_t)sz;
+        }
         if (posix_memalign((void**)&mem, 4096, slot_bytes * (size_t)nslots) != 0) { mem = nullptr; e = "cannot allocate the cold-expert cache"; return false; }
         std::memset(mem, 0, slot_bytes * (size_t)nslots);
 #endif
@@ -1430,7 +1493,7 @@ struct ColdStore {
         sched.start(
             std::max(1, nreaders), nslots,
             [this](int /*file_idx*/, uint64_t off, uint8_t* dst, size_t len) -> bool {
-                return read_chunk(off, dst, len);
+                return read_chunk(off, dst, len, true);
             },
             [this](const strata::core::StreamExpertReq& req, int& out_slot, uint8_t*& out_dst) -> bool {
                 std::lock_guard<std::mutex> lk(slot_mu);
@@ -1499,6 +1562,71 @@ struct ColdStore {
     }
 };
 
+// Reader threads for CpuExperts::read_ranges_async: whole ranges of the .strata file into caller memory, split into pieces of at most
+// 1 MiB so the readers share a large range. A ticket counts its unfinished pieces; tickets are served in the order they were posted.
+struct RangeReader {
+    ColdStore* cs = nullptr;
+    std::mutex mu;
+    std::condition_variable cv_work, cv_done;
+    struct Piece { uint64_t off; uint8_t* dst; size_t len; int ticket; };
+    std::deque<Piece> q;
+    std::unordered_map<int, int> left;   // ticket -> pieces not yet read
+    std::unordered_map<int, bool> bad;   // ticket -> a piece failed
+    int next_ticket = 1;
+    bool stop = false;
+    std::vector<std::thread> th;
+    void start(ColdStore* c, int n) {
+        cs = c;
+        for (int i = 0; i < n; ++i)
+            th.emplace_back([this]() {
+                for (;;) {
+                    Piece p;
+                    {
+                        std::unique_lock<std::mutex> lk(mu);
+                        cv_work.wait(lk, [&]() { return stop || !q.empty(); });
+                        if (stop && q.empty()) return;
+                        p = q.front();
+                        q.pop_front();
+                    }
+                    const bool ok = cs->read_chunk(p.off, p.dst, p.len, false);
+                    std::lock_guard<std::mutex> lk(mu);
+                    if (!ok) bad[p.ticket] = true;
+                    if (--left[p.ticket] == 0) cv_done.notify_all();
+                }
+            });
+    }
+    int post(const std::vector<CpuExperts::FileRange>& rs) {
+        constexpr size_t kPiece = (size_t)1 << 20;
+        std::lock_guard<std::mutex> lk(mu);
+        const int t = next_ticket++;
+        int n = 0;
+        for (const auto& r : rs)
+            for (size_t o = 0; o < r.len; o += kPiece) {
+                q.push_back({r.off + o, r.dst + o, std::min(kPiece, r.len - o), t});
+                ++n;
+            }
+        left[t] = n;
+        cv_work.notify_all();
+        return t;
+    }
+    bool wait(int t) {
+        std::unique_lock<std::mutex> lk(mu);
+        cv_done.wait(lk, [&]() { auto it = left.find(t); return it == left.end() || it->second == 0; });
+        left.erase(t);
+        const bool failed = bad.count(t) != 0;
+        bad.erase(t);
+        return !failed;
+    }
+    ~RangeReader() {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            stop = true;
+        }
+        cv_work.notify_all();
+        for (auto& x : th) x.join();
+    }
+};
+
 struct CpuExperts::Impl {
     // ---- model
     int nlayers = 0;
@@ -1508,6 +1636,8 @@ struct CpuExperts::Impl {
     size_t arena_size = 0, arena_map_size = 0;
     uint64_t n_resident = 0;
     bool locked = false;
+    bool thp_madvised = false;  // arena marked MADV_HUGEPAGE (see alloc_arena)
+    std::string thp_why;        // why: the THP defrag mode or the STRATA_CPUEXP_THP override
     double t_load = 0;
     // ---- pool
     int nth = 0;
@@ -1539,6 +1669,8 @@ struct CpuExperts::Impl {
     std::vector<DirE> dir;
     uint64_t s4_off = 0;
     std::unique_ptr<ColdStore> cs;
+    std::unique_ptr<RangeReader> rr;       // read_ranges_async readers (destroyed before cs: declared after it)
+    int cold_readers = 8;
     std::vector<const uint8_t*> act_body;    // body pointer per active expert (arena, or cold slot)
     std::vector<int> act_slot;               // cold slot per active expert (-1 = resident)
     bool cold_job = false, wave_finished = false;
@@ -1548,8 +1680,9 @@ struct CpuExperts::Impl {
     bool batch_open = false;
     const Rec* cold_lr = nullptr;            // recs of the layer of the current job (for cold_issue)
     int cold_layer = 0;
-    bool cold_err_reported = false;
+    bool cold_job_failed = false;            // a cold read this job waited for failed (thread 0 only; counted at the end of the job)
     void cold_issue();
+    void cold_read_failed(int slot);
     void cold_wait();
     void cold_advance(int w);
     bool set_cold(const std::vector<std::vector<bool>>& cold, std::string& err);
@@ -1622,7 +1755,31 @@ struct CpuExperts::Impl {
         arena_base = p;
         uint8_t* a = (uint8_t*)(((uintptr_t)p + HP - 1) & ~(uintptr_t)(HP - 1));
 #ifdef MADV_HUGEPAGE
-        madvise(a, bytes, MADV_HUGEPAGE);
+        // MADV_HUGEPAGE makes every page fault in the arena ask for a 2 MiB page. When the kernel's THP defrag mode
+        // compacts synchronously for madvised regions (always, madvise, defer+madvise), filling a 30-40 GB arena runs
+        // direct compaction fault after fault and stalls the whole machine (PSI full ~27, load aborted). So by default
+        // the arena is madvised only when defrag is "defer" or "never" (no compaction in the fault path).
+        // STRATA_CPUEXP_THP=1 always madvises, =0 never. Page size does not change any computed value.
+        thp_madvised = false;
+        const char* thp_env = std::getenv("STRATA_CPUEXP_THP");
+        if (thp_env && (thp_env[0] == '0' || thp_env[0] == '1')) {
+            thp_madvised = thp_env[0] == '1';
+            thp_why = std::string("STRATA_CPUEXP_THP=") + thp_env[0];
+        } else {
+            std::string mode = "?";
+            if (std::FILE* f = std::fopen("/sys/kernel/mm/transparent_hugepage/defrag", "r")) {
+                char ln[256] = {0};
+                if (std::fgets(ln, sizeof ln, f)) {
+                    const char* lb = std::strchr(ln, '[');
+                    const char* rb = lb ? std::strchr(lb, ']') : nullptr;
+                    if (lb && rb) mode.assign(lb + 1, rb);
+                }
+                std::fclose(f);
+            }
+            thp_madvised = mode == "defer" || mode == "never";
+            thp_why = "defrag=" + mode;
+        }
+        if (thp_madvised) madvise(a, bytes, MADV_HUGEPAGE);
 #endif
         arena = a;
         if (want_lock) locked = mlock(arena, bytes) == 0;  // best effort (RLIMIT_MEMLOCK)
@@ -1737,7 +1894,7 @@ bool CpuExperts::Impl::load(const std::string& path, int n_threads, const std::v
     if (cursor == 0) cursor = 4096;
     if (!alloc_arena(cursor, err)) return false;
     // read runs of adjacent resident bodies
-    struct Run { uint64_t file_off, arena_off, bytes; };
+    struct Run { uint64_t file_off, arena_off, bytes, need; };  // bytes: 4 KiB padded read; need: up to the end of the last body
     std::vector<Run> runs;
     for (size_t i = 0; i < ndir; ++i) {
         if (slot[i] == ~0ull) continue;
@@ -1746,11 +1903,12 @@ bool CpuExperts::Impl::load(const std::string& path, int n_threads, const std::v
         if (!runs.empty()) {
             Run& r = runs.back();
             if (r.file_off + r.bytes == fo && r.arena_off + r.bytes == slot[i] && r.bytes + len <= (128ull << 20)) {
+                r.need = r.bytes + d.body_bytes;
                 r.bytes += len;
                 continue;
             }
         }
-        runs.push_back({fo, slot[i], len});
+        runs.push_back({fo, slot[i], len, (uint64_t)d.body_bytes});
     }
     hy4::AlignedFile f;
     if (!f.open(path, true)) { err = "cannot open " + path + " for body reads"; return false; }
@@ -1761,9 +1919,13 @@ bool CpuExperts::Impl::load(const std::string& path, int n_threads, const std::v
             const size_t k = next.fetch_add(1);
             if (k >= runs.size() || fail.load()) return;
             const Run& r = runs[k];
-            size_t want = (size_t)r.bytes, got = f.read_at(r.file_off, arena + r.arena_off, want);
-            // the very last body of the file may be clipped at EOF (padding stays zero)
-            if (got < want && r.file_off + got < f.size()) fail.store(true);
+            const size_t got = f.read_at(r.file_off, arena + r.arena_off, (size_t)r.bytes);
+            // only the 4 KiB padding after the last body may be missing (a file that ends there); a body cut short fails the load
+            if (got < r.need) {
+                std::fprintf(stderr, "[cpuexp] short read of expert bodies at offset %llu: wanted %llu bytes, got %zu\n",
+                             (unsigned long long)r.file_off, (unsigned long long)r.need, got);
+                fail.store(true);
+            }
         }
     };
     const int nr = (int)std::min<size_t>(4, std::max<size_t>(1, runs.size()));
@@ -1820,8 +1982,9 @@ bool CpuExperts::Impl::load(const std::string& path, int n_threads, const std::v
                 else badb += len;
             }
         }
-        std::fprintf(stderr, "[cpuexp] THP: AnonHugePages %.2f GB -> %.2f GB of %.2f GB arena (collapse %s: %zu MiB ok, %zu MiB failed, %.1f s)\n",
-                     before / 1048576.0, anon_huge_kb() / 1048576.0, arena_size / 1073741824.0, (ce && ce[0] == '1') ? "on" : "off", okb >> 20, badb >> 20, now_s() - tc0);
+        std::fprintf(stderr, "[cpuexp] THP: AnonHugePages %.2f GB -> %.2f GB of %.2f GB arena (madvise %s, %s; collapse %s: %zu MiB ok, %zu MiB failed, %.1f s)\n",
+                     before / 1048576.0, anon_huge_kb() / 1048576.0, arena_size / 1073741824.0, thp_madvised ? "on" : "off", thp_why.c_str(),
+                     (ce && ce[0] == '1') ? "on" : "off", okb >> 20, badb >> 20, now_s() - tc0);
     }
 #endif
     t_load = now_s() - t0;
@@ -2480,7 +2643,7 @@ void CpuExperts::Impl::flow_phase(int tid, const Job& J, int t0, int Tc) {
 // Start reading the next wave of cold misses (at most nslots/2, only into unpinned slots, LRU first). Never called while reads are pending.
 void CpuExperts::Impl::cold_issue() {
     nxt_a0 = nxt_a1 = next_miss;
-    if (next_miss >= nact || cs->err.load()) return;
+    if (next_miss >= nact) return;
     const int B = std::max(1, cs->nslots / 2);
     int issued = 0;
     uint64_t bytes = 0;
@@ -2527,7 +2690,8 @@ void CpuExperts::Impl::cold_wait() {
     for (int a = nxt_a0; a < nxt_a1; ++a) {
         const int sl = act_slot[a];
         if (sl >= 0) {
-            if (auto* stp = cs->sched.slot_state(sl)) stp->wait_gate_up();
+            if (auto* stp = cs->sched.slot_state(sl))
+                if (!stp->wait_gate_up()) cold_read_failed(sl);
         }
     }
     st.cold_wait_s += now_s() - t0;
@@ -2536,16 +2700,17 @@ void CpuExperts::Impl::cold_wait() {
         if (end > batch_start_ns) st.cold_io_s += (end - batch_start_ns) * 1e-9;
         batch_open = false;
     }
-    if (cs->err.load()) {
-        st.cold_errors += 1;
-        if (!cold_err_reported) {
-            std::fprintf(stderr, "[cpuexp] cold: a read from the .strata file failed; results of this job are invalid\n");
-            cold_err_reported = true;
-        }
-        std::lock_guard<std::mutex> lk(cs->slot_mu);
-        for (int a = nxt_a0; a < nxt_a1; ++a)
-            if (act_slot[a] >= 0) { cs->where.erase(cs->slots[act_slot[a]].key); cs->slots[act_slot[a]].key = -1; }
-        cs->err.store(false);
+}
+
+// A read into cold slot `slot` that this job waited for failed: the job's result is invalid, and the slot must not be found as a
+// cache hit by a later job (the reader's completion hook drops it too, but it may run after this job has ended)
+void CpuExperts::Impl::cold_read_failed(int slot) {
+    cold_job_failed = true;
+    std::lock_guard<std::mutex> lk(cs->slot_mu);
+    ColdStore::Slot& s = cs->slots[slot];
+    if (s.key >= 0) {
+        cs->where.erase(s.key);
+        s.key = -1;
     }
 }
 
@@ -2582,6 +2747,7 @@ void CpuExperts::Impl::cold_advance(int w) {
 void CpuExperts::Impl::run_job(int tid) {
     const Job J = job;  // copy: the submitter may not touch it, but be safe
     int& sense = ts[tid].sense;
+    if (tid == 0) cold_job_failed = false;
     for (int t0 = 0; t0 < J.T; t0 += TC) {
         const int Tc = std::min(TC, J.T - t0);
         double tp = tid == 0 ? now_s() : 0, tn = 0;
@@ -2639,7 +2805,8 @@ void CpuExperts::Impl::run_job(int tid) {
                     for (int a = cur_a0; a < cur_a1; ++a) {
                         const int sl = act_slot[a];
                         if (sl >= 0) {
-                            if (auto* stp = cs->sched.slot_state(sl)) stp->wait_down();
+                            if (auto* stp = cs->sched.slot_state(sl))
+                                if (!stp->wait_down()) cold_read_failed(sl);
                         }
                     }
                 }
@@ -2694,6 +2861,10 @@ void CpuExperts::Impl::run_job(int tid) {
         lap(4);
     }
     if (tid == 0) {
+        if (cold_job_failed) {
+            st.cold_errors += 1;
+            std::fprintf(stderr, "[cpuexp] cold: a read from the .strata file failed (layer %d); the result of this job is invalid\n", J.layer);
+        }
         st.wall_s += now_s() - J.t_post;
         st.jobs += 1;
         {
@@ -2740,12 +2911,25 @@ bool CpuExperts::Impl::set_cold(const std::vector<std::vector<bool>>& cold, std:
         else if (!std::strcmp(e, "fadvise")) mode = 2;
     }
     const int nslots = (int)std::max<size_t>(2, (cache_mb << 20) / maxsz);
+    rr.reset();  // its readers use the old store
+    cold_readers = readers;
     cs.reset(new ColdStore);
     if (!cs->open(path, maxsz, nslots, readers, mode, err)) {
         cs.reset();
         for (Rec& r : recs)
             if (r.cold) r = Rec();
         return false;
+    }
+    // a read may stop at the end of the file (ColdStore::read_chunk), so a body must not reach past it
+    for (size_t i = 0; i < recs.size(); ++i) {
+        const Rec& r = recs[i];
+        if (r.cold && r.file_off + r.body_bytes > cs->file_size) {
+            err = "cold expert body ends past the end of the file: layer " + std::to_string(i / E) + " expert " + std::to_string(i % E);
+            cs.reset();
+            for (Rec& c : recs)
+                if (c.cold) c = Rec();
+            return false;
+        }
     }
 #ifdef _WIN32
     const char* iostr = cs->io_mode == 0 ? "NO_BUFFERING+OVERLAPPED" : "buffered+OVERLAPPED";
@@ -2764,6 +2948,27 @@ bool CpuExperts::set_cold_experts(const std::vector<std::vector<bool>>& cold, st
 }
 bool CpuExperts::cold_expert(int layer, int e) const {
     return layer >= 0 && layer < p_->nlayers && e >= 0 && e < E && p_->recs[(size_t)layer * E + e].cold;
+}
+bool CpuExperts::cold_span(int layer, int e, uint64_t& file_off, uint32_t& body_bytes) const {
+    if (!cold_expert(layer, e)) return false;
+    const Rec& r = p_->recs[(size_t)layer * E + e];
+    file_off = r.file_off;
+    body_bytes = r.body_bytes;
+    return true;
+}
+int CpuExperts::read_ranges_async(const std::vector<FileRange>& ranges) {
+    Impl& I = *p_;
+    if (!I.cs) return -1;
+    if (!I.rr) {
+        I.rr = std::make_unique<RangeReader>();
+        I.rr->start(I.cs.get(), I.cold_readers);
+    }
+    return I.rr->post(ranges);
+}
+bool CpuExperts::read_ranges_wait(int ticket) {
+    Impl& I = *p_;
+    if (ticket <= 0 || !I.rr) return false;
+    return I.rr->wait(ticket);
 }
 uint64_t CpuExperts::ram_budget_bytes() {
 #ifdef _WIN32

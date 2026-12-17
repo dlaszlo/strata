@@ -205,7 +205,7 @@ public:
 
     // One plain step for the anchor at index a (tok[a] pushed): returns the next token.
     bool plain_step(std::vector<int32_t>& tok, int a, int& nx, std::string& err, const SampleOpts* samp = nullptr, std::mt19937_64* rng = nullptr) {
-        if (!r.forward_chunk(tok.data(), a, 1, err)) return false;
+        if (!r.forward_step(tok.data(), a, 1, err)) return false;
         r.head(1, 0);
         d.snap_h(0);
         nx = sample_host_row0(samp, tok, rng);
@@ -366,9 +366,9 @@ public:
             const double tv0 = now_s();
             if (!is_branched) {
                 for (int i = 1; i < T; ++i) tok.push_back(tr.tok[i]);
-                if (!r.forward_chunk(tok.data(), a, T, err, nullptr)) { r.vcache_frozen = chk_fr_was; finish = "error"; break; }
+                if (!r.forward_step(tok.data(), a, T, err, nullptr)) { r.vcache_frozen = chk_fr_was; finish = "error"; break; }
             } else {
-                if (!r.forward_chunk(tok.data(), a, T, err, &tr)) { r.vcache_frozen = chk_fr_was; finish = "error"; break; }
+                if (!r.forward_step(tok.data(), a, T, err, &tr)) { r.vcache_frozen = chk_fr_was; finish = "error"; break; }
             }
             r.head(T, 0);
             int path[9] = {};
@@ -450,7 +450,7 @@ public:
                 std::vector<int32_t> chk_tok(tok.begin(), tok.begin() + (size_t)a + 1);
                 for (int i = 1; i <= n; ++i) chk_tok.push_back(tr.tok[path[i]]);
                 for (int i = 0; i <= n; ++i) {
-                    if (!r.forward_chunk(chk_tok.data(), a + i, 1, err)) { finish = "error"; break; }
+                    if (!r.forward_step(chk_tok.data(), a + i, 1, err)) { finish = "error"; break; }
                     r.head(1, 0);
                     HCK(hipStreamSynchronize(r.st));
                     HCK(hipMemcpy(sl.data(), r.logits, (size_t)V * 4, hipMemcpyDeviceToHost));
