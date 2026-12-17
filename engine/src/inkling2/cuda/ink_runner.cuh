@@ -2165,9 +2165,19 @@ struct InkCudaModel {
             void* dp = nullptr;
             INK_CK(cudaHostGetDevicePointer(&dp, h_embed_raw, 0));
             d_embed_mapped = static_cast<uint8_t*>(dp);
+            // a tensor of a layer a later stage owns (the peer pack's rule above): that stage reads its own copy through trunk_ptr_stage()
+            auto later_stage_owns = [&](const std::string& nm) -> bool {
+                for (int il = 0; il < man.c.n_phys; ++il) {
+                    if (layer_owner[il] == 0) continue;
+                    if (nm.rfind("model.llm.layers." + std::to_string(il) + ".", 0) == 0 ||
+                        nm == ("model.llm.attn_res.mlp_queries." + std::to_string(il)) ||
+                        (il > 0 && nm == ("model.llm.attn_res.attn_queries." + std::to_string(il - 1)))) return true;
+                }
+                return false;
+            };
             std::vector<TensorInfo*> keep0;
             for (auto& kv : man.trunk) {
-                if (kv.first == "model.llm.embed.weight") kv.second.off = kTrunkOffGone;
+                if (kv.first == "model.llm.embed.weight" || later_stage_owns(kv.first)) kv.second.off = kTrunkOffGone;
                 else keep0.push_back(&kv.second);
             }
             for (auto& kv : man.dspark) kv.second.off = kTrunkOffGone;   // no drafter is built on a layer split (ink_cuda_backend.cu: the drafter needs !ls_active)
@@ -2715,11 +2725,10 @@ struct InkCudaModel {
             } else {
                 auto flip_t = [&](const std::string& tname) -> float* {
                     std::vector<float> src(4 * kInkKVDim), dst(kInkKVDim * 4);
-                    INK_CK(cudaSetDevice(primary_gpu));
-                    INK_CK(cudaMemcpy(src.data(), d_trunk + man.get(tname).off, src.size() * 4, cudaMemcpyDeviceToHost));
+                    INK_CK(cudaSetDevice(own_gpu));
+                    INK_CK(cudaMemcpy(src.data(), trunk_ptr_stage(own_s, tname), src.size() * 4, cudaMemcpyDeviceToHost));   // the owning stage's copy (the first card's trunk has no later-stage layer)
                     for (int c = 0; c < kInkKVDim; ++c)
                         for (int l = 0; l < 4; ++l) dst[c * 4 + l] = src[(3 - l) * kInkKVDim + c];
-                    INK_CK(cudaSetDevice(own_gpu));
                     float* dptr = dalloc<float>(dst.size());
                     INK_CK(cudaMemcpy(dptr, dst.data(), dst.size() * 4, cudaMemcpyHostToDevice));
                     return dptr;
