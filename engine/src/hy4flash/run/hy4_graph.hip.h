@@ -3683,6 +3683,14 @@ public:
         if (T >= 16 && vcache_nslots > 0 && !vcache_frozen) vcache_rebalance_prefill();
         return true;
     }
+    // forward_chunk for a decode or verify step, computed once more when a cold expert read failed: the reads do not change the file,
+    // and the step writes the same K/V positions, drafter rows and logits again (as a verify step after a rejected draft does)
+    bool forward_step(const int32_t* tok_all, int p0, int T, std::string& err, const TreeSpec* tree = nullptr) {
+        if (forward_chunk(tok_all, p0, T, err, tree)) return true;
+        if (!cold_read_error(err)) return false;
+        fprintf(stderr, "[hybrid] decode: %s; computing the step at %d (%d tokens) again\n", err.c_str(), p0, T);
+        return forward_chunk(tok_all, p0, T, err, tree);
+    }
     bool prof = false;
     double p_eng = 0, p_attn_swa = 0, p_attn_sp = 0, p_mlp0 = 0, p_moe = 0;
     void prof_report(const char* what) {
