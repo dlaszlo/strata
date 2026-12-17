@@ -3049,7 +3049,17 @@ public:
             vcache_release_vram(need_vram);
             HCK(hipMemGetInfo(&fr, &tot));
         }
-        if (fr < need_vram) {
+        // need_vram (above) decides how many adaptive slabs go back, as before. Whether the K/V can still grow in VRAM is decided on what the growth
+        // really needs. The layers are moved one at a time (allocate the larger copy, copy, free the old one), so free memory is lowest while the last
+        // layer is copied: 11 layers have grown by delta and one larger copy exists next to its old one. Nothing else allocates during the copy, so
+        // that moment needs only a small margin; the floor (cuBLAS work space, graph capture) is for after the growth, when 12 deltas are in use.
+        // Charging the floor on top of the transient copy too spilled a 262144-token K/V to host memory at 245760 with about 40 MB missing.
+        const size_t need_copy = delta_per_layer * 11 + peak_one + (128ull << 20);
+        const size_t need_after = delta_per_layer * 12 + std::max<size_t>((128ull << 20), floor_b);
+        const size_t need_grow = getenv("HY4_KV_GROW_OLD_GUARD") && atoi(getenv("HY4_KV_GROW_OLD_GUARD")) != 0 ? need_vram : std::max(need_copy, need_after);
+        if (fr < need_grow) {
+            fprintf(stderr, "[runner] K/V growth %d -> %d needs %.0f MB free on the primary (copy %.0f MB, after %.0f MB), %.0f MB free\n", kv_alloc_pos, target,
+                    need_grow / 1e6, need_copy / 1e6, need_after / 1e6, fr / 1e6);
             kv_spill_to_host();
             return;
         }
