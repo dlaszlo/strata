@@ -878,6 +878,18 @@ public:
                 runner_->ls_graph = ok;
                 std::fprintf(stderr, "[InkCUDA] STRATA_INK_LS_GRAPH=1: layer-split decode step as CUDA graphs per stage %s\n", ok ? "on" : "off (NO_GRAPH, PROF or a card's graph rule)");
             }
+            if (const char* lt = std::getenv("STRATA_INK_LS_TC"); model_.ls_active && lt && lt[0] == '1') {
+                // opt-in, off by default: the tensor-core attention's default rule (FP8 K/V of 65,536+ positions, one-token step, one slot, no drafter) also on a
+                // layer split. Every stage's card must be sm_80+ (the rule checks the first card only). All stages use the first card's key-slice count, so a
+                // global visit is computed as the first card alone computes it (tcattn::splits_pin; STRATA_INK_TC_ATTN_SPLITS still sets that count).
+                bool ok = true;
+                for (int s = 0; s < model_.n_stages; ++s) ok = ok && model_.stage_cc[s] >= 80;
+                runner_->ls_tc = ok;
+                strata::ink::tcattn::splits_pin() = 0;   // (a retry of this loop: read the first card's own count again)
+                if (ok) strata::ink::tcattn::splits_pin() = strata::ink::tcattn::splits_dev(model_.stage_gpu[0]);
+                std::fprintf(stderr, "[InkCUDA] STRATA_INK_LS_TC=1: tensor-core attention rule on the layer split %s (%d key slices on every stage)\n",
+                             ok ? "allowed" : "off: a stage card is below sm_80", strata::ink::tcattn::splits_pin());
+            }
             try {
                 runner_->init(max_slots_, std::max(256, opts.max_ctx), chunk_try, cuda_kvd, kv_offload_mode);
                 break;
