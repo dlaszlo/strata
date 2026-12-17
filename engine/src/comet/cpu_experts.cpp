@@ -262,6 +262,10 @@ void down_group(const Byte* matrix, const HiddenRow* rows, float* out, const Gro
     case 2: down_rows<Q5, 2>(matrix, rows, out, &group); break;
     case 3: down_rows<Q5, 3>(matrix, rows, out, &group); break;
     case 4: down_rows<Q5, 4>(matrix, rows, out, &group); break;
+    // At draft depth five the target verifies the seed and five proposals.
+    // An expert shared across the window still fits a fixed-size reduction.
+    case 5: down_rows<Q5, 5>(matrix, rows, out, &group); break;
+    case 6: down_rows<Q5, 6>(matrix, rows, out, &group); break;
     default: down_rows<Q5, max_expert_tokens>(matrix, rows, out, &group);
     }
 }
