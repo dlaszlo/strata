@@ -63,7 +63,7 @@ public:
     // Count each target expert at most once per verification window.
     // Replacements run between windows, after both device streams joined.
     void begin_decode(int adapt_limit);
-    void before_verify();
+    void before_verify(int remaining);
     void end_decode();
     const PlacementStats& stats() const noexcept;
 

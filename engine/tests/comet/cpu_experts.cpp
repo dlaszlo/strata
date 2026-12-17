@@ -45,6 +45,9 @@ bool grouped(const Bytes& up, const Bytes& down, int type, const float* latent) 
     constexpr int n = strata::comet::max_expert_tokens;
     std::vector<float> x(n*1024), actual(n*22*1024), reference(actual.size());
     int ids[n*22];
+    // At most six packed Q8 experts. Exercise mixed cached, uncached
+    // and GPU-owned slots, including the all-zero activation row.
+    strata::comet::SparseDown cache(0, 16);
     for (int t = 0; t < n; ++t) {
         for (int j = 0; j < 1024; ++j)
             x[t*1024+j] = t == 5 ? 0.f : latent[(j + 173*t)%1024];
@@ -52,14 +55,20 @@ bool grouped(const Bytes& up, const Bytes& down, int type, const float* latent) 
         strata::comet::cpu_experts(up.data(), down.data(), type, x.data() + t*1024,
                                    ids + t*22, 22, reference.data() + t*22*1024);
     }
-    for (int count : {n, 4, 3, 2, 5, 1}) {
+    cache.allow_pack(false);
+    int step = 0;
+    for (int count : {1, 1, 1, 1, 1, 1, 1, 1, 1, 4, n, 4, 3, 2, 5, 1}) {
+        if (step == 2) cache.allow_pack(true);
+        if (step == 10) cache.allow_pack(false);
+        ++step;
         // Preserve GPU-owned slots, including a token with no CPU work.
-        if (count == 5 || count == 1) {
+        if (count == 5) {
             for (int i = 0; i < count*22; ++i)
                 if (i/22 == 2 || i%3 == 0) ids[i] = -1;
         }
         std::fill(actual.begin(), actual.end(), -1.f);
-        strata::comet::cpu_experts_batch(up.data(), down.data(), type, x.data(), ids, count, actual.data());
+        strata::comet::cpu_experts_batch(up.data(), down.data(), type, x.data(), ids, count, actual.data(), &cache);
+        if (step <= 9 && cache.packed()) return false;
         for (int i = 0; i < n*22*1024; ++i) {
             float expected = i/1024 >= count*22 || ids[i/1024] == -1 ? -1.f : reference[i];
             if (std::memcmp(&actual[i], &expected, sizeof(float))) {
@@ -69,6 +78,8 @@ bool grouped(const Bytes& up, const Bytes& down, int type, const float* latent) 
             }
         }
     }
+    if (cache.packed() > 6 || (type == 6 && cache.packed())) return false;
+    std::printf("type %d sparse packed %zu\n", type, cache.packed());
     return true;
 }
 

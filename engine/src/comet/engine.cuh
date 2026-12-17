@@ -546,9 +546,7 @@ struct Engine {
             discard_tentative();
         }
         offered=consumed=0;
-        // Updating the primary cache takes about 100 ms on this machine.
-        // Avoid paying that cost in the final 63 tokens of the request.
-        if (opts.adapt && remaining>=64) placement->before_verify();
+        placement->before_verify(remaining);
         verify[0]=token;
         const int requested=opts.auto_depth ? draft_window.choose(opts.mtp,accepted,proposed) : opts.mtp;
         const int depth=std::min({requested,remaining-1,opts.ctx-pos-1});

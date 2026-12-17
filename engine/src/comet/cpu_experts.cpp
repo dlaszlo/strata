@@ -25,14 +25,18 @@ SOFTWARE.
 #include "cpu_experts.hpp"
 
 #include <algorithm>
+#include <charconv>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <immintrin.h>
 #include <memory>
 #include <stdexcept>
+#include <unordered_map>
 
 namespace strata::comet {
 namespace {
@@ -261,7 +265,155 @@ void down_group(const Byte* matrix, const HiddenRow* rows, float* out, const Gro
     }
 }
 
+// Pack the exact Q8_0 data by four adjacent hidden units. One 128-row
+// tile reads eight complete cache lines for each active group of four.
+struct alignas(64) PackedDown {
+    uint16_t scale[blocks][width];
+    int32_t q[hidden/4][width];
+};
+static_assert(sizeof(PackedDown) == width*blocks*34);
+
+struct ActiveQuads {
+    struct Entry { int index, bytes; };
+    Entry items[hidden/4];
+    int n;
+    bool scan(const HiddenRow& row) {
+        n = 0;
+        for (int j = 0; j < blocks; ++j) {
+            if (!std::isfinite(row.scales[j])) return false;
+            const auto x = row.q[j];
+            unsigned mask = 255u ^ unsigned(_mm256_movemask_ps(_mm256_castsi256_ps(
+                _mm256_cmpeq_epi32(x, _mm256_setzero_si256()))));
+            int32_t v[8];
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(v), x);
+            for (; mask; mask &= mask-1) {
+                const int k = __builtin_ctz(mask);
+                items[n++] = {8*j+k, v[k]};
+            }
+        }
+        return true;
+    }
+};
+
+constexpr int stripe = 128;
+void sparse_down(const PackedDown& p, const HiddenRow& row, const ActiveQuads& list, int off, float* out) {
+    constexpr int m = stripe/8;
+    alignas(64) __m256 acc[8][m]{};
+    for (int i = 0; i < list.n; ++i) {
+        const auto [index, bytes] = list.items[i];
+        const int j = index/8, k = index%8;
+        const auto x = _mm256_set1_epi32(bytes);
+        const auto scale = _mm256_set1_ps(row.scales[j]);
+        for (int v = 0; v < m; ++v) {
+            const auto w = load(p.q[index]+off+8*v);
+            const auto d = _mm256_cvtph_ps(_mm_loadu_si128(
+                reinterpret_cast<const __m128i*>(p.scale[j]+off+8*v)));
+#if defined(__AVXVNNI__)
+            const auto dot = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), x, w);
+#else
+            const auto dot = _mm256_madd_epi16(_mm256_maddubs_epi16(x, w), _mm256_set1_epi16(1));
+#endif
+            acc[k][v] = _mm256_fmadd_ps(_mm256_mul_ps(d, scale), _mm256_cvtepi32_ps(dot), acc[k][v]);
+        }
+    }
+    // Same addition tree as sum8. Each lane now holds eight outputs.
+    for (int v = 0; v < m; ++v) {
+        auto u = [&](int k){ return _mm256_add_ps(acc[k+4][v], acc[k][v]); };
+        const auto result = _mm256_add_ps(_mm256_add_ps(u(0),u(2)), _mm256_add_ps(u(1),u(3)));
+        _mm256_storeu_ps(out+off+8*v, result);
+    }
+}
+
+uint64_t available_ram() {
+    std::ifstream mem("/proc/meminfo");
+    std::string key, unit;
+    uint64_t kib;
+    while (mem >> key >> kib >> unit)
+        if (key == "MemAvailable:") return kib*1024;
+    return 0;
+}
+
 } // namespace
+
+struct SparseDown::Impl {
+    struct Slot {
+        unsigned uses = 0;
+        std::unique_ptr<PackedDown> data;
+    };
+    std::unordered_map<const Byte*, Slot> slots;
+    size_t count = 0, limit = 0;
+    bool admit = true;
+    uint64_t hits = 0, requests = 0;
+    double pack_ms = 0;
+    using Clock = std::chrono::steady_clock;
+
+    const PackedDown* lookup(const Byte* data) {
+        ++requests;
+        auto& slot = slots[data];
+        if (slot.data) {
+            ++hits;
+            return slot.data.get();
+        }
+        // Avoid cold experts and cap initial uploads on short requests.
+        if (!admit || count >= limit || ++slot.uses != 8) return nullptr;
+        if (count%32 == 0 && available_ram() < (13ull<<30)) {
+            limit = count;
+            return nullptr;
+        }
+        const auto start = Clock::now();
+        std::unique_ptr<PackedDown> p(new (std::nothrow) PackedDown);
+        if (!p) {
+            limit = count;
+            return nullptr;
+        }
+        int invalid = 0;
+#pragma omp parallel for schedule(static) reduction(|:invalid)
+        for (int j = 0; j < blocks; ++j) {
+            for (int i = 0; i < width; ++i) {
+                const Byte* w = data + (i*blocks+j)*34;
+                std::memcpy(&p->scale[j][i], w, 2);
+                invalid |= (p->scale[j][i] & 0x7c00) == 0x7c00;
+                for (int k = 0; k < 8; ++k)
+                    std::memcpy(&p->q[8*j+k][i], w+2+4*k, 4);
+            }
+        }
+        pack_ms += std::chrono::duration<double,std::milli>(Clock::now()-start).count();
+        if (invalid) return nullptr;
+        ++count;
+        slot.data = std::move(p);
+        return slot.data.get();
+    }
+};
+
+SparseDown::SparseDown(size_t file_bytes, int limit_mib) {
+    if (limit_mib == -1) {
+        const char* text = std::getenv("STRATA_COMET_SPARSE_MIB");
+        if (!text) return;
+        const char* end = text + std::strlen(text);
+        const auto result = std::from_chars(text, end, limit_mib);
+        if (result.ec != std::errc{} || result.ptr != end)
+            throw std::invalid_argument("invalid STRATA_COMET_SPARSE_MIB");
+    }
+    if (limit_mib < 0 || limit_mib > 8192)
+        throw std::invalid_argument("STRATA_COMET_SPARSE_MIB needs 0..8192");
+    if (!limit_mib) return;
+    // MemAvailable includes reclaimable pages. Reserve the entire GGUF,
+    // 12 GiB free and one GiB for workspaces before admitting any copies.
+    const uint64_t available = available_ram();
+    const uint64_t reserve = file_bytes + (13ull<<30);
+    const uint64_t budget = available > reserve ? available-reserve : 0;
+    impl = std::make_unique<Impl>();
+    impl->limit = std::min<uint64_t>(budget, uint64_t(limit_mib)<<20)/sizeof(PackedDown);
+    std::fprintf(stderr, "comet_sparse limit=%zu expert_bytes=%zu\n", impl->limit, sizeof(PackedDown));
+}
+
+size_t SparseDown::packed() const { return impl ? impl->count : 0; }
+void SparseDown::allow_pack(bool enable) { if (impl) impl->admit = enable; }
+SparseDown::~SparseDown() {
+    if (impl)
+        std::fprintf(stderr, "comet_sparse packed=%zu hits=%llu requests=%llu pack_ms=%.3f\n",
+                     impl->count, (unsigned long long)impl->hits, (unsigned long long)impl->requests, impl->pack_ms);
+}
 
 void stage_experts(const void* up, const void* down, size_t up_bytes, size_t down_bytes,
                    const int* ids, int count, unsigned char* dst) {
@@ -318,7 +470,7 @@ void cpu_experts(const void* up, const void* down, int down_type, const float* l
 }
 
 void cpu_experts_batch(const void* up, const void* down, int down_type, const float* latent,
-                       const int* ids, int tokens, float* outputs) {
+                       const int* ids, int tokens, float* outputs, SparseDown* cache) {
     if (tokens < 1 || tokens > max_expert_tokens || (down_type != q5_0 && down_type != q8_0) ||
         !up || !down || !latent || !ids || !outputs)
         throw std::invalid_argument("invalid Comet CPU expert tile");
@@ -349,6 +501,19 @@ void cpu_experts_batch(const void* up, const void* down, int down_type, const fl
     // later layers and tiles on the same calling thread.
     thread_local std::unique_ptr<HiddenRow[]> storage(new HiddenRow[max_expert_tokens*selected]);
     HiddenRow* rows = storage.get();
+    const PackedDown* packed[max_expert_tokens*selected];
+    bool sparse = false;
+    ActiveQuads* active = nullptr;
+    if (cache && cache->impl && (cache->impl->admit || cache->impl->count) && down_type == q8_0) {
+        for (int i = 0; i < count; ++i) {
+            packed[i] = cache->impl->lookup(static_cast<const Byte*>(down) + groups[i].id*sizeof(PackedDown));
+            sparse |= packed[i] != nullptr;
+        }
+        if (sparse) {
+            thread_local std::unique_ptr<ActiveQuads[]> scratch(new ActiveQuads[max_expert_tokens*selected]);
+            active = scratch.get();
+        }
+    }
 #pragma omp parallel
     {
 #pragma omp for schedule(dynamic, 8)
@@ -368,13 +533,38 @@ void cpu_experts_batch(const void* up, const void* down, int down_type, const fl
             for (int k = 0; k < g.count; ++k)
                 store_hidden(rows[g.slot[k]], block, values[k]);
         }
+        if (sparse) {
+#pragma omp for schedule(static)
+            for (int i = 0; i < count; ++i) {
+                if (!packed[i]) continue;
+                const auto& g = groups[i];
+                for (int k = 0; k < g.count; ++k)
+                    if (!active[g.slot[k]].scan(rows[g.slot[k]])) packed[i] = nullptr;
+            }
+#pragma omp for schedule(dynamic, 1) nowait
+            for (int i = 0; i < count*width; i += stripe) {
+                const int idx = i/width, off = i%width;
+                const auto& g = groups[idx];
+                if (packed[idx]) {
+                    for (int k = 0; k < g.count; ++k) {
+                        const int s = g.slot[k];
+                        sparse_down(*packed[idx], rows[s], active[s], off, outputs+s*width);
+                    }
+                } else {
+                    const auto* p = static_cast<const Byte*>(down) + (g.id*width+off)*blocks*34;
+                    for (int j = 0; j < stripe; j += 16)
+                        down_group<false>(p+j*blocks*34, rows, outputs+off+j, g);
+                }
+            }
+        } else {
 #pragma omp for schedule(dynamic, 8) nowait
-        for (int i = 0; i < count*width; i += 16) {
-            const Group& g = groups[i / width];
-            const int offset = (g.id*width + i % width)*blocks;
-            const auto* p = static_cast<const Byte*>(down);
-            if (down_type == q5_0) down_group<true>(p + offset*22, rows, outputs + i%width, g);
-            else down_group<false>(p + offset*34, rows, outputs + i%width, g);
+            for (int i = 0; i < count*width; i += 16) {
+                const Group& g = groups[i / width];
+                const int offset = (g.id*width + i % width)*blocks;
+                const auto* p = static_cast<const Byte*>(down);
+                if (down_type == q5_0) down_group<true>(p + offset*22, rows, outputs + i%width, g);
+                else down_group<false>(p + offset*34, rows, outputs + i%width, g);
+            }
         }
     }
     if (auto* stats = column_stats())
