@@ -1312,6 +1312,7 @@ struct ColdStore {
     int fd = -1;
 #endif
     int io_mode = 0;  // 0 = direct (O_DIRECT / FILE_FLAG_NO_BUFFERING), 1 = buffered, 2 = buffered + POSIX_FADV_DONTNEED
+    uint64_t file_size = 0;  // size of the file when it was opened: a read may come back short only past this point
     size_t slot_bytes = 0;
     size_t sector_align = 4096;
     int nslots = 0;
@@ -1363,8 +1364,13 @@ struct ColdStore {
     }
 
     // job_read: issued for a CPU expert job (the slot scheduler), not for read_ranges_async
+    // Every byte of [off, off + len) that lies inside the file must arrive, or the read fails (logged, false): weights that were
+    // not read must never reach the computation as zeros. Only a tail past the end of the file may be missing: a request is
+    // rounded up to the I/O alignment, so the last body of a file that is not padded to it ends before the request does; that
+    // tail is padding and is set to zero. set_cold checks that every cold body ends inside the file.
     bool read_chunk(uint64_t off, uint8_t* dst, size_t len, bool job_read) {
         if (injected_failure(job_read)) return false;
+        const size_t need = off >= file_size ? 0 : (size_t)std::min<uint64_t>((uint64_t)len, file_size - off);
         size_t got = 0;
 #ifdef _WIN32
         HANDLE ev = CreateEventA(nullptr, TRUE, FALSE, nullptr);
@@ -1398,7 +1404,6 @@ struct ColdStore {
         }
         if (ev) CloseHandle(ev);
         if (!ok) return false;
-        if (got < len) std::memset(dst + got, 0, len - got);
 #else
         while (got < len) {
             const ssize_t n = ::pread(fd, dst + got, len - got, (off_t)(off + got));
@@ -1409,9 +1414,15 @@ struct ColdStore {
             if (n == 0) break;
             got += (size_t)n;
         }
-        if (got < len) std::memset(dst + got, 0, len - got);
         if (io_mode == 2) posix_fadvise(fd, (off_t)off, (off_t)len, POSIX_FADV_DONTNEED);
 #endif
+        if (got < need) {
+            short_reads.fetch_add(1, std::memory_order_relaxed);
+            std::fprintf(stderr, "[cpuexp] cold: short read of the .strata file at offset %llu: wanted %zu bytes, got %zu\n",
+                         (unsigned long long)off, need, got);
+            return false;
+        }
+        if (got < len) std::memset(dst + got, 0, len - got);
         const int64_t t = now_ns();
         int64_t prev = last_done_ns.load(std::memory_order_relaxed);
         while (prev < t && !last_done_ns.compare_exchange_weak(prev, t, std::memory_order_relaxed)) {}
@@ -1433,6 +1444,11 @@ struct ColdStore {
             h = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, fl, nullptr);
         }
         if (h == INVALID_HANDLE_VALUE) { e = "cannot open " + path + " for cold reads"; return false; }
+        {
+            LARGE_INTEGER sz{};
+            if (!GetFileSizeEx(h, &sz)) { CloseHandle(h); h = INVALID_HANDLE_VALUE; e = "cannot get the size of " + path; return false; }
+            file_size = (uint64_t)sz.QuadPart;
+        }
         {
             FILE_STORAGE_INFO fsi{};
             if (GetFileInformationByHandleEx(h, FileStorageInfo, &fsi, sizeof(fsi))) {
@@ -1456,6 +1472,11 @@ struct ColdStore {
         }
         if (fd < 0) fd = ::open(path.c_str(), O_RDONLY);
         if (fd < 0) { e = "cannot open " + path + " for cold reads"; return false; }
+        {
+            const off_t sz = ::lseek(fd, 0, SEEK_END);
+            if (sz < 0) { e = "cannot get the size of " + path; return false; }
+            file_size = (uint64_t)sz;
+        }
         if (posix_memalign((void**)&mem, 4096, slot_bytes * (size_t)nslots) != 0) { mem = nullptr; e = "cannot allocate the cold-expert cache"; return false; }
         std::memset(mem, 0, slot_bytes * (size_t)nslots);
 #endif
@@ -2884,6 +2905,17 @@ bool CpuExperts::Impl::set_cold(const std::vector<std::vector<bool>>& cold, std:
         for (Rec& r : recs)
             if (r.cold) r = Rec();
         return false;
+    }
+    // a read may stop at the end of the file (ColdStore::read_chunk), so a body must not reach past it
+    for (size_t i = 0; i < recs.size(); ++i) {
+        const Rec& r = recs[i];
+        if (r.cold && r.file_off + r.body_bytes > cs->file_size) {
+            err = "cold expert body ends past the end of the file: layer " + std::to_string(i / E) + " expert " + std::to_string(i % E);
+            cs.reset();
+            for (Rec& c : recs)
+                if (c.cold) c = Rec();
+            return false;
+        }
     }
 #ifdef _WIN32
     const char* iostr = cs->io_mode == 0 ? "NO_BUFFERING+OVERLAPPED" : "buffered+OVERLAPPED";
