@@ -627,7 +627,11 @@ inline bool tc_attn_dev_ok() {
 
 // Slices per KV head for the card in use: 8 heads x nsp blocks = two full waves of the resident blocks (2 per SM), so no wave is left part empty
 // (5090, 170 SMs: 85 slices = 680 blocks; 5070, 48 SMs: 24). STRATA_INK_TC_ATTN_SPLITS=<n> (16..96) overrides it for the A/B runs.
+// A layer split with the rule on (STRATA_INK_LS_TC=1, ink_cuda_backend.cu) pins every stage to the first card's slice count: the keys of a global visit are then cut
+// the same way on whichever card owns it, and the split computes what the first card alone computes (same slices, same merge). 0 = per card, the default.
+inline int& splits_pin() { static int v = 0; return v; }
 inline int splits_dev(int dev) {
+    if (splits_pin() > 0) return splits_pin();
     static int per_dev[16] = {};
     if (dev < 0 || dev >= 16) dev = 0;
     if (per_dev[dev] == 0) {
@@ -667,10 +671,12 @@ inline void launch_one(cudaStream_t st, const float* q, const float* rel, const 
                        const float* tk, const float* tv, const uint8_t* anc, const uint8_t* dep, int anc_stride, int chain_k, int flags, float* pm, float* pl, float* po, int M,
                        int rows_per_cta, int nslab) {
     constexpr size_t kSmem = sizeof(TcSmem<NBUF>);
-    static bool attr = false;
-    if (!attr) {
+    static bool attr[16] = {};   // the attribute belongs to the device it was set on (a layer split launches this on more than one card)
+    int adev = 0;
+    if (cudaGetDevice(&adev) != cudaSuccess || adev < 0 || adev >= 16) { (void)cudaGetLastError(); adev = 0; }
+    if (!attr[adev]) {
         cudaFuncSetAttribute(k_ink_attn_tc<FMT, NBUF, D>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kSmem);
-        attr = true;
+        attr[adev] = true;
     }
     const int nsp = splits_cur();
     const dim3 grid(kInkKVHeads, nsp + 1, (M + rows_per_cta - 1) / rows_per_cta);

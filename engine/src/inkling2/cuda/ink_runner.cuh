@@ -3182,9 +3182,12 @@ struct InkCudaRunner {
     // The 0.2.26 default rule of the tensor-core attention (ink_attn_tc.cuh, tcattn::kRuleMinCtx): the one-token step of an FP8 K/V, on a card whose set does not carry TC_ATTN, not COMPACT, one slot, sm_80+, no
     // drafter loaded (tc_rule_block: set by the backend when it is). The kernel call itself checks the K/V capacity (65536 positions or more) and the step (M == 1, no tree).
     bool tc_rule_block = false;
+    // STRATA_INK_LS_TC=1 (read by the backend, off by default): the rule also on a layer split, every stage's card sm_80+, all stages on the first card's slice count
+    // (tcattn::splits_pin). Each stage launches it on its own stream, K/V and partial buffers (bind_stage), as one card does.
+    bool ls_tc = false;
     int tc_rule_cc8 = -1;   // -1 unknown, 0 no, 1 yes: the primary card is sm_80 or newer (asked once)
     bool tc_rule_possible() {
-        if (tc_rule_block || !tcattn::rule_env_on() || kv_dtype != InkKvDtype::FP8 || max_slots != 1 || m.ls_active || m.ep2_active) return false;
+        if (tc_rule_block || !tcattn::rule_env_on() || kv_dtype != InkKvDtype::FP8 || max_slots != 1 || (m.ls_active && !ls_tc) || m.ep2_active) return false;
         const Sm120Cfg& c = sm120_cfg(m.primary_gpu);
         if (c.tc_attn || c.compact) return false;
         if (tc_rule_cc8 < 0) {
