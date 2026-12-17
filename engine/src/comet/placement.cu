@@ -374,6 +374,7 @@ struct PromptWork {
 
 struct Placement::Impl {
     Model& model;
+    SparseDown sparse{model.file.file_size()};
     PlacementStats stats;
     std::unique_ptr<PromptWork<expert_detail::Job>> prompt;
     std::unique_ptr<PromptWork<expert_detail::TensorJob>> tensor_prompt;
@@ -696,7 +697,7 @@ struct Placement::Impl {
                             cpu.count == selected ? outputs : cpu_rows);
                 if (cpu.count != selected) cpu.scatter(cpu_rows, outputs);
             } else if (picks[host]) {
-                cpu_experts_batch(b.up.host, b.down.host, b.down.type, latent, tile_ids, tokens, outputs);
+                cpu_experts_batch(b.up.host, b.down.host, b.down.type, latent, tile_ids, tokens, outputs, &sparse);
             }
             for (int d = 0; d < host; ++d)
                 if (picks[d]) cards[d].finish(batches[d], tokens, outputs);
@@ -742,9 +743,11 @@ void Placement::begin_decode(int limit) {
     impl_->windows=0;
     impl_->adapt_limit=limit;
 }
-void Placement::before_verify() {
+void Placement::before_verify(int remaining) {
     require_restored();
-    impl_->before_verify();
+    // Keep serving hits but avoid building a cold cache on short requests.
+    impl_->sparse.allow_pack(remaining >= 256);
+    if (impl_->adapt_limit && remaining >= 64) impl_->before_verify();
 }
 void Placement::end_decode() { impl_->adapt_limit=0; }
 void Placement::reset_loans() { impl_->reset_loans(); }

@@ -1,5 +1,6 @@
 #pragma once
 #include <cstddef>
+#include <memory>
 
 namespace strata::comet {
 
@@ -17,7 +18,21 @@ void cpu_experts(const void* up, const void* down, int down_type, const float* l
 // Token-major tile. ids and outputs have 22 slots per token. A -1 ID
 // leaves its output slot untouched for a GPU-resident expert.
 inline constexpr int max_expert_tokens = 16;
+// Per-placement, single-caller cache. Pointers into the immutable model
+// mapping must stay valid for the lifetime of the cache.
+class SparseDown {
+public:
+    explicit SparseDown(size_t file_bytes, int limit_mib = -1);
+    ~SparseDown();
+    void allow_pack(bool enable);
+    size_t packed() const;
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl;
+    friend void cpu_experts_batch(const void*, const void*, int, const float*,
+                                  const int*, int, float*, SparseDown*);
+};
 void cpu_experts_batch(const void* up, const void* down, int down_type, const float* latent,
-                       const int* ids, int tokens, float* outputs);
+                       const int* ids, int tokens, float* outputs, SparseDown* cache = nullptr);
 
 } // namespace strata::comet
