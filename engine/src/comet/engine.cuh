@@ -32,7 +32,7 @@ struct Arena {
 };
 
 struct Options {
-    bool server=false, time_decode=false;
+    bool server=false, time_decode=false, hold=false;
     std::string model, trace, routes, profile;
     PromptOptions prompt;
     int retune=0;
@@ -58,6 +58,7 @@ struct Options {
             };
             if (key=="--time-prefill") prompt.timing=toggle();
             else if (key=="--time-decode") time_decode=toggle();
+            else if (key=="--hold") hold=toggle();
             else if (key=="--layer-span") prompt.span=number(val);
             else if (key=="--tc-dense") prompt.dense=toggle();
             else if (key=="--tc-moe") prompt.moe=toggle();
@@ -93,6 +94,7 @@ struct Options {
              (!profile.empty() && std::filesystem::equivalent(routes,profile))))
             throw std::invalid_argument("route output aliases an input file");
         if (time_decode && !server) throw std::invalid_argument("--time-decode needs --serve");
+        if (hold && !server) throw std::invalid_argument("--hold needs --serve");
         if (batch_verify>1 || (batch_verify && (!mtp || prefill<mtp+1)))
             throw std::invalid_argument("--batch-verify 1 needs --mtp and enough --prefill rows for verification");
         if (prompt.enabled() && (!server || prefill<96))
@@ -129,7 +131,7 @@ struct Engine {
     float* saved_hidden=nullptr;
     std::vector<int> saved_prompt, history;
     std::vector<float> saved_logits;
-    bool valid=false;
+    bool valid=false, boundary_valid=false;
     float* previous=arena.allocate(4096*4);
     float* chain=arena.allocate(4096*4);
     std::array<int,4> verify{};
@@ -203,6 +205,7 @@ struct Engine {
         if (reader.joinable()) reader.join();
     }
     void reset() {
+        valid=boundary_valid=false;
         placement->reset_loans();
         pos=offered=consumed=accepted=rejected=proposed=0;
         check(cudaMemset(previous,0,4096*4));
@@ -388,7 +391,9 @@ struct Engine {
             discard_tentative();
             return history.size();
         }
-        if (can_reuse && extends(saved_prompt)) {
+        // A cancelled append may have overwritten the live state, but it
+        // cannot touch earlier KV rows or the saved recurrent boundary.
+        if ((can_reuse || (opts.hold && boundary_valid)) && extends(saved_prompt)) {
             consumed=offered=0;
             pos=int(saved_prompt.size());
             for (int i=0;i<88;i++)
@@ -405,14 +410,17 @@ struct Engine {
         timing={};
         if (opts.prompt.enabled()) decode_start=placement->stats();
         if (!saved_hidden) return;
+        boundary_valid=false;
         for (int i=0;i<88;i++)
             if (state[i]) copy(boundary[i],state[i],state_size);
         copy(saved_hidden,previous,4096);
         if (last!=saved_logits.data()) saved_logits.assign(last,last+131072);
         saved_prompt=history=prompt;
+        boundary_valid=true;
     }
     void finish(bool ok) {
         valid=ok && saved_hidden && history.size()==size_t(pos);
+        if (!ok) boundary_valid=false;
         if (opts.time_decode) {
             using Ms=std::chrono::duration<double,std::milli>;
             std::fprintf(stderr,"comet_phases cycles=%d rows=%d drafts=%d draft_ms=%.3f verify_ms=%.3f"

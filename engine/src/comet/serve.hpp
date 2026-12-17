@@ -19,6 +19,10 @@ namespace pipe {
 
 constexpr int vocabulary = 131072;
 
+struct RequestStopped : std::runtime_error {
+    RequestStopped() : std::runtime_error("request stopped") {}
+};
+
 struct Sampling {
     double temperature = 0;
     int top_k = 0;
@@ -29,6 +33,7 @@ struct Sampling {
 
 struct Request {
     int limit = 0;
+    int hold_after = 0, hold_end = -1;
     Sampling sampling;
     std::vector<int> prompt;
 };
@@ -70,7 +75,7 @@ inline void set_sampling(Sampling& sampling, std::string_view key, std::string_v
     if (key == "min_p") sampling.min_p = number;
 }
 
-inline Request parse_request(std::istream& fields, int capacity) {
+inline Request parse_request(std::istream& fields, int capacity, bool supports_hold=false) {
     Request request;
     std::string argument;
     if (!(fields >> argument)) throw std::invalid_argument("GEN needs a token limit and a prompt");
@@ -80,6 +85,17 @@ inline Request parse_request(std::istream& fields, int capacity) {
         const std::string_view word(argument);
         const auto equal = word.find('=');
         if (equal != std::string_view::npos) {
+            if (supports_hold && word.substr(0, equal) == "hold") {
+                const auto value = word.substr(equal + 1);
+                const auto colon = value.find(':');
+                if (request.hold_after || colon == std::string_view::npos)
+                    throw std::invalid_argument("invalid hold");
+                request.hold_after = parse_number<int>(value.substr(0, colon), "hold count");
+                request.hold_end = parse_number<int>(value.substr(colon + 1), "hold end");
+                if (request.hold_after <= 0 || request.hold_end < 0 || request.hold_end >= vocabulary)
+                    throw std::invalid_argument("invalid hold");
+                continue;
+            }
             set_sampling(request.sampling, word.substr(0, equal), word.substr(equal + 1));
             continue;
         }
@@ -175,7 +191,7 @@ inline auto elapsed_ms(Clock::time_point from) {
 }
 
 template<class Engine>
-void run_request(Engine& engine, const Request& request, std::ostream& out) {
+void run_request(Engine& engine, const Request& request, std::ostream& out, bool supports_hold=false) {
     const auto prefill_start = Clock::now();
     Sampler sampler(request.sampling);
     const float* logits = nullptr;
@@ -196,6 +212,7 @@ void run_request(Engine& engine, const Request& request, std::ostream& out) {
     const auto prefill_ms = elapsed_ms(prefill_start);
     const auto decode_start = Clock::now();
     int generated = 0, predicted = 0, matched = 0;
+    bool holding = request.hold_after > 0;
     const char* finish = "length";
     while (generated < request.limit) {
         const int chosen = sampler.select(logits);
@@ -214,7 +231,23 @@ void run_request(Engine& engine, const Request& request, std::ostream& out) {
             finish = "eos";
             break;
         }
-        if (generated < request.limit) logits = engine.advance(chosen, request.limit - generated);
+        if (chosen == request.hold_end) holding = false;
+        if (generated == request.limit) break;
+        // As at the normal token limit, the last emitted token is the
+        // first new input on continuation. Never commit a speculative row.
+        if (holding && generated == request.hold_after) {
+            finish = "hold";
+            break;
+        }
+        try {
+            logits = engine.advance(chosen, request.limit - generated);
+        } catch (const RequestStopped&) {
+            // advance polls before modifying state. A stop in prefill or a
+            // computation error must never publish a partially written tile.
+            if (!supports_hold) throw;
+            finish = "stop";
+            break;
+        }
     }
     engine.finish(std::string_view(finish) != "nonfinite");
     const auto decode_ms = elapsed_ms(decode_start);
@@ -227,9 +260,10 @@ void run_request(Engine& engine, const Request& request, std::ostream& out) {
 
 template<class Engine>
 void serve(Engine& engine, int capacity, std::istream& in = std::cin, std::ostream& out = std::cout,
-           bool supports_stop = false) {
+           bool supports_stop = false, bool supports_hold = false) {
     if (capacity <= 0) throw std::invalid_argument("Comet context capacity must be positive");
-    out << "READY " << capacity << (supports_stop ? " stop" : "") << std::endl;
+    out << "READY " << capacity << (supports_stop ? " stop" : "")
+        << (supports_hold ? " hold" : "") << std::endl;
     for (std::string line; std::getline(in, line);) {
         std::istringstream fields(line);
         std::string command;
@@ -237,7 +271,7 @@ void serve(Engine& engine, int capacity, std::istream& in = std::cin, std::ostre
         if (command == "QUIT") return;
         try {
             if (command != "GEN") throw std::invalid_argument("unknown command " + command);
-            pipe::run_request(engine, pipe::parse_request(fields, capacity), out);
+            pipe::run_request(engine, pipe::parse_request(fields, capacity, supports_hold), out, supports_hold);
         } catch (const std::exception& error) {
             std::string message(error.what());
             std::replace(message.begin(), message.end(), '\n', ' ');

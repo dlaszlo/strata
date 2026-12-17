@@ -71,6 +71,46 @@ void test_long_prompt() {
     }
 }
 
+void test_hold() {
+    StubEngine engine;
+    std::istringstream input(
+        "GEN 3 hold=1:13 42\n"  // Hold before advancing token 5.
+        "STOP\n"                // Closing the generator may queue a late STOP.
+        "GEN 3 hold=1:5 42\n"   // End marker disarms the hold at the boundary.
+        "GEN 3 hold=2:13 42\n"  // EOS takes precedence.
+        "GEN 1 hold=1:13 42\n"  // No continuation room.
+        "GEN 3 hold=0:13 42\nGEN 3 hold=2:131072 42\n"
+        "GEN 3 hold=2:13 hold=3:13 42\nGEN 3 hold=2 42\nQUIT\n");
+    std::ostringstream out;
+    serve(engine, 4, input, out, true, true);
+    auto text = out.str();
+    require(text.starts_with("READY 4 stop hold\n"), "hold negotiation");
+    require(text.find(" hold 1 1 0\n") != std::string::npos, "hold finish and counts");
+    const auto first = text.find(" eos 1 2 0\n");
+    require(first != std::string::npos && text.find(" eos 1 2 0\n", first+1) != std::string::npos,
+            "end marker and EOS");
+    require(text.find(" length 1 1 0\n") != std::string::npos, "limit should win at hold");
+    require(engine.resets == 4 && engine.input == std::vector{42,42,5,42,5,42}, "advanced past hold");
+    std::istringstream lines(text);
+    int errors = 0;
+    for (std::string line; std::getline(lines, line);)
+        errors += line == "ERR invalid hold";
+    require(errors == 4, "invalid hold accepted");
+}
+
+void test_decode_stop() {
+    struct Interruptible : StubEngine {
+        bool committed = false;
+        const float* advance(int, int) { throw pipe::RequestStopped{}; }
+        void finish(bool ok) { committed = ok; }
+    } engine;
+    std::istringstream input("GEN 3 42\nQUIT\n");
+    std::ostringstream out;
+    serve(engine, 4, input, out, true, true);
+    require(engine.committed && out.str().find(" stop 1 1 0\n") != std::string::npos, "decode stop");
+    require(engine.input == std::vector{42}, "stop advanced the emitted token");
+}
+
 void test_sampler() {
     std::vector<float> logits(pipe::vocabulary, -100);
     logits[9] = 3;
@@ -95,6 +135,8 @@ void test_sampler() {
 int main() {
     try {
         test_pipe();
+        test_hold();
+        test_decode_stop();
         test_long_prompt();
         test_sampler();
     } catch (const std::exception& error) {
