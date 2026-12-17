@@ -47,7 +47,7 @@ bool grouped(const Bytes& up, const Bytes& down, int type, const float* latent, 
     int ids[n*22];
     // At most six packed experts. Exercise mixed cached, uncached
     // and GPU-owned slots, including the all-zero activation row.
-    strata::comet::SparseDown cache(0, 16, q5_hits);
+    strata::comet::SparseDown cache(0, 16, q5_hits, 1);
     for (int t = 0; t < n; ++t) {
         for (int j = 0; j < 1024; ++j)
             x[t*1024+j] = t == 5 ? 0.f : latent[(j + 173*t)%1024];
@@ -81,6 +81,26 @@ bool grouped(const Bytes& up, const Bytes& down, int type, const float* latent, 
     const bool enabled = type == 8 || q5_hits == 8;
     if (cache.capacity() > 6 || cache.packed() != (enabled ? cache.capacity() : 0)) return false;
     std::printf("type %d sparse packed %zu\n", type, cache.packed());
+    if (cache.packed()) {
+        const int stride = type == 6 ? 22 : 34;
+        // First admitted expert is 21. A GPU promotion releases its slot.
+        // A second notification must be harmless. Refill with the expert
+        // selected by slot 6, which was previously outside the cache.
+        const auto* source = down.data()+21*1024*76*stride;
+        const auto old = cache.packed();
+        cache.promoted(source);
+        cache.promoted(source);
+        if (cache.packed()+1 != old) return false;
+        std::fill_n(ids, 22, -1);
+        ids[6] = (21+6*7)%22;
+        cache.allow_pack(true);
+        for (int j=0; j<8; ++j) {
+            std::fill_n(actual.data(), 22*1024, -1.f);
+            strata::comet::cpu_experts_batch(up.data(), down.data(), type, x.data(), ids, 1, actual.data(), &cache);
+            if (std::memcmp(actual.data()+6*1024, reference.data()+6*1024, 1024*sizeof(float))) return false;
+        }
+        if (cache.packed() != old) return false;
+    }
     return true;
 }
 

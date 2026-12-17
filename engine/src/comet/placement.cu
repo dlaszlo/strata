@@ -400,6 +400,7 @@ struct Placement::Impl {
 
     Impl(Model& model_, int cache_mib, int peer_mib, const std::string& profile,
          const std::vector<KvPlane>& planes, int prompt_capacity, bool tensor, bool timing) : model(model_) {
+        sparse.allow_pack(false);
         Restore restore;
         if (cache_mib < 0 || peer_mib < 0) throw std::invalid_argument("negative Comet cache budget");
         size_t left[] = {size_t(cache_mib)*mib, size_t(peer_mib)*mib};
@@ -636,6 +637,7 @@ struct Placement::Impl {
                 check(cudaStreamSynchronize(stream),"publish replacement");
                 physical[src]=Byte(address);
                 where[src]=Byte(d);
+                sparse.promoted(static_cast<const Byte*>(b.down.host)+src*down);
                 ++stats.replacements;
                 stats.replacement_bytes+=up+down;
             }
@@ -749,7 +751,12 @@ void Placement::before_verify(int remaining) {
     impl_->sparse.allow_pack(remaining >= 256);
     if (impl_->adapt_limit && remaining >= 64) impl_->before_verify();
 }
-void Placement::end_decode() { impl_->adapt_limit=0; }
+void Placement::end_decode() {
+    impl_->adapt_limit=0;
+    // Compact prefill also uses host batches. Never inherit a previous
+    // response's admission policy. Existing packed weights remain usable.
+    impl_->sparse.allow_pack(false);
+}
 void Placement::reset_loans() { impl_->reset_loans(); }
 void Placement::reserve_kv(size_t used) { impl_->reserve_kv(used); }
 void Placement::require_restored() const {

@@ -37,6 +37,7 @@ SOFTWARE.
 #include <memory>
 #include <stdexcept>
 #include <unordered_map>
+#include <vector>
 
 namespace strata::comet {
 namespace {
@@ -376,6 +377,9 @@ struct SparseDown::Impl {
         std::unique_ptr<PackedDown> data;
     };
     std::unordered_map<const Byte*, Slot> slots;
+    std::vector<std::unique_ptr<PackedDown>> spare;
+    bool recycle = false;
+    uint64_t released = 0, reused = 0;
     size_t count = 0, limit = 0;
     bool admit = true;
     uint64_t hits = 0, requests = 0;
@@ -396,12 +400,19 @@ struct SparseDown::Impl {
         // Q5 costs less to read directly. A higher threshold leaves
         // more slots available for Q8 without increasing the RAM cap.
         if (!admit || count >= limit || ++slot.uses != (q5 ? q5_threshold : 8u)) return nullptr;
-        if (count%32 == 0 && available_ram() < (13ull<<30)) {
+        if (spare.empty() && count%32 == 0 && available_ram() < (13ull<<30)) {
             limit = count;
             return nullptr;
         }
         const auto start = Clock::now();
-        std::unique_ptr<PackedDown> p(new (std::nothrow) PackedDown);
+        std::unique_ptr<PackedDown> p;
+        if (spare.empty()) {
+            p.reset(new (std::nothrow) PackedDown);
+        } else {
+            p = std::move(spare.back());
+            spare.pop_back();
+            ++reused;
+        }
         if (!p) {
             limit = count;
             return nullptr;
@@ -416,9 +427,12 @@ struct SparseDown::Impl {
     }
 };
 
-SparseDown::SparseDown(size_t file_bytes, int limit_mib, int q5_hits) {
+SparseDown::SparseDown(size_t file_bytes, int limit_mib, int q5_hits, int recycle) {
     if (limit_mib == -1) limit_mib = sparse_setting("STRATA_COMET_SPARSE_MIB");
     if (q5_hits == -1) q5_hits = sparse_setting("STRATA_COMET_SPARSE_Q5_HITS");
+    if (recycle == -1) recycle = sparse_setting("STRATA_COMET_SPARSE_RECYCLE");
+    if (recycle < 0 || recycle > 1 || (recycle && !limit_mib))
+        throw std::invalid_argument("STRATA_COMET_SPARSE_RECYCLE needs 0 or 1 and an enabled sparse cache");
     if (q5_hits < 0 || q5_hits > 65535 || (q5_hits && !limit_mib))
         throw std::invalid_argument("STRATA_COMET_SPARSE_Q5_HITS needs 0..65535 and an enabled sparse cache");
     if (limit_mib < 0 || limit_mib > 8192)
@@ -432,11 +446,25 @@ SparseDown::SparseDown(size_t file_bytes, int limit_mib, int q5_hits) {
     impl = std::make_unique<Impl>();
     impl->q5_threshold = unsigned(q5_hits);
     impl->limit = std::min<uint64_t>(budget, uint64_t(limit_mib)<<20)/sizeof(PackedDown);
+    impl->recycle = recycle;
+    if (recycle) impl->spare.reserve(impl->limit);
     std::fprintf(stderr, "comet_sparse limit=%zu expert_bytes=%zu\n", impl->limit, sizeof(PackedDown));
 }
 
 size_t SparseDown::packed() const { return impl ? impl->count : 0; }
 size_t SparseDown::capacity() const { return impl ? impl->limit : 0; }
+void SparseDown::promoted(const void* down) {
+    if (!impl || !impl->recycle) return;
+    const auto it = impl->slots.find(static_cast<const Byte*>(down));
+    if (it == impl->slots.end()) return;
+    if (it->second.data) {
+        impl->spare.push_back(std::move(it->second.data));
+        --impl->count;
+        ++impl->released;
+    }
+    // If evicted from the GPU later, start its admission history afresh.
+    impl->slots.erase(it);
+}
 void SparseDown::allow_pack(bool enable) { if (impl) impl->admit = enable; }
 SparseDown::~SparseDown() {
     if (impl)
@@ -446,6 +474,10 @@ SparseDown::~SparseDown() {
         std::fprintf(stderr, "comet_sparse_q5 threshold=%u packed=%llu hits=%llu requests=%llu\n",
                      impl->q5_threshold, (unsigned long long)impl->q5_packed,
                      (unsigned long long)impl->q5_hits, (unsigned long long)impl->q5_requests);
+    if (impl && impl->recycle)
+        std::fprintf(stderr, "comet_sparse_recycle released=%llu reused=%llu spare=%zu allocated=%zu\n",
+                     (unsigned long long)impl->released, (unsigned long long)impl->reused,
+                     impl->spare.size(), impl->count + impl->spare.size());
 }
 
 void stage_experts(const void* up, const void* down, size_t up_bytes, size_t down_bytes,

@@ -407,7 +407,7 @@ struct Engine {
     // keep the last prompt boundary as well as the live committed suffix.
     size_t begin(const std::vector<int>& prompt,const float*& cached) {
         placement->require_restored();
-        if (opts.adapt) placement->end_decode();
+        placement->end_decode();
         auto extends=[&](const std::vector<int>& prefix) {
             return !prefix.empty() && prompt.size()>=prefix.size() &&
                    std::equal(prefix.begin(),prefix.end(),prompt.begin());
