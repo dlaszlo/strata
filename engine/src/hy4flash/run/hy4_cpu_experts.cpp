@@ -1330,7 +1330,34 @@ struct ColdStore {
         return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
     }
 
+    // STRATA_HY4_COLD_FAIL_AT=<n>[,<n>...] (debug): the cold reads (counted from 1 over the process) that report a failure
+    // without reading, to test what the engine does after a failed read
+    static bool injected_failure() {
+        static const std::vector<uint64_t> at = [] {
+            std::vector<uint64_t> v;
+            if (const char* e = std::getenv("STRATA_HY4_COLD_FAIL_AT"))
+                for (const char* p = e; *p;) {
+                    char* end = nullptr;
+                    const unsigned long long n = std::strtoull(p, &end, 10);
+                    if (end == p) break;
+                    if (n) v.push_back(n);
+                    p = *end == ',' ? end + 1 : end;
+                }
+            return v;
+        }();
+        if (at.empty()) return false;
+        static std::atomic<uint64_t> calls{0};
+        const uint64_t k = calls.fetch_add(1) + 1;
+        for (uint64_t n : at)
+            if (n == k) {
+                std::fprintf(stderr, "[cpuexp] STRATA_HY4_COLD_FAIL_AT: cold read %llu reports a failure\n", (unsigned long long)k);
+                return true;
+            }
+        return false;
+    }
+
     bool read_chunk(uint64_t off, uint8_t* dst, size_t len) {
+        if (injected_failure()) { err.store(true); return false; }
         size_t got = 0;
 #ifdef _WIN32
         HANDLE ev = CreateEventA(nullptr, TRUE, FALSE, nullptr);
