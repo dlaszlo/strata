@@ -8379,11 +8379,16 @@ int main(int argc, char** argv) {
             bool remote = false;
             for (const int r : o.expert_cache_remote) remote = remote || r > 0;
             const bool asked = ev != nullptr && ev[0] != '\0' ? ev[0] != '0' : o.kv_grow;
+            // STRATA_PEER_KV_GROW=1 (opt-in): the elastic K/V with a --peer-device tier too.  The K/V lives on the
+            // primary only; the slots it takes from the primary's cache go to the peer (if it holds the expert) or the
+            // CPU, as any other primary miss.  Off: the whole K/V is reserved at start and the primary's cache is sized
+            // around it, so a short request runs with ~1.4 GiB fewer primary experts than on one card.
+            const bool peer_kv_grow = [] { const char* v = std::getenv("STRATA_PEER_KV_GROW"); return v != nullptr && std::atoi(v) != 0; }();
             const bool on = asked && !multi_gpu && o.kv_resident <= 0 &&
                             !o.expert_profile.empty() && o.resident_budget == 0 && o.expert_cache != 0 && !remote &&
                             strata::core::vmm_available() &&
                             // the batch slots carve their own K/V and --vram-elastic's cache is not one VMM range
-                            o.batch == 0 && !o.vram_elastic && o.peer_device < 0;
+                            o.batch == 0 && !o.vram_elastic && (o.peer_device < 0 || peer_kv_grow);
             if (asked && !on) {
                 // the first condition that failed, so a config that asks for it can tell what to change
                 const char* why = multi_gpu ? "a layer split runs on more than one GPU"
@@ -11051,8 +11056,14 @@ int main(int argc, char** argv) {
             return 1;
         }
         const auto tp0 = Clock::now();
-        if (!peer.open(o.peer_device, profile, xcache, *srcp, g.n_layers, g.n_expert, o.peer_reserve_mib, o.peer_slots,
-                       err)) {
+        // STRATA_PEER_KV_GROW: the elastic K/V puts the PRIMARY's cache in one VMM range; the peer's cache is never
+        // given to the K/V, so it stays a plain allocation on its own card
+        const bool cache_vmm = strata::core::qsa_kv_elastic();
+        if (cache_vmm) strata::core::ExpertCache::set_vmm(false);
+        const bool peer_opened = peer.open(o.peer_device, profile, xcache, *srcp, g.n_layers, g.n_expert, o.peer_reserve_mib,
+                                           o.peer_slots, err);
+        if (cache_vmm) strata::core::ExpertCache::set_vmm(true);
+        if (!peer_opened) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
@@ -12574,6 +12585,7 @@ int main(int argc, char** argv) {
                 const int32_t l = profile[pi].first, e = profile[pi].second;
                 const size_t i = (size_t) l * (size_t) g.n_expert + (size_t) e;
                 if (host_res[i] >= 0 || lay.blob_bytes(l) > room) continue;
+                if (peer.valid() && peer.has(l, e)) continue;   // STRATA_PEER_KV_GROW: the peer computes it already
                 const uint8_t* b = srcp->blob_stable(l, e);
                 if (b == nullptr) continue;
                 nib::guard_raw(l, "the elastic K/V's refill (kvg_trim)");
