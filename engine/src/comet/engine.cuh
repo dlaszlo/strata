@@ -32,7 +32,7 @@ struct Arena {
 };
 
 struct Options {
-    bool server=false, time_decode=false, hold=false;
+    bool server=false, time_decode=false, hold=false, auto_depth=false;
     std::string model, trace, routes, profile;
     PromptOptions prompt;
     int retune=0, adapt=0;
@@ -70,6 +70,7 @@ struct Options {
             else if (key=="--reuse") reuse=number(val);
             else if (key=="--kv-lend") kv_lend=number(val);
             else if (key=="--mtp") mtp=number(val);
+            else if (key=="--mtp-auto") auto_depth=toggle();
             else if (key=="--batch-verify") batch_verify=number(val);
             else if (key=="--warm-map") warm=number(val);
             else if (key=="--retune") retune=number(val);
@@ -96,6 +97,8 @@ struct Options {
             throw std::invalid_argument("route output aliases an input file");
         if (time_decode && !server) throw std::invalid_argument("--time-decode needs --serve");
         if (hold && !server) throw std::invalid_argument("--hold needs --serve");
+        if (auto_depth && (!server || mtp<2))
+            throw std::invalid_argument("--mtp-auto needs --serve and --mtp 2 or 3");
         if (adapt>32 || (adapt && (!server || !cache_mib)))
             throw std::invalid_argument("--adapt needs 0..32, --serve and a primary cache");
         if (batch_verify>1 || (batch_verify && (!mtp || prefill<mtp+1)))
@@ -140,6 +143,27 @@ struct Engine {
     std::array<int,4> verify{};
     int offered=0, consumed=0;
     int accepted=0, rejected=0, proposed=0;
+    struct DraftWindow {
+        int depth=0, cycles=0, accepted=0, proposed=0;
+        std::array<int,4> counts{};
+
+        int choose(int maximum,int used,int computed) {
+            // Count all paid proposals, including a rejected suffix. Keep
+            // at least one proposal so a predictable stretch can recover.
+            if (!depth) depth=maximum;
+            if (cycles==16) {
+                const int hits=used-accepted, tries=computed-proposed;
+                if (100*hits < 70*tries) depth=std::max(1,depth-1);
+                else if (100*hits > 85*tries) depth=std::min(maximum,depth+1);
+                accepted=used;
+                proposed=computed;
+                cycles=0;
+            }
+            ++cycles;
+            ++counts[depth];
+            return depth;
+        }
+    } draft_window;
     float* residual=arena.allocate(limit*4096*4);
     float* x=residual;
     float* shared=arena.allocate(limit*4096*4);
@@ -412,6 +436,7 @@ struct Engine {
     void checkpoint(const std::vector<int>& prompt,const float* last) {
         if (control) control(0);
         timing={};
+        draft_window={};
         if (opts.adapt) placement->begin_decode(opts.adapt);
         if (opts.prompt.enabled() || opts.adapt) decode_start=placement->stats();
         if (!saved_hidden) return;
@@ -426,6 +451,10 @@ struct Engine {
     void finish(bool ok) {
         valid=ok && saved_hidden && history.size()==size_t(pos);
         if (!ok) boundary_valid=false;
+        if (opts.auto_depth) {
+            const auto& c=draft_window.counts;
+            std::fprintf(stderr,"comet_depth requested_1=%d requested_2=%d requested_3=%d\n",c[1],c[2],c[3]);
+        }
         if (opts.adapt) {
             placement->end_decode();
             const auto& end=placement->stats();
@@ -521,7 +550,8 @@ struct Engine {
         // Avoid paying that cost in the final 63 tokens of the request.
         if (opts.adapt && remaining>=64) placement->before_verify();
         verify[0]=token;
-        const int depth=std::min({opts.mtp,remaining-1,opts.ctx-pos-1});
+        const int requested=opts.auto_depth ? draft_window.choose(opts.mtp,accepted,proposed) : opts.mtp;
+        const int depth=std::min({requested,remaining-1,opts.ctx-pos-1});
         if (opts.mtp && depth<=0) draft(token,pos,previous,false);
         // Both proposal and target evaluation already read logits back.
         // Measure wall time at those boundaries without adding GPU fences.
