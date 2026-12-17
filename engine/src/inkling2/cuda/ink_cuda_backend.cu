@@ -956,6 +956,7 @@ public:
         }
         const double led_runner = free_mib();
 
+        if (ls_draft_ok && !runner_->ls_draft) ls_draft_ok = false;   // the runner's K/V plan turned it off: the whole K/V did not fit beside the drafter (it printed why)
         if (ls_draft_ok && runner_->elastic_kv.enabled) {   // the SSD K/V tier's tree commit is not split-aware
             ls_draft_ok = false;
             runner_->ls_draft = false;
