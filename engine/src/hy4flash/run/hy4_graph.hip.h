@@ -1903,6 +1903,16 @@ public:
             }
         }
     }
+    // Wait for every background Engram fetch and forget it. The serve loop calls this before it replaces its token vector for
+    // a new request: a fetch issued for the next chunk of a cancelled or failed prompt still reads the old tokens through
+    // tok_all, and a later chunk with the same position and width must not pick up its rows.
+    void drain_engram() {
+        for (int s = 0; s < 2; ++s) {
+            if (ep[s].fut.valid()) ep[s].fut.wait();
+            ep[s].pending = false;
+        }
+        ep_rest = nullptr;
+    }
     // start fetching the rows of chunk [p0, p0+T) in the background (tokens must be final and stay valid)
     void prefetch_engram(const int32_t* tok_all, int p0, int T, const TreeSpec* tree = nullptr) {
         if (!engram_ready) return;
