@@ -75,7 +75,8 @@ def main(argv=None) -> int:
     caps = caps_of(os.environ)
     say(f"INFO engine=mock-0 arch=hy4flash backend=mock build=SQ-64 layers=42 images={1 if caps.get('images') == '1' else 0} "
         f"drafter={'dfly2' if '--draft' in opts and opts['--draft'] == 'dfly2' else 'off'}")
-    say(f"READY {ctx} stop")
+    can_hold = caps.get("hold") == "1"
+    say(f"READY {ctx} stop" + (" hold" if can_hold else ""))
     stop = threading.Event()
     lines: list[str] = []
     cv = threading.Condition()
@@ -121,6 +122,14 @@ def main(argv=None) -> int:
             say("ERR bad GEN line")
             continue
         bad = [k for k in keys if k not in SAMPLING and k not in IGNORED and not (k == "image" and caps.get("images") == "1")]
+        hold_after, hold_end = 0, -1
+        if can_hold and "hold" in keys:
+            try:
+                hold_after, hold_end = map(int, keys["hold"].split(":"))
+            except ValueError:
+                say("ERR invalid hold")
+                continue
+            bad.remove("hold")
         if bad:
             say(f"ERR unsupported key {bad[0]}")
             continue
@@ -160,6 +169,11 @@ def main(argv=None) -> int:
             made += 1
             if tok in END_IDS:
                 finish = "stop"
+                break
+            if tok == hold_end:
+                hold_after = 0
+            if made == hold_after and made < max_new:
+                finish = "hold"
                 break
             if delay:
                 time.sleep(delay)

@@ -920,6 +920,7 @@ class StrataEngine:
         self.can_stop = False           # the engine honours a STOP line mid-request (READY <ctx> stop)
         self.can_hold = False            # the engine takes GEN hold=N:ID (READY <ctx> ... hold)
         self.can_hold_batch = False      # ... and its --batch slots end at the hold too, BDONE hold (READY ... holdb)
+        self.can_hold_close = False      # Inkling cancels a hold after an earlier end_message, including in speculative steps
         self.last = {}
         self.info = {}                   # INFO key=value facts (engine 0.1.8+): kv, expert slots, ... (Monitor tab)
         self.terminal_stages: list[dict] = []  # final layer ranges from this engine start's bounded stderr log
@@ -1037,6 +1038,7 @@ class StrataEngine:
                 self.can_stop = "stop" in f[2:]
                 self.can_hold = "hold" in f[2:]
                 self.can_hold_batch = "holdb" in f[2:]
+                self.can_hold_close = "holdclose" in f[2:]
                 break
         loading.set()
         if self.max_context <= 0:
@@ -1707,6 +1709,11 @@ class StrataEngine:
         seed = sampling.get("seed")
         if isinstance(seed, int) and seed > 0:
             keys += f" seed={seed}"
+        # the thinking budget's hold (HOLD_KEY): set by the server for an engine that says "hold", never by a client
+        hold = sampling.get(HOLD_KEY)
+        if (isinstance(hold, tuple) and len(hold) == 2 and all(isinstance(x, int) and not isinstance(x, bool) for x in hold)
+                and hold[0] > 0 and hold[1] >= 0):
+            keys += f" hold={hold[0]}:{hold[1]}"
         if hy4 or inkling:
             # Hy4-Flash & Inkling-2-Mini: strip Flash-Next-only keys; pass image=<path> keys cleanly
             for p in sampling.get("strata_hy4_images") or []:
@@ -1739,11 +1746,6 @@ class StrataEngine:
             ac = tune.get("aux_cpus")
             if isinstance(ac, bool) or (isinstance(ac, (int, float)) and ac in (0, 1)):
                 keys += f" aux_cpus={int(ac)}"
-        # the thinking budget's hold (HOLD_KEY): set by the server for an engine that says "hold", never by a client
-        hold = sampling.get(HOLD_KEY)
-        if (isinstance(hold, tuple) and len(hold) == 2 and all(isinstance(x, int) and not isinstance(x, bool) for x in hold)
-                and hold[0] > 0 and hold[1] >= 0):
-            keys += f" hold={hold[0]}:{hold[1]}"
         # "strata_checkpoint": false - a one-shot call (a classification, a probe) whose turn no later request
         # extends: no conversation checkpoint for it (#830).  It still reuses a cached prefix.  Absent = as before.
         if sampling.get("strata_checkpoint") is False:
@@ -4983,7 +4985,7 @@ class Service:
             self.literals = literal_tags(list(getattr(tokenizer, "control_tokens", ())) + inkling_kind.literal_tags(tokenizer))
         self.family = None                            # the model family: set_family() below (None: the Qwen form)
         self.parser_cls = parser_for_template(getattr(template, "source", None))   # reads the model's output (reasoning, content, tool calls): by the template's tool-call form
-        self.think_end = THINK_END
+        self.think_end = hy4_dialect.THINK_END if self.hy4 else THINK_END
         # #567: a prompt re-encodes only what follows the last special token it shares with a recent prompt (the
         # same ids as a full encode: tools/strata_tokenizer.py PromptEncoder).  Tokenizers without resume points
         # encode in full.
@@ -6989,8 +6991,11 @@ class Service:
                     if (budget and getattr(self.engine, "can_hold", False) is True
                             and (not getattr(self.engine, "batch", 0) or getattr(self.engine, "can_hold_batch", False) is True)
                             and getattr(self.engine, "split_engine", False) is not True
-                            and getattr(self.engine, "hy4_engine", False) is not True):   # (the split & Hy4 parsers refuse hold=)
-                        te = self.tok.encode(THINK_END, parse_special=True)
+                            and (not self.inkling or (thinking and getattr(self.engine, "can_hold_close", False) is True))):
+                        # Older Inkling engines only check the token at the budget, which
+                        # could cut an answer even if the thinking ended much earlier.
+                        tag = inkling_dialect.END_MSG if self.inkling else self.think_end
+                        te = self.tok.encode(tag, parse_special=True)
                         hold_end = te[0] if len(te) == 1 else None
                     for ev in opening:
                         yield "event", ev
@@ -6998,10 +7003,17 @@ class Service:
                     while True:
                         segment_before = getattr(self.engine, "last", None)
                         segments_before = len(segments)     # (#879: a pass sent again leaves no segment)
-                        held = hold_end is not None and budget is not None
+                        # Inkling can answer directly or start a new message after a wrap.
+                        # Keep the parser fallback on those passes. Only re-arm a hold
+                        # when the first reasoning block itself still needs a clean cut.
+                        held = (hold_end is not None and budget is not None and
+                                (not self.inkling or not pass_n or (not wraps and parser.reasoning_now)))
                         if held:   # the reasoning tokens left before the budget (at least one: a cut not yet clean)
                             pass_sampling = {k: v for k, v in (sampling or {}).items() if k != HOLD_KEY}   # (a copy: the hold is this pass's own)
-                            pass_sampling[HOLD_KEY] = (max(1, int(budget) - thought), int(hold_end))
+                            # Inkling emits message_model first. The parser starts counting
+                            # at content_thinking, the following token.
+                            prefix = int(self.inkling and not pass_n)
+                            pass_sampling[HOLD_KEY] = (max(1, int(budget) - thought) + prefix, int(hold_end))
                         elif sampling and HOLD_KEY in sampling:   # (never a client's: strip it from a copy)
                             pass_sampling = {k: v for k, v in sampling.items() if k != HOLD_KEY}
                         else:
@@ -7318,7 +7330,11 @@ class Service:
                                     opener = INKLING_ANSWER_OPENER
                             else:
                                 budget = st["thinking_budget"] = None
-                            text = (getattr(parser, "wrap_up", None) or REASONING_WRAP_UP.replace(THINK_END, self.think_end)) + opener + (force or "")
+                            closing = getattr(parser, "wrap_up", None) or REASONING_WRAP_UP.replace(THINK_END, self.think_end)
+                            if self.hy4:
+                                # Hy4 renders assistant content immediately after the close marker.
+                                closing = closing.rstrip("\n")
+                            text = closing + opener + (force or "")
                         else:
                             text = "\n" * (2 - (len(tail) - len(tail.rstrip("\n")))) + force
                         force = None
