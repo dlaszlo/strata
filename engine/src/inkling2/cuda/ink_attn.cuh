@@ -156,6 +156,32 @@ __device__ __forceinline__ void ink_kv_store_128(
     }
 }
 
+// What ink_kv_load4 returns for `val` after ink_kv_store_128 stored it (all 128 threads of the head call it together, as the store): a verify tree's own K/V
+// (k_ink_post_qkv_fused, mode 2) go through it, so a node attends to itself and its uncommitted ancestors exactly as a plain step attends to the K/V it has just
+// written to the cache. FP16 was rounded so before; FP8 / K8V8 / K8V4 kept the FP32 value, which moved the verify's logits by up to about 0.1 from the plain step's.
+__device__ __forceinline__ float ink_kv_roundtrip_128(const InkKvVisitDesc& kv, float val, bool is_k, float sh[4]) {
+    if (kv.kv_fmt == 0) return __half2float(__float2half_rn(fminf(fmaxf(val, -65504.0f), 65504.0f)));
+    const int tid = threadIdx.x;
+    const float mv = warp_max(fabsf(val));
+    if ((tid & 31) == 0) sh[tid >> 5] = mv;
+    __syncthreads();
+    const float am = fmaxf(fmaxf(sh[0], sh[1]), fmaxf(sh[2], sh[3]));
+    __syncthreads();
+    if (kv.kv_fmt == 1) {
+        const float sc = am > 0.0f ? (am * (1.0f / 448.0f)) : 1.0f;
+        const __nv_fp8_e4m3 qv(fminf(fmaxf(val / sc, -448.0f), 448.0f));
+        return static_cast<float>(qv) * sc;
+    }
+    if (kv.kv_fmt == 2 || is_k) {
+        const float sc = am > 0.0f ? (am * (1.0f / 127.0f)) : 1.0f;
+        const float inv = am > 0.0f ? (127.0f / am) : 0.0f;
+        return (float)max(-127, min(127, __float2int_rn(val * inv))) * sc;
+    }
+    const float sc = am > 0.0f ? (am * (1.0f / 7.0f)) : 1.0f;
+    const float inv = am > 0.0f ? (7.0f / am) : 0.0f;
+    return (float)max(-7, min(7, __float2int_rn(val * inv))) * sc;
+}
+
 // Write K, V [M, 8, 128] FP32 into KV cache at positions pos_arr[m] for slot_arr[m]
 // (For SWA, writes to ring index pos % cap_pos; for Global, guards 0 <= pos < cap_pos to prevent CUDA error 700!).
 __global__ void __launch_bounds__(128) k_ink_kv_write(
@@ -281,8 +307,8 @@ __global__ void __launch_bounds__(128) k_ink_post_qkv_fused(
         }
 
         if (mode == 2) {
-            // Round to FP16 when KV cache is FP16 so tree_k/tree_v are 100% bitwise identical to committed KV reads!
-            const float kv_val = (kv.kv_fmt != 0) ? val : __half2float(__float2half_rn(fminf(fmaxf(val, -65504.0f), 65504.0f)));
+            // the cache's rounding (every format), so tree_k/tree_v are bitwise what a read of the committed K/V gives
+            const float kv_val = ink_kv_roundtrip_128(kv, val, is_k, sh);
             (is_k ? k_out : v_out)[(size_t)m * kInkKVDim + c] = kv_val;
             (is_k ? stage_k : stage_v)[(size_t)m * kInkKVDim + c] = val;
         } else {
