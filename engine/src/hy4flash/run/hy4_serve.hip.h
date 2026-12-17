@@ -628,7 +628,7 @@ inline int hy4_serve_main(const ServeOpts& o) {
             }
             if (made >= limit) break;
             int pos = (int)tok.size() - 1;
-            if (!r.forward_chunk(tok.data(), pos, 1, err)) {
+            if (!r.forward_step(tok.data(), pos, 1, err)) {
                 failed = true;
                 break;
             }
