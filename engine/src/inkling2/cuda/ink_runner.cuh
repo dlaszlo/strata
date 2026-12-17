@@ -2166,12 +2166,11 @@ struct InkCudaModel {
             INK_CK(cudaHostGetDevicePointer(&dp, h_embed_raw, 0));
             d_embed_mapped = static_cast<uint8_t*>(dp);
             std::vector<TensorInfo*> keep0;
-            for (auto* tmap : {&man.trunk, &man.dspark}) {
-                for (auto& kv : *tmap) {
-                    if (kv.first == "model.llm.embed.weight") kv.second.off = kTrunkOffGone;
-                    else keep0.push_back(&kv.second);
-                }
+            for (auto& kv : man.trunk) {
+                if (kv.first == "model.llm.embed.weight") kv.second.off = kTrunkOffGone;
+                else keep0.push_back(&kv.second);
             }
+            for (auto& kv : man.dspark) kv.second.off = kTrunkOffGone;   // no drafter is built on a layer split (ink_cuda_backend.cu: the drafter needs !ls_active)
             std::vector<size_t> off0(keep0.size());
             size_t pack0 = 0;
             for (size_t k = 0; k < keep0.size(); ++k) {
