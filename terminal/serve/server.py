@@ -1707,6 +1707,11 @@ class StrataEngine:
         seed = sampling.get("seed")
         if isinstance(seed, int) and seed > 0:
             keys += f" seed={seed}"
+        # the thinking budget's hold (HOLD_KEY): set by the server for an engine that says "hold", never by a client
+        hold = sampling.get(HOLD_KEY)
+        if (not inkling and isinstance(hold, tuple) and len(hold) == 2 and all(isinstance(x, int) and not isinstance(x, bool) for x in hold)
+                and hold[0] > 0 and hold[1] >= 0):
+            keys += f" hold={hold[0]}:{hold[1]}"
         if hy4 or inkling:
             # Hy4-Flash & Inkling-2-Mini: strip Flash-Next-only keys; pass image=<path> keys cleanly
             for p in sampling.get("strata_hy4_images") or []:
@@ -1739,11 +1744,6 @@ class StrataEngine:
             ac = tune.get("aux_cpus")
             if isinstance(ac, bool) or (isinstance(ac, (int, float)) and ac in (0, 1)):
                 keys += f" aux_cpus={int(ac)}"
-        # the thinking budget's hold (HOLD_KEY): set by the server for an engine that says "hold", never by a client
-        hold = sampling.get(HOLD_KEY)
-        if (isinstance(hold, tuple) and len(hold) == 2 and all(isinstance(x, int) and not isinstance(x, bool) for x in hold)
-                and hold[0] > 0 and hold[1] >= 0):
-            keys += f" hold={hold[0]}:{hold[1]}"
         # "strata_checkpoint": false - a one-shot call (a classification, a probe) whose turn no later request
         # extends: no conversation checkpoint for it (#830).  It still reuses a cached prefix.  Absent = as before.
         if sampling.get("strata_checkpoint") is False:
@@ -4955,7 +4955,7 @@ class Service:
             self.literals = literal_tags(list(getattr(tokenizer, "control_tokens", ())) + inkling_kind.literal_tags(tokenizer))
         self.family = None                            # the model family: set_family() below (None: the Qwen form)
         self.parser_cls = parser_for_template(getattr(template, "source", None))   # reads the model's output (reasoning, content, tool calls): by the template's tool-call form
-        self.think_end = THINK_END
+        self.think_end = hy4_dialect.THINK_END if self.hy4 else THINK_END
         # #567: a prompt re-encodes only what follows the last special token it shares with a recent prompt (the
         # same ids as a full encode: tools/strata_tokenizer.py PromptEncoder).  Tokenizers without resume points
         # encode in full.
@@ -6960,9 +6960,10 @@ class Service:
                     hold_end = None
                     if (budget and getattr(self.engine, "can_hold", False) is True
                             and (not getattr(self.engine, "batch", 0) or getattr(self.engine, "can_hold_batch", False) is True)
-                            and getattr(self.engine, "split_engine", False) is not True
-                            and getattr(self.engine, "hy4_engine", False) is not True):   # (the split & Hy4 parsers refuse hold=)
-                        te = self.tok.encode(THINK_END, parse_special=True)
+                            and getattr(self.engine, "split_engine", False) is not True):
+                        # Native Hy4 uses its own single-token close marker. Older engines
+                        # omit hold in READY and keep the server-side budget fallback.
+                        te = self.tok.encode(self.think_end, parse_special=True)
                         hold_end = te[0] if len(te) == 1 else None
                     for ev in opening:
                         yield "event", ev
@@ -7290,7 +7291,11 @@ class Service:
                                     opener = INKLING_ANSWER_OPENER
                             else:
                                 budget = st["thinking_budget"] = None
-                            text = (getattr(parser, "wrap_up", None) or REASONING_WRAP_UP.replace(THINK_END, self.think_end)) + opener + (force or "")
+                            closing = getattr(parser, "wrap_up", None) or REASONING_WRAP_UP.replace(THINK_END, self.think_end)
+                            if self.hy4:
+                                # Hy4 renders assistant content immediately after the close marker.
+                                closing = closing.rstrip("\n")
+                            text = closing + opener + (force or "")
                         else:
                             text = "\n" * (2 - (len(tail) - len(tail.rstrip("\n")))) + force
                         force = None

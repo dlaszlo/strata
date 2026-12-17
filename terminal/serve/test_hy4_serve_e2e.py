@@ -180,6 +180,31 @@ class Hy4Serve(unittest.TestCase):
         self.assertTrue(prompt.endswith(f"<{HY}hy_start:opensource{HY}>assistant<{HY}hy_middle:opensource{HY}><think:opensource>"), prompt[-120:])
         self.assertIn("user<", prompt)
 
+    def test_hold_uses_native_close_and_only_on_the_budgeted_pass(self):
+        close, = self.ids_of("</think:opensource>")
+        self.start([self.ids_of("a" * 50), self.ids_of("42" + END)], caps="hold=1")
+        status, data = self.call("/v1/chat/completions", {
+            "messages": [{"role": "user", "content": "six times seven?"}],
+            "max_tokens": 256, "reasoning_effort": "high", "reasoning_budget_tokens": 8})
+        self.assertEqual(status, 200, data)
+        first, wrap = self.gens()
+        self.assertIn(f"hold=8:{close}", first.split())
+        self.assertNotIn("hold=", wrap)
+        self.assertEqual(int(wrap.split()[-1].split(",")[-1]), close)
+        self.assertEqual(json.loads(data)["choices"][0]["message"]["content"].strip(), "42")
+
+    def test_close_cancels_the_hold_and_legacy_engine_gets_no_key(self):
+        for caps in ("hold=1", ""):
+            with self.subTest(caps=caps):
+                self.start([self.ids_of("ok</think:opensource>finished" + END)], caps=caps)
+                status, data = self.call("/v1/chat/completions", {
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "max_tokens": 256, "reasoning_effort": "high", "reasoning_budget_tokens": 5})
+                self.assertEqual(status, 200, data)
+                first, = self.gens()
+                self.assertEqual("hold=" in first, bool(caps))
+                self.assertEqual(json.loads(data)["choices"][0]["message"]["content"].strip(), "finished")
+
     def test_no_think_and_sampling_keys(self):
         self.start([self.ids_of("Hi." + END)])
         status, data = self.call("/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 50, "temperature": 0.7, "top_p": 0.9, "top_k": 40,
