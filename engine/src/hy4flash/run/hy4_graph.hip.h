@@ -378,6 +378,7 @@ public:
     int pf_pre_layer = -1;                   // MoE layer whose group 0 is in d_scratch[0] (or on its way)
     std::vector<int64_t> pf_g0_off;          // [41*512]: offset of the expert in its layer's group 0, -1 = not in it
     uint64_t pf_pre_hit_bytes = 0, pf_pre_extra_bytes = 0;
+    bool pf_cold_read_failed = false;  // a cold expert read of this chunk failed: forward_chunk reports an error instead of returning a wrong result
     double t_pf_cold_read_wait = 0;  // host time blocked waiting for the SSD reads of the cold batches (layer sum)
     // Floats at the start of d_zcpu that may hold partial sums: the widest write since the last clear. One flag was not enough:
     // a wide write, then a narrow clear, left stale rows that a later wide call without host misses added.
@@ -2742,6 +2743,7 @@ public:
                     const double t_r0 = now_s();
                     if (!cpu.read_ranges_wait(cold_ticket[cb])) {
                         fprintf(stderr, "[hybrid] prefill: a cold expert read from the .strata file failed (layer %d); this chunk's result is invalid\n", ml);
+                        pf_cold_read_failed = true;
                     }
                     t_pf_cold_read_wait += now_s() - t_r0;
                     if (ev_pf_done_set[b]) HCK(hipStreamWaitEvent(st2, ev_pf_done[b], 0));
@@ -3591,6 +3593,15 @@ public:
     }
 #endif
     bool forward_chunk(const int32_t* tok_all, int p0, int T, std::string& err, const TreeSpec* tree = nullptr) {
+        pf_cold_read_failed = false;
+        const uint64_t cold_err0 = cpu.stats().cold_errors;  // the CPU pool's cold reads (decode, bounce-mode prefill) only count their failures
+        auto cold_failed = [&]() {
+            if (!pf_cold_read_failed && cpu.stats().cold_errors <= cold_err0) return false;  // <=: a stats reset inside the chunk is not a failure
+            pf_cold_read_failed = false;
+            HCK(hipStreamSynchronize(st));
+            err = "a cold expert read from the .strata file failed; the result of this chunk is invalid";
+            return true;
+        };
         if (!kv_is_host && p0 + T + 16 > kv_alloc_pos) kv_grow_to(p0 + T + 16);
         if (T <= 8 && vcache_nslots > 0) {
             vcache_decay_step(T);
@@ -3603,7 +3614,10 @@ public:
         cg_remote_hyb = (remote_experts != nullptr && hyb);
 #endif
         if (cuda_graph_on && !cg_remote_hyb && T <= 8 && !dump && !prof && !prof2 && !(!is_tree && vis && vis->needs_fix(p0, T)))
-            return forward_chunk_graph(tok_all, p0, T, err, tree);
+        {
+            if (!forward_chunk_graph(tok_all, p0, T, err, tree)) return false;
+            return !cold_failed();
+        }
 #endif
         HCK(hipMemcpyAsync(d_ids, is_tree ? tree->tok : (tok_all + p0), (size_t)T * 4, hipMemcpyHostToDevice, st));
         hipLaunchKernelGGL(k_embed_hc, dim3(T), dim3(256), 0, st, (const uint8_t*)tw("model.embed_tokens.weight"), d_ids, x, T);
@@ -3652,6 +3666,7 @@ public:
             maybe_dump("x_L" + std::to_string(il) + "_mlp", T, 4 * HID, x, 4);
             if (prof) { HCK(hipStreamSynchronize(st)); double tb = now_s(); (il == 0 ? p_mlp0 : p_moe) += tb - ta; }
         }
+        if (cold_failed()) return false;  // the chunk ran on a partly read expert batch: never let its K/V or logits count as valid
         if (T >= 16 && vcache_nslots > 0 && !vcache_frozen) vcache_rebalance_prefill();
         return true;
     }
