@@ -313,6 +313,10 @@ struct InkCudaModel {
     int ls_kv_ctx = 0;
     size_t ls_kv_pos_bytes = 0;
     int ls_kv_init_ctx = 0;
+    // STRATA_INK_LS_KV_GROW=1 (off by default; set by the backend before the load, one slot): a layer split places the experts first (ls_kv_ctx = 0) and the global K/V
+    // of the first card's visits lives in CUDA virtual memory: mapped at the start for what fits beside the experts and the drafter, grown later without a copy. The
+    // later cards hold the global K/V of their visits for the whole context from the start, as before (the virtual memory is opened on the first card only).
+    bool ls_kv_grow = false;
     // Elastic expert pool (ink_elastic_sec4.hpp): d_sec4 in virtual memory, the coldest tail goes to the K/V when it grows. The hybrid engine
     // is not started until the first expert leaves the card (elastic_arm); until then the card holds all 3072 experts exactly as before.
     InkElasticSec4Pool elastic_sec4;
@@ -3168,6 +3172,18 @@ struct InkCudaRunner {
     bool ce_kv_vmm = false;       // COMPACT elastic pool: the global K/V is in virtual memory beside the slab (the slab keeps the SWA rings and ShortConv state), grows by taking chunks from the coldest experts
     struct KvVmmBuf { strata::core::VmmRange r; size_t bpp = 0; };
     KvVmmBuf kv_vmm_buf[kInkVisits][4];   // per visit: K, V, K scales, V scales (FP16: only K and V)
+    // STRATA_INK_LS_KV_GROW=1 on a layer split (m.ls_kv_grow): kv_vmm holds the global visits of the first card only; a later card's global visits are allocated for the
+    // whole context at the start (their capacity stays max_ctx), so kv_dev_ctx / kv_alloc_ctx are the first card's capacity
+    bool ls_kv_vmm = false;
+    // the global visits whose K/V is in virtual memory when kv_vmm is on: every global visit on one card, the first card's on a layer split
+    bool kv_vmm_visit(int v) const { return !kv_desc[v].is_swa && (!ls_kv_vmm || m.layer_owner[ink_visit_phys(v)] == 0); }
+    // the first card can hold the split's global K/V in virtual memory (strata/core/vmm.hpp opens its ranges on one device: it must be this one)
+    bool ls_kv_vmm_possible() const {
+        const char* e = std::getenv("STRATA_INK_KV_VMM");
+        if ((e && e[0] == '0') || m.stage_gpu[0] != m.primary_gpu) return false;
+        cudaSetDevice(m.primary_gpu);
+        return strata::core::vmm_available() && strata::core::vmm_device() == m.primary_gpu;
+    }
     int kv_dev_ctx = 0;           // Global KV positions resident in VRAM
     int kv_host_ctx = 0;          // Global KV positions offloaded to mapped pinned host RAM
     int kv_offload_mode = 0;      // 0 = auto, 1 = on (100% host global KV), -1 = off (VRAM-only)
@@ -3866,6 +3882,7 @@ struct InkCudaRunner {
                 }
             }
             const size_t per_visit_pos = kv_bytes_per_visit_pos(kv_dtype);
+            ls_kv_vmm = false;
             int n_swa_g0 = 0, n_glob_g0 = 0;
             for (int v = 0; v < kInkVisits; ++v) {
                 const int ip = ink_visit_phys(v);
@@ -3951,7 +3968,15 @@ struct InkCudaRunner {
                 }
                 std::fprintf(stderr, "[InkCUDA] layer split: global K/V tokens each card has room for: %s (of %d)\n", ls_line.c_str(), max_ctx);
             }
-            if (ls_df2 && ls_fit0 < std::min(max_ctx, ls_fit_later)) {
+            // STRATA_INK_LS_KV_GROW=1: the first card's K/V starts with what fits beside the experts and the drafter and grows in virtual memory; the later cards must hold the
+            // whole context (they do not grow). The drafter then stays: the K/V is not short of room at the start, it grows when a request needs it.
+            const bool ls_grow = m.ls_active && m.ls_kv_grow && max_slots == 1 && n_glob_g0 > 0 && kv_offload_mode == 0 && ls_fit0 < max_ctx && ls_fit_later >= max_ctx &&
+                                 ls_kv_vmm_possible();
+            if (m.ls_active && m.ls_kv_grow && !ls_grow && ls_fit0 < max_ctx)
+                std::fprintf(stderr, "[InkCUDA] STRATA_INK_LS_KV_GROW=1 not used: %s; the K/V is planned as without it\n",
+                             max_slots != 1 ? "several slots" : kv_offload_mode != 0 ? "--kv-offload is not auto" :
+                             ls_fit_later < max_ctx ? "a later card cannot hold the K/V of the whole context" : "no CUDA virtual memory on the first card");
+            if (ls_df2 && !ls_grow && ls_fit0 < std::min(max_ctx, ls_fit_later)) {
                 // stage 0 cannot hold the K/V the other cards hold beside the drafter: the K/V wins (a host K/V tail costs far more at long context than the drafter gains on short prompts),
                 // and the card is planned as without the drafter; the backend sees ls_draft == false and does not build it
                 ls_draft = false;
@@ -4017,6 +4042,15 @@ struct InkCudaRunner {
                 kv_host_ctx = 0;
                 kv_alloc_ctx = kv_dev_ctx;
                 if (m.ls_active) std::fprintf(stderr, "[InkCUDA] layer split: global K/V of the whole context on the cards from the start (%d tokens)\n", kv_dev_ctx);
+            } else if (ls_grow) {
+                // STRATA_INK_LS_KV_GROW=1: the first card's global K/V in virtual memory, mapped now for what fits (the short requests run as with a smaller context), the later cards'
+                // for the whole context. A request that needs more maps more chunks (kv_vmm_grow); what the card cannot give goes to a host K/V tail as on one card.
+                kv_dev_ctx = std::max(256, std::min(max_ctx - 1, ls_fit0) & ~255);
+                kv_host_ctx = 0;
+                kv_alloc_ctx = kv_dev_ctx;
+                ls_kv_vmm = true;
+                std::fprintf(stderr, "[InkCUDA] layer split, STRATA_INK_LS_KV_GROW=1: global K/V of GPU%d starts at %d tokens (virtual memory, grows to %d), the later cards hold %d\n",
+                             m.stage_gpu[0], kv_dev_ctx, max_ctx, max_ctx);
             } else if (max_slots == 1 && !m.ls_active && !m.ep2_active && m.all_sf4_vram && kv_offload_mode == 0 && m.elastic_sec4.active() && m.n_host_experts == 0 &&
                        strata::core::vmm_available() && elastic_fits_max_ctx(avail_glob, per_pos_glob, max_ctx)) {
                 // COMPACT elastic pool (16 GB RTX 50, every expert on the card as SF4): the global K/V is no longer in the slab. It starts small (what the 128 MiB-free rule leaves, at most
@@ -4079,7 +4113,10 @@ struct InkCudaRunner {
         // 256-byte-aligned slab to eliminate ~240 separate 2 MiB cudaMalloc rounding slabs (~240+ MiB reclaimed)!
         const bool use_slab = m.all_sf4_vram && !m.ls_active;
         kv_vmm = false;
-        if (max_slots == 1 && !m.ls_active && (!use_slab || ce_kv_vmm) && !elastic_kv.enabled && kv_host_ctx == 0 && kv_dev_ctx > 0 && kv_dev_ctx < max_ctx) {
+        if (ls_kv_vmm) {
+            cudaSetDevice(m.primary_gpu);
+            kv_vmm = true;   // (ls_kv_vmm_possible checked the virtual memory of the first card)
+        } else if (max_slots == 1 && !m.ls_active && (!use_slab || ce_kv_vmm) && !elastic_kv.enabled && kv_host_ctx == 0 && kv_dev_ctx > 0 && kv_dev_ctx < max_ctx) {
             const char* vmm_env = std::getenv("STRATA_INK_KV_VMM");
             if (!(vmm_env && vmm_env[0] == '0')) {
                 cudaSetDevice(m.primary_gpu);
@@ -4128,7 +4165,8 @@ struct InkCudaRunner {
             const int dev = m.ls_active ? m.stage_gpu[m.layer_owner[ip]] : m.primary_gpu;
             INK_CK(cudaSetDevice(dev));
             const bool swa = m.man.c.is_swa[ip] != 0;
-            const int dcap = swa ? swa_ring : kv_dev_ctx;
+            const bool later_whole = ls_kv_vmm && m.layer_owner[ip] != 0;   // a later card of a split whose first card grows (ls_kv_vmm): the whole context now
+            const int dcap = swa ? swa_ring : (later_whole ? max_ctx : kv_dev_ctx);
             const int hcap = swa ? 0 : kv_host_ctx;
             kv_desc[v] = {};
             kv_desc[v].cap_pos  = dcap + hcap;
@@ -4166,7 +4204,7 @@ struct InkCudaRunner {
                         kv_desc[v].k_sc = reinterpret_cast<float*>(kv_slice(sc_b));
                         kv_desc[v].v_sc = reinterpret_cast<float*>(kv_slice(sc_b));
                     }
-                } else if (kv_vmm && !swa) {
+                } else if (kv_vmm && !swa && !later_whole) {
                     bool ok_vm = true;
                     for (int b = 0; b < kv_vmm_nbuf() && ok_vm; ++b) {
                         kv_vmm_buf[v][b].bpp = kv_vmm_bpp(b);
@@ -4602,14 +4640,14 @@ struct InkCudaRunner {
     bool kv_vmm_map_all(int upto_pos) {
         cudaSetDevice(m.primary_gpu);
         for (int v = 0; v < kInkVisits; ++v) {
-            if (kv_desc[v].is_swa) continue;
+            if (!kv_vmm_visit(v)) continue;
             if (!kv_vmm_map(v, upto_pos)) return false;
         }
         return true;
     }
     void kv_vmm_publish(int cap) {                   // the new capacity into the descriptors the kernels read; the pointers did not move
         for (int v = 0; v < kInkVisits; ++v) {
-            if (kv_desc[v].is_swa) continue;
+            if (!kv_vmm_visit(v)) continue;
             kv_desc[v].cap_pos = cap;
             kv_desc[v].dev_cap = cap;
         }
@@ -4633,7 +4671,7 @@ struct InkCudaRunner {
         int64_t missing = 0;
         if (g == 0) return 0;
         for (int v = 0; v < kInkVisits; ++v) {
-            if (kv_desc[v].is_swa) continue;
+            if (!kv_vmm_visit(v)) continue;
             for (int b = 0; b < kv_vmm_nbuf(); ++b) {
                 const int64_t want_c = (int64_t)(((uint64_t)pos * kv_vmm_buf[v][b].bpp + g - 1) / g);
                 const int64_t cur_c  = kv_vmm_buf[v][b].r.mapped_count();
@@ -4739,7 +4777,7 @@ struct InkCudaRunner {
         cudaDeviceSynchronize();
         int64_t returned = 0;
         for (int v = 0; v < kInkVisits; ++v) {
-            if (kv_desc[v].is_swa) continue;
+            if (!kv_vmm_visit(v)) continue;
             for (int b = 0; b < kv_vmm_nbuf(); ++b) {
                 const int64_t keep_c = (int64_t)(((uint64_t)target * kv_vmm_buf[v][b].bpp + g - 1) / g);
                 for (int64_t c = kv_vmm_buf[v][b].r.chunks() - 1; c >= keep_c; --c) {
@@ -4785,7 +4823,7 @@ struct InkCudaRunner {
                             }
                             bool all_ok = true;
                             for (int v = 0; v < kInkVisits && all_ok; ++v) {
-                                if (kv_desc[v].is_swa) continue;
+                                if (!kv_vmm_visit(v)) continue;
                                 const int ip = ink_visit_phys(v);
                                 const int dev = m.ls_active ? m.stage_gpu[m.layer_owner[ip]] : m.primary_gpu;
                                 cudaSetDevice(dev);
@@ -4805,7 +4843,7 @@ struct InkCudaRunner {
                             cudaSetDevice(m.primary_gpu);
                             if (all_ok) {
                                 for (int v = 0; v < kInkVisits; ++v) {
-                                    if (kv_desc[v].is_swa) continue;
+                                    if (!kv_vmm_visit(v)) continue;
                                     kv_desc[v].dev_cap  = kv_dev_ctx;
                                     kv_desc[v].host_cap = hcap;
                                     kv_desc[v].cap_pos  = kv_dev_ctx + hcap;
@@ -4818,7 +4856,7 @@ struct InkCudaRunner {
                                              kv_dev_ctx, kv_host_ctx, kv_alloc_ctx);
                                 return true;
                             }
-                            for (int v = 0; v < kInkVisits; ++v) if (!kv_desc[v].is_swa) free_host_kv_visit(v);
+                            for (int v = 0; v < kInkVisits; ++v) if (kv_vmm_visit(v)) free_host_kv_visit(v);
                         }
                       }
                     }
@@ -8743,7 +8781,7 @@ struct InkCudaRunner {
             const int ip = ink_visit_phys(v);
             const int dev = m.ls_active ? m.stage_gpu[m.layer_owner[ip]] : m.primary_gpu;
             cudaSetDevice(dev);
-            if (had_kv_slab || (kv_desc[v].is_swa && swa_in_host) || (kv_vmm && !kv_desc[v].is_swa)) {
+            if (had_kv_slab || (kv_desc[v].is_swa && swa_in_host) || (kv_vmm && kv_vmm_visit(v))) {
                 kv_desc[v].k_f16 = nullptr; kv_desc[v].v_f16 = nullptr;
                 kv_desc[v].k_f8  = nullptr; kv_desc[v].v_f8  = nullptr;
                 kv_desc[v].k_sc  = nullptr; kv_desc[v].v_sc  = nullptr;

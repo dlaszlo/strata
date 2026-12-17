@@ -763,7 +763,9 @@ public:
         model_.compact_elastic_ctx = std::max(256, opts.max_ctx);
         {   // a layer split keeps room on each card for the global K/V of the whole context before its experts (ink_runner.cuh, ls_kv_ctx); --kv-offload on keeps its host K/V
             const char* kf = std::getenv("STRATA_INK_LS_KV_FIRST");
-            model_.ls_kv_ctx = (kv_offload_mode != 1 && !(kf && kf[0] == '0')) ? std::max(256, opts.max_ctx) : 0;
+            const char* kg = std::getenv("STRATA_INK_LS_KV_GROW");   // the K/V of the first card grows in virtual memory instead (ink_runner.cuh, ls_kv_grow): experts first
+            model_.ls_kv_grow = kg && kg[0] == '1' && max_slots_ == 1 && kv_offload_mode != 1;
+            model_.ls_kv_ctx = (kv_offload_mode != 1 && !(kf && kf[0] == '0') && !model_.ls_kv_grow) ? std::max(256, opts.max_ctx) : 0;
             model_.ls_kv_pos_bytes = (size_t)max_slots_ * plan.per_visit_pos;
             model_.ls_kv_init_ctx = plan.init_glob;
         }   // the COMPACT elastic pool is limited to the contexts it is proven for (STRATA_INK_ELASTIC_COMPACT_MAX_CTX, default 262144)

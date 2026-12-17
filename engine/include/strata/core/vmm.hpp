@@ -17,6 +17,9 @@ using VmmChunk = unsigned long long;
 bool vmm_available();
 /// The chunk size (0 when not available).
 uint64_t vmm_granularity();
+/// The device every chunk is made on and every range is opened for (the current device at the first call; -1 when not available).
+/// Code that uses several cards checks it before it maps anything.
+int vmm_device();
 /// A new physical chunk on the current device (0: out of memory), and its release.
 VmmChunk vmm_chunk_new();
 void vmm_chunk_free(VmmChunk h);
