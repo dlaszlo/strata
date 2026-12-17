@@ -506,6 +506,9 @@ inline int hy4_serve_main(const ServeOpts& o) {
         if (!has_images && reuse && fwd > 0 && (int)tok.size() >= fwd) {
             const int n = ConvCache::common(tok.data(), fwd, q.ids);
             if (n == fwd && fwd < T0) start = fwd;
+            // the prompt is exactly the resident tokens (a DFly2 window stopped inside its accepted rows by STOP, the token limit or a hold, and the
+            // request continues from there): its last token is read again for the logits, as a verify step rewrites a position, instead of everything
+            else if (n == fwd && fwd == T0 && fwd > 1) start = fwd - 1;
             else if (cc.on && n > 0) {
                 const int s_live = cc.start_for(n, fwd, T0);
                 const int s_ck = (cc.ck_pos > 0 && cc.ck_pos <= fwd) ? cc.start_for(n, cc.ck_pos, T0) : -1;
