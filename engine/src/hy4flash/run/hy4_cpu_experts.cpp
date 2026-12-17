@@ -1323,7 +1323,6 @@ struct ColdStore {
     uint64_t gen = 1;
     strata::core::TwoPriorityExpertScheduler sched;
     std::atomic<int64_t> last_done_ns{0};
-    std::atomic<bool> err{false};
     std::atomic<uint64_t> short_reads{0};
 
     static int64_t now_ns() {
@@ -1357,7 +1356,7 @@ struct ColdStore {
     }
 
     bool read_chunk(uint64_t off, uint8_t* dst, size_t len) {
-        if (injected_failure()) { err.store(true); return false; }
+        if (injected_failure()) return false;
         size_t got = 0;
 #ifdef _WIN32
         HANDLE ev = CreateEventA(nullptr, TRUE, FALSE, nullptr);
@@ -1390,14 +1389,13 @@ struct ColdStore {
             got += (size_t)n;
         }
         if (ev) CloseHandle(ev);
-        if (!ok) { err.store(true); return false; }
+        if (!ok) return false;
         if (got < len) std::memset(dst + got, 0, len - got);
 #else
         while (got < len) {
             const ssize_t n = ::pread(fd, dst + got, len - got, (off_t)(off + got));
             if (n < 0) {
                 if (errno == EINTR) continue;
-                err.store(true);
                 return false;
             }
             if (n == 0) break;
@@ -1644,8 +1642,9 @@ struct CpuExperts::Impl {
     bool batch_open = false;
     const Rec* cold_lr = nullptr;            // recs of the layer of the current job (for cold_issue)
     int cold_layer = 0;
-    bool cold_err_reported = false;
+    bool cold_job_failed = false;            // a cold read this job waited for failed (thread 0 only; counted at the end of the job)
     void cold_issue();
+    void cold_read_failed(int slot);
     void cold_wait();
     void cold_advance(int w);
     bool set_cold(const std::vector<std::vector<bool>>& cold, std::string& err);
@@ -2601,7 +2600,7 @@ void CpuExperts::Impl::flow_phase(int tid, const Job& J, int t0, int Tc) {
 // Start reading the next wave of cold misses (at most nslots/2, only into unpinned slots, LRU first). Never called while reads are pending.
 void CpuExperts::Impl::cold_issue() {
     nxt_a0 = nxt_a1 = next_miss;
-    if (next_miss >= nact || cs->err.load()) return;
+    if (next_miss >= nact) return;
     const int B = std::max(1, cs->nslots / 2);
     int issued = 0;
     uint64_t bytes = 0;
@@ -2648,7 +2647,8 @@ void CpuExperts::Impl::cold_wait() {
     for (int a = nxt_a0; a < nxt_a1; ++a) {
         const int sl = act_slot[a];
         if (sl >= 0) {
-            if (auto* stp = cs->sched.slot_state(sl)) stp->wait_gate_up();
+            if (auto* stp = cs->sched.slot_state(sl))
+                if (!stp->wait_gate_up()) cold_read_failed(sl);
         }
     }
     st.cold_wait_s += now_s() - t0;
@@ -2657,16 +2657,17 @@ void CpuExperts::Impl::cold_wait() {
         if (end > batch_start_ns) st.cold_io_s += (end - batch_start_ns) * 1e-9;
         batch_open = false;
     }
-    if (cs->err.load()) {
-        st.cold_errors += 1;
-        if (!cold_err_reported) {
-            std::fprintf(stderr, "[cpuexp] cold: a read from the .strata file failed; results of this job are invalid\n");
-            cold_err_reported = true;
-        }
-        std::lock_guard<std::mutex> lk(cs->slot_mu);
-        for (int a = nxt_a0; a < nxt_a1; ++a)
-            if (act_slot[a] >= 0) { cs->where.erase(cs->slots[act_slot[a]].key); cs->slots[act_slot[a]].key = -1; }
-        cs->err.store(false);
+}
+
+// A read into cold slot `slot` that this job waited for failed: the job's result is invalid, and the slot must not be found as a
+// cache hit by a later job (the reader's completion hook drops it too, but it may run after this job has ended)
+void CpuExperts::Impl::cold_read_failed(int slot) {
+    cold_job_failed = true;
+    std::lock_guard<std::mutex> lk(cs->slot_mu);
+    ColdStore::Slot& s = cs->slots[slot];
+    if (s.key >= 0) {
+        cs->where.erase(s.key);
+        s.key = -1;
     }
 }
 
@@ -2703,6 +2704,7 @@ void CpuExperts::Impl::cold_advance(int w) {
 void CpuExperts::Impl::run_job(int tid) {
     const Job J = job;  // copy: the submitter may not touch it, but be safe
     int& sense = ts[tid].sense;
+    if (tid == 0) cold_job_failed = false;
     for (int t0 = 0; t0 < J.T; t0 += TC) {
         const int Tc = std::min(TC, J.T - t0);
         double tp = tid == 0 ? now_s() : 0, tn = 0;
@@ -2760,7 +2762,8 @@ void CpuExperts::Impl::run_job(int tid) {
                     for (int a = cur_a0; a < cur_a1; ++a) {
                         const int sl = act_slot[a];
                         if (sl >= 0) {
-                            if (auto* stp = cs->sched.slot_state(sl)) stp->wait_down();
+                            if (auto* stp = cs->sched.slot_state(sl))
+                                if (!stp->wait_down()) cold_read_failed(sl);
                         }
                     }
                 }
@@ -2815,6 +2818,10 @@ void CpuExperts::Impl::run_job(int tid) {
         lap(4);
     }
     if (tid == 0) {
+        if (cold_job_failed) {
+            st.cold_errors += 1;
+            std::fprintf(stderr, "[cpuexp] cold: a read from the .strata file failed (layer %d); the result of this job is invalid\n", J.layer);
+        }
         st.wall_s += now_s() - J.t_post;
         st.jobs += 1;
         {

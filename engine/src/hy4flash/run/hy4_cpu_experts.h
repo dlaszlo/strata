@@ -26,7 +26,7 @@ struct CpuExpertStats {
     uint64_t cold_bytes = 0;          // expert body bytes read from the file (cache misses only)
     uint64_t cold_reads = 0;          // body reads issued (one per missed expert per job)
     uint64_t cold_hits = 0;           // cold experts served from the slot cache (LRU) without a read
-    uint64_t cold_errors = 0;         // failed reads (the job's result is invalid when != 0)
+    uint64_t cold_errors = 0;         // jobs with a failed read (such a job's result is invalid)
     double cold_wait_s = 0;           // seconds the pool waited for reads (not hidden behind the compute of earlier waves)
     double cold_io_s = 0;             // seconds with reads in flight (issue of a wave -> its last read completed)
     double gbps() const { return wall_s > 0 ? (double)bytes / wall_s / 1e9 : 0.0; }
