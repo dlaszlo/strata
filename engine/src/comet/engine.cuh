@@ -98,7 +98,7 @@ struct Options {
         if (time_decode && !server) throw std::invalid_argument("--time-decode needs --serve");
         if (hold && !server) throw std::invalid_argument("--hold needs --serve");
         if (auto_depth && (!server || mtp<2))
-            throw std::invalid_argument("--mtp-auto needs --serve and --mtp 2 or 3");
+            throw std::invalid_argument("--mtp-auto needs --serve and --mtp 2..5");
         if (adapt>32 || (adapt && (!server || !cache_mib)))
             throw std::invalid_argument("--adapt needs 0..32, --serve and a primary cache");
         if (batch_verify>1 || (batch_verify && (!mtp || prefill<mtp+1)))
@@ -119,7 +119,7 @@ struct Options {
                                         "at most 131072 rows, enough primary cache and no traces");
         if (kv_lend>1 || (kv_lend && cache_mib<4))
             throw std::invalid_argument("--kv-lend needs 0 or 1 and at least 4 MiB primary cache when enabled");
-        if (reuse>1 || mtp>3 || tile<1 || tile>16 || model.empty() || ctx<1 || ctx>262144 || (server!=tokens.empty()) || generate<1 ||
+        if (reuse>1 || mtp>5 || tile<1 || tile>16 || model.empty() || ctx<1 || ctx>262144 || (server!=tokens.empty()) || generate<1 ||
             tokens.size()+size_t(generate)-1>size_t(ctx))
             throw std::runtime_error("usage: strata-comet --model FILE (--serve | --tokens ID,...) [--generate N] [--trace DIR]");
     }
@@ -140,12 +140,12 @@ struct Engine {
     bool valid=false, boundary_valid=false;
     float* previous=arena.allocate(4096*4);
     float* chain=arena.allocate(4096*4);
-    std::array<int,4> verify{};
+    std::array<int,6> verify{};
     int offered=0, consumed=0;
     int accepted=0, rejected=0, proposed=0;
     struct DraftWindow {
         int depth=0, cycles=0, accepted=0, proposed=0;
-        std::array<int,4> counts{};
+        std::array<int,6> counts{};
 
         int choose(int maximum,int used,int computed) {
             // Count all paid proposals, including a rejected suffix. Keep
@@ -453,7 +453,8 @@ struct Engine {
         if (!ok) boundary_valid=false;
         if (opts.auto_depth) {
             const auto& c=draft_window.counts;
-            std::fprintf(stderr,"comet_depth requested_1=%d requested_2=%d requested_3=%d\n",c[1],c[2],c[3]);
+            std::fprintf(stderr,"comet_depth requested_1=%d requested_2=%d requested_3=%d requested_4=%d requested_5=%d\n",
+                         c[1],c[2],c[3],c[4],c[5]);
         }
         if (opts.adapt) {
             placement->end_decode();
