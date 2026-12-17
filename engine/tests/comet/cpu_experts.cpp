@@ -6,7 +6,9 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <stdexcept>
 #include <vector>
 
 #ifdef COMET_TEST_GGML
@@ -48,6 +50,9 @@ bool grouped(const Bytes& up, const Bytes& down, int type, const float* latent, 
     // At most six packed experts. Exercise mixed cached, uncached
     // and GPU-owned slots, including the all-zero activation row.
     strata::comet::SparseDown cache(0, 16, q5_hits, 1);
+    const bool draft = std::getenv("STRATA_COMET_SPARSE_DRAFT") &&
+                       std::atoi(std::getenv("STRATA_COMET_SPARSE_DRAFT")) == 1;
+    if (cache.use_for_draft() != (draft && cache.capacity())) return false;
     for (int t = 0; t < n; ++t) {
         for (int j = 0; j < 1024; ++j)
             x[t*1024+j] = t == 5 ? 0.f : latent[(j + 173*t)%1024];
@@ -56,6 +61,7 @@ bool grouped(const Bytes& up, const Bytes& down, int type, const float* latent, 
                                    ids + t*22, 22, reference.data() + t*22*1024);
     }
     cache.allow_pack(false);
+    if (cache.use_for_draft()) return false;
     int step = 0;
     bool tested_five = false;
     for (int count : {1, 1, 1, 1, 1, 1, 1, 1, 1, 4, n, 4, 3, 2, 6, 5, 5, 1}) {
@@ -82,6 +88,7 @@ bool grouped(const Bytes& up, const Bytes& down, int type, const float* latent, 
         }
     }
     const bool enabled = type == 8 || q5_hits == 8;
+    if (cache.use_for_draft() != (draft && cache.packed())) return false;
     if (cache.capacity() > 6 || cache.packed() != (enabled ? cache.capacity() : 0)) return false;
     std::printf("type %d sparse packed %zu\n", type, cache.packed());
     if (cache.packed()) {
@@ -165,5 +172,14 @@ int main() {
 #endif
     const bool q5 = check(6, 0x375f55e691fcaab8ULL);
     const bool q8 = check(8, 0x6596260ab88b377aULL);
+    // Exercise invalid settings last so the caller's environment covers
+    // the full numerical comparisons above.
+    for (const char* value : {"1", "2", "invalid"}) {
+        if (setenv("STRATA_COMET_SPARSE_DRAFT", value, 1)) return 1;
+        try {
+            strata::comet::SparseDown invalid(0, value[0] == '1' ? 0 : 16, 0, 0);
+            return 1;
+        } catch (const std::invalid_argument&) {}
+    }
     return q5 && q8 ? 0 : 1;
 }

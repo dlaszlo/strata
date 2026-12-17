@@ -694,7 +694,9 @@ struct Placement::Impl {
                     if (batch.count) cards[d].start(block, b.down.type, latent + t*width, batch, t);
                 }
             }
-            if (cpu.count) {
+            // Block 88 proposes one token at a time. Route its host rows through
+            // the same bounded packed cache, using tile_ids to preserve GPU slots.
+            if (cpu.count && !(block == 88 && sparse.use_for_draft())) {
                 cpu_experts(b.up.host, b.down.host, b.down.type, latent, cpu.ids, cpu.count,
                             cpu.count == selected ? outputs : cpu_rows);
                 if (cpu.count != selected) cpu.scatter(cpu_rows, outputs);

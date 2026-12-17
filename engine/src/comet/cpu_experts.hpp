@@ -25,6 +25,9 @@ public:
     explicit SparseDown(size_t file_bytes, int limit_mib = -1, int q5_hits = -1, int recycle = -1);
     ~SparseDown();
     void allow_pack(bool enable);
+    // STRATA_COMET_SPARSE_DRAFT=1 lets MTP use the same host cache as
+    // verification. Requires STRATA_COMET_SPARSE_MIB > 0. No extra slots.
+    bool use_for_draft() const;
     size_t packed() const;
     size_t capacity() const;
     // Called after the GPU stream has published this expert, outside a tile.
