@@ -71,6 +71,13 @@ struct SampleOpts {
     bool penalties() const noexcept { return rep != 1.0f || freq != 0.0f || pres != 0.0f; }
 };
 
+// GEN hold=N:ID (the server's thinking budget): the request ends with DONE "hold" after N emitted tokens unless ID came first. Every path that
+// emits a token calls this: once ID is out (the thinking closed early) the request has no budget for the rest of it, so neither the plain step's
+// hold nor the drafting steps' one-short cap applies any more (generate.cpp's hold_on). READY says "holdclose" for this rule.
+inline void hold_seen(SampleOpts& s, int32_t tok) noexcept {
+    if (s.hold_budget > 0 && tok == s.hold_token_id) s.hold_budget = 0;
+}
+
 // The K best token ids of lg[0..V-1], best first: larger logit first, the smaller id first on equal logits.  Exactly what
 // std::partial_sort over an iota with that order leaves in idx[0..K-1], but one pass over the row (about 0.1 ms for V = 200058
 // instead of a few ms), because every sampled token of every slot pays it on the host (#6779: 16..64 slots, temperature > 0).
@@ -674,7 +681,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
             at = end + 1;
         }
     }
-    proto("READY %d stop hold holdb", eff_max_ctx);
+    proto("READY %d stop hold holdb holdclose", eff_max_ctx);   // holdclose: an ID emitted before the budget cancels the hold (hold_seen)
 
     std::vector<ActiveReq> reqs(P);
     std::unordered_map<std::string, int> req_id_to_slot;
@@ -1249,6 +1256,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                         rq.gen_ids.push_back(tok);
                         rq.cached_prefix.push_back(i == 0 ? rq.next_tok : emitted[i - 1]);
                         ++rq.generated;
+                        hold_seen(rq.s, tok);
                         ++kept;
                         if (i + 1 < n_emit) ++rq.drafts_accepted;
                         if (rq.is_solo) proto("T %d", tok);
@@ -1304,6 +1312,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                         rq.gen_ids.push_back(tok);
                         rq.cached_prefix.push_back(i == 0 ? rq.next_tok : emitted[i - 1]);
                         ++rq.generated;
+                        hold_seen(rq.s, tok);
                         ++kept;
                         if (i + 1 < n_emit) ++rq.drafts_accepted;
                         if (rq.is_solo) proto("T %d", tok);
@@ -1356,6 +1365,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                         rq.gen_ids.push_back(tok);
                         rq.cached_prefix.push_back(i == 0 ? rq.next_tok : emitted[i - 1]);
                         ++rq.generated;
+                        hold_seen(rq.s, tok);
                         ++kept;
                         if (i + 1 < n_emit) ++rq.drafts_accepted;
                         if (rq.is_solo) proto("T %d", tok);
@@ -1424,6 +1434,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                     rq.gen_ids.push_back(tok);
                     rq.cached_prefix.push_back(i == 0 ? rq.next_tok : draft_ids[i - 1]);
                     ++rq.generated;
+                    hold_seen(rq.s, tok);
                     if (rq.is_solo) proto("T %d", tok);
                     else if (rq.is_ext_gen) proto("T %s %d", rq.req_id.c_str(), tok);
                     else proto("BT %d %d", rq.slot, tok);
@@ -1500,6 +1511,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                             rq.gen_ids.push_back(tok);
                             rq.cached_prefix.push_back(i == 0 ? rq.next_tok : bs_emit[static_cast<size_t>(b) * 8 + i - 1]);
                             ++rq.generated;
+                            hold_seen(rq.s, tok);
                             ++kept;
                             if (i + 1 < ne) ++rq.drafts_accepted;
                             if (rq.is_solo) proto("T %d", tok);
@@ -1753,6 +1765,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
             rq.gen_ids.push_back(tok);
             rq.next_tok = tok;
             ++rq.generated;
+            hold_seen(rq.s, tok);
 
             const bool stop = is_stop_tok(tok);
             const bool hit_len = (rq.generated >= rq.max_new) || (rq.cur_pos + 1 >= eff_max_ctx);
