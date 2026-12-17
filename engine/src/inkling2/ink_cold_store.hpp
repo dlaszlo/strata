@@ -140,6 +140,33 @@ public:
 #endif
         }
 #endif
+        // The size of the file when it is opened: a read may come back short only past it (read_raw), so a body must end inside it.
+        {
+#ifdef _WIN32
+            LARGE_INTEGER sz{};
+            const bool size_ok = GetFileSizeEx(h_, &sz) != 0;
+            file_size_ = size_ok ? static_cast<uint64_t>(sz.QuadPart) : 0;
+#else
+            const off_t sz = ::lseek(fd_, 0, SEEK_END);
+            const bool size_ok = sz >= 0;
+            file_size_ = size_ok ? static_cast<uint64_t>(sz) : 0;
+#endif
+            if (!size_ok) {
+                close();
+                err = "InkColdStore: cannot get the size of " + strata_path;
+                return false;
+            }
+        }
+        for (size_t k = 0; k < descs_.size(); ++k) {
+            if (descs_[k].file_off + descs_[k].body_bytes > file_size_) {
+                const uint64_t off = descs_[k].file_off;
+                const uint32_t bytes = descs_[k].body_bytes;
+                close();
+                err = "InkColdStore: cold expert body " + std::to_string(k) + " (offset " + std::to_string(off) + ", " + std::to_string(bytes) +
+                      " bytes) ends past the end of " + strata_path;
+                return false;
+            }
+        }
         // Each slot stores one expert aligned up to `sector_align_` plus one trailing sector for unaligned file offsets!
         const size_t align = std::max<size_t>(4096u, sector_align_);
         slot_stride_ = ((max_expert_bytes + align * 2u - 1u) / align) * align;
@@ -514,7 +541,12 @@ private:
         return true;
     }
 
+    // Every byte of [off, off + len) that lies inside the file must arrive, or the read fails (logged, false): weights that were not read must
+    // never reach the computation as zeros. Only a tail past the end of the file may be missing: a request is rounded up to the I/O alignment,
+    // so the last body of a file that is not padded to it ends before the request does; that tail is padding and is set to zero. open()
+    // checks that every cold body ends inside the file.
     bool read_raw(uint64_t off, uint8_t* dst, size_t len) const {
+        const size_t need = off >= file_size_ ? 0 : static_cast<size_t>(std::min<uint64_t>(static_cast<uint64_t>(len), file_size_ - off));
         size_t got = 0;
 #ifdef _WIN32
         HANDLE ev = CreateEventA(nullptr, TRUE, FALSE, nullptr);
@@ -547,8 +579,7 @@ private:
             got += static_cast<size_t>(n);
         }
         if (ev) CloseHandle(ev);
-        if (ok && got < len) std::memset(dst + got, 0, len - got);
-        return ok;
+        if (!ok) return false;
 #else
         while (got < len) {
             const ssize_t n = ::pread(fd_, dst + got, len - got, static_cast<off_t>(off + got));
@@ -559,13 +590,19 @@ private:
             if (n == 0) break;
             got += static_cast<size_t>(n);
         }
+#endif
+        if (got < need) {
+            std::fprintf(stderr, "[InkColdStore] short read of the .strata file at offset %llu: wanted %zu bytes, got %zu\n",
+                         static_cast<unsigned long long>(off), need, got);
+            return false;
+        }
         if (got < len) std::memset(dst + got, 0, len - got);
         return true;
-#endif
     }
 
     bool open_ = false;
     bool direct_ = false;
+    uint64_t file_size_ = 0;   ///< the file's size when it was opened (read_raw: a read may come back short only past it)
     size_t sector_align_ = 4096;
     size_t slot_stride_ = 0;
     size_t pool_bytes_ = 0;
