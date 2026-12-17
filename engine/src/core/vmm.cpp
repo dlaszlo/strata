@@ -70,6 +70,7 @@ const Api& api() {
 
 bool vmm_available() { return api().ok; }
 uint64_t vmm_granularity() { return api().ok ? api().gran : 0; }
+int vmm_device() { return api().ok ? api().dev : -1; }
 
 VmmChunk vmm_chunk_new() {
     const Api& a = api();
@@ -214,6 +215,7 @@ const Api& api() {
 
 bool vmm_available() { return api().ok; }
 uint64_t vmm_granularity() { return api().ok ? api().gran : 0; }
+int vmm_device() { return api().ok ? api().dev : -1; }
 
 VmmChunk vmm_chunk_new() {
     const Api& a = api();
@@ -302,6 +304,7 @@ VmmChunk VmmRange::unmap(int64_t i) {
 namespace strata::core {
 bool vmm_available() { return false; }
 uint64_t vmm_granularity() { return 0; }
+int vmm_device() { return -1; }
 VmmChunk vmm_chunk_new() { return 0; }
 void vmm_chunk_free(VmmChunk) {}
 bool VmmRange::reserve(uint64_t) { return false; }

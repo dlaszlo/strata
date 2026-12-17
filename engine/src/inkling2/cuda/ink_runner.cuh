@@ -12,6 +12,7 @@
 #include "ink_dflash2_path.cuh"
 #include "ink_hybrid.cuh"
 #include "../ink_elastic_sec4.hpp"
+#include "../ink_expert_profile.h"
 #include "ink_elastic_kv_ssd.cuh"
 #include "ink_rtx5060ti_opt.cuh"
 #include "ink_5060ti_fp8.cuh"
@@ -38,6 +39,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <map>
 #include <mutex>
 #include <string>
@@ -304,6 +306,17 @@ struct InkCudaModel {
     bool layer_has_host[24] = {};
     bool layer_has_peer[24] = {};
     InkHybridEngine hybrid;
+    // Layer split, K/V before experts (load_from_model_file): each card keeps room for the global K/V of its own visits for ls_kv_ctx tokens before its
+    // experts are placed; the first card's coldest experts go to host RAM for it when needed. Set by the backend before the load; ls_kv_ctx = 0 keeps no room
+    // (--kv-offload on, STRATA_INK_LS_KV_FIRST=0). ls_kv_pos_bytes: one global visit, one position, all slots. ls_kv_init_ctx: the positions per global
+    // visit (8 visits) the backend's reserve (extra_reserve_bytes) already holds.
+    int ls_kv_ctx = 0;
+    size_t ls_kv_pos_bytes = 0;
+    int ls_kv_init_ctx = 0;
+    // STRATA_INK_LS_KV_GROW=1 (off by default; set by the backend before the load, one slot): a layer split places the experts first (ls_kv_ctx = 0) and the global K/V
+    // of the first card's visits lives in CUDA virtual memory: mapped at the start for what fits beside the experts and the drafter, grown later without a copy. The
+    // later cards hold the global K/V of their visits for the whole context from the start, as before (the virtual memory is opened on the first card only).
+    bool ls_kv_grow = false;
     // Elastic expert pool (ink_elastic_sec4.hpp): d_sec4 in virtual memory, the coldest tail goes to the K/V when it grows. The hybrid engine
     // is not started until the first expert leaves the card (elastic_arm); until then the card holds all 3072 experts exactly as before.
     InkElasticSec4Pool elastic_sec4;
@@ -319,20 +332,103 @@ struct InkCudaModel {
     std::vector<int64_t> elastic_arena_off;         // per key: its slot in the host arena (-1 = none yet); a slot stays with its key
     uint64_t elastic_evicted_total = 0;             // experts that left the card, over the session (for the log)
 
+    // Learned expert profile (ink_expert_profile.h): --expert-profile places the experts by the routed counts a run saved, --expert-profile-save writes
+    // this run's counts at exit (added to the loaded profile's when it is of the same model file). Set by the backend before the load.
+    std::string expert_profile_path, expert_profile_save_path;
+    ink2::InkExpertProfile expert_profile;          // the loaded profile, empty unless it was used for this model's placement
+    uint64_t expert_profile_model_bytes = 0;
+
+    // Reorder the load order (directory indices; key_of(di) = layer * experts + expert id) by the profile, most picked first. true when it was used.
+    template <class Idx, class KeyOf>
+    bool apply_expert_profile(const std::string& model_path, std::vector<Idx>& order, KeyOf key_of) {
+        expert_profile = {};
+        std::error_code ec;
+        const auto fsz = std::filesystem::file_size(model_path, ec);
+        expert_profile_model_bytes = ec ? 0 : (uint64_t)fsz;
+        if (expert_profile_path.empty()) return false;
+        ink2::InkExpertProfile p;
+        std::string perr;
+        if (!p.load(expert_profile_path, perr)) {
+            std::fprintf(stderr, "[InkProfile] %s: %s; the experts are placed in the pack's order\n", expert_profile_path.c_str(), perr.c_str());
+            return false;
+        }
+        if (!p.matches((uint32_t)man.c.n_phys, (uint32_t)man.c.n_experts, expert_profile_model_bytes)) {
+            std::fprintf(stderr, "[InkProfile] %s was saved for another model file (%u x %u experts, %llu bytes; this one %d x %d, %llu bytes): the experts are placed in the pack's order\n",
+                         expert_profile_path.c_str(), p.layers, p.experts, (unsigned long long)p.model_bytes, man.c.n_phys, man.c.n_experts, (unsigned long long)expert_profile_model_bytes);
+            return false;
+        }
+        if (!(p.total() > 0.0)) {
+            std::fprintf(stderr, "[InkProfile] %s holds no routed picks: the experts are placed in the pack's order\n", expert_profile_path.c_str());
+            return false;
+        }
+        ink2::ink_profile_reorder(order, p.cnt, key_of);
+        std::fprintf(stderr, "[InkProfile] experts placed by %s (%.0f routed picks): the most picked go to the card first\n", expert_profile_path.c_str(), p.total());
+        expert_profile = std::move(p);
+        return true;
+    }
+    // Before tier_alloc (one card, the adaptive tier on): the slot pool in the elastic pool's virtual memory, so the global K/V can take chunks from it
+    // (hybrid.tier_shrink) instead of going to mapped host RAM. STRATA_INK_ELASTIC_EXPERTS=0 or STRATA_INK_KV_VMM=0 keeps one cudaMalloc.
+    void tier_pool_in_elastic_vmm() {
+        const char* kv_vmm_env_t = std::getenv("STRATA_INK_KV_VMM");
+        if (InkElasticSec4Pool::env_enabled() && InkElasticSec4Pool::slots_allowed(sm120_plan_slots_ref().load()) && !(kv_vmm_env_t && kv_vmm_env_t[0] == '0') &&
+            strata::core::vmm_available())
+            hybrid.tier_vmm = &elastic_sec4;
+    }
+    // After tier_alloc: the tier's starting usage from the profile (STRATA_INK_PROFILE_SEED=0 leaves it at zero, the placement still follows the profile).
+    void seed_tier_from_profile() {
+        if (expert_profile.empty() || !hybrid.tier_on) return;
+        if (const char* e = std::getenv("STRATA_INK_PROFILE_SEED"); e && e[0] == '0') return;
+        const int cs = man.c.core_start, ce = man.c.core_end;
+        hybrid.tier_seed(ink2::ink_profile_usage(expert_profile, kInkTopK, hybrid.tier_round_rows, InkHybridEngine::kTierDecay,
+                                                 [&](int il) { return (il >= cs && il < ce) ? 3 : 1; }));
+    }
+    // At exit (free_all): this run's routed counts, plus the loaded profile's, to --expert-profile-save.
+    void save_expert_profile() {
+        if (expert_profile_save_path.empty()) return;
+        const std::string path = expert_profile_save_path;
+        expert_profile_save_path.clear();
+        cudaSetDevice(primary_gpu);
+        std::vector<double> c;
+        if (!hybrid.tier_profile_counts(c)) {
+            std::fprintf(stderr, "[InkProfile] nothing saved to %s: the adaptive expert tier is off here (every expert on the card, a layer split or two cards); "
+                                 "a profile saved by a one-card run can still be loaded with --expert-profile\n", path.c_str());
+            return;
+        }
+        ink2::InkExpertProfile out;
+        out.layers = (uint32_t)man.c.n_phys;
+        out.experts = (uint32_t)man.c.n_experts;
+        out.model_bytes = expert_profile_model_bytes;
+        out.cnt = std::move(c);
+        double run = out.total();
+        if (expert_profile.matches(out.layers, out.experts, out.model_bytes) && expert_profile.cnt.size() == out.cnt.size())
+            for (size_t k = 0; k < out.cnt.size(); ++k) out.cnt[k] += expert_profile.cnt[k];
+        std::string serr;
+        if (out.save(path, serr)) std::fprintf(stderr, "[InkProfile] saved %s: %.0f routed picks this run, %.0f in all\n", path.c_str(), run, out.total());
+        else std::fprintf(stderr, "[InkProfile] %s\n", serr.c_str());
+    }
+
     // Exact 2-stage unembed screening index (for BF16 unembed in SQ-20)
     UnembedScreenIndex unembed_screen;
 
+    // TensorInfo::off of a tensor the first card's trunk does not hold (layer split, load_from_model_file): far outside any allocation, so a direct
+    // d_trunk + off read faults instead of reading another tensor, and trunk_ptr() names the tensor and stops.
+    static constexpr uint64_t kTrunkOffGone = 1ull << 62;
     const uint8_t* trunk_ptr(const std::string& name) const {
-        return d_trunk + man.get(name).off;
+        const TensorInfo& ti = man.get(name);
+        if (ti.off == kTrunkOffGone) {
+            std::fprintf(stderr, "strata-inkling: tensor '%s' is not in the first card's trunk on this layer split\n", name.c_str());
+            std::exit(2);
+        }
+        return d_trunk + ti.off;
     }
     const uint8_t* embed_ptr() const {
         return d_embed_mapped ? d_embed_mapped : (d_trunk + man.get("model.llm.embed.weight").off);
     }
     const uint8_t* trunk_ptr_stage(int s, const std::string& name) const {
-        if (!ls_active || s <= 0) return d_trunk + man.get(name).off;
+        if (!ls_active || s <= 0) return trunk_ptr(name);
         auto it = stage_trunk_off[s].find(name);
         if (it != stage_trunk_off[s].end()) return stage_d_trunk[s] + it->second;
-        return d_trunk + man.get(name).off;
+        return trunk_ptr(name);
     }
     const uint8_t* sec4_stage(int s) const {
         return (ls_active && s > 0) ? stage_d_sec4[s] : d_sec4;
@@ -1067,6 +1163,7 @@ struct InkCudaModel {
                 for (int il = man.c.core_end; il < man.c.n_phys; ++il)
                     for (int r = 0; r < man.c.n_experts; ++r) order.push_back((uint16_t)(il * man.c.n_experts + r));
             }
+            const bool by_profile = apply_expert_profile(strata_path, order, [&](uint16_t di) { return (di / man.c.n_experts) * man.c.n_experts + dir[di].expert_id; });
             const auto& opt5060 = ink_rtx5060ti_cfg(primary_gpu);
             if (opt5060.core_graph) {
                 hybrid.rtx5060ti_opt = true;
@@ -1171,6 +1268,7 @@ struct InkCudaModel {
                 }
                 std::vector<double> kw(n_total, 1.0);
                 for (int key = 0; key < n_total; ++key) { const int il = key / E; if (il >= man.c.core_start && il < man.c.core_end) kw[(size_t)key] = 3.0; }
+                hybrid.tier_plan_greedy = by_profile;
                 hybrid.tier_plan(kb, ord_keys, vram_used, kw);
             }
             // #6617: Allocate ping-pong prefill staging buffers BEFORE d_sec4 and the pinned host arena so
@@ -1183,11 +1281,10 @@ struct InkCudaModel {
                 }
             }
             if (tier_mode) {
-                // the slot pool in the elastic pool's virtual memory: the global K/V can then take chunks from it (hybrid.tier_shrink)
-                const char* kv_vmm_env_t = std::getenv("STRATA_INK_KV_VMM");
-                if (InkElasticSec4Pool::env_enabled() && InkElasticSec4Pool::slots_allowed(sm120_plan_slots_ref().load()) && !(kv_vmm_env_t && kv_vmm_env_t[0] == '0') && strata::core::vmm_available()) hybrid.tier_vmm = &elastic_sec4;
+                tier_pool_in_elastic_vmm();
                 if (hybrid.tier_alloc()) {
                     elastic_tier = hybrid.tier_vmm != nullptr;
+                    seed_tier_from_profile();
                     const int E = man.c.n_experts;
                     size_t n_start = 0;
                     for (int di = 0; di < n_total; ++di) {
@@ -1792,6 +1889,14 @@ struct InkCudaModel {
             eff_bytes[di] = need_sf4_repack[di] ? sf4_body_const : (size_t)e.body_bytes;
         }
 
+        // Layer split: the global K/V of layer il for the whole context (a looped core layer is visited num_passes times per token, each visit its own K/V).
+        auto ls_layer_kv_b = [&](int il) -> size_t {
+            if (ls_kv_ctx <= 0 || il < 0 || il >= man.c.n_phys || man.c.is_swa[il]) return 0;
+            const int visits = (il >= man.c.core_start && il < man.c.core_end) ? std::max(1, man.c.num_passes) : 1;
+            return (size_t)visits * (size_t)ls_kv_ctx * ls_kv_pos_bytes;
+        };
+        size_t ls_kv_room0 = 0;   // the room kept on the first card for its K/V (below), which the hybrid engine's spare-VRAM ring must not take
+        size_t ls_kv_kept[kMaxStages] = {};   // per stage: the K/V room kept before its experts (for the start-up line)
         // If Layer-Split is active, partition 24 physical layers across stages & upload compact per-stage trunks!
         if (ls_active) {
             std::vector<size_t> layer_exp_b(man.c.n_phys, 0);
@@ -1852,7 +1957,7 @@ struct InkCudaModel {
                 int fit = 0;
                 for (int k = 0; k < want && rem - 1 - k >= 0; ++k) {
                     const int il = rem - 1 - k;
-                    const size_t cost = layer_exp_b[il] + layer_trunk_b[il] + (48ull << 20);
+                    const size_t cost = layer_exp_b[il] + layer_trunk_b[il] + ls_layer_kv_b(il) + (48ull << 20);   // + the K/V of the whole context (ls_kv_ctx)
                     if (acc_b + cost <= max_b && acc_e + layer_exp_b[il] <= ls_user_cap) {
                         acc_b += cost; acc_e += layer_exp_b[il]; ++fit;
                     } else break;
@@ -2014,6 +2119,9 @@ struct InkCudaModel {
                     INK_CK(ink_cuda_mem_info(&sf, &st, stage_gpu[s]));
                     const size_t sres = peer_stage_reserve(st);
                     size_t bud = (sf > sres) ? (sf - sres) : 0;
+                    size_t kv_s = 0;
+                    for (int il = stage_l0[s]; il < stage_l1[s]; ++il) kv_s += ls_layer_kv_b(il);
+                    bud = (bud > kv_s) ? (bud - kv_s) : 0;   // the room kept for its K/V (the fill below does the same)
                     if (ls_user_cap < bud) bud = ls_user_cap;
                     size_t need = 0;
                     for (int il = stage_l0[s]; il < stage_l1[s]; ++il) need += layer_exp_b[il];
@@ -2050,6 +2158,61 @@ struct InkCudaModel {
             break;
             }   // the #7093 retry loop
         }
+        // Layer split: the first card keeps only the trunk it reads. Cut after the partition (which measured the card with the whole Section 1 on it)
+        // and before any expert is placed, so the VRAM freed here goes to the first card's experts. The input embedding goes to mapped pinned host
+        // RAM as on one card (embed_ptr(): one row per token over PCIe, 0 MiB of VRAM); the other tensors are packed at 256-byte steps as on a peer
+        // card, and their manifest offsets are moved to the packed copy, so every d_trunk + off read stays right. A tensor left out gets kTrunkOffGone.
+        if (ls_active) {
+            const auto& ei = man.get("model.llm.embed.weight");
+            INK_CK(cudaHostAlloc(&h_embed_raw, (size_t)ei.bytes, cudaHostAllocMapped));
+            std::memcpy(h_embed_raw, sec1.data() + ei.off, (size_t)ei.bytes);
+            void* dp = nullptr;
+            INK_CK(cudaHostGetDevicePointer(&dp, h_embed_raw, 0));
+            d_embed_mapped = static_cast<uint8_t*>(dp);
+            // a tensor of a layer a later stage owns (the peer pack's rule above): that stage reads its own copy through trunk_ptr_stage()
+            auto later_stage_owns = [&](const std::string& nm) -> bool {
+                for (int il = 0; il < man.c.n_phys; ++il) {
+                    if (layer_owner[il] == 0) continue;
+                    if (nm.rfind("model.llm.layers." + std::to_string(il) + ".", 0) == 0 ||
+                        nm == ("model.llm.attn_res.mlp_queries." + std::to_string(il)) ||
+                        (il > 0 && nm == ("model.llm.attn_res.attn_queries." + std::to_string(il - 1)))) return true;
+                }
+                return false;
+            };
+            std::vector<TensorInfo*> keep0;
+            for (auto& kv : man.trunk) {
+                if (kv.first == "model.llm.embed.weight" || later_stage_owns(kv.first)) kv.second.off = kTrunkOffGone;
+                else keep0.push_back(&kv.second);
+            }
+            for (auto& kv : man.dspark) kv.second.off = kTrunkOffGone;   // no drafter is built on a layer split (ink_cuda_backend.cu: the drafter needs !ls_active)
+            std::vector<size_t> off0(keep0.size());
+            size_t pack0 = 0;
+            for (size_t k = 0; k < keep0.size(); ++k) {
+                pack0 = (pack0 + 255ull) & ~255ull;
+                off0[k] = pack0;
+                pack0 += keep0[k]->bytes;
+            }
+            INK_CK(cudaFree(d_trunk));   // first, so the packed copy never needs room beside the whole trunk
+            d_trunk = nullptr;
+            INK_CK(cudaMalloc(&d_trunk, std::max<size_t>(256, pack0)));
+            for (size_t k = 0; k < keep0.size(); ++k) {
+                TensorInfo& ti = *keep0[k];
+                if (ti.bytes > 0 && ti.off + ti.bytes <= sec1.size())
+                    INK_CK(cudaMemcpy(d_trunk + off0[k], sec1.data() + ti.off, ti.bytes, cudaMemcpyHostToDevice));
+                ti.off = off0[k];
+            }
+            trunk_bytes = pack0;
+            if (trunk_attn_fp16) {   // sm_70/75: the conversion above was done on the old buffer
+                for (const auto& kv : man.trunk) {
+                    if (kv.second.off != kTrunkOffGone && kv.second.fmt == FMT_BF16 && kv.first.find(".attn.") != std::string::npos) {
+                        const size_t nw = (size_t)kv.second.rows() * kv.second.cols();
+                        __nv_bfloat16* ptr = reinterpret_cast<__nv_bfloat16*>(d_trunk + kv.second.off);
+                        k_ink_bf16_to_fp16<<<(nw + 255) / 256, 256>>>(ptr, reinterpret_cast<__half*>(ptr), nw);
+                    }
+                }
+                INK_CK(cudaDeviceSynchronize());
+            }
+        }
         sec1.clear();
         sec1.shrink_to_fit();
 
@@ -2085,6 +2248,7 @@ struct InkCudaModel {
             for (int il = man.c.core_end; il < man.c.n_phys; ++il)
                 for (int r = 0; r < man.c.n_experts; ++r) order.push_back((uint16_t)(il * man.c.n_experts + r));
         }
+        const bool by_profile = apply_expert_profile(mf.path, order, [&](uint16_t di) { return (di / man.c.n_experts) * man.c.n_experts + dir[di].expert_id; });
 
         float eff_split = ep_split;
         if (ep2_active && std::fabs(ep_split_in - 0.5f) < 1e-3f && vf1 > vf0 + (512ull << 20)) {
@@ -2114,6 +2278,33 @@ struct InkCudaModel {
                 INK_CK(ink_cuda_mem_info(&sf, &st, stage_gpu[s]));
                 const size_t sres = (s == 0) ? res0 : std::max<size_t>((size_t)(896ull << 20), wddm_safety_floor(st) + (size_t)(512ull << 20));
                 stage_bud[s] = (sf > sres) ? (sf - sres) : 0;
+                // K/V before experts (ls_kv_ctx): a later card keeps room for the global K/V of its visits (the partition gave it only layers whose experts
+                // fit beside it); the first card keeps room for the part its reserve res0 does not hold yet, and its coldest experts (the end of `order`)
+                // go to host RAM for it. The first card keeps at least half its expert bytes: with less the K/V that does not fit goes to host RAM as before.
+                size_t kv_s = 0, need_s = 0;
+                for (int il = 0; il < man.c.n_phys; ++il) {
+                    if (layer_owner[il] != s) continue;
+                    kv_s += ls_layer_kv_b(il);
+                    for (int r = 0; r < man.c.n_experts; ++r) need_s += eff_bytes[(size_t)il * man.c.n_experts + r];
+                }
+                if (s > 0) {
+                    stage_bud[s] = (stage_bud[s] > kv_s) ? (stage_bud[s] - kv_s) : 0;
+                    ls_kv_kept[s] = kv_s;
+                } else if (kv_s > 0) {
+                    size_t n_glob0 = 0;
+                    for (int il = 0; il < man.c.n_phys; ++il) if (layer_owner[il] == 0 && ls_layer_kv_b(il) > 0) n_glob0 += (il >= man.c.core_start && il < man.c.core_end) ? std::max(1, man.c.num_passes) : 1;
+                    const size_t held = (res0 > base_res0) ? n_glob0 * (size_t)std::max(0, std::min(ls_kv_init_ctx, ls_kv_ctx)) * ls_kv_pos_bytes : 0;   // res0 = extra_reserve_bytes + floor: holds the start K/V
+                    size_t room = (kv_s > held) ? (kv_s - held) : 0;
+                    const size_t bud_plain = stage_bud[0];
+                    // the hybrid engine's VRAM when experts go to the host: the prefill staging pair and the exact lane's top-k staging (allocated after this fill)
+                    const size_t hyb_vram = pf_bytes + (size_t)kInkTopK * ((max_body_all + 255ull) & ~255ull);
+                    const bool spills = need_s > std::min(user_vram_cap, bud_plain > room ? bud_plain - room : 0);
+                    const size_t keep = need_s / 2 + (spills ? hyb_vram : 0);
+                    if (bud_plain < room + keep) room = (bud_plain > keep) ? (bud_plain - keep) : 0;
+                    ls_kv_room0 = room;
+                    ls_kv_kept[0] = room + held;
+                    stage_bud[0] = (bud_plain > room + (spills ? hyb_vram : 0)) ? (bud_plain - room - (spills ? hyb_vram : 0)) : 0;
+                }
                 if (user_vram_cap < stage_bud[s]) stage_bud[s] = user_vram_cap;
             }
             for (uint16_t di : order) {
@@ -2142,6 +2333,16 @@ struct InkCudaModel {
                 }
             }
             u0 = stage_u[0];
+            if (ls_kv_ctx > 0) {
+                std::string kl;
+                char part[96];
+                for (int s = 0; s < n_stages; ++s) {
+                    std::snprintf(part, sizeof(part), "%sGPU%d %.0f MiB", s ? ", " : "", stage_gpu[s], (double)ls_kv_kept[s] / 1048576.0);
+                    kl += part;
+                }
+                std::fprintf(stderr, "[InkCUDA] layer split: room kept for the global K/V of %d tokens before the experts: %s; %zu experts of GPU%d in host RAM "
+                             "(STRATA_INK_LS_KV_FIRST=0: experts first)\n", ls_kv_ctx, kl.c_str(), n_host_experts, stage_gpu[0]);
+            }
             // #7093: host experts are computed ONLY on stage 0 (the hybrid branch of the MoE step needs cur_stage == 0). A host expert
             // on a peer stage would be read as if it sat in that card's VRAM and the output would be garbage, with no error.
             if (ls_peer_host_overflow > 0) {
@@ -2235,6 +2436,7 @@ struct InkCudaModel {
             // pool = the bytes the static fill would have used
             std::vector<double> kw(n_total, 1.0);
             for (int key = 0; key < n_total; ++key) { const int il = key / E; if (il >= man.c.core_start && il < man.c.core_end) kw[(size_t)key] = 3.0; }
+            hybrid.tier_plan_greedy = by_profile;
             hybrid.tier_plan(kb, ord_keys, u0, kw);
             max_body_all = 0;
             for (int di = 0; di < n_total; ++di) max_body_all = std::max<size_t>(max_body_all, eff_bytes[di]);
@@ -2250,7 +2452,10 @@ struct InkCudaModel {
             }
         }
         if (tier_mode) {
+            tier_pool_in_elastic_vmm();   // a GGUF / safetensors load on one card: the K/V takes the coldest slots as it grows, as on a .strata load
             if (hybrid.tier_alloc()) {
+                elastic_tier = hybrid.tier_vmm != nullptr;
+                seed_tier_from_profile();
                 // every expert is now a host expert; the ones that start in a slot are copied into it below
                 int n_start = 0;
                 size_t uh2 = 0;
@@ -2269,8 +2474,75 @@ struct InkCudaModel {
                 std::fprintf(stderr, "[InkTier] off: the card has no room for the slot pool (%.2f GiB)\n", (double)hybrid.tier_pool_bytes / 1073741824.0);
             }
         }
-        sec4_bytes = u0;
-        INK_CK(cudaMalloc(&d_sec4, std::max<size_t>(256, sec4_bytes)));
+        // STRATA_INK_LS_KV_GROW=1 (ls_kv_grow) with every expert of the first card on it: those experts go into the elastic expert pool (InkElasticSec4Pool: one virtual
+        // address range in the pack's load order, as a one-card .strata load), so when the first card's global K/V grows past what the card has free, whole chunks of the
+        // coldest tail go to it and their experts are served from a host copy made as they leave (reclaim_experts_for_kv); they come back when the context ends. The later
+        // cards are not touched. The pool's keys are 0..N-1 (the first card holds layers 0..stage_l1[0]-1), all of them in it.
+        std::vector<int64_t> pool_off;   // per directory index: the expert's offset in the pool (-1: not in it)
+        if (ls_active && ls_kv_grow && !tier_mode && n_host_experts == 0 && stage_gpu[0] == primary_gpu && InkElasticSec4Pool::env_enabled() &&
+            InkElasticSec4Pool::slots_allowed(sm120_plan_slots_ref().load())) {
+            const char* kv_vmm_env_ls = std::getenv("STRATA_INK_KV_VMM");
+            const int E = man.c.n_experts;
+            std::vector<uint16_t> key_order, pool_di;
+            std::vector<InkElasticSlot> eslots;
+            bool plain = !(kv_vmm_env_ls && kv_vmm_env_ls[0] == '0');
+            if (plain) {
+                INK_CK(cudaSetDevice(primary_gpu));
+                plain = strata::core::vmm_available() && strata::core::vmm_device() == primary_gpu;
+            }
+            uint64_t pack_off = 0;
+            for (uint16_t di : order) {
+                if (!plain) break;
+                const int il = (int)di / E;
+                if (layer_owner[il] != 0) continue;
+                if (target_tier[di] != 0 || need_sf4_repack[di]) { plain = false; break; }
+                const auto& e = dir[di];
+                InkElasticSlot sl{};
+                sl.key        = il * E + e.expert_id;
+                sl.body_off   = pack_off;
+                sl.body_bytes = (uint32_t)eff_bytes[di];
+                sl.gu_code    = e.gu_code_id;
+                sl.dn_code    = e.dn_code_id;
+                sl.resident   = true;
+                key_order.push_back((uint16_t)sl.key);
+                eslots.push_back(sl);
+                pool_di.push_back(di);
+                pack_off += eff_bytes[di];
+            }
+            if (plain && (int)eslots.size() == stage_l1[0] * E) {
+                elastic_sec4.heat().init(man.c.n_phys, E, man.c.core_start, man.c.core_end, key_order);
+                if (elastic_sec4.init_vmm(pack_off, pack_off, eslots)) {
+                    const auto& placed = elastic_sec4.slots();   // placed[i] is the expert of pool_di[i]
+                    pool_off.assign((size_t)n_total, -1);
+                    elastic_src.assign((size_t)n_total, {});
+                    elastic_max_body = 0;
+                    for (size_t i = 0; i < placed.size(); ++i) {
+                        const auto& e = dir[pool_di[i]];
+                        pool_off[pool_di[i]] = (int64_t)placed[i].body_off;
+                        auto& src = elastic_src[(size_t)placed[i].key];   // the layout facts of the expert (its host copy is made when it leaves the card)
+                        src.body_bytes = placed[i].body_bytes;
+                        src.dn_off     = e.dn_offset;
+                        src.gu_code    = e.gu_code_id;
+                        src.dn_code    = e.dn_code_id;
+                        elastic_max_body = std::max<size_t>(elastic_max_body, placed[i].body_bytes);
+                    }
+                    d_sec4 = elastic_sec4.base();
+                    sec4_bytes = (size_t)pack_off;
+                    std::fprintf(stderr, "[InkElastic] layer split, STRATA_INK_LS_KV_GROW=1: the %zu experts of GPU%d (%.2f GiB) are an elastic pool; up to %.2f GiB of the coldest can make room for its K/V\n",
+                                 eslots.size(), primary_gpu, (double)pack_off / 1073741824.0, (double)elastic_sec4.reclaimable_bytes() / 1073741824.0);
+                } else {
+                    elastic_sec4.release();
+                    std::fprintf(stderr, "[InkElastic] layer split: the elastic pool could not be made; the experts of GPU%d are placed as before\n", primary_gpu);
+                }
+            } else {
+                std::fprintf(stderr, "[InkElastic] layer split, STRATA_INK_LS_KV_GROW=1: no elastic pool (%s); the K/V grows into free memory, then a host K/V tail\n",
+                             !plain ? "no CUDA virtual memory on the first card, or an expert repacked or off the card" : "not every expert of the first card is on it");
+            }
+        }
+        if (!elastic_sec4.active()) {
+            sec4_bytes = u0;
+            INK_CK(cudaMalloc(&d_sec4, std::max<size_t>(256, sec4_bytes)));
+        }
         stage_d_sec4[0] = d_sec4;
         stage_sec4_bytes[0] = sec4_bytes;
         if (ls_active) {
@@ -2313,6 +2585,7 @@ struct InkCudaModel {
                 else if (target_tier[di] == 1)   { dst_off[di] = c1; c1 += eff_bytes[di]; }
                 else                             { dst_off[di] = ch; ch += (eff_bytes[di] + 63ull) & ~63ull; }
             }
+            for (int di = 0; di < (int)pool_off.size(); ++di) if (pool_off[(size_t)di] >= 0) dst_off[di] = (size_t)pool_off[(size_t)di];   // the elastic pool's own placement
         }
 
         std::vector<InkExpertDev> h_exp0(n_total), h_exp1(n_total);
@@ -2416,6 +2689,10 @@ struct InkCudaModel {
                 d0.gu_code = d1.gu_code = layer_gu_code[r];
                 d0.dn_code = d1.dn_code = layer_dn_code[r];
                 if (target_tier[di] == 0) {
+                    if (!pool_off.empty() && pool_off[(size_t)di] >= 0 && body.size() != elastic_src[(size_t)key].body_bytes) {
+                        err = "elastic expert pool: expert " + std::to_string(key) + " has " + std::to_string(body.size()) + " bytes, its slot " + std::to_string(elastic_src[(size_t)key].body_bytes);
+                        return false;
+                    }
                     INK_CK(cudaSetDevice(own_gpu));
                     INK_CK(cudaMemcpy(own_sec4 + dst_off[di], body.data(), body.size(), cudaMemcpyHostToDevice));
                     d0.body_off = dst_off[di]; d0.tier = 0;
@@ -2466,11 +2743,15 @@ struct InkCudaModel {
             }
         }
         INK_CK(cudaSetDevice(primary_gpu));
+        if (elastic_sec4.active()) {   // (the layer split's elastic pool) the table the evictions rewrite, and the CPU threads arming starts the hybrid engine with
+            h_exp_shadow = h_exp0;
+            elastic_cpu_threads = cpu_threads;
+        }
         if (n_host_experts > 0) {
             hybrid.start_workers(cpu_threads);
             size_t vf_now = 0, vt_now = 0;
             INK_CK(ink_cuda_mem_info(&vf_now, &vt_now, primary_gpu));
-            const size_t avail = (vf_now > hyb_post_res) ? (vf_now - hyb_post_res) : 0;
+            const size_t avail = (vf_now > hyb_post_res + ls_kv_room0) ? (vf_now - hyb_post_res - ls_kv_room0) : 0;   // not the room kept for the K/V of a layer split
             hybrid.alloc_staging(max_exp_b, avail);
             hybrid.exact_prepare();
         }
@@ -2524,11 +2805,10 @@ struct InkCudaModel {
             } else {
                 auto flip_t = [&](const std::string& tname) -> float* {
                     std::vector<float> src(4 * kInkKVDim), dst(kInkKVDim * 4);
-                    INK_CK(cudaSetDevice(primary_gpu));
-                    INK_CK(cudaMemcpy(src.data(), d_trunk + man.get(tname).off, src.size() * 4, cudaMemcpyDeviceToHost));
+                    INK_CK(cudaSetDevice(own_gpu));
+                    INK_CK(cudaMemcpy(src.data(), trunk_ptr_stage(own_s, tname), src.size() * 4, cudaMemcpyDeviceToHost));   // the owning stage's copy (the first card's trunk has no later-stage layer)
                     for (int c = 0; c < kInkKVDim; ++c)
                         for (int l = 0; l < 4; ++l) dst[c * 4 + l] = src[(3 - l) * kInkKVDim + c];
-                    INK_CK(cudaSetDevice(own_gpu));
                     float* dptr = dalloc<float>(dst.size());
                     INK_CK(cudaMemcpy(dptr, dst.data(), dst.size() * 4, cudaMemcpyHostToDevice));
                     return dptr;
@@ -2902,6 +3182,7 @@ struct InkCudaModel {
         }
         ep2_active = false; ep2_p2p = false; peer_gpu = -1;
         n_peer_experts = 0; sec4_peer_bytes = 0;
+        save_expert_profile();   // --expert-profile-save: needs the tier's counters, freed next
         hybrid.free_all();
         unembed_screen.free_all();
         for (int i = 0; i < 12; ++i) {
@@ -2967,9 +3248,25 @@ struct InkCudaRunner {
     bool ce_kv_vmm = false;       // COMPACT elastic pool: the global K/V is in virtual memory beside the slab (the slab keeps the SWA rings and ShortConv state), grows by taking chunks from the coldest experts
     struct KvVmmBuf { strata::core::VmmRange r; size_t bpp = 0; };
     KvVmmBuf kv_vmm_buf[kInkVisits][4];   // per visit: K, V, K scales, V scales (FP16: only K and V)
+    // STRATA_INK_LS_KV_GROW=1 on a layer split (m.ls_kv_grow): kv_vmm holds the global visits of the first card only; a later card's global visits are allocated for the
+    // whole context at the start (their capacity stays max_ctx), so kv_dev_ctx / kv_alloc_ctx are the first card's capacity
+    bool ls_kv_vmm = false;
+    int kv_vmm_keep_ctx = 8192;   // what the K/V keeps when a context ends and experts come back (a split: the capacity it started with, so short requests stay as fast)
+    // the global visits whose K/V is in virtual memory when kv_vmm is on: every global visit on one card, the first card's on a layer split
+    bool kv_vmm_visit(int v) const { return !kv_desc[v].is_swa && (!ls_kv_vmm || m.layer_owner[ink_visit_phys(v)] == 0); }
+    // the first card can hold the split's global K/V in virtual memory (strata/core/vmm.hpp opens its ranges on one device: it must be this one)
+    bool ls_kv_vmm_possible() const {
+        const char* e = std::getenv("STRATA_INK_KV_VMM");
+        if ((e && e[0] == '0') || m.stage_gpu[0] != m.primary_gpu) return false;
+        cudaSetDevice(m.primary_gpu);
+        return strata::core::vmm_available() && strata::core::vmm_device() == m.primary_gpu;
+    }
     int kv_dev_ctx = 0;           // Global KV positions resident in VRAM
     int kv_host_ctx = 0;          // Global KV positions offloaded to mapped pinned host RAM
     int kv_offload_mode = 0;      // 0 = auto, 1 = on (100% host global KV), -1 = off (VRAM-only)
+    // The backend builds a drafter after the runner (ink_cuda_backend.cu: --draft not off, a drafter in the file or beside it, one card). false: none will be built
+    // (--draft off, or a layer split, which never loads one), so the K/V plan keeps no room for its weights, rings and per-position state.
+    bool drafter_loads = true;
     int max_batch = 512;
     int swa_ring = 1024 + 512;
     int tree_cap = 16;
@@ -2978,9 +3275,12 @@ struct InkCudaRunner {
     // The 0.2.26 default rule of the tensor-core attention (ink_attn_tc.cuh, tcattn::kRuleMinCtx): the one-token step of an FP8 K/V, on a card whose set does not carry TC_ATTN, not COMPACT, one slot, sm_80+, no
     // drafter loaded (tc_rule_block: set by the backend when it is). The kernel call itself checks the K/V capacity (65536 positions or more) and the step (M == 1, no tree).
     bool tc_rule_block = false;
+    // STRATA_INK_LS_TC=1 (read by the backend, off by default): the rule also on a layer split, every stage's card sm_80+, all stages on the first card's slice count
+    // (tcattn::splits_pin). Each stage launches it on its own stream, K/V and partial buffers (bind_stage), as one card does.
+    bool ls_tc = false;
     int tc_rule_cc8 = -1;   // -1 unknown, 0 no, 1 yes: the primary card is sm_80 or newer (asked once)
     bool tc_rule_possible() {
-        if (tc_rule_block || !tcattn::rule_env_on() || kv_dtype != InkKvDtype::FP8 || max_slots != 1 || m.ls_active || m.ep2_active) return false;
+        if (tc_rule_block || !tcattn::rule_env_on() || kv_dtype != InkKvDtype::FP8 || max_slots != 1 || (m.ls_active && !ls_tc) || m.ep2_active) return false;
         const Sm120Cfg& c = sm120_cfg(m.primary_gpu);
         if (c.tc_attn || c.compact) return false;
         if (tc_rule_cc8 < 0) {
@@ -3127,12 +3427,64 @@ struct InkCudaRunner {
         int pf_kv_cap = 0;
         __nv_bfloat16 *d_x_bf16 = nullptr, *d_w_scratch = nullptr;
         int32_t *d_slots = nullptr, *d_pos = nullptr;
+        uint32_t* d_ls_pack = nullptr;   // STRATA_INK_LS_PACK=1 only: this card's staging buffer of a packed hand-off (ls_pack_cap bytes), used to send and to receive
+        // STRATA_INK_LS_DRAFT=1 only (allocated for stages 1..n-1; stage 0 mirrors the runner's own): the tree verify's metadata and staging on this card, and the
+        // drafter's per-stage commit / rollback arrays (the K/V descriptors and ShortConv pool pointers of all 48 visits, the accepted path, the ShortConv snapshot)
+        int8_t *d_sconv_lag = nullptr;
+        uint8_t *d_tree_anc = nullptr, *d_tree_dep = nullptr;
+        float *d_stage_k = nullptr, *d_stage_v = nullptr, *d_stage_sconv = nullptr;
+        InkKvVisitDesc* d_kv_desc_arr = nullptr;
+        float** d_sconv_pool_arr = nullptr;
+        int32_t* d_acc_path = nullptr;
+        float* d_sconv_snap = nullptr;
         InkMoeWorkspace ws;
     };
     StageExec ls_stages[InkCudaModel::kMaxStages]{};
     int cur_stage = 0;
     float* h_ls_bounce = nullptr;
     int32_t* h_ls_meta_bounce = nullptr;
+    // Layer split, opt-in STRATA_INK_LS_PACK=1 (read by the backend; off by default): a hand-off sends only the arrays the receiving card does not already hold with the
+    // same bytes, and packs them into one transfer each way (gather kernel on the sender -> one D2H into h_ls_bounce -> one H2D -> scatter kernel on the receiver), with the
+    // event pairs of copy_between_stages. Who holds what is tracked per step by ls_hold_* (bit s = stage s holds the current bytes): a push, the prelude restore and the bank
+    // copies set the writer's bit only, a hand-off adds the receiver's bit. d_cur is always sent (every visit writes it). On the usual split (stage 1 = coda) the trip
+    // 0 -> 1 sends d_cur, the 3 blocks and d_pos (5 arrays, 36,868 B at M = 1), the trip back d_cur and the new block (2 arrays, 18,432 B): 11 copies become 2.
+    static constexpr int kLsPackMaxM = 4;
+    static_assert(InkCudaModel::kMaxStages <= 8, "ls_hold_* are 8-bit stage masks");
+    bool ls_pack = false;
+    size_t ls_pack_cap = 0;              // bytes one packed trip may carry (each stage's d_ls_pack, and no more than h_ls_bounce)
+    uint8_t ls_hold_blk[8] = {}, ls_hold_bank[4] = {};
+    uint8_t ls_hold_bank_out = 0, ls_hold_pos = 0, ls_hold_slots = 0;
+    uint32_t ls_pack_logged = 0;         // one log line per direction (from * kMaxStages + to) of a one-token step
+    // Layer split, opt-in STRATA_INK_LS_DRAFT=1 (read by the backend; off by default): the drafter runs on stage 0 and its verify tree goes through every stage. Each stage
+    // then has its own copy of the tree metadata (d_sconv_lag, d_tree_anc, d_tree_dep: uploaded from the host to every card by forward_tree_verify) and of the verify
+    // staging (d_stage_k/v/sconv), which bind_stage swaps in; commit and rollback run per stage on the stage's own card (the backend, ls_visit_mask). d_pos goes with the
+    // hand-off as for any step. The deep tree (d_tree_anc32, RTX 50) is not used on a split.
+    bool ls_draft = false;
+    static constexpr size_t kLsDraftMarginBytes = 128ull << 20;   // the K/V plan's margin after the workspaces on a split with the drafter (else half the WDDM floor: 256 MiB on Linux)
+    bool ls_taps_local() const {   // the drafter's taps (visits 5, 23, 41; the output norm is always on stage 0) are on stage 0: captured as plain copies in stage 0's graph segments
+        for (int v : {5, 23, 41}) if (m.layer_owner[ink_visit_phys(v)] != 0) return false;
+        return true;
+    }
+    // the K/V descriptors and the ShortConv pool pointers of all 48 visits on every later stage's card (after every upload of d_kv_desc_arr)
+    void ls_upload_desc() {
+        if (!ls_draft || !m.ls_active) return;
+        int dev = 0;
+        INK_CK(cudaGetDevice(&dev));
+        for (int s = 1; s < m.n_stages; ++s) {
+            StageExec& se = ls_stages[s];
+            if (!se.d_kv_desc_arr || !se.d_sconv_pool_arr) continue;
+            INK_CK(cudaSetDevice(m.stage_gpu[s]));
+            INK_CK(cudaMemcpy(se.d_kv_desc_arr, kv_desc, sizeof(kv_desc), cudaMemcpyHostToDevice));
+            INK_CK(cudaMemcpy(se.d_sconv_pool_arr, d_sconv_pool, sizeof(d_sconv_pool), cudaMemcpyHostToDevice));
+        }
+        INK_CK(cudaSetDevice(dev));
+    }
+    void ls_hold_reset() {   // the start of a step: no block or bank value of this step exists yet; d_pos / d_slots were written to stage 0 by the caller
+        for (auto& h : ls_hold_blk) h = 0;
+        for (auto& h : ls_hold_bank) h = 0;
+        ls_hold_bank_out = 0;
+        ls_hold_pos = ls_hold_slots = 1u;
+    }
 
     // Dual-GPU Expert Parallelism (cuda-ep2) peer workspace & async sync (dynamically sized to max_batch -> zero B=64 cap!)
     cudaStream_t peer_st = nullptr;
@@ -3166,6 +3518,36 @@ struct InkCudaRunner {
         graph_cache.clear();
         for (auto& e : prefix_core_graph_cache) if (e.exec) cudaGraphExecDestroy(e.exec);
         prefix_core_graph_cache.clear();
+        ls_drop_plans();
+    }
+    // Layer split, opt-in (STRATA_INK_LS_GRAPH=1, read by the backend; off by default): the one-token decode step is recorded once per step shape as one CUDA graph per
+    // stage segment (the visits one card runs between two hand-offs) and the list of hand-off copies between them. The hand-offs stay outside the graphs and run exactly as
+    // in the eager step (copy_between_stages), so a replay is one graph launch per segment plus the same copies, instead of every kernel launch of the 48 visits.
+    // Graph-safe for the reasons the one-card decode graph is: every kernel of a decode step reads its position from d_pos, the stage buffers never move, and the global
+    // K/V of a split is allocated for the whole context at the start; whatever changes a baked pointer (K/V growth, a placement change) calls drop_all_graphs().
+    struct LsStep {
+        int kind = 0;                    // 0: launch `exec` on stage s; 1: copy_between_stages(s, t, src, dst, bytes); 2: stage t waits for what stage s has queued (a P2P pair)
+        int s = 0, t = 0;
+        cudaGraphExec_t exec = nullptr;
+        const void* src = nullptr;
+        void* dst = nullptr;
+        size_t bytes = 0;
+    };
+    struct LsPlan {
+        GraphKey key{};
+        std::vector<LsStep> steps;
+    };
+    bool ls_graph = false;
+    std::vector<LsPlan> ls_plans;
+    LsPlan* ls_rec = nullptr;            // set while a step is recorded: the segments are captured and the hand-offs are listed, nothing runs
+    bool ls_rec_ok = true;
+    static void ls_free_plan(LsPlan& p) {
+        for (auto& x : p.steps) if (x.kind == 0 && x.exec) { cudaGraphExecDestroy(x.exec); x.exec = nullptr; }
+        p.steps.clear();
+    }
+    void ls_drop_plans() {
+        for (auto& p : ls_plans) ls_free_plan(p);
+        ls_plans.clear();
     }
     bool use_cuda_graph = true;
     // Mode-3 batched multi-slot speculative staging pointers (owned by Rtx5090BatchedSpec when active)
@@ -3283,10 +3665,20 @@ struct InkCudaRunner {
         d_x_bf16 = se.d_x_bf16; d_w_scratch = se.d_w_scratch;
         d_slots = se.d_slots; d_pos = se.d_pos;
         cur_moe_ws = (s == 0) ? &moe_ws : &se.ws;
+        if (ls_draft) {   // STRATA_INK_LS_DRAFT=1: the tree verify's metadata and staging of this card
+            d_sconv_lag = se.d_sconv_lag; d_tree_anc = se.d_tree_anc; d_tree_dep = se.d_tree_dep;
+            d_stage_k = se.d_stage_k; d_stage_v = se.d_stage_v; d_stage_sconv = se.d_stage_sconv;
+        }
     }
 
     void copy_between_stages(int from_s, int to_s, const void* src, void* dst, size_t bytes) {
         if (from_s == to_s || bytes == 0) return;
+        if (ls_rec) {   // a step being recorded: the copy is listed and runs at every replay, between the graphs of the two stages
+            LsStep x{};
+            x.kind = 1; x.s = from_s; x.t = to_s; x.src = src; x.dst = dst; x.bytes = bytes;
+            ls_rec->steps.push_back(x);
+            return;
+        }
         const int g_from = m.stage_gpu[from_s];
         const int g_to   = m.stage_gpu[to_s];
         if (m.stage_p2p[from_s][to_s]) {
@@ -3308,15 +3700,20 @@ struct InkCudaRunner {
     void switch_stage_handoff(int to_s, int M, int mode, int n_blocks, const float* (&block_ptrs)[8],
                               DepthStatePtrs* bank_stp, int n_bank) {
         if (!m.ls_active || to_s == cur_stage) return;
+        if (ls_pack) { ls_pack_handoff(to_s, M, mode, n_blocks, block_ptrs, bank_stp, n_bank); return; }
         const int from_s = cur_stage;
         const size_t hbytes = (size_t)M * kInkHidden * sizeof(float);
         StageExec& sf = ls_stages[from_s];
         StageExec& st_to = ls_stages[to_s];
+        if (ls_rec) ls_rec_close(from_s);   // the segment of the stage being left ends here
         if (m.stage_p2p[from_s][to_s]) {
-            INK_CK(cudaSetDevice(m.stage_gpu[from_s]));
-            INK_CK(cudaEventRecord(sf.ev_done, sf.st));
-            INK_CK(cudaSetDevice(m.stage_gpu[to_s]));
-            INK_CK(cudaStreamWaitEvent(st_to.st, sf.ev_done, 0));
+            if (ls_rec) {
+                LsStep x{};
+                x.kind = 2; x.s = from_s; x.t = to_s;
+                ls_rec->steps.push_back(x);
+            } else {
+                ls_join(from_s, to_s);
+            }
         }
         copy_between_stages(from_s, to_s, sf.d_cur, st_to.d_cur, hbytes);
         for (int b = 0; b < n_blocks; ++b) {
@@ -3336,6 +3733,145 @@ struct InkCudaRunner {
             copy_between_stages(from_s, to_s, sf.d_slots, st_to.d_slots, (size_t)M * sizeof(int32_t));
         }
         bind_stage(to_s);
+        if (ls_rec) ls_rec_open(to_s);      // and the segment of the stage entered starts
+    }
+
+    // STRATA_INK_LS_PACK=1: the hand-off of switch_stage_handoff with the arrays the receiver already holds left out (ls_hold_*) and the rest packed into one transfer.
+    // Same order of work as the default: the leaving segment ends, (a P2P pair's join,) the transfer, the receiver is bound and its segment begins. When recording
+    // (STRATA_INK_LS_GRAPH=1) the gather kernel ends the sender's graph and the scatter kernel begins the receiver's graph; the transfer itself is the one listed copy.
+    // Not packed (each remaining array as its own copy, as before): a P2P pair (direct copies, no bounce buffer), a single array, or more bytes than ls_pack_cap.
+    void ls_pack_handoff(int to_s, int M, int mode, int n_blocks, const float* (&block_ptrs)[8], DepthStatePtrs* bank_stp, int n_bank) {
+        const int from_s = cur_stage;
+        const size_t hbytes = (size_t)M * kInkHidden * sizeof(float);
+        const size_t mbytes = (size_t)M * sizeof(int32_t);
+        StageExec& sf = ls_stages[from_s];
+        StageExec& st_to = ls_stages[to_s];
+        const uint8_t fb = (uint8_t)(1u << from_s), tb = (uint8_t)(1u << to_s);
+        InkLsPackList gl{}, sl{};            // gather (sender arrays -> sender staging) and scatter (receiver staging -> receiver arrays)
+        const void* src[16] = {};
+        void* dst[16] = {};
+        size_t nb[16] = {};
+        int n = 0, n_all = 0;
+        // Sent unless both cards hold this step's bytes already (then the copy would write the bytes the receiver has); the receiver holds them afterwards.
+        auto need = [&](uint8_t& hold, const void* s, void* d, size_t b) {
+            ++n_all;
+            if ((hold & tb) && (hold & fb)) return;
+            src[n] = s; dst[n] = d; nb[n] = b; ++n;
+            hold |= tb;
+        };
+        uint8_t cur_hold = fb;
+        need(cur_hold, sf.d_cur, st_to.d_cur, hbytes);
+        for (int b = 0; b < n_blocks; ++b) {
+            need(ls_hold_blk[b], sf.d_blocks[b], st_to.d_blocks[b], hbytes);
+            block_ptrs[b] = st_to.d_blocks[b];
+        }
+        if (bank_stp && bank_stp->count > 0) {
+            for (int b = 0; b < n_bank; ++b) {
+                need(ls_hold_bank[b], sf.d_bank[b], st_to.d_bank[b], hbytes);
+                bank_stp->p[b] = st_to.d_bank[b];
+            }
+            need(ls_hold_bank_out, sf.d_bank_out, st_to.d_bank_out, hbytes);
+            bank_stp->p[n_bank] = st_to.d_bank_out;
+        }
+        need(ls_hold_pos, sf.d_pos, st_to.d_pos, mbytes);
+        if (mode == 1) need(ls_hold_slots, sf.d_slots, st_to.d_slots, mbytes);
+
+        const bool p2p = m.stage_p2p[from_s][to_s];
+        size_t total = 0;
+        for (int i = 0; i < n; ++i) total += nb[i];
+        const bool pack = !p2p && n >= 2 && total <= ls_pack_cap && sf.d_ls_pack && st_to.d_ls_pack;
+        int max_words = 0;
+        if (pack) {
+            size_t off = 0;   // in words; every array is a whole number of 4-byte words
+            for (int i = 0; i < n; ++i) {
+                const int w = (int)(nb[i] / 4);
+                gl.src[i] = static_cast<const uint32_t*>(src[i]); gl.dst[i] = sf.d_ls_pack + off; gl.n_words[i] = w;
+                sl.src[i] = st_to.d_ls_pack + off;               sl.dst[i] = static_cast<uint32_t*>(dst[i]); sl.n_words[i] = w;
+                off += (size_t)w;
+                max_words = std::max(max_words, w);
+            }
+            gl.count = sl.count = n;
+        }
+        const dim3 pgrid((unsigned)std::min(64, std::max(1, (max_words + 255) / 256)), (unsigned)n);
+        if (pack) {
+            INK_CK(cudaSetDevice(m.stage_gpu[from_s]));
+            k_ink_ls_pack_copy<<<pgrid, 256, 0, sf.st>>>(gl);
+        }
+        if (ls_rec) ls_rec_close(from_s);   // the segment of the stage being left ends here (with the gather)
+        if (p2p) {
+            if (ls_rec) {
+                LsStep x{};
+                x.kind = 2; x.s = from_s; x.t = to_s;
+                ls_rec->steps.push_back(x);
+            } else {
+                ls_join(from_s, to_s);
+            }
+        }
+        if (pack) {
+            copy_between_stages(from_s, to_s, sf.d_ls_pack, st_to.d_ls_pack, total);
+        } else {
+            for (int i = 0; i < n; ++i) copy_between_stages(from_s, to_s, src[i], dst[i], nb[i]);
+        }
+        bind_stage(to_s);
+        if (ls_rec) ls_rec_open(to_s);      // and the segment of the stage entered starts (with the scatter)
+        if (pack) k_ink_ls_pack_copy<<<pgrid, 256, 0, st>>>(sl);
+        const uint32_t dir_bit = 1u << (from_s * InkCudaModel::kMaxStages + to_s);
+        if (M == 1 && !(ls_pack_logged & dir_bit)) {
+            ls_pack_logged |= dir_bit;
+            std::fprintf(stderr, "[InkCUDA] STRATA_INK_LS_PACK=1: one-token hand-off %d -> %d sends %d of %d arrays, %zu bytes, %s\n",
+                         from_s, to_s, n, n_all, total, pack ? "packed into one transfer" : (p2p ? "as direct P2P copies" : "as separate copies"));
+        }
+    }
+
+    // Stage t waits for everything stage s has queued (the P2P pair's join before its direct copies).
+    void ls_join(int s, int t) {
+        INK_CK(cudaSetDevice(m.stage_gpu[s]));
+        INK_CK(cudaEventRecord(ls_stages[s].ev_done, ls_stages[s].st));
+        INK_CK(cudaSetDevice(m.stage_gpu[t]));
+        INK_CK(cudaStreamWaitEvent(ls_stages[t].st, ls_stages[s].ev_done, 0));
+    }
+    // Recording (STRATA_INK_LS_GRAPH=1): the capture of a later segment begins here, on its stage's device. The first segment is begun by forward_seq, which can still run the
+    // step eagerly if that is refused. Here the earlier segments have been captured and not run, so the step cannot go on eagerly: a refusal ends the engine like any CUDA error of a step.
+    void ls_rec_open(int s) {
+        INK_CK(cudaStreamBeginCapture(ls_stages[s].st, cudaStreamCaptureModeThreadLocal));
+    }
+    void ls_rec_close(int s) {
+        cudaGraph_t g = nullptr;
+        cudaGraphExec_t ex = nullptr;
+        cudaError_t e = cudaStreamEndCapture(ls_stages[s].st, &g);
+        if (e == cudaSuccess && g) e = pdl::instantiate(&ex, g, "layer-split decode segment");
+        if (g) cudaGraphDestroy(g);
+        if (e != cudaSuccess || !ex) {
+            (void)cudaGetLastError();
+            ls_rec_ok = false;   // the later segments are still captured (nothing of this step may run yet); forward_seq drops the plan and runs the step eagerly
+            return;
+        }
+        LsStep x{};
+        x.kind = 0; x.s = s; x.exec = ex;
+        ls_rec->steps.push_back(x);
+    }
+    // One recorded step: the segment graphs on their stages' streams and the hand-offs between them, in the order the eager step queues them.
+    // false: the first graph launch was refused (nothing has run; the caller runs the step eagerly).
+    bool ls_replay(const LsPlan& p) {
+        for (size_t i = 0; i < p.steps.size(); ++i) {
+            const LsStep& x = p.steps[i];
+            if (x.kind == 0) {
+                INK_CK(cudaSetDevice(m.stage_gpu[x.s]));
+                const cudaError_t le = cudaGraphLaunch(x.exec, ls_stages[x.s].st);
+                if (le != cudaSuccess) {
+                    if (i != 0) INK_CK(le);
+                    (void)cudaGetLastError();
+                    INK_CK(cudaSetDevice(m.stage_gpu[cur_stage]));
+                    return false;
+                }
+            } else if (x.kind == 1) {
+                copy_between_stages(x.s, x.t, x.src, x.dst, x.bytes);
+            } else {
+                ls_join(x.s, x.t);
+            }
+        }
+        INK_CK(cudaSetDevice(m.stage_gpu[cur_stage]));
+        return true;
     }
 
     template <typename T>
@@ -3423,6 +3959,7 @@ struct InkCudaRunner {
                 }
             }
             const size_t per_visit_pos = kv_bytes_per_visit_pos(kv_dtype);
+            ls_kv_vmm = false;
             int n_swa_g0 = 0, n_glob_g0 = 0;
             for (int v = 0; v < kInkVisits; ++v) {
                 const int ip = ink_visit_phys(v);
@@ -3433,18 +3970,24 @@ struct InkCudaRunner {
             const size_t swa_kv_bytes = (size_t)n_swa_g0 * max_slots * swa_ring * per_visit_pos;
             const size_t sconv_bytes  = (size_t)(n_swa_g0 + n_glob_g0) * max_slots * 3 * kInkSconvCh * 4;
             const size_t wddm_fl = InkCudaModel::wddm_safety_floor(vtot);
+            const bool drafter_kv = m.man.has_dspark && drafter_loads;   // a drafter that is never built takes nothing after the K/V
             // the workspaces the runner still allocates after the K/V (strata/core/ink_kv_reserve.hpp: v0.2.20's values)
             const Sm120Cfg& s120_r = sm120_cfg(m.primary_gpu);   // the card's table row supplies the reserve numbers (5090: 768 and 1536 MiB)
             const size_t rtx_extra_res =
                 ((s120_r.fp8_cache && !m.ls_active) ? ((size_t)s120_r.ws_extra_fp8_mib << 20) : 0ull) +
-                ((s120_r.dspark_opt && !s120_r.exact && max_slots >= 2 && m.man.has_dspark) ? ((size_t)s120_r.ws_extra_dspark_mib << 20) : 0ull) +
+                ((s120_r.dspark_opt && !s120_r.exact && max_slots >= 2 && drafter_kv) ? ((size_t)s120_r.ws_extra_dspark_mib << 20) : 0ull) +
                 ((s120_r.tc_attn || tc_rule_possible()) ? (size_t)tree_cap * (size_t)std::max(0, tcattn::splits_dev(m.primary_gpu) + 1 - kInkAttnMaxSplits) * kInkHeads * (kInkHeadDim + 2) * 4 : 0ull);   // TC_ATTN: the larger split-K partial buffers (a 5090: 32 x 54 x 24 x 130 x 4 = 13 MiB; a 5060 Ti: none)
             // RTX 5060 Ti row ("compact"): the all-VRAM expert set sizes the workspaces after the K/V itself, so its own, smaller reserve is used.
             // Every other case, with every switch off included, keeps the shipped reserve (the 5060 Ti hand-over applied the smaller one to every
             // all-VRAM load, which moved the KV split from 4352 to 4096 device tokens on an A4000: review finding B1).
             // the small compact reserve was sized with the FP8 KV: COMPACT_KV=0 (FP16 KV) left 43 MiB and crashed at the first top-k, so it takes the shipped reserve
             // DFlash 2 as the drafter (STRATA_INK_DRAFTER=dflash2): its weights, rings and scratch come out of what the K/V may take
-            const size_t df2_extra = df2_replaces_dspark(m.path) ? ((opt5060_r.compact_vram && m.all_sf4_vram) ? df2_real_bytes(max_slots)
+            // STRATA_INK_LS_DRAFT=1 on a layer split: stage 0 must hold the whole K/V of the context beside the drafter (a host K/V tail took the decode after a 131K prompt from
+            // 48.9 to 8.3 tok/s, measured 2026-12-17), so the drafter is counted at what it really takes (df2_real_bytes: 438 MiB planned, 432 taken on the 4070), without
+            // DSpark's workspace share (DSpark is refused on a split) and without DSpark's 4 KiB per context position (DFlash 2's rings have a fixed size), and the margin
+            // after the workspaces is kLsDraftMarginBytes instead of half the WDDM floor (the start then ends with about 120 MiB free on the 4070 [estimate]).
+            const bool ls_df2 = m.ls_active && ls_draft && drafter_kv;
+            const size_t df2_extra = (drafter_kv && df2_replaces_dspark(m.path)) ? ((ls_df2 || (opt5060_r.compact_vram && m.all_sf4_vram)) ? df2_real_bytes(max_slots)
                                                                                                                : ((df2_total_mib(df2_variant(vtot < (24ull << 30)), max_slots, df2_planned_rings_here(max_slots, vtot, m.all_sf4_vram)) + 180) << 20)) : 0ull;
             // COMPACT_HYBRID that still placed every expert on the card (a non-SF4 pack such as SQ-15 on a 16 GB card): the compact trunk is built, but every
             // workspace after the K/V keeps its non-all_sf4_vram size (moe_ws, d_w_scratch, d_ctrl_*, d_img_emb, the BF16 screen, cuBLAS' own workspace, no slab),
@@ -3459,7 +4002,7 @@ struct InkCudaRunner {
                 ? ((size_t)max_batch * (size_t)(520ull << 10) + kCompactWsConstBytes)
                 : compact_resident
                     ? (strata::core::ink_compact_resident_ws_reserve_bytes(max_batch) + rtx_extra_res)
-                    : (strata::core::ink_runner_ws_reserve_bytes(max_slots, m.man.has_dspark) + (wddm_fl / 2) + rtx_extra_res));
+                    : (strata::core::ink_runner_ws_reserve_bytes(max_slots, drafter_kv && !ls_df2) + (ls_df2 ? kLsDraftMarginBytes : (wddm_fl / 2)) + rtx_extra_res));
             swa_in_host = (opt5060_r.compact_vram && max_slots >= 16 && !m.ls_active);
             std::memset(swa_pinned, 0, sizeof(swa_pinned));
             n_swa_pinned = 0;
@@ -3467,10 +4010,62 @@ struct InkCudaRunner {
             const size_t avail_glob = (vfree > eff_swa_vram + sconv_bytes + ws_reserve)
                 ? (vfree - eff_swa_vram - sconv_bytes - ws_reserve) : 0u;
             const size_t per_pos_glob = (size_t)std::max(1, n_glob_g0) * max_slots * per_visit_pos
-                                      + (m.man.has_dspark ? (size_t)4096u : 0u);
+                                      + ((drafter_kv && !ls_df2) ? (size_t)4096u : 0u);
             int vram_fit_ctx = (n_glob_g0 > 0)
                 ? (int)std::min<size_t>((size_t)max_ctx, (avail_glob / std::max<size_t>(1, per_pos_glob)) & ~(size_t)63)
                 : max_ctx;
+            // Layer split: each card holds the global K/V of its own visits, all at the one capacity kv_dev_ctx, so the device part is what the tightest card
+            // has room for. Above, only the first card was measured; a later card is counted the same way, with its own free memory, sliding-window rings,
+            // ShortConv state and the workspaces the runner allocates on it after the K/V (ls_stages, below), without the first card's drafter share.
+            const int ls_fit0 = vram_fit_ctx;   // stage 0 (layer split) or the one card
+            int ls_fit_later = max_ctx;         // the tightest later stage (layer split)
+            if (m.ls_active && n_glob_g0 > 0) {
+                std::string ls_line;
+                char part[96];
+                std::snprintf(part, sizeof(part), "GPU%d %d", m.stage_gpu[0], vram_fit_ctx);
+                ls_line += part;
+                for (int s = 1; s < m.n_stages; ++s) {
+                    int n_swa_s = 0, n_glob_s = 0;
+                    for (int v = 0; v < kInkVisits; ++v) {
+                        const int ip = ink_visit_phys(v);
+                        if (m.layer_owner[ip] == s) { if (m.man.c.is_swa[ip]) ++n_swa_s; else ++n_glob_s; }
+                    }
+                    if (n_glob_s == 0) continue;
+                    size_t vf_s = 0, vt_s = 0;
+                    INK_CK(ink_cuda_mem_info(&vf_s, &vt_s, m.stage_gpu[s]));
+                    const size_t need_s = (size_t)n_swa_s * max_slots * swa_ring * per_visit_pos
+                                        + (size_t)(n_swa_s + n_glob_s) * max_slots * 3 * kInkSconvCh * 4
+                                        + strata::core::ink_runner_ws_reserve_bytes(max_slots, false) + InkCudaModel::wddm_safety_floor(vt_s) / 2;
+                    const size_t avail_s = vf_s > need_s ? vf_s - need_s : 0;
+                    const int fit_s = (int)std::min<size_t>((size_t)max_ctx, (avail_s / ((size_t)n_glob_s * max_slots * per_visit_pos)) & ~(size_t)63);
+                    std::snprintf(part, sizeof(part), ", GPU%d %d", m.stage_gpu[s], fit_s);
+                    ls_line += part;
+                    vram_fit_ctx = std::min(vram_fit_ctx, fit_s);
+                    ls_fit_later = std::min(ls_fit_later, fit_s);
+                }
+                std::fprintf(stderr, "[InkCUDA] layer split: global K/V tokens each card has room for: %s (of %d)\n", ls_line.c_str(), max_ctx);
+            }
+            // STRATA_INK_LS_KV_GROW=1: the first card's K/V starts with what fits beside the experts and the drafter and grows in virtual memory; the later cards must hold the
+            // whole context (they do not grow). The drafter then stays: the K/V is not short of room at the start, it grows when a request needs it.
+            const bool ls_grow = m.ls_active && m.ls_kv_grow && max_slots == 1 && n_glob_g0 > 0 && kv_offload_mode == 0 && ls_fit0 < max_ctx && ls_fit_later >= max_ctx &&
+                                 ls_kv_vmm_possible();
+            if (m.ls_active && m.ls_kv_grow && !ls_grow && ls_fit0 < max_ctx)
+                std::fprintf(stderr, "[InkCUDA] STRATA_INK_LS_KV_GROW=1 not used: %s; the K/V is planned as without it\n",
+                             max_slots != 1 ? "several slots" : kv_offload_mode != 0 ? "--kv-offload is not auto" :
+                             ls_fit_later < max_ctx ? "a later card cannot hold the K/V of the whole context" : "no CUDA virtual memory on the first card");
+            if (ls_df2 && !ls_grow && ls_fit0 < std::min(max_ctx, ls_fit_later)) {
+                // stage 0 cannot hold the K/V the other cards hold beside the drafter: the K/V wins (a host K/V tail costs far more at long context than the drafter gains on short prompts),
+                // and the card is planned as without the drafter; the backend sees ls_draft == false and does not build it
+                ls_draft = false;
+                drafter_loads = false;
+                const size_t ws_nd = strata::core::ink_runner_ws_reserve_bytes(max_slots, false) + (wddm_fl / 2) + rtx_extra_res;
+                const size_t per_nd = (size_t)std::max(1, n_glob_g0) * max_slots * per_visit_pos;
+                const size_t av_nd = (vfree > eff_swa_vram + sconv_bytes + ws_nd) ? (vfree - eff_swa_vram - sconv_bytes - ws_nd) : 0u;
+                const int fit_nd = (int)std::min<size_t>((size_t)max_ctx, (av_nd / per_nd) & ~(size_t)63);
+                std::fprintf(stderr, "[InkCUDA] STRATA_INK_LS_DRAFT=1: GPU%d has room for %d global K/V tokens beside the drafter, %d without it (of %d): the drafter stays off so the K/V stays on the cards\n",
+                             m.stage_gpu[0], ls_fit0, fit_nd, max_ctx);
+                vram_fit_ctx = std::min(fit_nd, ls_fit_later);
+            }
             if (m.all_sf4_vram || compact_resident) {
                 std::fprintf(stderr, "[Ink5060Ti] compact sizing%s: free %.0f MiB, swa %.1f MiB, sconv %.1f MiB, ws reserve %.1f MiB, %zu B per global position, device KV that fits %d tokens\n",
                              compact_resident ? " (compact trunk, all experts resident)" : "",
@@ -3517,9 +4112,33 @@ struct InkCudaRunner {
                 std::fprintf(stderr, "[InkCUDA] Host KV Offload ON (kv_fmt=%d): 8 global visits = 0 VRAM + %d mapped host tokens (%.1f MiB host RAM)\n",
                              (int)kv_dtype, kv_host_ctx, (double)((size_t)kv_host_ctx * per_pos_all_glob) / (1024.0 * 1024.0));
             } else if (vram_fit_ctx >= max_ctx) {
-                kv_dev_ctx = std::max(256, std::min(max_ctx, (max_slots == 1) ? c1_init_dev_cap : 4096));
+                // A layer split takes the whole context now: its K/V grows by copying (new buffer, copy, free; one visit at a time, ensure_global_kv_cap) and needs
+                // the old visit and a 256 MiB floor free beside the growth, so a card with room for just the whole K/V would spill the rest to host RAM near the
+                // end of the context. The memory is not wanted by anything else there (no elastic pool, no drafter on a split).
+                kv_dev_ctx = m.ls_active ? max_ctx : std::max(256, std::min(max_ctx, (max_slots == 1) ? c1_init_dev_cap : 4096));
                 kv_host_ctx = 0;
                 kv_alloc_ctx = kv_dev_ctx;
+                if (m.ls_active) std::fprintf(stderr, "[InkCUDA] layer split: global K/V of the whole context on the cards from the start (%d tokens)\n", kv_dev_ctx);
+            } else if (ls_grow) {
+                // STRATA_INK_LS_KV_GROW=1: the first card's global K/V in virtual memory, mapped now for what fits (the short requests run as with a smaller context), the later cards'
+                // for the whole context. A request that needs more maps more chunks (kv_vmm_grow); what the card cannot give goes to a host K/V tail as on one card.
+                kv_dev_ctx = std::max(256, std::min(max_ctx - 1, ls_fit0) & ~255);
+                kv_host_ctx = 0;
+                kv_alloc_ctx = kv_dev_ctx;
+                ls_kv_vmm = true;
+                kv_vmm_keep_ctx = kv_dev_ctx;
+                std::fprintf(stderr, "[InkCUDA] layer split, STRATA_INK_LS_KV_GROW=1: global K/V of GPU%d starts at %d tokens (virtual memory, grows to %d), the later cards hold %d\n",
+                             m.stage_gpu[0], kv_dev_ctx, max_ctx, max_ctx);
+                if (m.elastic_sec4.active()) {
+                    // the first card's elastic pool (load_from_model_file): what the K/V of the whole context needs beyond what is free comes from the coldest experts;
+                    // the host copy of the ones that leave is reserved at the first eviction, sized here (as the one-card elastic branch below)
+                    const size_t room = elastic_free_room(avail_glob);
+                    const size_t need_evict = (size_t)max_ctx * per_pos_glob > room ? (size_t)max_ctx * per_pos_glob - room : 0;
+                    m.elastic_arena_plan = std::min<uint64_t>(m.elastic_sec4.reclaimable_bytes(), (uint64_t)need_evict + need_evict / 8 + (96ull << 20));
+                    std::fprintf(stderr, "[InkCUDA] layer split elastic pool: at most %.2f GiB of GPU%d's coldest experts leave the card for the K/V of %d tokens (%.2f GiB may)%s\n",
+                                 (double)need_evict / 1073741824.0, m.stage_gpu[0], max_ctx, (double)m.elastic_sec4.reclaimable_bytes() / 1073741824.0,
+                                 elastic_fits_max_ctx(avail_glob, per_pos_glob, max_ctx) ? "" : "; that is not enough: the end of the context goes to a host K/V tail");
+                }
             } else if (max_slots == 1 && !m.ls_active && !m.ep2_active && m.all_sf4_vram && kv_offload_mode == 0 && m.elastic_sec4.active() && m.n_host_experts == 0 &&
                        strata::core::vmm_available() && elastic_fits_max_ctx(avail_glob, per_pos_glob, max_ctx)) {
                 // COMPACT elastic pool (16 GB RTX 50, every expert on the card as SF4): the global K/V is no longer in the slab. It starts small (what the 128 MiB-free rule leaves, at most
@@ -3582,7 +4201,10 @@ struct InkCudaRunner {
         // 256-byte-aligned slab to eliminate ~240 separate 2 MiB cudaMalloc rounding slabs (~240+ MiB reclaimed)!
         const bool use_slab = m.all_sf4_vram && !m.ls_active;
         kv_vmm = false;
-        if (max_slots == 1 && !m.ls_active && (!use_slab || ce_kv_vmm) && !elastic_kv.enabled && kv_host_ctx == 0 && kv_dev_ctx > 0 && kv_dev_ctx < max_ctx) {
+        if (ls_kv_vmm) {
+            cudaSetDevice(m.primary_gpu);
+            kv_vmm = true;   // (ls_kv_vmm_possible checked the virtual memory of the first card)
+        } else if (max_slots == 1 && !m.ls_active && (!use_slab || ce_kv_vmm) && !elastic_kv.enabled && kv_host_ctx == 0 && kv_dev_ctx > 0 && kv_dev_ctx < max_ctx) {
             const char* vmm_env = std::getenv("STRATA_INK_KV_VMM");
             if (!(vmm_env && vmm_env[0] == '0')) {
                 cudaSetDevice(m.primary_gpu);
@@ -3631,7 +4253,8 @@ struct InkCudaRunner {
             const int dev = m.ls_active ? m.stage_gpu[m.layer_owner[ip]] : m.primary_gpu;
             INK_CK(cudaSetDevice(dev));
             const bool swa = m.man.c.is_swa[ip] != 0;
-            const int dcap = swa ? swa_ring : kv_dev_ctx;
+            const bool later_whole = ls_kv_vmm && m.layer_owner[ip] != 0;   // a later card of a split whose first card grows (ls_kv_vmm): the whole context now
+            const int dcap = swa ? swa_ring : (later_whole ? max_ctx : kv_dev_ctx);
             const int hcap = swa ? 0 : kv_host_ctx;
             kv_desc[v] = {};
             kv_desc[v].cap_pos  = dcap + hcap;
@@ -3669,7 +4292,7 @@ struct InkCudaRunner {
                         kv_desc[v].k_sc = reinterpret_cast<float*>(kv_slice(sc_b));
                         kv_desc[v].v_sc = reinterpret_cast<float*>(kv_slice(sc_b));
                     }
-                } else if (kv_vmm && !swa) {
+                } else if (kv_vmm && !swa && !later_whole) {
                     bool ok_vm = true;
                     for (int b = 0; b < kv_vmm_nbuf() && ok_vm; ++b) {
                         kv_vmm_buf[v][b].bpp = kv_vmm_bpp(b);
@@ -3832,7 +4455,7 @@ struct InkCudaRunner {
             d_act_slab = dalloc<uint8_t>(act_slab_off);
         }
         bind_acts(1);
-        INK_CK(cudaMemcpy(d_kv_desc_arr, kv_desc, sizeof(kv_desc), cudaMemcpyHostToDevice));
+        INK_CK(cudaMemcpy(d_kv_desc_arr, kv_desc, sizeof(kv_desc), cudaMemcpyHostToDevice)); ls_upload_desc();
         INK_CK(cudaMemcpy(d_sconv_pool_arr, d_sconv_pool, sizeof(d_sconv_pool), cudaMemcpyHostToDevice));
         if (!m.ls_active && max_slots == 1 && ink_5090_draftpol_on(m.primary_gpu) && d_cublas_ws_5090 == nullptr) {
             d_cublas_ws_5090 = dalloc<uint8_t>(8ull << 20);
@@ -3884,7 +4507,7 @@ struct InkCudaRunner {
         if (rtx5090::fp8_trunk_on() && !m.ls_active) {
             // the FP8 copy is built only when what comes after it still fits: DFlash 2's weights, rings and scratch (the drafter is built after the runner) and a 256 MiB crash margin
             size_t fp8_later = 0;
-            if (m.man.has_dspark && df2_replaces_dspark(m.path)) {
+            if (m.man.has_dspark && drafter_loads && df2_replaces_dspark(m.path)) {
                 size_t vf_l = 0, vt_l = 0;
                 if (ink_cuda_mem_info(&vf_l, &vt_l, m.primary_gpu) == cudaSuccess)
                     fp8_later = (df2_total_mib(df2_variant(vt_l < (24ull << 30)), max_slots, df2_planned_rings_here(max_slots, vt_l, m.all_sf4_vram)) + 256ull) << 20;
@@ -3979,9 +4602,22 @@ struct InkCudaRunner {
             s0.pf_kv_cap = pf_kv_cap;
             s0.d_x_bf16 = d_x_bf16; s0.d_w_scratch = d_w_scratch;
             s0.d_slots = d_slots; s0.d_pos = d_pos;
+            s0.d_sconv_lag = d_sconv_lag; s0.d_tree_anc = d_tree_anc; s0.d_tree_dep = d_tree_dep;
+            s0.d_stage_k = d_stage_k; s0.d_stage_v = d_stage_v; s0.d_stage_sconv = d_stage_sconv;
+            s0.d_kv_desc_arr = d_kv_desc_arr; s0.d_sconv_pool_arr = d_sconv_pool_arr; s0.d_acc_path = d_acc_path;
+            if (ls_draft) {   // STRATA_INK_LS_DRAFT=1: stage 0's ShortConv snapshot (the backend's d_sconv_snap_ is a one-card buffer)
+                INK_CK(cudaSetDevice(m.stage_gpu[0]));
+                s0.d_sconv_snap = dalloc<float>((size_t)kInkVisits * 3 * kInkSconvCh);
+            }
 
             INK_CK(cudaHostAlloc(&h_ls_bounce, MB * kInkHidden * sizeof(float), cudaHostAllocPortable));
             INK_CK(cudaHostAlloc(&h_ls_meta_bounce, MB * sizeof(int32_t), cudaHostAllocPortable));
+            if (ls_pack) {   // STRATA_INK_LS_PACK=1: a packed trip of up to kLsPackMaxM rows (14 hidden arrays + d_pos + d_slots), never more than the bounce buffer holds
+                const size_t rows = std::min(MB, (size_t)kLsPackMaxM);
+                ls_pack_cap = std::min<size_t>(rows * (14 * (size_t)kInkHidden * sizeof(float) + 2 * sizeof(int32_t)), MB * (size_t)kInkHidden * sizeof(float));
+                INK_CK(cudaSetDevice(m.stage_gpu[0]));
+                s0.d_ls_pack = dalloc<uint32_t>(ls_pack_cap / 4);
+            }
 
             for (int s = 1; s < m.n_stages; ++s) {
                 INK_CK(cudaSetDevice(m.stage_gpu[s]));
@@ -4029,8 +4665,22 @@ struct InkCudaRunner {
                 se.d_w_scratch = dalloc<__nv_bfloat16>((size_t)kInkDsparkInter * kInkHidden);
                 se.d_slots     = dalloc<int32_t>(MB);
                 se.d_pos       = dalloc<int32_t>(MB);
+                if (ls_pack) se.d_ls_pack = dalloc<uint32_t>(ls_pack_cap / 4);
+                if (ls_draft) {   // STRATA_INK_LS_DRAFT=1: the tree verify's metadata and staging (indexed by visit like the runner's), and the commit / rollback arrays
+                    se.d_sconv_lag    = dalloc<int8_t>((size_t)kInkMaxTree * 3);
+                    se.d_tree_anc     = dalloc<uint8_t>((size_t)kInkMaxTree * kInkMaxTreeDepth);
+                    se.d_tree_dep     = dalloc<uint8_t>((size_t)kInkMaxTree);
+                    se.d_stage_k      = dalloc<float>((size_t)kInkVisits * tree_cap * kInkKVDim);
+                    se.d_stage_v      = dalloc<float>((size_t)kInkVisits * tree_cap * kInkKVDim);
+                    se.d_stage_sconv  = dalloc<float>((size_t)kInkVisits * tree_cap * kInkSconvCh);
+                    se.d_kv_desc_arr  = dalloc<InkKvVisitDesc>(kInkVisits);
+                    se.d_sconv_pool_arr = dalloc<float*>(kInkVisits);
+                    se.d_acc_path     = dalloc<int32_t>(kInkMaxTree);
+                    se.d_sconv_snap   = dalloc<float>((size_t)kInkVisits * 3 * kInkSconvCh);
+                }
                 se.ws.alloc(max_batch);
             }
+            ls_upload_desc();
             INK_CK(cudaSetDevice(m.primary_gpu));
         } else if (m.ep2_active && m.peer_gpu >= 0) {
             use_cuda_graph = false;
@@ -4078,19 +4728,19 @@ struct InkCudaRunner {
     bool kv_vmm_map_all(int upto_pos) {
         cudaSetDevice(m.primary_gpu);
         for (int v = 0; v < kInkVisits; ++v) {
-            if (kv_desc[v].is_swa) continue;
+            if (!kv_vmm_visit(v)) continue;
             if (!kv_vmm_map(v, upto_pos)) return false;
         }
         return true;
     }
     void kv_vmm_publish(int cap) {                   // the new capacity into the descriptors the kernels read; the pointers did not move
         for (int v = 0; v < kInkVisits; ++v) {
-            if (kv_desc[v].is_swa) continue;
+            if (!kv_vmm_visit(v)) continue;
             kv_desc[v].cap_pos = cap;
             kv_desc[v].dev_cap = cap;
         }
         cudaSetDevice(m.primary_gpu);
-        INK_CK(cudaMemcpy(d_kv_desc_arr, kv_desc, sizeof(kv_desc), cudaMemcpyHostToDevice));
+        INK_CK(cudaMemcpy(d_kv_desc_arr, kv_desc, sizeof(kv_desc), cudaMemcpyHostToDevice)); ls_upload_desc();
         drop_all_graphs();
         kv_dev_ctx = cap;
         kv_alloc_ctx = cap;
@@ -4109,7 +4759,7 @@ struct InkCudaRunner {
         int64_t missing = 0;
         if (g == 0) return 0;
         for (int v = 0; v < kInkVisits; ++v) {
-            if (kv_desc[v].is_swa) continue;
+            if (!kv_vmm_visit(v)) continue;
             for (int b = 0; b < kv_vmm_nbuf(); ++b) {
                 const int64_t want_c = (int64_t)(((uint64_t)pos * kv_vmm_buf[v][b].bpp + g - 1) / g);
                 const int64_t cur_c  = kv_vmm_buf[v][b].r.mapped_count();
@@ -4215,7 +4865,7 @@ struct InkCudaRunner {
         cudaDeviceSynchronize();
         int64_t returned = 0;
         for (int v = 0; v < kInkVisits; ++v) {
-            if (kv_desc[v].is_swa) continue;
+            if (!kv_vmm_visit(v)) continue;
             for (int b = 0; b < kv_vmm_nbuf(); ++b) {
                 const int64_t keep_c = (int64_t)(((uint64_t)target * kv_vmm_buf[v][b].bpp + g - 1) / g);
                 for (int64_t c = kv_vmm_buf[v][b].r.chunks() - 1; c >= keep_c; --c) {
@@ -4261,7 +4911,7 @@ struct InkCudaRunner {
                             }
                             bool all_ok = true;
                             for (int v = 0; v < kInkVisits && all_ok; ++v) {
-                                if (kv_desc[v].is_swa) continue;
+                                if (!kv_vmm_visit(v)) continue;
                                 const int ip = ink_visit_phys(v);
                                 const int dev = m.ls_active ? m.stage_gpu[m.layer_owner[ip]] : m.primary_gpu;
                                 cudaSetDevice(dev);
@@ -4281,12 +4931,12 @@ struct InkCudaRunner {
                             cudaSetDevice(m.primary_gpu);
                             if (all_ok) {
                                 for (int v = 0; v < kInkVisits; ++v) {
-                                    if (kv_desc[v].is_swa) continue;
+                                    if (!kv_vmm_visit(v)) continue;
                                     kv_desc[v].dev_cap  = kv_dev_ctx;
                                     kv_desc[v].host_cap = hcap;
                                     kv_desc[v].cap_pos  = kv_dev_ctx + hcap;
                                 }
-                                INK_CK(cudaMemcpy(d_kv_desc_arr, kv_desc, sizeof(kv_desc), cudaMemcpyHostToDevice));
+                                INK_CK(cudaMemcpy(d_kv_desc_arr, kv_desc, sizeof(kv_desc), cudaMemcpyHostToDevice)); ls_upload_desc();
                                 drop_all_graphs();
                                 kv_host_ctx = hcap;
                                 kv_alloc_ctx = kv_dev_ctx + hcap;
@@ -4294,7 +4944,7 @@ struct InkCudaRunner {
                                              kv_dev_ctx, kv_host_ctx, kv_alloc_ctx);
                                 return true;
                             }
-                            for (int v = 0; v < kInkVisits; ++v) if (!kv_desc[v].is_swa) free_host_kv_visit(v);
+                            for (int v = 0; v < kInkVisits; ++v) if (kv_vmm_visit(v)) free_host_kv_visit(v);
                         }
                       }
                     }
@@ -4302,7 +4952,9 @@ struct InkCudaRunner {
     }
 
     bool ensure_global_kv_cap(int needed_pos) {
-        if (m.elastic_sec4.active() && max_slots == 1) elastic_guard_poll();   // other programs' memory: shed or take back experts (cheap: one clock read between samples)
+        // other programs' memory: shed or take back experts (cheap: one clock read between samples). Not on a layer split: its first card starts with about 130 MiB free
+        // by plan (the drafter beside the K/V), below the guard's low mark, so the guard would shed experts at its first poll
+        if (m.elastic_sec4.active() && max_slots == 1 && !m.ls_active) elastic_guard_poll();
         if (elastic_kv.enabled) return elastic_kv.ensure_cap(*this, needed_pos);
         if (needed_pos <= kv_alloc_ctx) return true;
         if (needed_pos > max_ctx) return false;
@@ -4419,7 +5071,7 @@ struct InkCudaRunner {
             kv_desc[v].dev_cap = new_cap;
         }
         cudaSetDevice(m.primary_gpu);
-        INK_CK(cudaMemcpy(d_kv_desc_arr, kv_desc, sizeof(kv_desc), cudaMemcpyHostToDevice));
+        INK_CK(cudaMemcpy(d_kv_desc_arr, kv_desc, sizeof(kv_desc), cudaMemcpyHostToDevice)); ls_upload_desc();
         drop_all_graphs();
         kv_dev_ctx = new_cap;
         kv_alloc_ctx = new_cap;
@@ -4429,8 +5081,8 @@ struct InkCudaRunner {
 
     void reset_slot(int slot) {
         elastic_kv.reset_slot(slot);
-        if (slot == 0 && max_slots == 1 && kv_vmm && m.elastic_sec4.active() && kv_dev_ctx > 8192) {
-            kv_vmm_trim_and_regrow_experts(8192);
+        if (slot == 0 && max_slots == 1 && kv_vmm && m.elastic_sec4.active() && kv_dev_ctx > kv_vmm_keep_ctx) {
+            kv_vmm_trim_and_regrow_experts(kv_vmm_keep_ctx);
         }
         constexpr int c_off[4] = {0, kInkKVDim, 2 * kInkKVDim, 2 * kInkKVDim + kInkHidden};
         constexpr int c_len[4] = {kInkKVDim, kInkKVDim, kInkHidden, kInkHidden};
@@ -6160,6 +6812,7 @@ struct InkCudaRunner {
                 INK_CK(cudaMemcpyAsync(d_blocks[n_blocks], d_cur, n_hid * 4, cudaMemcpyDeviceToDevice, st));
             }
             block_ptrs[n_blocks] = d_blocks[n_blocks];
+            if (ls_pack) ls_hold_blk[n_blocks] = (uint8_t)(1u << cur_stage);   // only this card holds the new block
             ++n_blocks;
         }
         if (wo_bf16_io) {
@@ -6430,6 +7083,7 @@ struct InkCudaRunner {
     // ---- Full 48-Visit Body (Capturable inside a SINGLE CUDA Graph on single GPU, or Pipeline Layer-Split on 2..4 GPUs!) ----
     void emit_48_visits(int M, int mode, int slot0, int tree_p0, bool want_taps) {
         if (m.ls_active && cur_stage != 0) bind_stage(0);
+        if (ls_pack) ls_hold_reset();
         const size_t n_hid = (size_t)M * kInkHidden;
         const auto& ei = m.tinfo("model.llm.embed.weight");
         k_ink_embed_norm<<<M, 256, 0, st>>>(
@@ -6505,6 +7159,11 @@ struct InkCudaRunner {
                 for (int b = 0; b < n_pre_blk; ++b) {
                     INK_CK(cudaMemcpyAsync(d_blocks[b], d_prelude_blocks[b], blk_bytes, cudaMemcpyDeviceToDevice, st));
                     block_ptrs[b] = d_blocks[b];
+                }
+                if (ls_pack) {   // written on this card just now: only this card counts as holding them (the restored prelude blocks too, to be safe)
+                    for (int b = 0; b < n_bank; ++b) ls_hold_bank[b] = (uint8_t)(1u << cur_stage);
+                    ls_hold_bank_out = (uint8_t)(1u << cur_stage);
+                    for (int b = 0; b < n_pre_blk; ++b) ls_hold_blk[b] = (uint8_t)(1u << cur_stage);
                 }
             }
             DepthStatePtrs bst{};
@@ -7427,6 +8086,46 @@ struct InkCudaRunner {
             if (dbg_hash_on) dbg_hash_print("fwd", M, h_pos, nullptr, tok_ids, nullptr, -1);
             return;
         }
+        // Layer split, opt-in (STRATA_INK_LS_GRAPH=1): the one-token step as one graph per stage segment with the hand-offs between them (LsPlan). Recorded at the first
+        // such step (nothing runs while it is recorded), then replayed; a refusal anywhere before the first replay runs the step eagerly and turns the switch off.
+        // With STRATA_INK_LS_DRAFT=1 a step that feeds the drafter (taps) is recorded too when every tap is on stage 0 (copies inside stage 0's segments).
+        if (ls_graph && m.ls_active && cur_stage == 0 && !has_img_step && max_passes_override == 0 && M == 1 && slot0 == 0 && (!want_taps || (ls_draft && ls_taps_local())) &&
+            m.n_host_experts == 0 && !dbg_hash_on && !prof_enabled && !elastic_kv.needs_eager_for_pos(cur_max_pos)) {
+            const GraphKey key{M, 40, want_taps ? 1 : 0, (int)kv_dtype};
+            const LsPlan* plan = nullptr;
+            for (const auto& p : ls_plans) if (p.key == key) { plan = &p; break; }
+            if (!plan) {
+                LsPlan np;
+                np.key = key;
+                ls_rec = &np;
+                ls_rec_ok = true;
+                const cudaError_t ge = cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal);
+                if (ge == cudaSuccess) {
+                    emit_48_visits(M, 0, slot0, p0, want_taps);
+                    ls_rec_close(cur_stage);   // the last segment (the output mix on stage 0)
+                }
+                ls_rec = nullptr;
+                if (ge != cudaSuccess || !ls_rec_ok) {
+                    (void)cudaGetLastError();
+                    ls_free_plan(np);
+                    ls_graph = false;
+                    std::fprintf(stderr, "[InkCUDA] layer split: the decode step could not be captured as CUDA graphs (begin err=%d, a segment %s): eager launches as before\n",
+                                 (int)ge, ls_rec_ok ? "not reached" : "refused");
+                } else {
+                    int n_gr = 0, n_cp = 0;
+                    for (const auto& x : np.steps) { if (x.kind == 0) ++n_gr; else if (x.kind == 1) ++n_cp; }
+                    std::fprintf(stderr, "[InkCUDA] layer split: decode step recorded as %d stage graphs and %d hand-off copies (STRATA_INK_LS_GRAPH=1)\n", n_gr, n_cp);
+                    ls_plans.push_back(std::move(np));
+                    plan = &ls_plans.back();
+                }
+            }
+            if (plan) {
+                if (ls_replay(*plan)) return;
+                ls_drop_plans();
+                ls_graph = false;
+                std::fprintf(stderr, "[InkCUDA] layer split: decode graph launch refused: eager launches as before\n");
+            }
+        }
         emit_48_visits(M, 0, slot0, p0, want_taps);
         if (m.hybrid.active && m.n_host_experts > 0) m.hybrid.step_after(M <= 16 ? M : 0, m.d_sec4, m.d_experts, st);
         if (dbg_hash_on) dbg_hash_print("fwd", M, h_pos, nullptr, tok_ids, nullptr, -1);
@@ -7561,6 +8260,16 @@ struct InkCudaRunner {
         INK_CK(cudaMemcpyAsync(d_tree_dep,  h_bytes + 384, kInkMaxTree, cudaMemcpyHostToDevice, st));
         if (d_tree_anc32) {
             INK_CK(cudaMemcpyAsync(d_tree_anc32, h_bytes + 512, kInkMaxTree * kInkMaxTree, cudaMemcpyHostToDevice, st));
+        }
+        if (ls_draft && m.ls_active) {   // STRATA_INK_LS_DRAFT=1: every later stage reads the tree's metadata from its own card (queued before its visits; d_pos comes with the hand-off)
+            for (int s = 1; s < m.n_stages; ++s) {
+                StageExec& se = ls_stages[s];
+                INK_CK(cudaSetDevice(m.stage_gpu[s]));
+                INK_CK(cudaMemcpyAsync(se.d_sconv_lag, h_bytes,       kInkMaxTree * 3, cudaMemcpyHostToDevice, se.st));
+                INK_CK(cudaMemcpyAsync(se.d_tree_anc,  h_bytes + 128, kInkMaxTree * kInkMaxTreeDepth, cudaMemcpyHostToDevice, se.st));
+                INK_CK(cudaMemcpyAsync(se.d_tree_dep,  h_bytes + 384, kInkMaxTree, cudaMemcpyHostToDevice, se.st));
+            }
+            INK_CK(cudaSetDevice(m.stage_gpu[0]));
         }
 
         dpol_short_kv = false;
@@ -8108,6 +8817,7 @@ struct InkCudaRunner {
         if (m.ls_active && cur_stage != 0) bind_stage(0);
         for (auto& e : graph_cache) if (e.exec) cudaGraphExecDestroy(e.exec);
         graph_cache.clear();
+        ls_drop_plans();
         if (m.ls_active) {
             auto fr = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
             if (ls_stages[0].ev_done) { cudaEventDestroy(ls_stages[0].ev_done); ls_stages[0].ev_done = nullptr; }
@@ -8126,12 +8836,16 @@ struct InkCudaRunner {
                 fr(se.d_attn_pm); fr(se.d_attn_pl); fr(se.d_attn_po);
                 fr(se.d_pf_q); fr(se.d_pf_k); fr(se.d_pf_v); fr(se.d_pf_p);
                 fr(se.d_pf_s); fr(se.d_pf_o); fr(se.d_pf_ot); fr(se.d_pf_m); fr(se.d_pf_l);
-                fr(se.d_x_bf16); fr(se.d_w_scratch); fr(se.d_slots); fr(se.d_pos);
+                fr(se.d_x_bf16); fr(se.d_w_scratch); fr(se.d_slots); fr(se.d_pos); fr(se.d_ls_pack);
+                fr(se.d_sconv_lag); fr(se.d_tree_anc); fr(se.d_tree_dep); fr(se.d_stage_k); fr(se.d_stage_v); fr(se.d_stage_sconv);
+                fr(se.d_kv_desc_arr); fr(se.d_sconv_pool_arr); fr(se.d_acc_path); fr(se.d_sconv_snap);
                 if (se.ev_done) { cudaEventDestroy(se.ev_done); se.ev_done = nullptr; }
                 if (se.cublas) { cublasDestroy(se.cublas); se.cublas = nullptr; }
                 if (se.st) { cudaStreamDestroy(se.st); se.st = nullptr; }
             }
             cudaSetDevice(m.primary_gpu);
+            fr(ls_stages[0].d_ls_pack);
+            fr(ls_stages[0].d_sconv_snap);
             if (h_ls_bounce) { cudaFreeHost(h_ls_bounce); h_ls_bounce = nullptr; }
             if (h_ls_meta_bounce) { cudaFreeHost(h_ls_meta_bounce); h_ls_meta_bounce = nullptr; }
         }
@@ -8157,7 +8871,7 @@ struct InkCudaRunner {
             const int ip = ink_visit_phys(v);
             const int dev = m.ls_active ? m.stage_gpu[m.layer_owner[ip]] : m.primary_gpu;
             cudaSetDevice(dev);
-            if (had_kv_slab || (kv_desc[v].is_swa && swa_in_host) || (kv_vmm && !kv_desc[v].is_swa)) {
+            if (had_kv_slab || (kv_desc[v].is_swa && swa_in_host) || (kv_vmm && kv_vmm_visit(v))) {
                 kv_desc[v].k_f16 = nullptr; kv_desc[v].v_f16 = nullptr;
                 kv_desc[v].k_f8  = nullptr; kv_desc[v].v_f8  = nullptr;
                 kv_desc[v].k_sc  = nullptr; kv_desc[v].v_sc  = nullptr;

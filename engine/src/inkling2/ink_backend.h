@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <cstdlib>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -43,6 +44,8 @@ struct BackendOpts {
     double vram_experts_gb = -1.0; // <0 = auto (3x loop-weighted vram_load_order!)
     double ram_experts_gb = -1.0;  // <0 = auto, 0 = GPU+SSD only (bounded 1-2 GiB DMA ring, 0 host arena)
     bool ssd_experts = false;      // first-class GPU+SSD / CPU+SSD direct NVMe streaming mode
+    std::string expert_profile;      // --expert-profile P (CUDA): place the experts by a saved profile's routed counts (ink_expert_profile.h)
+    std::string expert_profile_save; // --expert-profile-save P (CUDA): save this run's routed counts at exit (one card with experts in RAM)
     KvDtype kv_dtype = KvDtype::FP16;
     bool kv_dtype_auto = true;   // default lossless FP16; Host KV Offload handles VRAM capacity (#552)
     std::string kv_offload = "auto"; // "auto" | "on" | "off" (zero-copy mapped pinned host global KV spill)
@@ -232,6 +235,26 @@ public:
         int* out_drafted,
         std::string& err) {
         (void)slot; (void)anchor_tok; (void)anchor_pos; (void)max_emit;
+        (void)out_emitted; (void)out_drafted; (void)err;
+        return 0;
+    }
+
+    // The tree step for a request that samples (temperature > 0, no penalties); the serve loop calls it only with STRATA_INK_SPEC_SAMPLED=1 (off by default).
+    // The backend drafts and verifies a tree as for greedy, then walks it from the root: at each node it reaches it calls `pick` with that node's candidate row
+    // (kInkCandidates logits and ids, best first, as forward_batch_cand gives them) and emits the token pick returns; the walk goes on to the child drafted with
+    // that token, or ends.  Every emitted token is one draw of the plain sampler from its own row, so the output has the plain step's distribution.
+    // Returns n_emit in 1..max_emit on success (the accepted path committed, as dspark_spec_step_greedy), 0 to fall back (no state changed), or -1 on error.
+    using CandPick = std::function<int32_t(const float* cand_val, const int32_t* cand_idx)>;
+    virtual int dspark_spec_step_cand(
+        int slot,
+        int32_t anchor_tok,
+        int anchor_pos,
+        int max_emit,
+        const CandPick& pick,
+        int32_t* out_emitted,
+        int* out_drafted,
+        std::string& err) {
+        (void)slot; (void)anchor_tok; (void)anchor_pos; (void)max_emit; (void)pick;
         (void)out_emitted; (void)out_drafted; (void)err;
         return 0;
     }

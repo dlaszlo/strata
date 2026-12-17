@@ -31,11 +31,12 @@ __global__ void __launch_bounds__(256) k_ink_commit_sconv_all48(
     int n_acc,
     int slot0,
     int max_slots,
-    int tree_cap) {
+    int tree_cap,
+    unsigned long long vmask = ~0ull) {   // the visits to commit (bit v); a layer split commits each stage's own visits on its own card
     const int v = blockIdx.x;       // 0..47
     const int strm = blockIdx.y;    // 0..3
     const int tid = threadIdx.x;
-    if (v >= kInkVisits || strm >= 4) return;
+    if (v >= kInkVisits || strm >= 4 || !((vmask >> v) & 1ull)) return;
 
     constexpr int c_off[4] = {0, kInkKVDim, 2 * kInkKVDim, 2 * kInkKVDim + kInkHidden};
     constexpr int c_len[4] = {kInkKVDim, kInkKVDim, kInkHidden, kInkHidden};
@@ -72,11 +73,12 @@ __global__ void __launch_bounds__(128) k_ink_commit_kv_all48(
     int p0,
     int n_acc,
     int slot0,
-    int tree_cap) {
+    int tree_cap,
+    unsigned long long vmask = ~0ull) {   // the visits to commit (bit v); a layer split commits each stage's own visits on its own card
     const int v = blockIdx.x;  // 0..47
     const int h = blockIdx.y;  // 0..7
     const int d = threadIdx.x; // 0..127
-    if (v >= kInkVisits || h >= kInkKVHeads) return;
+    if (v >= kInkVisits || h >= kInkKVHeads || !((vmask >> v) & 1ull)) return;
 
     const InkKvVisitDesc kv = kv_descs[v];
     __shared__ float sk[4], sv[4];

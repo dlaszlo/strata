@@ -76,11 +76,12 @@ __global__ void __launch_bounds__(256) k_ink_sconv_slot_copy(
     float* __restrict__ snap_buf,            // [48, 3 * 6656]
     int slot,
     int max_slots,
-    bool to_snap) {
+    bool to_snap,
+    unsigned long long vmask = ~0ull) {   // the visits to copy (bit v); a layer split copies each stage's own visits on its own card
     const int v = blockIdx.x;
     const int strm = blockIdx.y;
     const int tid = threadIdx.x;
-    if (v >= kInkVisits || strm >= 4) return;
+    if (v >= kInkVisits || strm >= 4 || !((vmask >> v) & 1ull)) return;
     constexpr int c_off[4] = {0, kInkKVDim, 2 * kInkKVDim, 2 * kInkKVDim + kInkHidden};
     constexpr int c_len[4] = {kInkKVDim, kInkKVDim, kInkHidden, kInkHidden};
     const int ch_off = c_off[strm];
@@ -136,6 +137,7 @@ struct VramPlanIn {
     int max_slots = 1;
     int kv_offload_mode = 0;    // 1 on, -1 off, 0 auto
     bool build_screen = false;  // the DSpark drafter will be built
+    bool ls_draft = false;      // STRATA_INK_LS_DRAFT=1 with several cards: the drafter on a layer split (its weights come out of stage 0's slack, not the one-card hybrid floor below)
     bool compact_gguf = false;  // a GGUF with the compact trunk (GSQ-RCO file): on a card of 13 GB or less the prefill chunk is 256 so that every expert fits (the plan with 512 left 212 on the host)
     const strata::ink::Sm120Cfg* sm120 = nullptr;
     const strata::ink::InkRtx5060TiCfg* c5060 = nullptr;
@@ -246,7 +248,7 @@ static VramPlan plan_vram_reserve(const VramPlanIn& in) {
     }
     p.min_reserve_bytes = p.min_kv_bytes + p.ws_pad;
     // DFlash 2 on a card with hybrid experts (not the compact 16 GB mode): hold back what its weights, rings and graphs need, as --vram-reserve-mib 1850 does
-    if (in.build_screen && !strata::ink::sm120_cfg(in.gpu_id).fast && strata::ink::InkDFlash2::requested()) p.min_reserve_bytes = std::max<size_t>(p.min_reserve_bytes, (size_t)(1850.0 + strata::ink::df2_big_mib(strata::ink::df2_variant(in.total_vram < (24ull << 30))) - strata::ink::df2_big_mib(strata::ink::Df2Variant{2, 2})) << 20);
+    if (in.build_screen && !in.ls_draft && !strata::ink::sm120_cfg(in.gpu_id).fast && strata::ink::InkDFlash2::requested()) p.min_reserve_bytes = std::max<size_t>(p.min_reserve_bytes, (size_t)(1850.0 + strata::ink::df2_big_mib(strata::ink::df2_variant(in.total_vram < (24ull << 30))) - strata::ink::df2_big_mib(strata::ink::Df2Variant{2, 2})) << 20);
     // RTX 50 fast path (the big-card rows, not the 16 GB compact mode, which has its own precheck with the same margin): the start must end with a crash margin free. The reserve above
     // is what the K/V, workspaces and drafter are PLANNED to take; the real runner, K/V and DFlash 2 took ~370 MiB more, which left 24-32 MiB free on a 5090 whose other programs held
     // 11.8-12.7 GB, and the first graph capture / top-k / tier swap then died (CUDA error 1 or out of memory). The old path keeps its sizing (same memory as main).
@@ -348,6 +350,7 @@ public:
         // the CUDA graphs of the one-token step carry the old arguments: drop them so the next step captures the new ones
         for (auto& e : runner_->graph_cache) if (e.exec) cudaGraphExecDestroy(e.exec);
         runner_->graph_cache.clear();
+        runner_->ls_drop_plans();   // the layer split's recorded step (STRATA_INK_LS_GRAPH=1) carries them too
         return true;
     }
 
@@ -616,6 +619,10 @@ public:
         plan_in.max_slots = max_slots_;
         plan_in.kv_offload_mode = kv_offload_mode;
         plan_in.build_screen = (opts.enable_dspark && ((mf.m.dspark.present && strata::ink::df2_dspark_selected()) || strata::ink::df2_replaces_dspark(mf.path))) || strata::ink::ink_head_screen_wanted(gpu_id_);   // DFlash 2 (a sidecar) also needs the screen; PERF-STEP: the head screen needs the INT8 index of the unembedding
+        {   // STRATA_INK_LS_DRAFT=1 (opt-in, off by default): the drafter may run on a layer split; the plan only learns here that several cards are asked for
+            const char* ld = std::getenv("STRATA_INK_LS_DRAFT");
+            plan_in.ls_draft = ld && ld[0] == '1' && (opts.gpus >= 2 || opts.gpu_ids.size() >= 2 || !opts.layer_split.empty());
+        }
         plan_in.compact_gguf = mf.m.embed_host_tail && !(std::getenv("STRATA_INK_GGUF_CHUNK256") && std::getenv("STRATA_INK_GGUF_CHUNK256")[0] == '0');
         plan_in.sm120 = &strata::ink::sm120_cfg(gpu_id_);
         plan_in.c5060 = &strata::ink::ink_rtx5060ti_cfg(gpu_id_);
@@ -753,7 +760,15 @@ public:
 
         strata::ink::sm120_plan_slots_ref().store(max_slots_);
         strata::ink::sm120_plan_swa_host_bytes_ref().store(plan.swa_host_bytes);
-        model_.compact_elastic_ctx = std::max(256, opts.max_ctx);   // the COMPACT elastic pool is limited to the contexts it is proven for (STRATA_INK_ELASTIC_COMPACT_MAX_CTX, default 262144)
+        model_.compact_elastic_ctx = std::max(256, opts.max_ctx);
+        {   // a layer split keeps room on each card for the global K/V of the whole context before its experts (ink_runner.cuh, ls_kv_ctx); --kv-offload on keeps its host K/V
+            const char* kf = std::getenv("STRATA_INK_LS_KV_FIRST");
+            const char* kg = std::getenv("STRATA_INK_LS_KV_GROW");   // the K/V of the first card grows in virtual memory instead (ink_runner.cuh, ls_kv_grow): experts first
+            model_.ls_kv_grow = kg && kg[0] == '1' && max_slots_ == 1 && kv_offload_mode != 1;
+            model_.ls_kv_ctx = (kv_offload_mode != 1 && !(kf && kf[0] == '0') && !model_.ls_kv_grow) ? std::max(256, opts.max_ctx) : 0;
+            model_.ls_kv_pos_bytes = (size_t)max_slots_ * plan.per_visit_pos;
+            model_.ls_kv_init_ctx = plan.init_glob;
+        }   // the COMPACT elastic pool is limited to the contexts it is proven for (STRATA_INK_ELASTIC_COMPACT_MAX_CTX, default 262144)
         // Load .strata v1.1 / .gguf (Unsloth + ggml-org) / HF safetensors trunk + experts (Single-GPU, EP2, Layer-Split, or 4-tier GPU+RAM+SSD!)
         // A card with too little free memory for even the shared layers (the trunk) is a refusal with a message, not the fatal GPU error that ends the engine (PLAN-0225 item 24).
         bool loaded_ok = false;
@@ -761,6 +776,8 @@ public:
             strata::ink::ink_alloc_throws() = true;
             struct LoadGuard { ~LoadGuard() { strata::ink::ink_alloc_throws() = false; } } load_guard;
             try {
+                model_.expert_profile_path = opts.expert_profile;
+                model_.expert_profile_save_path = opts.expert_profile_save;
                 loaded_ok = model_.load_from_model_file(mf, gpu_id_, peer_gpu_id, (float)opts.ep_split, build_screen, err,
                                                         min_reserve_bytes, gguf_detail::gguf_dequant_row_f32, gguf_detail::gguf_row_bytes,
                                                         opts.vram_experts_gb, opts.ram_experts_gb, opts.ssd_experts,
@@ -839,9 +856,24 @@ public:
         strata::ink::ink_alloc_throws() = !(retry_env && std::atoi(retry_env) == 0);
         struct ThrowGuard { ~ThrowGuard() { strata::ink::ink_alloc_throws() = false; } } throw_guard;
         int chunk_try = plan_prefill_chunk(plan_in, plan, model_.all_sf4_vram, model_.ls_active, led_loaded);
+        // STRATA_INK_LS_DRAFT=1 (opt-in, off by default): the drafter (DFlash 2) on a layer split. It runs on stage 0 (its taps are there on a split whose stage 0 holds
+        // visits 5, 23 and 41; elsewhere maybe_tap copies them over); the verify tree goes through every stage with per-stage tree metadata and staging (ink_runner.cuh,
+        // ls_draft), and commit / snapshot / rollback run per stage on each stage's own card (spec_commit, spec_sconv_snap). Greedy tree steps only (dspark_draft and the
+        // sampled path stay off on a split), one slot, DFlash 2 only, none of the RTX 50 drafting paths, no SSD K/V tier.
+        bool ls_draft_ok = false;
+        if (model_.ls_active && plan_in.ls_draft && opts.enable_dspark && model_.man.has_dspark) {
+            const char* why = nullptr;
+            if (max_slots_ != 1) why = "it needs one slot (--parallel 1)";
+            else if (strata::ink::df2_dspark_selected()) why = "it needs DFlash 2 (STRATA_INK_DRAFTER=dspark: the DSpark tensors are not loaded on a split)";
+            else if (strata::ink::rtx5090::dspark_opt_on() || strata::ink::rtx5090::deep_tree_on() || strata::ink::ink_5090_draftpol_on(gpu_id_)) why = "the RTX 50 drafting paths are not split-aware";
+            ls_draft_ok = (why == nullptr);
+            std::fprintf(stderr, "[InkCUDA] STRATA_INK_LS_DRAFT=1: the drafter on the layer split %s%s\n", ls_draft_ok ? "allowed" : "off: ", why ? why : "");
+        }
         for (;;) {
             runner_ = std::make_unique<strata::ink::InkCudaRunner>(model_);
             runner_->use_cuda_graph = vf_graph_ok && !model_.ep2_active && !model_.ls_active;
+            runner_->drafter_loads = opts.enable_dspark && model_.man.has_dspark && (!model_.ls_active || ls_draft_ok);   // the condition the drafter is built on below
+            runner_->ls_draft = ls_draft_ok;
             if (const char* ng = std::getenv("STRATA_INK_NO_GRAPH"); ng && ng[0] == '1' && runner_->use_cuda_graph) {
                 // diagnostic: launch every kernel of a step eagerly, as the layer-split / EP2 paths always do
                 runner_->use_cuda_graph = false;
@@ -856,6 +888,35 @@ public:
                     static_cast<strata::ink::InkCudaRunner*>(ctx)->prof_mark_end(8 + tag);
                 };
                 std::fprintf(stderr, "[InkCUDA] STRATA_INK_PROF=1: eager launches, per-phase timing (runner phases every 50 batched steps, host phases every 32)\n");
+            }
+            if (const char* lg = std::getenv("STRATA_INK_LS_GRAPH"); model_.ls_active && lg && lg[0] == '1') {
+                // opt-in, off by default: the layer split's one-token decode step as one CUDA graph per stage segment, the hand-offs between the cards as before
+                // (ink_runner.cuh, LsPlan). STRATA_INK_NO_GRAPH=1 and STRATA_INK_PROF keep it off; every stage's card must pass the rule the one-card graph has.
+                const char* ng = std::getenv("STRATA_INK_NO_GRAPH");
+                bool ok = !(ng && ng[0] == '1') && !runner_->prof_enabled;
+                for (int s = 0; ok && s < model_.n_stages; ++s) {
+                    ok = strata::core::allow_1024_thread_cuda_graphs(model_.stage_cc[s] / 10, model_.stage_cc[s] % 10, strata::core::volta_forever_active());
+                }
+                runner_->ls_graph = ok;
+                std::fprintf(stderr, "[InkCUDA] STRATA_INK_LS_GRAPH=1: layer-split decode step as CUDA graphs per stage %s\n", ok ? "on" : "off (NO_GRAPH, PROF or a card's graph rule)");
+            }
+            if (const char* lp = std::getenv("STRATA_INK_LS_PACK"); model_.ls_active && lp && lp[0] == '1') {
+                // opt-in, off by default: a hand-off between the cards leaves out the arrays the receiving card already holds with the same bytes and packs the rest
+                // into one transfer each way (ink_runner.cuh, ls_pack_handoff). It only moves data, so the output is the same with and without it.
+                runner_->ls_pack = true;
+                std::fprintf(stderr, "[InkCUDA] STRATA_INK_LS_PACK=1: layer-split hand-off sends only what the receiving card lacks, packed into one transfer each way\n");
+            }
+            if (const char* lt = std::getenv("STRATA_INK_LS_TC"); model_.ls_active && lt && lt[0] == '1') {
+                // opt-in, off by default: the tensor-core attention's default rule (FP8 K/V of 65,536+ positions, one-token step, one slot, no drafter) also on a
+                // layer split. Every stage's card must be sm_80+ (the rule checks the first card only). All stages use the first card's key-slice count, so a
+                // global visit is computed as the first card alone computes it (tcattn::splits_pin; STRATA_INK_TC_ATTN_SPLITS still sets that count).
+                bool ok = true;
+                for (int s = 0; s < model_.n_stages; ++s) ok = ok && model_.stage_cc[s] >= 80;
+                runner_->ls_tc = ok;
+                strata::ink::tcattn::splits_pin() = 0;   // (a retry of this loop: read the first card's own count again)
+                if (ok) strata::ink::tcattn::splits_pin() = strata::ink::tcattn::splits_dev(model_.stage_gpu[0]);
+                std::fprintf(stderr, "[InkCUDA] STRATA_INK_LS_TC=1: tensor-core attention rule on the layer split %s (%d key slices on every stage)\n",
+                             ok ? "allowed" : "off: a stage card is below sm_80", strata::ink::tcattn::splits_pin());
             }
             try {
                 runner_->init(max_slots_, std::max(256, opts.max_ctx), chunk_try, cuda_kvd, kv_offload_mode);
@@ -897,7 +958,17 @@ public:
         }
         const double led_runner = free_mib();
 
-        if (opts.enable_dspark && model_.man.has_dspark && !model_.ls_active) {
+        if (ls_draft_ok && !runner_->ls_draft) ls_draft_ok = false;   // the runner's K/V plan turned it off: the whole K/V did not fit beside the drafter (it printed why)
+        if (ls_draft_ok && runner_->elastic_kv.enabled) {   // the SSD K/V tier's tree commit is not split-aware
+            ls_draft_ok = false;
+            runner_->ls_draft = false;
+            std::fprintf(stderr, "[InkCUDA] STRATA_INK_LS_DRAFT=1: the drafter on the layer split off: the SSD K/V tier is on\n");
+        }
+        if (opts.enable_dspark && model_.man.has_dspark && (!model_.ls_active || ls_draft_ok)) {
+            if (model_.ls_active) {   // STRATA_INK_LS_DRAFT=1: the drafter lives on stage 0's card and uses stage 0's stream
+                runner_->bind_stage(0);
+                INK_CK(cudaSetDevice(model_.stage_gpu[0]));
+            }
             strata::ink::df2_model_path() = mf.path;   // where DFlash 2 looks for its sidecar weights (STRATA_INK_DRAFTER=dflash2)
             dspark_ = std::make_unique<strata::ink::InkDSpark>(*runner_);
             dspark_->adapt.on = strata::ink::sm120_cfg(gpu_id_).spec_adapt && !strata::ink::rtx5090::exact_mode_on();   // fast only; the exact form keeps the static window model
@@ -923,6 +994,11 @@ public:
         }
         strata::ink::ink_alloc_throws() = false;
         if (dspark_ && dspark_->ready) runner_->tc_rule_block = true;   // the default rule of the tensor-core attention is for a run without the drafter (a drafter's 12-row verify lost 4 to 6 % with it)
+        if (ls_draft_ok) {
+            std::fprintf(stderr, "[InkCUDA] STRATA_INK_LS_DRAFT=1: %s on the layer split (on GPU%d, stage 0; taps %s; verify tree through %d stages, commit and rollback per stage)\n",
+                         (dspark_ && dspark_->ready && dspark_->df2) ? "DFlash 2 drafts" : "no drafter came up, plain decode",
+                         model_.stage_gpu[0], runner_->ls_taps_local() ? "on stage 0" : "copied to stage 0", model_.n_stages);
+        }
         // #6770: the K/V of one slot grows through virtual memory (no copy), so with --kv-offload off it can use every free byte; what it can still hold after the drafter took its share
         // is what the context may be. The plan at the start (before the drafter's fused weights, the DFlash 2 codebooks and rings) cannot know that: the context the server announces is
         // set here, to what the card really reaches (never above what was asked), instead of a number that fails at run time with a gigabyte free.
@@ -1389,10 +1465,64 @@ public:
         return restore_checkpoint(slot, seq_len, false);
     }
 
+    // The drafter's ShortConv snapshot and commit. One card: one kernel over the 48 visits on the runner's stream, as always. A layer split with STRATA_INK_LS_DRAFT=1:
+    // every stage runs the same kernels on its own card and stream over the visits it owns (ls_visit_mask), with its own snapshot buffer, path copy and descriptor arrays
+    // (a kernel on one card must not read another card's memory: no P2P here). The device the runner works on is selected again afterwards.
+    bool spec_snap_ok() const {
+        return model_.ls_active ? (runner_ && runner_->ls_draft) : (d_sconv_snap_ != nullptr);
+    }
+    unsigned long long ls_visit_mask(int s) const {
+        unsigned long long mk = 0;
+        for (int v = 0; v < strata::ink::kInkVisits; ++v)
+            if (model_.layer_owner[strata::ink::ink_visit_phys(v)] == s) mk |= 1ull << v;
+        return mk;
+    }
+    void spec_sconv_snap(int slot, bool save) {
+        if (!model_.ls_active) {
+            strata::ink::k_ink_sconv_slot_copy<<<dim3(strata::ink::kInkVisits, 4), 256, 0, runner_->st>>>(
+                runner_->d_sconv_pool_arr, d_sconv_snap_, slot, runner_->max_slots, save);
+            return;
+        }
+        for (int s = 0; s < model_.n_stages; ++s) {
+            auto& se = runner_->ls_stages[s];
+            INK_CK(cudaSetDevice(model_.stage_gpu[s]));
+            strata::ink::k_ink_sconv_slot_copy<<<dim3(strata::ink::kInkVisits, 4), 256, 0, se.st>>>(
+                se.d_sconv_pool_arr, se.d_sconv_snap, slot, runner_->max_slots, save, ls_visit_mask(s));
+        }
+        INK_CK(cudaSetDevice(model_.stage_gpu[runner_->cur_stage]));
+    }
+    // the accepted path[0..n-1] of a verify tree: the ShortConv history and, with `kv`, the K/V of positions p0..p0+n-1, from the verify staging
+    void spec_commit(const int32_t* path, int n, int p0, int slot, bool kv) {
+        if (!model_.ls_active) {
+            INK_CK(cudaMemcpyAsync(runner_->d_acc_path, path, (size_t)n * 4, cudaMemcpyHostToDevice, runner_->st));
+            strata::ink::k_ink_commit_sconv_all48<<<dim3(strata::ink::kInkVisits, 4), 256, 0, runner_->st>>>(
+                runner_->d_sconv_pool_arr, runner_->d_stage_sconv, runner_->d_acc_path, n, slot, runner_->max_slots, runner_->tree_cap);
+            if (kv) {
+                strata::ink::k_ink_commit_kv_all48<<<dim3(strata::ink::kInkVisits, strata::ink::kInkKVHeads), 128, 0, runner_->st>>>(
+                    runner_->d_kv_desc_arr, runner_->d_stage_k, runner_->d_stage_v, runner_->d_acc_path, p0, n, slot, runner_->tree_cap);
+                runner_->elastic_kv.commit_tier2_tree(
+                    runner_->d_stage_k, runner_->d_stage_v, runner_->d_acc_path, p0, n, slot, runner_->tree_cap, runner_->st);
+            }
+            return;
+        }
+        for (int s = 0; s < model_.n_stages; ++s) {   // (no SSD K/V tier on a split with the drafter: refused at the start)
+            auto& se = runner_->ls_stages[s];
+            const unsigned long long mk = ls_visit_mask(s);
+            INK_CK(cudaSetDevice(model_.stage_gpu[s]));
+            INK_CK(cudaMemcpyAsync(se.d_acc_path, path, (size_t)n * 4, cudaMemcpyHostToDevice, se.st));
+            strata::ink::k_ink_commit_sconv_all48<<<dim3(strata::ink::kInkVisits, 4), 256, 0, se.st>>>(
+                se.d_sconv_pool_arr, se.d_stage_sconv, se.d_acc_path, n, slot, runner_->max_slots, runner_->tree_cap, mk);
+            if (kv) {
+                strata::ink::k_ink_commit_kv_all48<<<dim3(strata::ink::kInkVisits, strata::ink::kInkKVHeads), 128, 0, se.st>>>(
+                    se.d_kv_desc_arr, se.d_stage_k, se.d_stage_v, se.d_acc_path, p0, n, slot, runner_->tree_cap, mk);
+            }
+        }
+        INK_CK(cudaSetDevice(model_.stage_gpu[runner_->cur_stage]));
+    }
+
     void snapshot_slot(int slot) override {
-        if (!initialized_ || slot < 0 || slot >= max_slots_ || model_.ls_active || !d_sconv_snap_) return;
-        strata::ink::k_ink_sconv_slot_copy<<<dim3(strata::ink::kInkVisits, 4), 256, 0, runner_->st>>>(
-            runner_->d_sconv_pool_arr, d_sconv_snap_, slot, runner_->max_slots, true);
+        if (!initialized_ || slot < 0 || slot >= max_slots_ || !spec_snap_ok()) return;
+        spec_sconv_snap(slot, true);
         snap_active_[slot] = true;
         snap_M_[slot] = 0;
         if (slot == 0) tree_snap_ready_ = false;
@@ -1402,17 +1532,14 @@ public:
         if (slot == 0 && keep_len >= 0 && (size_t)keep_len < pld_hist_.size()) {
             pld_hist_.resize((size_t)keep_len);
         }
-        if (!initialized_ || slot < 0 || slot >= max_slots_ || model_.ls_active || !d_sconv_snap_) return;
+        if (!initialized_ || slot < 0 || slot >= max_slots_ || !spec_snap_ok()) return;
         if (snap_active_[slot]) {
             const int n_keep = std::max(0, std::min(snap_M_[slot], keep_len - snap_p0_[slot]));
-            strata::ink::k_ink_sconv_slot_copy<<<dim3(strata::ink::kInkVisits, 4), 256, 0, runner_->st>>>(
-                runner_->d_sconv_pool_arr, d_sconv_snap_, slot, runner_->max_slots, false);
+            spec_sconv_snap(slot, false);
             if (n_keep > 0) {
                 int32_t path[16];
                 for (int i = 0; i < n_keep; ++i) path[i] = i;
-                INK_CK(cudaMemcpyAsync(runner_->d_acc_path, path, (size_t)n_keep * 4, cudaMemcpyHostToDevice, runner_->st));
-                strata::ink::k_ink_commit_sconv_all48<<<dim3(strata::ink::kInkVisits, 4), 256, 0, runner_->st>>>(
-                    runner_->d_sconv_pool_arr, runner_->d_stage_sconv, runner_->d_acc_path, n_keep, slot, runner_->max_slots, runner_->tree_cap);
+                spec_commit(path, n_keep, 0, slot, false);
             }
             snap_active_[slot] = false;
             return;
@@ -1420,13 +1547,8 @@ public:
         if (slot == 0 && tree_snap_ready_) {
             // Exact multi-branch tree rewind on early EOS / stop_tok / anti-loop!
             const int n_keep = std::max(0, std::min(tree_snap_M_, keep_len - tree_snap_p0_));
-            strata::ink::k_ink_sconv_slot_copy<<<dim3(strata::ink::kInkVisits, 4), 256, 0, runner_->st>>>(
-                runner_->d_sconv_pool_arr, d_sconv_snap_, 0, runner_->max_slots, false);
-            if (n_keep > 0) {
-                INK_CK(cudaMemcpyAsync(runner_->d_acc_path, tree_snap_path_, (size_t)n_keep * 4, cudaMemcpyHostToDevice, runner_->st));
-                strata::ink::k_ink_commit_sconv_all48<<<dim3(strata::ink::kInkVisits, 4), 256, 0, runner_->st>>>(
-                    runner_->d_sconv_pool_arr, runner_->d_stage_sconv, runner_->d_acc_path, n_keep, 0, runner_->max_slots, runner_->tree_cap);
-            }
+            spec_sconv_snap(0, false);
+            if (n_keep > 0) spec_commit(tree_snap_path_, n_keep, 0, 0, false);
             tree_snap_ready_ = false;
         }
     }
@@ -2010,7 +2132,7 @@ public:
         int32_t* out_emitted,
         int* out_drafted,
         std::string& /*err*/) override {
-        if (!initialized_ || model_.ls_active || !dspark_ || !dspark_->ready || slot != 0 || dspark_slot_ != 0) return 0;
+        if (!initialized_ || (model_.ls_active && !runner_->ls_draft) || !dspark_ || !dspark_->ready || slot != 0 || dspark_slot_ != 0) return 0;   // a split: STRATA_INK_LS_DRAFT=1 only
         // the ONE drafter rule, principle 2 (strata/core/ink_draft_rule.hpp): on a hybrid card (experts in host memory) a step from kDraftPlainCtxHybrid tokens of context on is a plain step.
         // Per step, so it follows every request; `--draft on` turns it off; with all experts in VRAM the window governor decides alone.
         if (strata::core::ink_draft_plain_step(draft_hybrid_now(), anchor_pos, draft_forced_, dev_cc_)) return 0;
@@ -2235,9 +2357,8 @@ public:
             pld_hist_[(size_t)anchor_pos] = anchor_tok;
         }
 
-        // 1. Snapshot slot-0 ShortConv pre-verify state (2.5 us) for exact mid-tree EOS rollback if needed!
-        strata::ink::k_ink_sconv_slot_copy<<<dim3(strata::ink::kInkVisits, 4), 256, 0, runner_->st>>>(
-            runner_->d_sconv_pool_arr, d_sconv_snap_, 0, runner_->max_slots, true);
+        // 1. Snapshot slot-0 ShortConv pre-verify state (2.5 us) for exact mid-tree EOS rollback if needed! (a layer split: per stage)
+        spec_sconv_snap(0, true);
 
         // 2. Build the verify tree. The card table picks the builder: the 5090-family one (Root-PLD-First spine, leaf graft, 2-block chain)
         //    when dspark_opt, otherwise the generic / 5060 Ti one. With every switch off the second branch is exactly the shipped code path.
@@ -2482,8 +2603,9 @@ public:
         st_t1 = sp_now();
         real_M = tr.M;
 
-        // Fast M == 1 plain CUDA-Graph path when confidence gate chose M=1 (zero tree staging/commit overhead!)
-        if (opt5060_sp.compact_vram && tr.M == 1) {
+        // Fast M == 1 plain CUDA-Graph path when confidence gate chose M=1 (zero tree staging/commit overhead!); on a layer split too (the plain step is
+        // the --draft off step, and STRATA_INK_LS_GRAPH=1 records it with the taps)
+        if ((opt5060_sp.compact_vram || model_.ls_active) && tr.M == 1) {
             runner_->forward_seq(&anchor_tok, anchor_pos, 1, 0, true);
             auto st_t2 = sp_now();
             int32_t tok_next = 0;
@@ -2549,14 +2671,8 @@ public:
             for (int i = 0; i < n_emit; ++i) slot0_hist_.push_back(out_emitted[i]);
         }
 
-        // 5. Commit ONLY the accepted tree path across all 48 visits (2 launches) + compact & ingest DSpark taps!
-        INK_CK(cudaMemcpyAsync(runner_->d_acc_path, path, (size_t)n_emit * 4, cudaMemcpyHostToDevice, runner_->st));
-        strata::ink::k_ink_commit_sconv_all48<<<dim3(strata::ink::kInkVisits, 4), 256, 0, runner_->st>>>(
-            runner_->d_sconv_pool_arr, runner_->d_stage_sconv, runner_->d_acc_path, n_emit, 0, runner_->max_slots, runner_->tree_cap);
-        strata::ink::k_ink_commit_kv_all48<<<dim3(strata::ink::kInkVisits, strata::ink::kInkKVHeads), 128, 0, runner_->st>>>(
-            runner_->d_kv_desc_arr, runner_->d_stage_k, runner_->d_stage_v, runner_->d_acc_path, anchor_pos, n_emit, 0, runner_->tree_cap);
-        runner_->elastic_kv.commit_tier2_tree(
-            runner_->d_stage_k, runner_->d_stage_v, runner_->d_acc_path, anchor_pos, n_emit, 0, runner_->tree_cap, runner_->st);
+        // 5. Commit ONLY the accepted tree path across all 48 visits (2 launches; a layer split: 2 per stage) + compact & ingest DSpark taps!
+        spec_commit(path, n_emit, anchor_pos, 0, true);
         for (int t = 0; t < 4; ++t) {
             strata::ink::k_ink_compact_taps<<<n_emit, 256, 0, runner_->st>>>(
                 runner_->d_taps[t], runner_->d_taps_compact[t], runner_->d_acc_path, n_emit);
@@ -2594,6 +2710,190 @@ public:
         }
 #endif
         if (out_drafted) *out_drafted = tr.M - 1;
+        return n_emit;
+    }
+
+    // The tree step for a request that samples (ink_backend.h, dspark_spec_step_cand; the serve loop's STRATA_INK_SPEC_SAMPLED=1). The draft tree and its verify are
+    // the greedy step's generic ones (one card, or a layer split with STRATA_INK_LS_DRAFT=1; not the RTX 50 builders), so are the snapshot, commit and rollback.
+    // Only the choice of the next token differs: the head gives every node its candidate row (full softcapped logits, then the same top-k as forward_batch_cand),
+    // and `pick` draws the node's token from that row. A drawn token that is a drafted child moves the walk on; any other ends it. With a deterministic drafter this
+    // is the standard speculative rule (a child is kept with probability p(child), otherwise the token comes from p without the drafted children), and since each
+    // emitted token is exactly one draw of the plain sampler, the same seed gives the plain run's tokens wherever the logits agree.
+    int dspark_spec_step_cand(
+        int slot,
+        int32_t anchor_tok,
+        int anchor_pos,
+        int max_emit,
+        const CandPick& pick,
+        int32_t* out_emitted,
+        int* out_drafted,
+        std::string& /*err*/) override {
+        if (!initialized_ || (model_.ls_active && !runner_->ls_draft) || !dspark_ || !dspark_->ready || slot != 0 || dspark_slot_ != 0 || !pick) return 0;
+        if (strata::core::ink_draft_plain_step(draft_hybrid_now(), anchor_pos, draft_forced_, dev_cc_)) return 0;
+        if (strata::ink::rtx5090::dspark_opt_on() && runner_->d_tree_anc32 != nullptr) return 0;   // the RTX 50 tree builders: the older paths serve sampling there
+        const bool deep_tree = (runner_->d_tree_anc32 != nullptr);
+        const int want_cap = (deep_tree && anchor_pos + 24 < eff_max_ctx_ && anchor_pos + 24 < dspark_->max_ctx)
+                                 ? std::min(24, runner_->tree_cap)
+                                 : std::min(12, runner_->tree_cap);
+        if (anchor_pos <= 0 || anchor_pos + 12 >= eff_max_ctx_ || anchor_pos + 12 >= dspark_->max_ctx || max_emit < 1 || !out_emitted) return 0;
+        if (!runner_->ensure_global_kv_cap(anchor_pos + want_cap) || !dspark_->ensure_ctx_cap(anchor_pos + want_cap)) return 0;
+        if (!topk_.ensure(64)) return 0;   // the candidate scratch (forward_batch_cand allocates it the same way)
+        const int V = model_.man.c.vocab_unpadded;
+        const bool sp_log = spec_cfg_.log;
+        auto sp_now = [] { return std::chrono::steady_clock::now(); };
+        auto sp_ms  = [](std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) {
+            return std::chrono::duration<double, std::milli>(b - a).count();
+        };
+        auto st_t0 = sp_now();
+
+        // the token of the node whose candidate row is row k of the last top-k; false for a row with a non-finite logit (no token drawn)
+        auto pick_row = [&](int k, int32_t& tok) -> bool {
+            if (topk_.h_fin[k] == 0) return false;
+            float cv[kInkCandidates];
+            int32_t ci[kInkCandidates];
+            const int kc = std::min(kInkCandidates, V);
+            const uint64_t* keys = topk_.h_out + (size_t)k * strata::ink::kTopkCand;
+            for (int j = 0; j < kc; ++j) {
+                int32_t id = strata::ink::ink_topk_key_index(keys[j]);
+                if (id < 0 || id >= V) id = 0;
+                cv[j] = strata::ink::ink_topk_key_value(keys[j]);
+                ci[j] = id;
+            }
+            tok = pick(cv, ci);
+            return true;
+        };
+
+        // 1. ShortConv snapshot before the verify (a layer split: per stage), as the greedy step
+        spec_sconv_snap(0, true);
+
+        // 2. The draft tree: the greedy step's generic builder (Root-PLD chain, else the beam tree with the leaf PLD graft)
+        strata::ink::InkTreeSpec tr{};
+        const auto& opt5060_sp = strata::ink::ink_rtx5060ti_cfg(gpu_id_);
+        const int eff_beam  = (opt5060_sp.core_graph && !std::getenv("STRATA_INK_SPEC_BEAM")) ? opt5060_sp.c1_beam : spec_cfg_.beam;
+        const int max_nodes = std::min(opt5060_sp.core_graph ? opt5060_sp.c1_max_nodes : 12, runner_->tree_cap);
+        const float eff_cost = (opt5060_sp.core_graph && !std::getenv("STRATA_INK_SPEC_COST")) ? opt5060_sp.c1_spec_cost : spec_cfg_.cost;
+        const float eff_plain = (opt5060_sp.core_graph && !std::getenv("STRATA_INK_SPEC_PLAIN")) ? opt5060_sp.c1_spec_plain : spec_cfg_.plain;
+        bool used_root_pld = false;
+        const bool df2_long = dspark_->df2 && dspark_->df2_plain_ctx(anchor_pos);
+        if (opt5060_sp.pld && !slot0_hist_.empty() && !df2_long) {
+            int32_t pld_cont[16];
+            const int max_d = std::min(14, std::max(0, eff_max_ctx_ - anchor_pos - 2));
+            const int nc = strata::ink::ink_pld_find_chain(slot0_hist_, anchor_tok, std::min(max_d, runner_->tree_cap - 1), pld_cont);
+            if (nc >= 3) {
+                tr.M = 1 + nc;
+                tr.tok[0] = anchor_tok;
+                tr.parent[0] = -1;
+                tr.depth[0] = 0;
+                for (int k = 0; k < nc; ++k) {
+                    tr.tok[1 + k] = pld_cont[k];
+                    tr.parent[1 + k] = (int8_t)k;
+                    tr.depth[1 + k] = (uint8_t)(k + 1);
+                }
+                tr.build();
+                used_root_pld = true;
+            }
+        }
+        if (!used_root_pld) {
+            dspark_->draft_beam_tree(anchor_tok, anchor_pos, eff_beam, max_nodes, tr, eff_cost, eff_plain);
+            if (opt5060_sp.pld && !slot0_hist_.empty() && !df2_long) {
+                const int max_d = std::min(strata::ink::kInkDeepTreeDepth - 1, std::max(1, eff_max_ctx_ - anchor_pos - 2));
+                const int pld_cap = std::min(opt5060_sp.c1_pld_max_m, runner_->tree_cap);
+                strata::ink::ink_pld_graft_tree(slot0_hist_, anchor_tok, tr, pld_cap, max_d);
+            }
+        }
+        auto st_t1 = sp_now();
+        const int real_M = tr.M;
+
+        // the confidence gate chose M == 1 on a card where the greedy step then takes the plain step: the same here, with the head's row sampled
+        if ((opt5060_sp.compact_vram || model_.ls_active) && tr.M == 1) {
+            runner_->forward_seq(&anchor_tok, anchor_pos, 1, 0, true);
+            runner_->head_logits_from(runner_->d_h_norm, 1);
+            INK_CK(topk_.run(runner_->d_logits, 1, V, runner_->st));
+            INK_CK(cudaStreamSynchronize(runner_->st));
+            int32_t tok_next = 0;
+            if (!pick_row(0, tok_next)) {   // a non-finite row: undo the step (the K/V row is written again by the plain step, which then ends the request)
+                spec_sconv_snap(0, false);
+                tree_snap_ready_ = false;
+                return 0;
+            }
+            out_emitted[0] = tok_next;
+            if (opt5060_sp.pld) {
+                if (slot0_hist_.size() > (size_t)anchor_pos + 1) slot0_hist_.resize((size_t)anchor_pos + 1);
+                slot0_hist_.push_back(tok_next);
+            }
+            dspark_->ingest_taps(anchor_pos, 1);
+            tree_snap_ready_ = false;
+            if (sp_log) {
+                static long sm1_n = 0;
+                if (++sm1_n <= 5 || sm1_n % 50 == 0) std::fprintf(stderr, "[SPEC-SAMPLED-M1 n=%ld] plain steps chosen by the confidence gate\n", sm1_n);
+            }
+            if (out_drafted) *out_drafted = 0;
+            return 1;
+        }
+
+        // 3. The tree verify, then the candidate rows of all M nodes (full softcapped logits and the top-k; no full row leaves the card)
+        runner_->forward_tree_verify(tr, anchor_pos, 0, true);
+        runner_->head_logits_from(runner_->d_h_norm, tr.M);
+        INK_CK(topk_.run(runner_->d_logits, tr.M, V, runner_->st));
+        INK_CK(cudaStreamSynchronize(runner_->st));
+        auto st_t2 = sp_now();
+
+        // 4. The sampled walk: one draw per emitted token, from the row of the node it follows
+        const int emit_cap = std::min(max_emit, deep_tree ? 24 : 8);
+        int32_t path[strata::ink::kInkMaxTree] = {};
+        int n_emit = 0;
+        int cur_node = 0;
+        while (n_emit < emit_cap) {
+            int32_t tok_next = 0;
+            if (!pick_row(cur_node, tok_next)) break;   // a non-finite row: the path ends before it; the plain step reads this position again
+            path[n_emit] = cur_node;
+            out_emitted[n_emit++] = tok_next;
+            int next_child = -1;
+            for (int j = cur_node + 1; j < real_M; ++j) {
+                if (tr.parent[j] == cur_node && tr.tok[j] == tok_next) {
+                    next_child = j;
+                    break;
+                }
+            }
+            if (next_child >= 0) cur_node = next_child;
+            else break;
+        }
+        if (n_emit == 0) {   // the root's row is not finite: nothing is committed
+            spec_sconv_snap(0, false);
+            tree_snap_ready_ = false;
+            return 0;
+        }
+        if (opt5060_sp.pld) {
+            if (slot0_hist_.size() > (size_t)anchor_pos + 1) slot0_hist_.resize((size_t)anchor_pos + 1);
+            for (int i = 0; i < n_emit; ++i) slot0_hist_.push_back(out_emitted[i]);
+        }
+
+        // 5. Commit the accepted path (a layer split: per stage) and give the drafter its taps, as the greedy step
+        spec_commit(path, n_emit, anchor_pos, 0, true);
+        for (int t = 0; t < 4; ++t) {
+            strata::ink::k_ink_compact_taps<<<n_emit, 256, 0, runner_->st>>>(
+                runner_->d_taps[t], runner_->d_taps_compact[t], runner_->d_acc_path, n_emit);
+        }
+        dspark_->ingest_taps_from(runner_->d_taps_compact, anchor_pos, n_emit);
+
+        if (sp_log) {
+            INK_CK(cudaStreamSynchronize(runner_->st));
+            auto st_t3 = sp_now();
+            static long ss_steps = 0, ss_emit = 0, ss_nodes = 0;
+            static double ss_d = 0, ss_v = 0, ss_c = 0;
+            ++ss_steps; ss_emit += n_emit; ss_nodes += real_M;
+            ss_d += sp_ms(st_t0, st_t1); ss_v += sp_ms(st_t1, st_t2); ss_c += sp_ms(st_t2, st_t3);
+            if (ss_steps <= 5 || ss_steps % 50 == 0) {
+                std::fprintf(stderr, "[SPEC-SAMPLED steps=%ld] M=%.2f emit=%.2f | draft=%.2fms verify+head+topk=%.2fms walk+commit=%.2fms\n",
+                             ss_steps, (double)ss_nodes / ss_steps, (double)ss_emit / ss_steps,
+                             ss_d / ss_steps, ss_v / ss_steps, ss_c / ss_steps);
+            }
+        }
+        tree_snap_ready_ = true;
+        tree_snap_p0_ = anchor_pos;
+        tree_snap_M_ = n_emit;
+        for (int i = 0; i < n_emit; ++i) tree_snap_path_[i] = path[i];
+        if (out_drafted) *out_drafted = real_M - 1;
         return n_emit;
     }
 

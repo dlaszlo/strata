@@ -71,6 +71,13 @@ struct SampleOpts {
     bool penalties() const noexcept { return rep != 1.0f || freq != 0.0f || pres != 0.0f; }
 };
 
+// GEN hold=N:ID (the server's thinking budget): the request ends with DONE "hold" after N emitted tokens unless ID came first. Every path that
+// emits a token calls this: once ID is out (the thinking closed early) the request has no budget for the rest of it, so neither the plain step's
+// hold nor the drafting steps' one-short cap applies any more (generate.cpp's hold_on). READY says "holdclose" for this rule.
+inline void hold_seen(SampleOpts& s, int32_t tok) noexcept {
+    if (s.hold_budget > 0 && tok == s.hold_token_id) s.hold_budget = 0;
+}
+
 // The K best token ids of lg[0..V-1], best first: larger logit first, the smaller id first on equal logits.  Exactly what
 // std::partial_sort over an iota with that order leaves in idx[0..K-1], but one pass over the row (about 0.1 ms for V = 200058
 // instead of a few ms), because every sampled token of every slot pays it on the host (#6779: 16..64 slots, temperature > 0).
@@ -583,6 +590,8 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
     // steps: the smoothed tokens per step / (spec step ms / plain step ms) below 0.93 turns drafting off for 40 plain steps, then it probes again. The plain step
     // time is measured on the first 4 decode steps of the first request and refreshed by every plain step after that.
     const bool spec_adapt = (spec_env && std::string(spec_env) == "adapt") || cfg.bopts.spec_adapt;
+    // STRATA_INK_SPEC_SAMPLED=1 (opt-in, off by default): a request that samples (temperature > 0, no penalties) takes the tree step too (2a-cand below)
+    const bool spec_sampled = [] { const char* e = std::getenv("STRATA_INK_SPEC_SAMPLED"); return e && e[0] == '1'; }();
     double gov_t_plain = 0.0, gov_t_spec = 0.0;
     // STRATA_INK_GOV_BACKOFF=0: the pause after a failed window stays 40 plain steps (before 0.2.25); default: it grows with consecutive failures (ink_gov.h)
     const bool gov_backoff = !(std::getenv("STRATA_INK_GOV_BACKOFF") && std::getenv("STRATA_INK_GOV_BACKOFF")[0] == '0');
@@ -672,7 +681,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
             at = end + 1;
         }
     }
-    proto("READY %d stop hold holdb", eff_max_ctx);
+    proto("READY %d stop hold holdb holdclose", eff_max_ctx);   // holdclose: an ID emitted before the budget cancels the hold (hold_seen)
 
     std::vector<ActiveReq> reqs(P);
     std::unordered_map<std::string, int> req_id_to_slot;
@@ -1220,11 +1229,14 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
             !(spec_adapt && (reqs[sole_slot].gov_plain_left > 0 || reqs[sole_slot].gov_calib_left > 0))) {
             auto& rq = reqs[sole_slot];
             // 2a. Zero-D2H fused greedy Beam Tree speculative step (when greedy, no penalties, and headroom >= 12)
-            if (spec_tree && rq.s.greedy() && !rq.s.penalties() && rq.cur_pos + 12 < eff_max_ctx) {
+            //     A reasoning budget (hold) caps the step one token short of it, so the plain step still makes the budget's decision (as 2a-cand below).
+            if (spec_tree && rq.s.greedy() && !rq.s.penalties() && rq.cur_pos + 12 < eff_max_ctx &&
+                (rq.s.hold_budget <= 0 || rq.generated + 1 < rq.s.hold_budget)) {
                 int32_t emitted[32]{};
                 int drafted = 0;
                 std::string serr;
-                const int max_emit = std::min(rq.max_new - rq.generated, std::max(1, eff_max_ctx - rq.cur_pos - 2));
+                int max_emit = std::min(rq.max_new - rq.generated, std::max(1, eff_max_ctx - rq.cur_pos - 2));
+                if (rq.s.hold_budget > 0) max_emit = std::min(max_emit, rq.s.hold_budget - 1 - rq.generated);
                 const double gov_t0 = now_s();
                 const int n_emit = backend.dspark_spec_step_greedy(
                     rq.slot, rq.next_tok, rq.cur_pos, max_emit, emitted, &drafted, serr);
@@ -1244,6 +1256,63 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                         rq.gen_ids.push_back(tok);
                         rq.cached_prefix.push_back(i == 0 ? rq.next_tok : emitted[i - 1]);
                         ++rq.generated;
+                        hold_seen(rq.s, tok);
+                        ++kept;
+                        if (i + 1 < n_emit) ++rq.drafts_accepted;
+                        if (rq.is_solo) proto("T %d", tok);
+                        else if (rq.is_ext_gen) proto("T %s %d", rq.req_id.c_str(), tok);
+                        else proto("BT %d %d", rq.slot, tok);
+
+                        if (is_stop_tok(tok)) { fin = "stop"; done = true; break; }
+                        if (rq.generated >= rq.max_new) { fin = "length"; done = true; break; }
+                        if (cfg.anti_loop && detect_repetition_loop(rq.gen_ids)) { fin = "stop"; done = true; break; }
+                    }
+                    if (!done) {
+                        rq.next_tok = emitted[n_emit - 1];
+                        rq.cur_pos += n_emit;
+                    } else {
+                        if (kept < n_emit) {
+                            backend.rollback_slot(rq.slot, rq.cur_pos + kept);
+                        }
+                        rq.cur_pos += kept;
+                        if (fin) finish_req(rq, fin);
+                    }
+                    continue;
+                }
+            }
+            // 2a-cand. STRATA_INK_SPEC_SAMPLED=1: the tree step for a request that samples. The backend drafts and verifies the tree as for greedy and asks for the
+            // token of every node it reaches from that node's candidate row: sample_candidates with the request's generator, the call a plain step makes, so each
+            // emitted token is one plain draw (the plain step's distribution; the same seed gives the plain run's tokens wherever the logits agree). A reasoning
+            // budget (hold) caps the step one token short of it, so the plain step still makes the budget's decision.
+            if (spec_tree && spec_sampled && !rq.s.greedy() && !rq.s.penalties() && rq.cur_pos + 12 < eff_max_ctx) {
+                int max_emit = std::min(rq.max_new - rq.generated, std::max(1, eff_max_ctx - rq.cur_pos - 2));
+                if (rq.s.hold_budget > 0) max_emit = std::min(max_emit, rq.s.hold_budget - 1 - rq.generated);
+                int n_emit = 0;
+                int32_t emitted[32]{};
+                int drafted = 0;
+                const double gov_t0 = now_s();
+                if (max_emit >= 2) {
+                    std::string serr;
+                    const InkBackend::CandPick pick = [&rq, V](const float* cv, const int32_t* ci) { return sample_candidates(cv, ci, V, rq.s, rq.rng); };
+                    n_emit = backend.dspark_spec_step_cand(rq.slot, rq.next_tok, rq.cur_pos, max_emit, pick, emitted, &drafted, serr);
+                    if (n_emit < 0) {
+                        proto("ERR fatal GPU error: %s", serr.c_str());
+                        return 1;
+                    }
+                }
+                if (n_emit > 0) {
+                    rq.drafts_offered += drafted;
+                    if (spec_adapt) gov_step(rq, n_emit, (now_s() - gov_t0) * 1000.0);
+                    int kept = 0;
+                    bool done = false;
+                    const char* fin = nullptr;
+                    for (int i = 0; i < n_emit; ++i) {
+                        const int32_t tok = emitted[i];
+                        rq.hist.push_back(tok);
+                        rq.gen_ids.push_back(tok);
+                        rq.cached_prefix.push_back(i == 0 ? rq.next_tok : emitted[i - 1]);
+                        ++rq.generated;
+                        hold_seen(rq.s, tok);
                         ++kept;
                         if (i + 1 < n_emit) ++rq.drafts_accepted;
                         if (rq.is_solo) proto("T %d", tok);
@@ -1296,6 +1365,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                         rq.gen_ids.push_back(tok);
                         rq.cached_prefix.push_back(i == 0 ? rq.next_tok : emitted[i - 1]);
                         ++rq.generated;
+                        hold_seen(rq.s, tok);
                         ++kept;
                         if (i + 1 < n_emit) ++rq.drafts_accepted;
                         if (rq.is_solo) proto("T %d", tok);
@@ -1321,9 +1391,11 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
             }
             int32_t draft_ids[8]{};
             std::string derr;
-            const int max_d = std::min(7, rq.max_new - rq.generated - 1);
+            // a window emits up to max_d + 1 tokens: with a reasoning budget (hold) it ends one token short of it, so the plain step makes the budget's decision
+            int max_d = std::min(7, rq.max_new - rq.generated - 1);
+            if (rq.s.hold_budget > 0) max_d = std::min(max_d, rq.s.hold_budget - 2 - rq.generated);
             const double gov_b0 = now_s();
-            int nd = backend.dspark_draft(rq.slot, rq.next_tok, rq.cur_pos, max_d, draft_ids, derr);
+            int nd = (rq.s.hold_budget > 0 && max_d <= 0) ? 0 : backend.dspark_draft(rq.slot, rq.next_tok, rq.cur_pos, max_d, draft_ids, derr);
             if (nd > 0) {
                 backend.snapshot_slot(rq.slot);
                 batch.clear();
@@ -1362,6 +1434,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                     rq.gen_ids.push_back(tok);
                     rq.cached_prefix.push_back(i == 0 ? rq.next_tok : draft_ids[i - 1]);
                     ++rq.generated;
+                    hold_seen(rq.s, tok);
                     if (rq.is_solo) proto("T %d", tok);
                     else if (rq.is_ext_gen) proto("T %s %d", rq.req_id.c_str(), tok);
                     else proto("BT %d %d", rq.slot, tok);
@@ -1438,6 +1511,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                             rq.gen_ids.push_back(tok);
                             rq.cached_prefix.push_back(i == 0 ? rq.next_tok : bs_emit[static_cast<size_t>(b) * 8 + i - 1]);
                             ++rq.generated;
+                            hold_seen(rq.s, tok);
                             ++kept;
                             if (i + 1 < ne) ++rq.drafts_accepted;
                             if (rq.is_solo) proto("T %d", tok);
@@ -1691,6 +1765,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
             rq.gen_ids.push_back(tok);
             rq.next_tok = tok;
             ++rq.generated;
+            hold_seen(rq.s, tok);
 
             const bool stop = is_stop_tok(tok);
             const bool hit_len = (rq.generated >= rq.max_new) || (rq.cur_pos + 1 >= eff_max_ctx);

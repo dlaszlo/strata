@@ -2580,6 +2580,11 @@ struct InkHybridEngine {
     static constexpr int kFlipCap = 4096;
     uint64_t tier_swaps_total = 0, tier_rounds = 0;
     bool tier_log = false;
+    // Learned expert profile (ink_expert_profile.h): tier_plan_greedy = the order given to tier_plan is the profile's (most picked first), so the
+    // slots go to the first experts of that order whatever their size class; prof_cnt = the routed counts this run (what the rounds were given).
+    bool tier_plan_greedy = false;
+    static constexpr float kTierDecay = 0.95f;   // the policy's usage decay per round
+    std::vector<double> prof_cnt;
 
 
     static bool tier_enabled_env() noexcept {
@@ -2634,6 +2639,17 @@ struct InkHybridEngine {
             }
             if (best < tclass.size()) { ++slots_c[best]; used += tclass[best].slot_bytes; grew = true; }
         }
+        if (tier_plan_greedy) {   // a learned profile: the card takes the most picked experts first, whatever their size (a slot saves the copy of its expert's bytes each time it is picked)
+            std::fill(slots_c.begin(), slots_c.end(), 0);
+            used = 0;
+            for (int k : order_keys) {
+                if (k < 0 || (size_t)k >= key_bytes.size() || key_class[(size_t)k] < 0) continue;
+                const size_t c = (size_t)key_class[(size_t)k];
+                if (used + tclass[c].slot_bytes > budget) continue;
+                ++slots_c[c];
+                used += tclass[c].slot_bytes;
+            }
+        }
         std::vector<std::vector<int>> owners(tclass.size());
         int n_start = 0;
         for (int k : order_keys) {
@@ -2653,7 +2669,7 @@ struct InkHybridEngine {
             tc.pool_off = off;
             off += (size_t)tc.n_slots * tc.slot_bytes;
             strata::core::InkExpertPolicyCfg cfg;
-            cfg.decay = 0.95f;
+            cfg.decay = kTierDecay;
             cfg.min_gain = 1.0f;
             cfg.usage_floor = 1.0f;
             cfg.swaps_cap = std::max(1, (int)((double)tier_swaps_per_round * (double)tc.n_slots / (double)std::max<size_t>(1, total_slots) + 0.5));
@@ -2694,6 +2710,7 @@ struct InkHybridEngine {
         INK_CK(cudaHostAlloc(&h_flip, (size_t)kFlipCap * sizeof(InkExpertDev), cudaHostAllocDefault));
         last_snap.assign((size_t)n_layers * n_experts, 0.0f);
         h_use_batch.assign((size_t)n_layers * n_experts, 0.0f);
+        prof_cnt.assign((size_t)n_layers * n_experts, 0.0);
         // the decode graph keeps no candidate list in this mode
         if (d_want_keys) { cudaFree(d_want_keys); d_want_keys = nullptr; }
         if (d_n_want) { cudaFree(d_n_want); d_n_want = nullptr; }
@@ -2705,6 +2722,29 @@ struct InkHybridEngine {
         std::fprintf(stderr, "[InkTier] adaptive expert tier on: %zu classes, pool %.2f GiB, slots", tclass.size(), (double)tier_pool_bytes / 1073741824.0);
         for (auto& tc : tclass) std::fprintf(stderr, " %d x %.2f MB (of %zu experts)", tc.n_slots, (double)tc.slot_bytes / 1e6, tc.keys.size());
         std::fprintf(stderr, "; a round every %d tokens, %d swaps\n", tier_round_rows, tier_swaps_per_round);
+        return true;
+    }
+
+    // A learned profile's usage (ink_profile_usage, per global key) as the tier's starting usage, so the first rounds do not swap out the experts it placed.
+    void tier_seed(const std::vector<float>& use_by_key) {
+        for (size_t k = 0; k < use_by_key.size() && k < key_class.size(); ++k)
+            if (key_class[k] >= 0 && use_by_key[k] > 0.0f) tclass[(size_t)key_class[k]].pol.add_use(key_local[k], use_by_key[k]);
+    }
+    // The routed counts of this run, for --expert-profile-save: what the rounds were given plus what the card and the batched path counted since
+    // the last round. Waits for the card. false when the tier is off (no counts are kept then).
+    bool tier_profile_counts(std::vector<double>& out) {
+        if (!tier_on || !d_use_cnt || prof_cnt.empty()) return false;
+        const size_t nk = (size_t)n_layers * n_experts;
+        std::vector<float> now(nk, 0.0f);
+        if (cudaDeviceSynchronize() != cudaSuccess || cudaMemcpy(now.data(), d_use_cnt, nk * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        out = prof_cnt;
+        for (size_t k = 0; k < nk; ++k) {
+            const double d = (double)(now[k] - last_snap[k]) + (double)h_use_batch[k];
+            if (d > 0.0) out[k] += d;
+        }
         return true;
     }
 
@@ -2784,6 +2824,7 @@ struct InkHybridEngine {
             const float d = (h_cnt_snap[k] - last_snap[k]) + h_use_batch[k];
             last_snap[k] = h_cnt_snap[k];
             h_use_batch[k] = 0.0f;
+            if (d > 0.0f) prof_cnt[k] += (double)d;
             if (d > 0.0f && key_class[k] >= 0) tclass[(size_t)key_class[k]].pol.add_use(key_local[k], d);
         }
         int swaps = 0;
