@@ -525,7 +525,7 @@ inline int hy4_serve_main(const ServeOpts& o) {
         while (done < T0) {
             int T = std::min(r.Tc, T0 - done);
             if (!r.forward_chunk(tok.data(), done, T, err)) {
-                if (!cold_retried && err.find("cold expert read") != std::string::npos) {
+                if (!cold_retried && Runner::cold_read_error(err)) {
                     cold_retried = true;
                     fprintf(stderr, "[serve] %s; reading the chunk at %d again\n", err.c_str(), done);
                     continue;
@@ -555,15 +555,18 @@ inline int hy4_serve_main(const ServeOpts& o) {
 #if HY4_CUDA
         skd::measure_cublas_prefill = false;
 #endif
-        if (failed) {
-            proto("ERR forward: %s", err.c_str());
-            if (err.find("cold expert read") == std::string::npos) return 1;
-            // a read that failed twice ends this request, not the engine: nothing from position start on is valid any more, so the
-            // next request reads its prompt from the beginning and no checkpoint of this conversation is used
+        // a cold expert read that failed twice ends this request, not the engine: nothing this request computed is trusted any more,
+        // so the next request reads its prompt from the beginning and no checkpoint of this conversation is used
+        auto drop_conversation = [&]() {
             r.drain_engram();
             fwd = 0;
             dirty = false;
             cc.ck_pos = -1;
+        };
+        if (failed) {
+            proto("ERR forward: %s", err.c_str());
+            if (!Runner::cold_read_error(err)) return 1;
+            drop_conversation();
             continue;
         }
         const double prompt_ms = (now_s() - t0) * 1000.0;
@@ -588,7 +591,9 @@ inline int hy4_serve_main(const ServeOpts& o) {
             fwd = spec->run(tok, limit, max_ctx, EOS, EOT, [&](int t) { proto("T %d", t); return !in.stop.load(); }, fin, e2, made, &q.s, &rng);
             if (fin == "error") {
                 proto("ERR spec: %s", e2.c_str());
-                return 1;
+                if (!Runner::cold_read_error(e2)) return 1;
+                drop_conversation();
+                continue;
             }
             finish = fin == "stop" ? "stop" : fin == "cancel" ? "cancel" : "length";
             spec->report(stderr, (now_s() - t1) * 1000.0);
@@ -634,7 +639,9 @@ inline int hy4_serve_main(const ServeOpts& o) {
         }
         if (failed) {
             proto("ERR forward: %s", err.c_str());
-            return 1;
+            if (!Runner::cold_read_error(err)) return 1;
+            drop_conversation();
+            continue;
         }
         if (nonfinite) finish = "nonfinite";
         if (!reuse || has_images) fwd = 0;
