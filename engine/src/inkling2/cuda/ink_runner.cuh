@@ -3367,6 +3367,7 @@ struct InkCudaRunner {
     // staging (d_stage_k/v/sconv), which bind_stage swaps in; commit and rollback run per stage on the stage's own card (the backend, ls_visit_mask). d_pos goes with the
     // hand-off as for any step. The deep tree (d_tree_anc32, RTX 50) is not used on a split.
     bool ls_draft = false;
+    static constexpr size_t kLsDraftMarginBytes = 128ull << 20;   // the K/V plan's margin after the workspaces on a split with the drafter (else half the WDDM floor: 256 MiB on Linux)
     bool ls_taps_local() const {   // the drafter's taps (visits 5, 23, 41; the output norm is always on stage 0) are on stage 0: captured as plain copies in stage 0's graph segments
         for (int v : {5, 23, 41}) if (m.layer_owner[ink_visit_phys(v)] != 0) return false;
         return true;
@@ -3887,7 +3888,12 @@ struct InkCudaRunner {
             // all-VRAM load, which moved the KV split from 4352 to 4096 device tokens on an A4000: review finding B1).
             // the small compact reserve was sized with the FP8 KV: COMPACT_KV=0 (FP16 KV) left 43 MiB and crashed at the first top-k, so it takes the shipped reserve
             // DFlash 2 as the drafter (STRATA_INK_DRAFTER=dflash2): its weights, rings and scratch come out of what the K/V may take
-            const size_t df2_extra = (drafter_kv && df2_replaces_dspark(m.path)) ? ((opt5060_r.compact_vram && m.all_sf4_vram) ? df2_real_bytes(max_slots)
+            // STRATA_INK_LS_DRAFT=1 on a layer split: stage 0 must hold the whole K/V of the context beside the drafter (a host K/V tail took the decode after a 131K prompt from
+            // 48.9 to 8.3 tok/s, measured 2026-12-17), so the drafter is counted at what it really takes (df2_real_bytes: 438 MiB planned, 432 taken on the 4070), without
+            // DSpark's workspace share (DSpark is refused on a split) and without DSpark's 4 KiB per context position (DFlash 2's rings have a fixed size), and the margin
+            // after the workspaces is kLsDraftMarginBytes instead of half the WDDM floor (the start then ends with about 120 MiB free on the 4070 [estimate]).
+            const bool ls_df2 = m.ls_active && ls_draft && drafter_kv;
+            const size_t df2_extra = (drafter_kv && df2_replaces_dspark(m.path)) ? ((ls_df2 || (opt5060_r.compact_vram && m.all_sf4_vram)) ? df2_real_bytes(max_slots)
                                                                                                                : ((df2_total_mib(df2_variant(vtot < (24ull << 30)), max_slots, df2_planned_rings_here(max_slots, vtot, m.all_sf4_vram)) + 180) << 20)) : 0ull;
             // COMPACT_HYBRID that still placed every expert on the card (a non-SF4 pack such as SQ-15 on a 16 GB card): the compact trunk is built, but every
             // workspace after the K/V keeps its non-all_sf4_vram size (moe_ws, d_w_scratch, d_ctrl_*, d_img_emb, the BF16 screen, cuBLAS' own workspace, no slab),
@@ -3902,7 +3908,7 @@ struct InkCudaRunner {
                 ? ((size_t)max_batch * (size_t)(520ull << 10) + kCompactWsConstBytes)
                 : compact_resident
                     ? (strata::core::ink_compact_resident_ws_reserve_bytes(max_batch) + rtx_extra_res)
-                    : (strata::core::ink_runner_ws_reserve_bytes(max_slots, drafter_kv) + (wddm_fl / 2) + rtx_extra_res));
+                    : (strata::core::ink_runner_ws_reserve_bytes(max_slots, drafter_kv && !ls_df2) + (ls_df2 ? kLsDraftMarginBytes : (wddm_fl / 2)) + rtx_extra_res));
             swa_in_host = (opt5060_r.compact_vram && max_slots >= 16 && !m.ls_active);
             std::memset(swa_pinned, 0, sizeof(swa_pinned));
             n_swa_pinned = 0;
@@ -3910,13 +3916,15 @@ struct InkCudaRunner {
             const size_t avail_glob = (vfree > eff_swa_vram + sconv_bytes + ws_reserve)
                 ? (vfree - eff_swa_vram - sconv_bytes - ws_reserve) : 0u;
             const size_t per_pos_glob = (size_t)std::max(1, n_glob_g0) * max_slots * per_visit_pos
-                                      + (drafter_kv ? (size_t)4096u : 0u);
+                                      + ((drafter_kv && !ls_df2) ? (size_t)4096u : 0u);
             int vram_fit_ctx = (n_glob_g0 > 0)
                 ? (int)std::min<size_t>((size_t)max_ctx, (avail_glob / std::max<size_t>(1, per_pos_glob)) & ~(size_t)63)
                 : max_ctx;
             // Layer split: each card holds the global K/V of its own visits, all at the one capacity kv_dev_ctx, so the device part is what the tightest card
             // has room for. Above, only the first card was measured; a later card is counted the same way, with its own free memory, sliding-window rings,
             // ShortConv state and the workspaces the runner allocates on it after the K/V (ls_stages, below), without the first card's drafter share.
+            const int ls_fit0 = vram_fit_ctx;   // stage 0 (layer split) or the one card
+            int ls_fit_later = max_ctx;         // the tightest later stage (layer split)
             if (m.ls_active && n_glob_g0 > 0) {
                 std::string ls_line;
                 char part[96];
@@ -3939,8 +3947,22 @@ struct InkCudaRunner {
                     std::snprintf(part, sizeof(part), ", GPU%d %d", m.stage_gpu[s], fit_s);
                     ls_line += part;
                     vram_fit_ctx = std::min(vram_fit_ctx, fit_s);
+                    ls_fit_later = std::min(ls_fit_later, fit_s);
                 }
                 std::fprintf(stderr, "[InkCUDA] layer split: global K/V tokens each card has room for: %s (of %d)\n", ls_line.c_str(), max_ctx);
+            }
+            if (ls_df2 && ls_fit0 < std::min(max_ctx, ls_fit_later)) {
+                // stage 0 cannot hold the K/V the other cards hold beside the drafter: the K/V wins (a host K/V tail costs far more at long context than the drafter gains on short prompts),
+                // and the card is planned as without the drafter; the backend sees ls_draft == false and does not build it
+                ls_draft = false;
+                drafter_loads = false;
+                const size_t ws_nd = strata::core::ink_runner_ws_reserve_bytes(max_slots, false) + (wddm_fl / 2) + rtx_extra_res;
+                const size_t per_nd = (size_t)std::max(1, n_glob_g0) * max_slots * per_visit_pos;
+                const size_t av_nd = (vfree > eff_swa_vram + sconv_bytes + ws_nd) ? (vfree - eff_swa_vram - sconv_bytes - ws_nd) : 0u;
+                const int fit_nd = (int)std::min<size_t>((size_t)max_ctx, (av_nd / per_nd) & ~(size_t)63);
+                std::fprintf(stderr, "[InkCUDA] STRATA_INK_LS_DRAFT=1: GPU%d has room for %d global K/V tokens beside the drafter, %d without it (of %d): the drafter stays off so the K/V stays on the cards\n",
+                             m.stage_gpu[0], ls_fit0, fit_nd, max_ctx);
+                vram_fit_ctx = std::min(fit_nd, ls_fit_later);
             }
             if (m.all_sf4_vram || compact_resident) {
                 std::fprintf(stderr, "[Ink5060Ti] compact sizing%s: free %.0f MiB, swa %.1f MiB, sconv %.1f MiB, ws reserve %.1f MiB, %zu B per global position, device KV that fits %d tokens\n",
