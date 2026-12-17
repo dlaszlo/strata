@@ -339,6 +339,18 @@ inline int hy4_serve_main(const ServeOpts& o) {
     }
     std::unique_ptr<Spec> spec;
     if (use_spec) spec.reset(new Spec(r, df, o.spec));
+    // HY4_FREEZE_PLACEMENT=1: every expert keeps the device it has once loading is done: no promotions into the adaptive VRAM slots and no PCIe miss lane
+    // (Runner::vcache_frozen, as --spec-check uses it). The CPU and the GPU expert kernels round differently, so with placement that follows timing the greedy
+    // output differs from run to run; frozen, two runs of one request can be compared ID for ID. Slots still go back to the K/V as it grows (by position, not by time).
+    {
+        const char* fz = std::getenv("HY4_FREEZE_PLACEMENT");
+        if (fz && atoi(fz) != 0) {
+            r.vcache_flush();
+            r.vcache_frozen = true;
+            fprintf(stderr, "[serve] HY4_FREEZE_PLACEMENT=1: expert placement frozen after load (%d adaptive VRAM slots keep their experts; no promotions, no PCIe miss lane)\n",
+                    r.vcache_nslots);
+        }
+    }
 #ifdef STRATA_HY4_DISTRIBUTED
     if (o.remote_experts) o.remote_experts->start(r.Tc);
 #endif
