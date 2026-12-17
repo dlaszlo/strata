@@ -3335,6 +3335,15 @@ struct InkCudaRunner {
         __nv_bfloat16 *d_x_bf16 = nullptr, *d_w_scratch = nullptr;
         int32_t *d_slots = nullptr, *d_pos = nullptr;
         uint32_t* d_ls_pack = nullptr;   // STRATA_INK_LS_PACK=1 only: this card's staging buffer of a packed hand-off (ls_pack_cap bytes), used to send and to receive
+        // STRATA_INK_LS_DRAFT=1 only (allocated for stages 1..n-1; stage 0 mirrors the runner's own): the tree verify's metadata and staging on this card, and the
+        // drafter's per-stage commit / rollback arrays (the K/V descriptors and ShortConv pool pointers of all 48 visits, the accepted path, the ShortConv snapshot)
+        int8_t *d_sconv_lag = nullptr;
+        uint8_t *d_tree_anc = nullptr, *d_tree_dep = nullptr;
+        float *d_stage_k = nullptr, *d_stage_v = nullptr, *d_stage_sconv = nullptr;
+        InkKvVisitDesc* d_kv_desc_arr = nullptr;
+        float** d_sconv_pool_arr = nullptr;
+        int32_t* d_acc_path = nullptr;
+        float* d_sconv_snap = nullptr;
         InkMoeWorkspace ws;
     };
     StageExec ls_stages[InkCudaModel::kMaxStages]{};
@@ -3353,6 +3362,29 @@ struct InkCudaRunner {
     uint8_t ls_hold_blk[8] = {}, ls_hold_bank[4] = {};
     uint8_t ls_hold_bank_out = 0, ls_hold_pos = 0, ls_hold_slots = 0;
     uint32_t ls_pack_logged = 0;         // one log line per direction (from * kMaxStages + to) of a one-token step
+    // Layer split, opt-in STRATA_INK_LS_DRAFT=1 (read by the backend; off by default): the drafter runs on stage 0 and its verify tree goes through every stage. Each stage
+    // then has its own copy of the tree metadata (d_sconv_lag, d_tree_anc, d_tree_dep: uploaded from the host to every card by forward_tree_verify) and of the verify
+    // staging (d_stage_k/v/sconv), which bind_stage swaps in; commit and rollback run per stage on the stage's own card (the backend, ls_visit_mask). d_pos goes with the
+    // hand-off as for any step. The deep tree (d_tree_anc32, RTX 50) is not used on a split.
+    bool ls_draft = false;
+    bool ls_taps_local() const {   // the drafter's taps (visits 5, 23, 41; the output norm is always on stage 0) are on stage 0: captured as plain copies in stage 0's graph segments
+        for (int v : {5, 23, 41}) if (m.layer_owner[ink_visit_phys(v)] != 0) return false;
+        return true;
+    }
+    // the K/V descriptors and the ShortConv pool pointers of all 48 visits on every later stage's card (after every upload of d_kv_desc_arr)
+    void ls_upload_desc() {
+        if (!ls_draft || !m.ls_active) return;
+        int dev = 0;
+        INK_CK(cudaGetDevice(&dev));
+        for (int s = 1; s < m.n_stages; ++s) {
+            StageExec& se = ls_stages[s];
+            if (!se.d_kv_desc_arr || !se.d_sconv_pool_arr) continue;
+            INK_CK(cudaSetDevice(m.stage_gpu[s]));
+            INK_CK(cudaMemcpy(se.d_kv_desc_arr, kv_desc, sizeof(kv_desc), cudaMemcpyHostToDevice));
+            INK_CK(cudaMemcpy(se.d_sconv_pool_arr, d_sconv_pool, sizeof(d_sconv_pool), cudaMemcpyHostToDevice));
+        }
+        INK_CK(cudaSetDevice(dev));
+    }
     void ls_hold_reset() {   // the start of a step: no block or bank value of this step exists yet; d_pos / d_slots were written to stage 0 by the caller
         for (auto& h : ls_hold_blk) h = 0;
         for (auto& h : ls_hold_bank) h = 0;
@@ -3539,6 +3571,10 @@ struct InkCudaRunner {
         d_x_bf16 = se.d_x_bf16; d_w_scratch = se.d_w_scratch;
         d_slots = se.d_slots; d_pos = se.d_pos;
         cur_moe_ws = (s == 0) ? &moe_ws : &se.ws;
+        if (ls_draft) {   // STRATA_INK_LS_DRAFT=1: the tree verify's metadata and staging of this card
+            d_sconv_lag = se.d_sconv_lag; d_tree_anc = se.d_tree_anc; d_tree_dep = se.d_tree_dep;
+            d_stage_k = se.d_stage_k; d_stage_v = se.d_stage_v; d_stage_sconv = se.d_stage_sconv;
+        }
     }
 
     void copy_between_stages(int from_s, int to_s, const void* src, void* dst, size_t bytes) {
@@ -4271,7 +4307,7 @@ struct InkCudaRunner {
             d_act_slab = dalloc<uint8_t>(act_slab_off);
         }
         bind_acts(1);
-        INK_CK(cudaMemcpy(d_kv_desc_arr, kv_desc, sizeof(kv_desc), cudaMemcpyHostToDevice));
+        INK_CK(cudaMemcpy(d_kv_desc_arr, kv_desc, sizeof(kv_desc), cudaMemcpyHostToDevice)); ls_upload_desc();
         INK_CK(cudaMemcpy(d_sconv_pool_arr, d_sconv_pool, sizeof(d_sconv_pool), cudaMemcpyHostToDevice));
         if (!m.ls_active && max_slots == 1 && ink_5090_draftpol_on(m.primary_gpu) && d_cublas_ws_5090 == nullptr) {
             d_cublas_ws_5090 = dalloc<uint8_t>(8ull << 20);
@@ -4418,6 +4454,13 @@ struct InkCudaRunner {
             s0.pf_kv_cap = pf_kv_cap;
             s0.d_x_bf16 = d_x_bf16; s0.d_w_scratch = d_w_scratch;
             s0.d_slots = d_slots; s0.d_pos = d_pos;
+            s0.d_sconv_lag = d_sconv_lag; s0.d_tree_anc = d_tree_anc; s0.d_tree_dep = d_tree_dep;
+            s0.d_stage_k = d_stage_k; s0.d_stage_v = d_stage_v; s0.d_stage_sconv = d_stage_sconv;
+            s0.d_kv_desc_arr = d_kv_desc_arr; s0.d_sconv_pool_arr = d_sconv_pool_arr; s0.d_acc_path = d_acc_path;
+            if (ls_draft) {   // STRATA_INK_LS_DRAFT=1: stage 0's ShortConv snapshot (the backend's d_sconv_snap_ is a one-card buffer)
+                INK_CK(cudaSetDevice(m.stage_gpu[0]));
+                s0.d_sconv_snap = dalloc<float>((size_t)kInkVisits * 3 * kInkSconvCh);
+            }
 
             INK_CK(cudaHostAlloc(&h_ls_bounce, MB * kInkHidden * sizeof(float), cudaHostAllocPortable));
             INK_CK(cudaHostAlloc(&h_ls_meta_bounce, MB * sizeof(int32_t), cudaHostAllocPortable));
@@ -4475,8 +4518,21 @@ struct InkCudaRunner {
                 se.d_slots     = dalloc<int32_t>(MB);
                 se.d_pos       = dalloc<int32_t>(MB);
                 if (ls_pack) se.d_ls_pack = dalloc<uint32_t>(ls_pack_cap / 4);
+                if (ls_draft) {   // STRATA_INK_LS_DRAFT=1: the tree verify's metadata and staging (indexed by visit like the runner's), and the commit / rollback arrays
+                    se.d_sconv_lag    = dalloc<int8_t>((size_t)kInkMaxTree * 3);
+                    se.d_tree_anc     = dalloc<uint8_t>((size_t)kInkMaxTree * kInkMaxTreeDepth);
+                    se.d_tree_dep     = dalloc<uint8_t>((size_t)kInkMaxTree);
+                    se.d_stage_k      = dalloc<float>((size_t)kInkVisits * tree_cap * kInkKVDim);
+                    se.d_stage_v      = dalloc<float>((size_t)kInkVisits * tree_cap * kInkKVDim);
+                    se.d_stage_sconv  = dalloc<float>((size_t)kInkVisits * tree_cap * kInkSconvCh);
+                    se.d_kv_desc_arr  = dalloc<InkKvVisitDesc>(kInkVisits);
+                    se.d_sconv_pool_arr = dalloc<float*>(kInkVisits);
+                    se.d_acc_path     = dalloc<int32_t>(kInkMaxTree);
+                    se.d_sconv_snap   = dalloc<float>((size_t)kInkVisits * 3 * kInkSconvCh);
+                }
                 se.ws.alloc(max_batch);
             }
+            ls_upload_desc();
             INK_CK(cudaSetDevice(m.primary_gpu));
         } else if (m.ep2_active && m.peer_gpu >= 0) {
             use_cuda_graph = false;
@@ -4536,7 +4592,7 @@ struct InkCudaRunner {
             kv_desc[v].dev_cap = cap;
         }
         cudaSetDevice(m.primary_gpu);
-        INK_CK(cudaMemcpy(d_kv_desc_arr, kv_desc, sizeof(kv_desc), cudaMemcpyHostToDevice));
+        INK_CK(cudaMemcpy(d_kv_desc_arr, kv_desc, sizeof(kv_desc), cudaMemcpyHostToDevice)); ls_upload_desc();
         drop_all_graphs();
         kv_dev_ctx = cap;
         kv_alloc_ctx = cap;
@@ -4732,7 +4788,7 @@ struct InkCudaRunner {
                                     kv_desc[v].host_cap = hcap;
                                     kv_desc[v].cap_pos  = kv_dev_ctx + hcap;
                                 }
-                                INK_CK(cudaMemcpy(d_kv_desc_arr, kv_desc, sizeof(kv_desc), cudaMemcpyHostToDevice));
+                                INK_CK(cudaMemcpy(d_kv_desc_arr, kv_desc, sizeof(kv_desc), cudaMemcpyHostToDevice)); ls_upload_desc();
                                 drop_all_graphs();
                                 kv_host_ctx = hcap;
                                 kv_alloc_ctx = kv_dev_ctx + hcap;
@@ -4865,7 +4921,7 @@ struct InkCudaRunner {
             kv_desc[v].dev_cap = new_cap;
         }
         cudaSetDevice(m.primary_gpu);
-        INK_CK(cudaMemcpy(d_kv_desc_arr, kv_desc, sizeof(kv_desc), cudaMemcpyHostToDevice));
+        INK_CK(cudaMemcpy(d_kv_desc_arr, kv_desc, sizeof(kv_desc), cudaMemcpyHostToDevice)); ls_upload_desc();
         drop_all_graphs();
         kv_dev_ctx = new_cap;
         kv_alloc_ctx = new_cap;
@@ -7882,9 +7938,10 @@ struct InkCudaRunner {
         }
         // Layer split, opt-in (STRATA_INK_LS_GRAPH=1): the one-token step as one graph per stage segment with the hand-offs between them (LsPlan). Recorded at the first
         // such step (nothing runs while it is recorded), then replayed; a refusal anywhere before the first replay runs the step eagerly and turns the switch off.
-        if (ls_graph && m.ls_active && cur_stage == 0 && !has_img_step && max_passes_override == 0 && M == 1 && slot0 == 0 && !want_taps &&
+        // With STRATA_INK_LS_DRAFT=1 a step that feeds the drafter (taps) is recorded too when every tap is on stage 0 (copies inside stage 0's segments).
+        if (ls_graph && m.ls_active && cur_stage == 0 && !has_img_step && max_passes_override == 0 && M == 1 && slot0 == 0 && (!want_taps || (ls_draft && ls_taps_local())) &&
             m.n_host_experts == 0 && !dbg_hash_on && !prof_enabled && !elastic_kv.needs_eager_for_pos(cur_max_pos)) {
-            const GraphKey key{M, 40, 0, (int)kv_dtype};
+            const GraphKey key{M, 40, want_taps ? 1 : 0, (int)kv_dtype};
             const LsPlan* plan = nullptr;
             for (const auto& p : ls_plans) if (p.key == key) { plan = &p; break; }
             if (!plan) {
@@ -7894,7 +7951,7 @@ struct InkCudaRunner {
                 ls_rec_ok = true;
                 const cudaError_t ge = cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal);
                 if (ge == cudaSuccess) {
-                    emit_48_visits(M, 0, slot0, p0, false);
+                    emit_48_visits(M, 0, slot0, p0, want_taps);
                     ls_rec_close(cur_stage);   // the last segment (the output mix on stage 0)
                 }
                 ls_rec = nullptr;
@@ -8053,6 +8110,16 @@ struct InkCudaRunner {
         INK_CK(cudaMemcpyAsync(d_tree_dep,  h_bytes + 384, kInkMaxTree, cudaMemcpyHostToDevice, st));
         if (d_tree_anc32) {
             INK_CK(cudaMemcpyAsync(d_tree_anc32, h_bytes + 512, kInkMaxTree * kInkMaxTree, cudaMemcpyHostToDevice, st));
+        }
+        if (ls_draft && m.ls_active) {   // STRATA_INK_LS_DRAFT=1: every later stage reads the tree's metadata from its own card (queued before its visits; d_pos comes with the hand-off)
+            for (int s = 1; s < m.n_stages; ++s) {
+                StageExec& se = ls_stages[s];
+                INK_CK(cudaSetDevice(m.stage_gpu[s]));
+                INK_CK(cudaMemcpyAsync(se.d_sconv_lag, h_bytes,       kInkMaxTree * 3, cudaMemcpyHostToDevice, se.st));
+                INK_CK(cudaMemcpyAsync(se.d_tree_anc,  h_bytes + 128, kInkMaxTree * kInkMaxTreeDepth, cudaMemcpyHostToDevice, se.st));
+                INK_CK(cudaMemcpyAsync(se.d_tree_dep,  h_bytes + 384, kInkMaxTree, cudaMemcpyHostToDevice, se.st));
+            }
+            INK_CK(cudaSetDevice(m.stage_gpu[0]));
         }
 
         dpol_short_kv = false;
@@ -8620,12 +8687,15 @@ struct InkCudaRunner {
                 fr(se.d_pf_q); fr(se.d_pf_k); fr(se.d_pf_v); fr(se.d_pf_p);
                 fr(se.d_pf_s); fr(se.d_pf_o); fr(se.d_pf_ot); fr(se.d_pf_m); fr(se.d_pf_l);
                 fr(se.d_x_bf16); fr(se.d_w_scratch); fr(se.d_slots); fr(se.d_pos); fr(se.d_ls_pack);
+                fr(se.d_sconv_lag); fr(se.d_tree_anc); fr(se.d_tree_dep); fr(se.d_stage_k); fr(se.d_stage_v); fr(se.d_stage_sconv);
+                fr(se.d_kv_desc_arr); fr(se.d_sconv_pool_arr); fr(se.d_acc_path); fr(se.d_sconv_snap);
                 if (se.ev_done) { cudaEventDestroy(se.ev_done); se.ev_done = nullptr; }
                 if (se.cublas) { cublasDestroy(se.cublas); se.cublas = nullptr; }
                 if (se.st) { cudaStreamDestroy(se.st); se.st = nullptr; }
             }
             cudaSetDevice(m.primary_gpu);
             fr(ls_stages[0].d_ls_pack);
+            fr(ls_stages[0].d_sconv_snap);
             if (h_ls_bounce) { cudaFreeHost(h_ls_bounce); h_ls_bounce = nullptr; }
             if (h_ls_meta_bounce) { cudaFreeHost(h_ls_meta_bounce); h_ls_meta_bounce = nullptr; }
         }
