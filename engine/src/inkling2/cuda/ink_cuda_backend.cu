@@ -2711,6 +2711,190 @@ public:
         return n_emit;
     }
 
+    // The tree step for a request that samples (ink_backend.h, dspark_spec_step_cand; the serve loop's STRATA_INK_SPEC_SAMPLED=1). The draft tree and its verify are
+    // the greedy step's generic ones (one card, or a layer split with STRATA_INK_LS_DRAFT=1; not the RTX 50 builders), so are the snapshot, commit and rollback.
+    // Only the choice of the next token differs: the head gives every node its candidate row (full softcapped logits, then the same top-k as forward_batch_cand),
+    // and `pick` draws the node's token from that row. A drawn token that is a drafted child moves the walk on; any other ends it. With a deterministic drafter this
+    // is the standard speculative rule (a child is kept with probability p(child), otherwise the token comes from p without the drafted children), and since each
+    // emitted token is exactly one draw of the plain sampler, the same seed gives the plain run's tokens wherever the logits agree.
+    int dspark_spec_step_cand(
+        int slot,
+        int32_t anchor_tok,
+        int anchor_pos,
+        int max_emit,
+        const CandPick& pick,
+        int32_t* out_emitted,
+        int* out_drafted,
+        std::string& /*err*/) override {
+        if (!initialized_ || (model_.ls_active && !runner_->ls_draft) || !dspark_ || !dspark_->ready || slot != 0 || dspark_slot_ != 0 || !pick) return 0;
+        if (strata::core::ink_draft_plain_step(draft_hybrid_now(), anchor_pos, draft_forced_, dev_cc_)) return 0;
+        if (strata::ink::rtx5090::dspark_opt_on() && runner_->d_tree_anc32 != nullptr) return 0;   // the RTX 50 tree builders: the older paths serve sampling there
+        const bool deep_tree = (runner_->d_tree_anc32 != nullptr);
+        const int want_cap = (deep_tree && anchor_pos + 24 < eff_max_ctx_ && anchor_pos + 24 < dspark_->max_ctx)
+                                 ? std::min(24, runner_->tree_cap)
+                                 : std::min(12, runner_->tree_cap);
+        if (anchor_pos <= 0 || anchor_pos + 12 >= eff_max_ctx_ || anchor_pos + 12 >= dspark_->max_ctx || max_emit < 1 || !out_emitted) return 0;
+        if (!runner_->ensure_global_kv_cap(anchor_pos + want_cap) || !dspark_->ensure_ctx_cap(anchor_pos + want_cap)) return 0;
+        if (!topk_.ensure(64)) return 0;   // the candidate scratch (forward_batch_cand allocates it the same way)
+        const int V = model_.man.c.vocab_unpadded;
+        const bool sp_log = spec_cfg_.log;
+        auto sp_now = [] { return std::chrono::steady_clock::now(); };
+        auto sp_ms  = [](std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) {
+            return std::chrono::duration<double, std::milli>(b - a).count();
+        };
+        auto st_t0 = sp_now();
+
+        // the token of the node whose candidate row is row k of the last top-k; false for a row with a non-finite logit (no token drawn)
+        auto pick_row = [&](int k, int32_t& tok) -> bool {
+            if (topk_.h_fin[k] == 0) return false;
+            float cv[kInkCandidates];
+            int32_t ci[kInkCandidates];
+            const int kc = std::min(kInkCandidates, V);
+            const uint64_t* keys = topk_.h_out + (size_t)k * strata::ink::kTopkCand;
+            for (int j = 0; j < kc; ++j) {
+                int32_t id = strata::ink::ink_topk_key_index(keys[j]);
+                if (id < 0 || id >= V) id = 0;
+                cv[j] = strata::ink::ink_topk_key_value(keys[j]);
+                ci[j] = id;
+            }
+            tok = pick(cv, ci);
+            return true;
+        };
+
+        // 1. ShortConv snapshot before the verify (a layer split: per stage), as the greedy step
+        spec_sconv_snap(0, true);
+
+        // 2. The draft tree: the greedy step's generic builder (Root-PLD chain, else the beam tree with the leaf PLD graft)
+        strata::ink::InkTreeSpec tr{};
+        const auto& opt5060_sp = strata::ink::ink_rtx5060ti_cfg(gpu_id_);
+        const int eff_beam  = (opt5060_sp.core_graph && !std::getenv("STRATA_INK_SPEC_BEAM")) ? opt5060_sp.c1_beam : spec_cfg_.beam;
+        const int max_nodes = std::min(opt5060_sp.core_graph ? opt5060_sp.c1_max_nodes : 12, runner_->tree_cap);
+        const float eff_cost = (opt5060_sp.core_graph && !std::getenv("STRATA_INK_SPEC_COST")) ? opt5060_sp.c1_spec_cost : spec_cfg_.cost;
+        const float eff_plain = (opt5060_sp.core_graph && !std::getenv("STRATA_INK_SPEC_PLAIN")) ? opt5060_sp.c1_spec_plain : spec_cfg_.plain;
+        bool used_root_pld = false;
+        const bool df2_long = dspark_->df2 && dspark_->df2_plain_ctx(anchor_pos);
+        if (opt5060_sp.pld && !slot0_hist_.empty() && !df2_long) {
+            int32_t pld_cont[16];
+            const int max_d = std::min(14, std::max(0, eff_max_ctx_ - anchor_pos - 2));
+            const int nc = strata::ink::ink_pld_find_chain(slot0_hist_, anchor_tok, std::min(max_d, runner_->tree_cap - 1), pld_cont);
+            if (nc >= 3) {
+                tr.M = 1 + nc;
+                tr.tok[0] = anchor_tok;
+                tr.parent[0] = -1;
+                tr.depth[0] = 0;
+                for (int k = 0; k < nc; ++k) {
+                    tr.tok[1 + k] = pld_cont[k];
+                    tr.parent[1 + k] = (int8_t)k;
+                    tr.depth[1 + k] = (uint8_t)(k + 1);
+                }
+                tr.build();
+                used_root_pld = true;
+            }
+        }
+        if (!used_root_pld) {
+            dspark_->draft_beam_tree(anchor_tok, anchor_pos, eff_beam, max_nodes, tr, eff_cost, eff_plain);
+            if (opt5060_sp.pld && !slot0_hist_.empty() && !df2_long) {
+                const int max_d = std::min(strata::ink::kInkDeepTreeDepth - 1, std::max(1, eff_max_ctx_ - anchor_pos - 2));
+                const int pld_cap = std::min(opt5060_sp.c1_pld_max_m, runner_->tree_cap);
+                strata::ink::ink_pld_graft_tree(slot0_hist_, anchor_tok, tr, pld_cap, max_d);
+            }
+        }
+        auto st_t1 = sp_now();
+        const int real_M = tr.M;
+
+        // the confidence gate chose M == 1 on a card where the greedy step then takes the plain step: the same here, with the head's row sampled
+        if ((opt5060_sp.compact_vram || model_.ls_active) && tr.M == 1) {
+            runner_->forward_seq(&anchor_tok, anchor_pos, 1, 0, true);
+            runner_->head_logits_from(runner_->d_h_norm, 1);
+            INK_CK(topk_.run(runner_->d_logits, 1, V, runner_->st));
+            INK_CK(cudaStreamSynchronize(runner_->st));
+            int32_t tok_next = 0;
+            if (!pick_row(0, tok_next)) {   // a non-finite row: undo the step (the K/V row is written again by the plain step, which then ends the request)
+                spec_sconv_snap(0, false);
+                tree_snap_ready_ = false;
+                return 0;
+            }
+            out_emitted[0] = tok_next;
+            if (opt5060_sp.pld) {
+                if (slot0_hist_.size() > (size_t)anchor_pos + 1) slot0_hist_.resize((size_t)anchor_pos + 1);
+                slot0_hist_.push_back(tok_next);
+            }
+            dspark_->ingest_taps(anchor_pos, 1);
+            tree_snap_ready_ = false;
+            if (sp_log) {
+                static long sm1_n = 0;
+                if (++sm1_n <= 5 || sm1_n % 50 == 0) std::fprintf(stderr, "[SPEC-SAMPLED-M1 n=%ld] plain steps chosen by the confidence gate\n", sm1_n);
+            }
+            if (out_drafted) *out_drafted = 0;
+            return 1;
+        }
+
+        // 3. The tree verify, then the candidate rows of all M nodes (full softcapped logits and the top-k; no full row leaves the card)
+        runner_->forward_tree_verify(tr, anchor_pos, 0, true);
+        runner_->head_logits_from(runner_->d_h_norm, tr.M);
+        INK_CK(topk_.run(runner_->d_logits, tr.M, V, runner_->st));
+        INK_CK(cudaStreamSynchronize(runner_->st));
+        auto st_t2 = sp_now();
+
+        // 4. The sampled walk: one draw per emitted token, from the row of the node it follows
+        const int emit_cap = std::min(max_emit, deep_tree ? 24 : 8);
+        int32_t path[strata::ink::kInkMaxTree] = {};
+        int n_emit = 0;
+        int cur_node = 0;
+        while (n_emit < emit_cap) {
+            int32_t tok_next = 0;
+            if (!pick_row(cur_node, tok_next)) break;   // a non-finite row: the path ends before it; the plain step reads this position again
+            path[n_emit] = cur_node;
+            out_emitted[n_emit++] = tok_next;
+            int next_child = -1;
+            for (int j = cur_node + 1; j < real_M; ++j) {
+                if (tr.parent[j] == cur_node && tr.tok[j] == tok_next) {
+                    next_child = j;
+                    break;
+                }
+            }
+            if (next_child >= 0) cur_node = next_child;
+            else break;
+        }
+        if (n_emit == 0) {   // the root's row is not finite: nothing is committed
+            spec_sconv_snap(0, false);
+            tree_snap_ready_ = false;
+            return 0;
+        }
+        if (opt5060_sp.pld) {
+            if (slot0_hist_.size() > (size_t)anchor_pos + 1) slot0_hist_.resize((size_t)anchor_pos + 1);
+            for (int i = 0; i < n_emit; ++i) slot0_hist_.push_back(out_emitted[i]);
+        }
+
+        // 5. Commit the accepted path (a layer split: per stage) and give the drafter its taps, as the greedy step
+        spec_commit(path, n_emit, anchor_pos, 0, true);
+        for (int t = 0; t < 4; ++t) {
+            strata::ink::k_ink_compact_taps<<<n_emit, 256, 0, runner_->st>>>(
+                runner_->d_taps[t], runner_->d_taps_compact[t], runner_->d_acc_path, n_emit);
+        }
+        dspark_->ingest_taps_from(runner_->d_taps_compact, anchor_pos, n_emit);
+
+        if (sp_log) {
+            INK_CK(cudaStreamSynchronize(runner_->st));
+            auto st_t3 = sp_now();
+            static long ss_steps = 0, ss_emit = 0, ss_nodes = 0;
+            static double ss_d = 0, ss_v = 0, ss_c = 0;
+            ++ss_steps; ss_emit += n_emit; ss_nodes += real_M;
+            ss_d += sp_ms(st_t0, st_t1); ss_v += sp_ms(st_t1, st_t2); ss_c += sp_ms(st_t2, st_t3);
+            if (ss_steps <= 5 || ss_steps % 50 == 0) {
+                std::fprintf(stderr, "[SPEC-SAMPLED steps=%ld] M=%.2f emit=%.2f | draft=%.2fms verify+head+topk=%.2fms walk+commit=%.2fms\n",
+                             ss_steps, (double)ss_nodes / ss_steps, (double)ss_emit / ss_steps,
+                             ss_d / ss_steps, ss_v / ss_steps, ss_c / ss_steps);
+            }
+        }
+        tree_snap_ready_ = true;
+        tree_snap_p0_ = anchor_pos;
+        tree_snap_M_ = n_emit;
+        for (int i = 0; i < n_emit; ++i) tree_snap_path_[i] = path[i];
+        if (out_drafted) *out_drafted = real_M - 1;
+        return n_emit;
+    }
+
     // ---- The one multi-user (C2..C64) drafting hook (ink_backend.h). The card table picks the implementation:
     //      the 5090-family Mode-3 batched spec (bspec_) or the 5060 Ti-family K8V4 multi-slot DSpark chain verify. ----
     bool c64_k8v4_ready() const noexcept {

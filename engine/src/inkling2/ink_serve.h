@@ -583,6 +583,8 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
     // steps: the smoothed tokens per step / (spec step ms / plain step ms) below 0.93 turns drafting off for 40 plain steps, then it probes again. The plain step
     // time is measured on the first 4 decode steps of the first request and refreshed by every plain step after that.
     const bool spec_adapt = (spec_env && std::string(spec_env) == "adapt") || cfg.bopts.spec_adapt;
+    // STRATA_INK_SPEC_SAMPLED=1 (opt-in, off by default): a request that samples (temperature > 0, no penalties) takes the tree step too (2a-cand below)
+    const bool spec_sampled = [] { const char* e = std::getenv("STRATA_INK_SPEC_SAMPLED"); return e && e[0] == '1'; }();
     double gov_t_plain = 0.0, gov_t_spec = 0.0;
     // STRATA_INK_GOV_BACKOFF=0: the pause after a failed window stays 40 plain steps (before 0.2.25); default: it grows with consecutive failures (ink_gov.h)
     const bool gov_backoff = !(std::getenv("STRATA_INK_GOV_BACKOFF") && std::getenv("STRATA_INK_GOV_BACKOFF")[0] == '0');
@@ -1231,6 +1233,61 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                 if (n_emit < 0) {
                     proto("ERR fatal GPU error: %s", serr.c_str());
                     return 1;
+                }
+                if (n_emit > 0) {
+                    rq.drafts_offered += drafted;
+                    if (spec_adapt) gov_step(rq, n_emit, (now_s() - gov_t0) * 1000.0);
+                    int kept = 0;
+                    bool done = false;
+                    const char* fin = nullptr;
+                    for (int i = 0; i < n_emit; ++i) {
+                        const int32_t tok = emitted[i];
+                        rq.hist.push_back(tok);
+                        rq.gen_ids.push_back(tok);
+                        rq.cached_prefix.push_back(i == 0 ? rq.next_tok : emitted[i - 1]);
+                        ++rq.generated;
+                        ++kept;
+                        if (i + 1 < n_emit) ++rq.drafts_accepted;
+                        if (rq.is_solo) proto("T %d", tok);
+                        else if (rq.is_ext_gen) proto("T %s %d", rq.req_id.c_str(), tok);
+                        else proto("BT %d %d", rq.slot, tok);
+
+                        if (is_stop_tok(tok)) { fin = "stop"; done = true; break; }
+                        if (rq.generated >= rq.max_new) { fin = "length"; done = true; break; }
+                        if (cfg.anti_loop && detect_repetition_loop(rq.gen_ids)) { fin = "stop"; done = true; break; }
+                    }
+                    if (!done) {
+                        rq.next_tok = emitted[n_emit - 1];
+                        rq.cur_pos += n_emit;
+                    } else {
+                        if (kept < n_emit) {
+                            backend.rollback_slot(rq.slot, rq.cur_pos + kept);
+                        }
+                        rq.cur_pos += kept;
+                        if (fin) finish_req(rq, fin);
+                    }
+                    continue;
+                }
+            }
+            // 2a-cand. STRATA_INK_SPEC_SAMPLED=1: the tree step for a request that samples. The backend drafts and verifies the tree as for greedy and asks for the
+            // token of every node it reaches from that node's candidate row: sample_candidates with the request's generator, the call a plain step makes, so each
+            // emitted token is one plain draw (the plain step's distribution; the same seed gives the plain run's tokens wherever the logits agree). A reasoning
+            // budget (hold) caps the step one token short of it, so the plain step still makes the budget's decision.
+            if (spec_tree && spec_sampled && !rq.s.greedy() && !rq.s.penalties() && rq.cur_pos + 12 < eff_max_ctx) {
+                int max_emit = std::min(rq.max_new - rq.generated, std::max(1, eff_max_ctx - rq.cur_pos - 2));
+                if (rq.s.hold_budget > 0) max_emit = std::min(max_emit, rq.s.hold_budget - 1 - rq.generated);
+                int n_emit = 0;
+                int32_t emitted[32]{};
+                int drafted = 0;
+                const double gov_t0 = now_s();
+                if (max_emit >= 2) {
+                    std::string serr;
+                    const InkBackend::CandPick pick = [&rq, V](const float* cv, const int32_t* ci) { return sample_candidates(cv, ci, V, rq.s, rq.rng); };
+                    n_emit = backend.dspark_spec_step_cand(rq.slot, rq.next_tok, rq.cur_pos, max_emit, pick, emitted, &drafted, serr);
+                    if (n_emit < 0) {
+                        proto("ERR fatal GPU error: %s", serr.c_str());
+                        return 1;
+                    }
                 }
                 if (n_emit > 0) {
                     rq.drafts_offered += drafted;
