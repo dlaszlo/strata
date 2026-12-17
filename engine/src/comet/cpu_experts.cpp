@@ -386,6 +386,7 @@ struct SparseDown::Impl {
     uint64_t released = 0, reused = 0;
     size_t count = 0, limit = 0;
     bool admit = true;
+    bool draft = false;
     uint64_t hits = 0, requests = 0;
     unsigned q5_threshold = 0;
     uint64_t q5_packed = 0, q5_hits = 0, q5_requests = 0;
@@ -435,6 +436,9 @@ SparseDown::SparseDown(size_t file_bytes, int limit_mib, int q5_hits, int recycl
     if (limit_mib == -1) limit_mib = sparse_setting("STRATA_COMET_SPARSE_MIB");
     if (q5_hits == -1) q5_hits = sparse_setting("STRATA_COMET_SPARSE_Q5_HITS");
     if (recycle == -1) recycle = sparse_setting("STRATA_COMET_SPARSE_RECYCLE");
+    const int draft = sparse_setting("STRATA_COMET_SPARSE_DRAFT");
+    if (draft < 0 || draft > 1 || (draft && !limit_mib))
+        throw std::invalid_argument("STRATA_COMET_SPARSE_DRAFT needs 0 or 1 and an enabled sparse cache");
     if (recycle < 0 || recycle > 1 || (recycle && !limit_mib))
         throw std::invalid_argument("STRATA_COMET_SPARSE_RECYCLE needs 0 or 1 and an enabled sparse cache");
     if (q5_hits < 0 || q5_hits > 65535 || (q5_hits && !limit_mib))
@@ -448,6 +452,7 @@ SparseDown::SparseDown(size_t file_bytes, int limit_mib, int q5_hits, int recycl
     const uint64_t reserve = file_bytes + (13ull<<30);
     const uint64_t budget = available > reserve ? available-reserve : 0;
     impl = std::make_unique<Impl>();
+    impl->draft = draft;
     impl->q5_threshold = unsigned(q5_hits);
     impl->limit = std::min<uint64_t>(budget, uint64_t(limit_mib)<<20)/sizeof(PackedDown);
     impl->recycle = recycle;
@@ -457,6 +462,9 @@ SparseDown::SparseDown(size_t file_bytes, int limit_mib, int q5_hits, int recycl
 
 size_t SparseDown::packed() const { return impl ? impl->count : 0; }
 size_t SparseDown::capacity() const { return impl ? impl->limit : 0; }
+bool SparseDown::use_for_draft() const {
+    return impl && impl->draft && impl->limit && (impl->admit || impl->count);
+}
 void SparseDown::promoted(const void* down) {
     if (!impl || !impl->recycle) return;
     const auto it = impl->slots.find(static_cast<const Byte*>(down));
