@@ -1,7 +1,11 @@
 """Opt-in native Comet server profile."""
 from __future__ import annotations
 
+import hashlib
 import math
+import threading
+from array import array
+from collections import OrderedDict
 from pathlib import Path
 
 
@@ -55,6 +59,82 @@ def sampling_keys(sampling: dict) -> str:
         if type(value) is int or (key not in ("top_k", "seed") and type(value) is float and math.isfinite(value)):
             keys.append(f" {key}={value}")
     return "".join(keys)
+
+
+class AssistantHistory:
+    """Keep noncanonical assistant token splits for one Comet service.
+
+    The API can resend the same bytes with different token boundaries. Match
+    the entire preceding token history, then the whole segment and its closing
+    marker. No substring searches or replacement of template control tokens.
+    """
+
+    def __init__(self, tok, capacity):
+        self.tok = tok
+        self.capacity = capacity
+        self.entries = OrderedDict()
+        self.lock = threading.Lock()
+        self.controls = frozenset(tok.special_tokens.values())
+        self.end = tok.special_tokens["</think>"]
+        self.eos = tok.special_tokens["<|im_end|>"]
+        self.thinking = tok.encode("<|im_start|>assistant\n<think>\n", parse_special=True)
+        self.direct = tok.encode("<|im_start|>assistant\n<think></think>", parse_special=True)
+
+    def clear(self):
+        with self.lock:
+            self.entries.clear()
+
+    @staticmethod
+    def _key(prefix):
+        return len(prefix), hashlib.sha256(array("I", prefix)).digest()
+
+    def _record(self, prefix, segment, marker):
+        if not segment or not self.controls.isdisjoint(segment):
+            return
+        try:
+            text = self.tok.decode(segment, errors="strict")
+            canonical = self.tok.encode(text)
+            if self.tok.decode(canonical, errors="strict") != text or not self.controls.isdisjoint(canonical):
+                return
+        except (UnicodeError, KeyError):
+            return
+        key = self._key(prefix)
+        with self.lock:
+            self.entries.pop(key, None)
+            if segment == canonical:
+                return
+            # At most one context of packed IDs on each side, and at most
+            # 32 splits to inspect. Eviction just restores normal encoding.
+            self.entries[key] = (array("I", canonical), array("I", segment), marker)
+            while len(self.entries) > 32 or sum(len(a) + len(b) for a, b, _ in self.entries.values()) > 2 * self.capacity:
+                self.entries.popitem(last=False)
+
+    def remember(self, prompt, output):
+        if prompt[-len(self.thinking):] == self.thinking and self.end in output:
+            cut = output.index(self.end)
+            self._record(prompt, output[:cut], self.end)
+            prompt = prompt + output[:cut+1]
+            output = output[cut+1:]
+        elif prompt[-len(self.direct):] != self.direct:
+            return
+        if output and output[-1] == self.eos:
+            self._record(prompt, output[:-1], self.eos)
+
+    def restore(self, ids):
+        with self.lock:
+            spans = sorted(self.entries.items())
+        result = ids
+        for (start, digest), (canonical, original, marker) in spans:
+            end = start + len(canonical)
+            if end >= len(result) or result[end] != marker:
+                continue
+            if self._key(result[:start])[1] != digest or array("I", result[start:end]) != canonical:
+                continue
+            updated = result[:start] + original.tolist() + result[end:]
+            if len(updated) >= self.capacity:
+                return ids
+            result = updated
+        return result
 
 
 def refuse(req: dict) -> None:

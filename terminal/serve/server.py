@@ -3063,6 +3063,10 @@ class StrataEngine:
             if embeddings or prefill_only:
                 raise ValueError("Comet serves text generation only")
             keys = comet_kind.sampling_keys(sampling or {})
+            hold = (sampling or {}).get(HOLD_KEY)
+            if (getattr(self, "can_hold", False) and isinstance(hold, tuple) and len(hold) == 2
+                    and all(type(x) is int for x in hold) and hold[0] > 0 and hold[1] >= 0):
+                keys += f" hold={hold[0]}:{hold[1]}"
         else:
             keys = self.sampling_keys(sampling or {}, hy4=getattr(self, "hy4_engine", False),
                                       inkling=getattr(self, "inkling_engine", False),
@@ -4976,6 +4980,7 @@ class Service:
         self.family = None                            # the model family: set_family() below (None: the Qwen form)
         self.parser_cls = parser_for_template(getattr(template, "source", None))   # reads the model's output (reasoning, content, tool calls): by the template's tool-call form
         self.think_end = THINK_END
+        self.comet_history = None
         # #567: a prompt re-encodes only what follows the last special token it shares with a recent prompt (the
         # same ids as a full encode: tools/strata_tokenizer.py PromptEncoder).  Tokenizers without resume points
         # encode in full.
@@ -5806,6 +5811,9 @@ class Service:
             time.sleep(0.25)
 
     def _clear_prompt_caches(self) -> None:
+        history = getattr(self, "comet_history", None)
+        if history is not None:
+            history.clear()
         prompts = getattr(self, "prompts", None)
         if prompts is not None:
             lock = getattr(prompts, "lock", None)
@@ -6237,6 +6245,8 @@ class Service:
         else:
             ids = self.tok.encode(prompt, parse_special=True, plain=plain) if plain else \
                 self.tok.encode(prompt, parse_special=True)
+        if self.comet_history is not None:
+            ids = self.comet_history.restore(ids)
         if observed is not None:
             observed.rendered(self.template, prompt, ids, kwargs, calls, plain)
         return ids
@@ -7310,7 +7320,11 @@ class Service:
                                     opener = INKLING_ANSWER_OPENER
                             else:
                                 budget = st["thinking_budget"] = None
-                            text = (getattr(parser, "wrap_up", None) or REASONING_WRAP_UP.replace(THINK_END, self.think_end)) + opener + (force or "")
+                            wrap_text = getattr(parser, "wrap_up", None) or REASONING_WRAP_UP.replace(THINK_END, self.think_end)
+                            if self.comet_history is not None:
+                                # Comet renders the answer immediately after </think>.
+                                wrap_text = wrap_text.rstrip("\n")
+                            text = wrap_text + opener + (force or "")
                         else:
                             text = "\n" * (2 - (len(tail) - len(tail.rstrip("\n")))) + force
                         force = None
@@ -7347,6 +7361,8 @@ class Service:
                               f"{run_len} times in a row: ended as \"length\" (repeat_stop_tokens in "
                               "strata-<model>.json; 0 turns this off). If a new request with a short prompt does the "
                               "same, restart the server and report it (#606)", flush=True)
+                    if self.comet_history is not None and finish in ("stop", "length") and not cancel.is_set():
+                        self.comet_history.remember(ids, raw_ids)
                 except GpuBusy:
                     # #3040 (PR #5044's approach): a batch engine can use up its BGEN retries before it has admitted this
                     # request.  The monitor keeps an error row, but it is not a completed generation: no prompt tokens
@@ -10650,6 +10666,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                   fit_max_tokens=a.fit_max_tokens or (not a.no_fit_max_tokens and cfg.get("fit_max_tokens") is not False),
                   **observed_launch)
     svc.launch_attestation = launch_attestation
+    if native_comet and cfg.get("comet_history") is True:
+        svc.comet_history = comet_kind.AssistantHistory(tok, engine.max_context)
     if cfg.get("arch") == "hy4-flash" and "--vision-shard" in cfg.get("args", []) and a.engine == "strata":
         svc.vision = Hy4FlashPictures(tmp_dir=Path(cfg["log"]).parent / "hy4-flash-pictures" if cfg.get("log") else None)
     svc.offline = a.offline
