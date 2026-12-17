@@ -1096,6 +1096,9 @@ public:
         return fr >= need_free;
     }
     double t_cpu_wait = 0;  // host time spent waiting for the CPU experts after the GPU work was queued (layer sum)
+    // routed (row, expert) pairs of the layers that went through run_hybrid_miss_layer, by where the expert was computed; serve prints the decode part per request
+    uint64_t pairs_vram = 0, pairs_peer = 0, pairs_pcie = 0, pairs_cpu = 0, pairs_cold = 0;
+    uint64_t small_steps = 0, small_rows = 0;  // forward_chunk calls with T <= 8 (decode and verify steps) and their rows
     double t_pf_gather = 0;  // host time in the active-expert gather of prefill chunks (packing, DMA issue and the waits between batches; layer sum)
     double t_pf_cpu_block = 0;  // host time blocked in cpu.wait() for the CPU experts of prefill chunks (layer sum)
 
@@ -2270,6 +2273,15 @@ public:
                 }
             }
         }
+        for (int e = 0; e < 512; ++e) {  // where each routed pair is computed (the PCIe lane's share moves from CPU to PCIe below)
+            if (ecnt[e] <= 0) continue;
+            const int gi = ml * 512 + e;
+            const int tr = g.experts[gi].tier;
+            if (tr < 2 || (vcache_nslots > 0 && vram_flag[gi])) pairs_vram += (uint64_t)ecnt[e];
+            else if (tr == 4) pairs_peer += (uint64_t)ecnt[e];
+            else if (tr == 3) pairs_cold += (uint64_t)ecnt[e];
+            else pairs_cpu += (uint64_t)ecnt[e];
+        }
         struct MissCand { int e; int cnt; const uint8_t* body; uint32_t bytes; };
         MissCand cands[128];
         int nc = 0, w_tot = 0;
@@ -2363,6 +2375,8 @@ public:
                 gpu_shared[cands[i].e] = 1;
                 gpu_e[n_gpu_e++] = i;
                 b_acc += sz;
+                pairs_pcie += (uint64_t)cands[i].cnt;
+                pairs_cpu -= (uint64_t)cands[i].cnt;
             }
             n_gpu = n_gpu_e;
         }
@@ -3616,6 +3630,10 @@ public:
             return true;
         };
         if (!kv_is_host && p0 + T + 16 > kv_alloc_pos) kv_grow_to(p0 + T + 16);
+        if (T <= 8) {
+            ++small_steps;
+            small_rows += (uint64_t)T;
+        }
         if (T <= 8 && vcache_nslots > 0) {
             vcache_decay_step(T);
             vcache_poll_commit();

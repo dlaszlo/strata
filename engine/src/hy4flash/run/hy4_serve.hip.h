@@ -590,6 +590,11 @@ inline int hy4_serve_main(const ServeOpts& o) {
             fwd = 0;
             continue;
         }
+        // decode statistics of this request (printed after DONE): the counters before the first decode step
+        const double st_wait0 = r.t_cpu_wait;
+        const uint64_t st_steps0 = r.small_steps, st_rows0 = r.small_rows, st_prom0 = r.vc_promotes;
+        const uint64_t st_p0[5] = {r.pairs_vram, r.pairs_peer, r.pairs_pcie, r.pairs_cpu, r.pairs_cold};
+        const CpuExpertStats st_cpu0 = r.cpu.stats();
         const int room = max_ctx - T0 - 1;
         const int limit = std::min(q.max_new, std::max(0, room));
         bool nonfinite = false;
@@ -667,6 +672,25 @@ inline int hy4_serve_main(const ServeOpts& o) {
         } else
 #endif
         proto("DONE %d %d %.1f %.1f %s 0 0 %d", made, T0, prompt_ms, decode_ms, finish, start);
+        // where the decode time of this request went (stderr; the same quantities the command-line mode prints): per step the host's wait for the CPU experts,
+        // per verified row the routed pairs by the device that computed them, and the SSD reads of the cold experts
+        const uint64_t st_steps = r.small_steps - st_steps0, st_rows = r.small_rows - st_rows0;
+        if (st_steps > 0) {
+            const uint64_t st_p[5] = {r.pairs_vram - st_p0[0], r.pairs_peer - st_p0[1], r.pairs_pcie - st_p0[2], r.pairs_cpu - st_p0[3], r.pairs_cold - st_p0[4]};
+            const double rows = (double)std::max<uint64_t>(st_rows, 1);
+            const uint64_t all = st_p[0] + st_p[1] + st_p[2] + st_p[3] + st_p[4];
+            fprintf(stderr, "[serve] decode: %d tokens, %llu steps of %.2f rows, %.1f ms per step, host waited %.2f ms per step for the CPU experts; "
+                            "routed pairs per row: primary VRAM %.1f, peer %.1f, PCIe lane %.1f, CPU %.1f, SSD %.1f (%.1f%% on a card); %llu promotions%s\n",
+                    made, (unsigned long long)st_steps, st_rows / (double)st_steps, decode_ms / (double)st_steps, (r.t_cpu_wait - st_wait0) * 1000.0 / (double)st_steps,
+                    st_p[0] / rows, st_p[1] / rows, st_p[2] / rows, st_p[3] / rows, st_p[4] / rows, all ? 100.0 * (st_p[0] + st_p[1] + st_p[2]) / (double)all : 0.0,
+                    (unsigned long long)(r.vc_promotes - st_prom0), r.vcache_frozen ? " (placement frozen)" : "");
+            if (r.hyb && r.has_cold) {
+                const CpuExpertStats c1 = r.cpu.stats();
+                fprintf(stderr, "[serve] decode cold: %.2f SSD reads per row (%.2f MB), %.2f cache hits per row, pool waited %.3f ms per step for reads\n",
+                        (c1.cold_reads - st_cpu0.cold_reads) / rows, (c1.cold_bytes - st_cpu0.cold_bytes) / 1e6 / rows, (c1.cold_hits - st_cpu0.cold_hits) / rows,
+                        (c1.cold_wait_s - st_cpu0.cold_wait_s) * 1000.0 / (double)st_steps);
+            }
+        }
     }
     if (cc.on && dirty && fwd >= cc.min_tokens) cc.park(r, tok, fwd);
     HCK(hipDeviceSynchronize());
