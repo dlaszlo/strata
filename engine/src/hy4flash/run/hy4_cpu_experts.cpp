@@ -1330,33 +1330,41 @@ struct ColdStore {
     }
 
     // STRATA_HY4_COLD_FAIL_AT=<n>[,<n>...] (debug): the cold reads (counted from 1 over the process) that report a failure
-    // without reading, to test what the engine does after a failed read
-    static bool injected_failure() {
-        static const std::vector<uint64_t> at = [] {
-            std::vector<uint64_t> v;
-            if (const char* e = std::getenv("STRATA_HY4_COLD_FAIL_AT"))
-                for (const char* p = e; *p;) {
-                    char* end = nullptr;
-                    const unsigned long long n = std::strtoull(p, &end, 10);
-                    if (end == p) break;
-                    if (n) v.push_back(n);
-                    p = *end == ',' ? end + 1 : end;
-                }
-            return v;
-        }();
+    // without reading, to test what the engine does after a failed read. STRATA_HY4_COLD_FAIL_JOB_AT counts only the reads of the
+    // CPU expert jobs (decode and verify steps, prefill chunks that do not stream their cold experts to the GPU), so that a failure
+    // can be placed in decoding without knowing how many reads the prompt took.
+    static std::vector<uint64_t> fail_list(const char* name) {
+        std::vector<uint64_t> v;
+        if (const char* e = std::getenv(name))
+            for (const char* p = e; *p;) {
+                char* end = nullptr;
+                const unsigned long long n = std::strtoull(p, &end, 10);
+                if (end == p) break;
+                if (n) v.push_back(n);
+                p = *end == ',' ? end + 1 : end;
+            }
+        return v;
+    }
+    static bool fail_hit(const std::vector<uint64_t>& at, std::atomic<uint64_t>& calls, const char* name) {
         if (at.empty()) return false;
-        static std::atomic<uint64_t> calls{0};
         const uint64_t k = calls.fetch_add(1) + 1;
         for (uint64_t n : at)
             if (n == k) {
-                std::fprintf(stderr, "[cpuexp] STRATA_HY4_COLD_FAIL_AT: cold read %llu reports a failure\n", (unsigned long long)k);
+                std::fprintf(stderr, "[cpuexp] %s: cold read %llu reports a failure\n", name, (unsigned long long)k);
                 return true;
             }
         return false;
     }
+    static bool injected_failure(bool job_read) {
+        static const std::vector<uint64_t> all = fail_list("STRATA_HY4_COLD_FAIL_AT"), job = fail_list("STRATA_HY4_COLD_FAIL_JOB_AT");
+        static std::atomic<uint64_t> n_all{0}, n_job{0};
+        if (fail_hit(all, n_all, "STRATA_HY4_COLD_FAIL_AT")) return true;
+        return job_read && fail_hit(job, n_job, "STRATA_HY4_COLD_FAIL_JOB_AT");
+    }
 
-    bool read_chunk(uint64_t off, uint8_t* dst, size_t len) {
-        if (injected_failure()) return false;
+    // job_read: issued for a CPU expert job (the slot scheduler), not for read_ranges_async
+    bool read_chunk(uint64_t off, uint8_t* dst, size_t len, bool job_read) {
+        if (injected_failure(job_read)) return false;
         size_t got = 0;
 #ifdef _WIN32
         HANDLE ev = CreateEventA(nullptr, TRUE, FALSE, nullptr);
@@ -1455,7 +1463,7 @@ struct ColdStore {
         sched.start(
             std::max(1, nreaders), nslots,
             [this](int /*file_idx*/, uint64_t off, uint8_t* dst, size_t len) -> bool {
-                return read_chunk(off, dst, len);
+                return read_chunk(off, dst, len, true);
             },
             [this](const strata::core::StreamExpertReq& req, int& out_slot, uint8_t*& out_dst) -> bool {
                 std::lock_guard<std::mutex> lk(slot_mu);
@@ -1550,7 +1558,7 @@ struct RangeReader {
                         p = q.front();
                         q.pop_front();
                     }
-                    const bool ok = cs->read_chunk(p.off, p.dst, p.len);
+                    const bool ok = cs->read_chunk(p.off, p.dst, p.len, false);
                     std::lock_guard<std::mutex> lk(mu);
                     if (!ok) bad[p.ticket] = true;
                     if (--left[p.ticket] == 0) cv_done.notify_all();
