@@ -406,17 +406,25 @@ struct InkCudaModel {
     // Exact 2-stage unembed screening index (for BF16 unembed in SQ-20)
     UnembedScreenIndex unembed_screen;
 
+    // TensorInfo::off of a tensor the first card's trunk does not hold (layer split, load_from_model_file): far outside any allocation, so a direct
+    // d_trunk + off read faults instead of reading another tensor, and trunk_ptr() names the tensor and stops.
+    static constexpr uint64_t kTrunkOffGone = 1ull << 62;
     const uint8_t* trunk_ptr(const std::string& name) const {
-        return d_trunk + man.get(name).off;
+        const TensorInfo& ti = man.get(name);
+        if (ti.off == kTrunkOffGone) {
+            std::fprintf(stderr, "strata-inkling: tensor '%s' is not in the first card's trunk on this layer split\n", name.c_str());
+            std::exit(2);
+        }
+        return d_trunk + ti.off;
     }
     const uint8_t* embed_ptr() const {
         return d_embed_mapped ? d_embed_mapped : (d_trunk + man.get("model.llm.embed.weight").off);
     }
     const uint8_t* trunk_ptr_stage(int s, const std::string& name) const {
-        if (!ls_active || s <= 0) return d_trunk + man.get(name).off;
+        if (!ls_active || s <= 0) return trunk_ptr(name);
         auto it = stage_trunk_off[s].find(name);
         if (it != stage_trunk_off[s].end()) return stage_d_trunk[s] + it->second;
-        return d_trunk + man.get(name).off;
+        return trunk_ptr(name);
     }
     const uint8_t* sec4_stage(int s) const {
         return (ls_active && s > 0) ? stage_d_sec4[s] : d_sec4;
@@ -2145,6 +2153,52 @@ struct InkCudaModel {
             }
             break;
             }   // the #7093 retry loop
+        }
+        // Layer split: the first card keeps only the trunk it reads. Cut after the partition (which measured the card with the whole Section 1 on it)
+        // and before any expert is placed, so the VRAM freed here goes to the first card's experts. The input embedding goes to mapped pinned host
+        // RAM as on one card (embed_ptr(): one row per token over PCIe, 0 MiB of VRAM); the other tensors are packed at 256-byte steps as on a peer
+        // card, and their manifest offsets are moved to the packed copy, so every d_trunk + off read stays right. A tensor left out gets kTrunkOffGone.
+        if (ls_active) {
+            const auto& ei = man.get("model.llm.embed.weight");
+            INK_CK(cudaHostAlloc(&h_embed_raw, (size_t)ei.bytes, cudaHostAllocMapped));
+            std::memcpy(h_embed_raw, sec1.data() + ei.off, (size_t)ei.bytes);
+            void* dp = nullptr;
+            INK_CK(cudaHostGetDevicePointer(&dp, h_embed_raw, 0));
+            d_embed_mapped = static_cast<uint8_t*>(dp);
+            std::vector<TensorInfo*> keep0;
+            for (auto* tmap : {&man.trunk, &man.dspark}) {
+                for (auto& kv : *tmap) {
+                    if (kv.first == "model.llm.embed.weight") kv.second.off = kTrunkOffGone;
+                    else keep0.push_back(&kv.second);
+                }
+            }
+            std::vector<size_t> off0(keep0.size());
+            size_t pack0 = 0;
+            for (size_t k = 0; k < keep0.size(); ++k) {
+                pack0 = (pack0 + 255ull) & ~255ull;
+                off0[k] = pack0;
+                pack0 += keep0[k]->bytes;
+            }
+            INK_CK(cudaFree(d_trunk));   // first, so the packed copy never needs room beside the whole trunk
+            d_trunk = nullptr;
+            INK_CK(cudaMalloc(&d_trunk, std::max<size_t>(256, pack0)));
+            for (size_t k = 0; k < keep0.size(); ++k) {
+                TensorInfo& ti = *keep0[k];
+                if (ti.bytes > 0 && ti.off + ti.bytes <= sec1.size())
+                    INK_CK(cudaMemcpy(d_trunk + off0[k], sec1.data() + ti.off, ti.bytes, cudaMemcpyHostToDevice));
+                ti.off = off0[k];
+            }
+            trunk_bytes = pack0;
+            if (trunk_attn_fp16) {   // sm_70/75: the conversion above was done on the old buffer
+                for (const auto& kv : man.trunk) {
+                    if (kv.second.off != kTrunkOffGone && kv.second.fmt == FMT_BF16 && kv.first.find(".attn.") != std::string::npos) {
+                        const size_t nw = (size_t)kv.second.rows() * kv.second.cols();
+                        __nv_bfloat16* ptr = reinterpret_cast<__nv_bfloat16*>(d_trunk + kv.second.off);
+                        k_ink_bf16_to_fp16<<<(nw + 255) / 256, 256>>>(ptr, reinterpret_cast<__half*>(ptr), nw);
+                    }
+                }
+                INK_CK(cudaDeviceSynchronize());
+            }
         }
         sec1.clear();
         sec1.shrink_to_fit();
