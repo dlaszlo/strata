@@ -579,7 +579,7 @@ inline int plan_memory(int max_ctx, int chunk, size_t total, const std::string& 
             hy4_setenv("HY4_VCACHE_LEND_GB", lb, 1);
         }
     }
-    fprintf(stderr, "[plan] ctx %d (init %d, kv=%s) chunk %d: buffers ~%.2f GB, KV+idx %.2f GB (128K full %.2f GB), dfly %.2f GB, floor %.2f GB, trunk %.2f GB%s on %.1f/%.1f GB -> host mask %d; reserve %s GiB\n",
+    fprintf(stderr, "[plan] ctx %d (init %d, kv=%s) chunk %d: buffers ~%.2f GB, KV+idx %.2f GB (full context %.2f GB), dfly %.2f GB, floor %.2f GB, trunk %.2f GB%s on %.1f/%.1f GB -> host mask %d; reserve %s GiB\n",
             max_ctx, init_slots, kv_q8 ? "q8" : "fp16", chunk, work_gb, kv_init_gb, rows + pivg, dfly_gb, wddm_floor, trunk, host_embed ? " (embed in RAM)" : "", free_gb, tot, atoi(getenv("HY4_KV_HOST")), getenv("HY4_RESERVE_GB"));
     if (dev_pos) fprintf(stderr, "[plan] growable KV: up to %ld positions stay in VRAM, moves to pinned host memory if context exceeds that\n", dev_pos);
     if (lend_kv && getenv("HY4_VCACHE_LEND_GB") && atof(getenv("HY4_VCACHE_LEND_GB")) > 0.0)
