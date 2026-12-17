@@ -3,10 +3,13 @@
 // serve (terminal/serve/server.py StrataEngine) starts the engine as `strata-hy4 --serve <args>` with text pipes and talks to it in lines; tokenizer, chat template, tool-call
 // parsing and the HTTP APIs stay in Python. The protocol is written down in phaseA-tests/hy4/HY4-INTEGRATION-DESIGN.md section 1:
 //
-//   stdout, at start:        INFO engine=... arch=hy4flash ...   then exactly one   READY <max_context> stop
+//   stdout, at start:        INFO engine=... arch=hy4flash ...   then exactly one   READY <max_context> stop hold
 //   stdin, per request:      GEN <max_new> [temperature=F top_p=F top_k=N min_p=F penalty_repeat=F penalty_freq=F penalty_present=F penalty_last_n=N seed=N] id,id,...
 //   stdout, per request:     [RESUME n]  PP <read> <total> <ms> <tok/s> (per prefill chunk)  T <id> (per token)  DONE <generated> <prompt_tokens> <prompt_ms> <decode_ms> <finish>
 //   stdin, any time:         STOP (end the running request at the next token / chunk boundary: DONE ... cancel)   QUIT (or EOF: free the GPU and exit)
+//   GEN key hold=N:ID:       the thinking budget (READY advertises "hold"): unless token ID came first, the request ends after N generated tokens with finish "hold";
+//                            the resident K/V then ends at the last emitted token or just before it (as after STOP or at the token limit), so with --session-reuse 1
+//                            a continuation that extends prompt + generated tokens reads only its new part
 //
 // Only protocol lines go to stdout; everything else goes to stderr. v1 keeps no session between requests (each GEN reads its whole prompt) unless --session-reuse 1: then a
 // prompt that extends the tokens whose KV is resident exactly (no rollback) reads only the rest and says RESUME n. Rollback to a shorter common prefix is not attempted (the SWA ring
@@ -131,6 +134,7 @@ struct GenReq {
     SampleOpts s;
     std::vector<int32_t> ids;
     bool prefill_only = false;
+    int hold_after = 0, hold_end = -1;  // hold=N:ID (the thinking budget): end with finish "hold" after N generated tokens unless token ID came first
     std::vector<std::string> images;  // HY4-VISION: image=<path> keys (percent-decoded), one per picture in prompt order (protocol 1.6b)
 };
 
@@ -178,6 +182,19 @@ inline bool parse_gen(const std::string& line, GenReq& r, std::string& err) {
         else if (key == "seed") r.s.seed = (uint64_t)strtoull(val.c_str(), nullptr, 10);
         else if (key == "prefill") r.prefill_only = d != 0;
         else if (key == "image") r.images.push_back(pct_decode(val));  // HY4-VISION
+        else if (key == "hold") {
+            const size_t colon = val.find(':');
+            char* e1 = nullptr;
+            char* e2 = nullptr;
+            const long n = colon == std::string::npos ? 0 : strtol(val.c_str(), &e1, 10);
+            const long id = colon == std::string::npos ? -1 : strtol(val.c_str() + colon + 1, &e2, 10);
+            if (r.hold_after != 0 || colon == std::string::npos || e1 != val.c_str() + colon || *e2 || n <= 0 || id < 0) {
+                err = "invalid hold";
+                return false;
+            }
+            r.hold_after = (int)n;
+            r.hold_end = (int)id;
+        }
         else if (key == "pcie_frac" || key == "spec_min_p" || key == "prefill_pipe") continue;  // tuning keys of the Strata engine: not ours
         else {
             err = "unsupported key " + key;
@@ -396,7 +413,7 @@ inline int hy4_serve_main(const ServeOpts& o) {
             proto("INFO cuda_compile_version=%d cuda_runtime_version=%d", CUDART_VERSION, runtime_version);
 #endif
     }
-    proto("READY %d stop", max_ctx);
+    proto("READY %d stop hold", max_ctx);
 
     LineInput in;
     in.start();
@@ -455,6 +472,10 @@ inline int hy4_serve_main(const ServeOpts& o) {
         }
         if (q.prefill_only) {
             proto("ERR prefill=1 is not supported");
+            continue;
+        }
+        if (q.hold_after > 0 && q.hold_end >= V) {
+            proto("ERR invalid hold");
             continue;
         }
         // HY4-VISION: encode the pictures now (loads the shard on first use); the runner hooks fill the prompt's image rows. No KV reuse across picture requests.
@@ -601,18 +622,30 @@ inline int hy4_serve_main(const ServeOpts& o) {
         // the logits of the last prompt position are on the device now
         const bool greedy_fast = q.s.greedy() && !q.s.penalties();
         bool first = true;
+        bool holding = q.hold_after > 0, held = false;  // hold=N:ID: holding until token ID is generated; held: the request ended at the hold point
         const bool spec_path = use_spec && limit > 0;
         if (spec_path) {
             // DFly2 lossless greedy + exact probabilistic rejection sampling: tokens are emitted as they are accepted
             std::string fin, e2;
-            fwd = spec->run(tok, limit, max_ctx, EOS, EOT, [&](int t) { proto("T %d", t); return !in.stop.load(); }, fin, e2, made, &q.s, &rng);
+            int emitted = 0;
+            fwd = spec->run(tok, limit, max_ctx, EOS, EOT, [&](int t) {
+                proto("T %d", t);
+                ++emitted;
+                if (t == q.hold_end) holding = false;
+                // the hold point: stop after this token; the spec loop keeps the K/V of the emitted tokens it verified, as after STOP (fwd <= tok.size())
+                if (holding && emitted == q.hold_after && t != EOS && t != EOT && emitted < limit) {
+                    held = true;
+                    return false;
+                }
+                return !in.stop.load();
+            }, fin, e2, made, &q.s, &rng);
             if (fin == "error") {
                 proto("ERR spec: %s", e2.c_str());
                 if (!Runner::cold_read_error(e2)) return 1;
                 drop_conversation();
                 continue;
             }
-            finish = fin == "stop" ? "stop" : fin == "cancel" ? "cancel" : "length";
+            finish = held ? "hold" : fin == "stop" ? "stop" : fin == "cancel" ? "cancel" : "length";
             spec->report(stderr, (now_s() - t1) * 1000.0);
         }
         while (!spec_path && made < limit) {
@@ -639,11 +672,17 @@ inline int hy4_serve_main(const ServeOpts& o) {
                 finish = "stop";
                 break;
             }
+            if (next == q.hold_end) holding = false;
             if (in.stop.load()) {
                 finish = "cancel";
                 break;
             }
             if (made >= limit) break;
+            if (holding && made == q.hold_after) {
+                held = true;
+                finish = "hold";
+                break;
+            }
             int pos = (int)tok.size() - 1;
             if (!r.forward_step(tok.data(), pos, 1, err)) {
                 failed = true;
