@@ -3334,12 +3334,31 @@ struct InkCudaRunner {
         int pf_kv_cap = 0;
         __nv_bfloat16 *d_x_bf16 = nullptr, *d_w_scratch = nullptr;
         int32_t *d_slots = nullptr, *d_pos = nullptr;
+        uint32_t* d_ls_pack = nullptr;   // STRATA_INK_LS_PACK=1 only: this card's staging buffer of a packed hand-off (ls_pack_cap bytes), used to send and to receive
         InkMoeWorkspace ws;
     };
     StageExec ls_stages[InkCudaModel::kMaxStages]{};
     int cur_stage = 0;
     float* h_ls_bounce = nullptr;
     int32_t* h_ls_meta_bounce = nullptr;
+    // Layer split, opt-in STRATA_INK_LS_PACK=1 (read by the backend; off by default): a hand-off sends only the arrays the receiving card does not already hold with the
+    // same bytes, and packs them into one transfer each way (gather kernel on the sender -> one D2H into h_ls_bounce -> one H2D -> scatter kernel on the receiver), with the
+    // event pairs of copy_between_stages. Who holds what is tracked per step by ls_hold_* (bit s = stage s holds the current bytes): a push, the prelude restore and the bank
+    // copies set the writer's bit only, a hand-off adds the receiver's bit. d_cur is always sent (every visit writes it). On the usual split (stage 1 = coda) the trip
+    // 0 -> 1 sends d_cur, the 3 blocks and d_pos (5 arrays, 36,868 B at M = 1), the trip back d_cur and the new block (2 arrays, 18,432 B): 11 copies become 2.
+    static constexpr int kLsPackMaxM = 4;
+    static_assert(InkCudaModel::kMaxStages <= 8, "ls_hold_* are 8-bit stage masks");
+    bool ls_pack = false;
+    size_t ls_pack_cap = 0;              // bytes one packed trip may carry (each stage's d_ls_pack, and no more than h_ls_bounce)
+    uint8_t ls_hold_blk[8] = {}, ls_hold_bank[4] = {};
+    uint8_t ls_hold_bank_out = 0, ls_hold_pos = 0, ls_hold_slots = 0;
+    uint32_t ls_pack_logged = 0;         // one log line per direction (from * kMaxStages + to) of a one-token step
+    void ls_hold_reset() {   // the start of a step: no block or bank value of this step exists yet; d_pos / d_slots were written to stage 0 by the caller
+        for (auto& h : ls_hold_blk) h = 0;
+        for (auto& h : ls_hold_bank) h = 0;
+        ls_hold_bank_out = 0;
+        ls_hold_pos = ls_hold_slots = 1u;
+    }
 
     // Dual-GPU Expert Parallelism (cuda-ep2) peer workspace & async sync (dynamically sized to max_batch -> zero B=64 cap!)
     cudaStream_t peer_st = nullptr;
@@ -3551,6 +3570,7 @@ struct InkCudaRunner {
     void switch_stage_handoff(int to_s, int M, int mode, int n_blocks, const float* (&block_ptrs)[8],
                               DepthStatePtrs* bank_stp, int n_bank) {
         if (!m.ls_active || to_s == cur_stage) return;
+        if (ls_pack) { ls_pack_handoff(to_s, M, mode, n_blocks, block_ptrs, bank_stp, n_bank); return; }
         const int from_s = cur_stage;
         const size_t hbytes = (size_t)M * kInkHidden * sizeof(float);
         StageExec& sf = ls_stages[from_s];
@@ -3584,6 +3604,93 @@ struct InkCudaRunner {
         }
         bind_stage(to_s);
         if (ls_rec) ls_rec_open(to_s);      // and the segment of the stage entered starts
+    }
+
+    // STRATA_INK_LS_PACK=1: the hand-off of switch_stage_handoff with the arrays the receiver already holds left out (ls_hold_*) and the rest packed into one transfer.
+    // Same order of work as the default: the leaving segment ends, (a P2P pair's join,) the transfer, the receiver is bound and its segment begins. When recording
+    // (STRATA_INK_LS_GRAPH=1) the gather kernel ends the sender's graph and the scatter kernel begins the receiver's graph; the transfer itself is the one listed copy.
+    // Not packed (each remaining array as its own copy, as before): a P2P pair (direct copies, no bounce buffer), a single array, or more bytes than ls_pack_cap.
+    void ls_pack_handoff(int to_s, int M, int mode, int n_blocks, const float* (&block_ptrs)[8], DepthStatePtrs* bank_stp, int n_bank) {
+        const int from_s = cur_stage;
+        const size_t hbytes = (size_t)M * kInkHidden * sizeof(float);
+        const size_t mbytes = (size_t)M * sizeof(int32_t);
+        StageExec& sf = ls_stages[from_s];
+        StageExec& st_to = ls_stages[to_s];
+        const uint8_t fb = (uint8_t)(1u << from_s), tb = (uint8_t)(1u << to_s);
+        InkLsPackList gl{}, sl{};            // gather (sender arrays -> sender staging) and scatter (receiver staging -> receiver arrays)
+        const void* src[16] = {};
+        void* dst[16] = {};
+        size_t nb[16] = {};
+        int n = 0, n_all = 0;
+        // Sent unless both cards hold this step's bytes already (then the copy would write the bytes the receiver has); the receiver holds them afterwards.
+        auto need = [&](uint8_t& hold, const void* s, void* d, size_t b) {
+            ++n_all;
+            if ((hold & tb) && (hold & fb)) return;
+            src[n] = s; dst[n] = d; nb[n] = b; ++n;
+            hold |= tb;
+        };
+        uint8_t cur_hold = fb;
+        need(cur_hold, sf.d_cur, st_to.d_cur, hbytes);
+        for (int b = 0; b < n_blocks; ++b) {
+            need(ls_hold_blk[b], sf.d_blocks[b], st_to.d_blocks[b], hbytes);
+            block_ptrs[b] = st_to.d_blocks[b];
+        }
+        if (bank_stp && bank_stp->count > 0) {
+            for (int b = 0; b < n_bank; ++b) {
+                need(ls_hold_bank[b], sf.d_bank[b], st_to.d_bank[b], hbytes);
+                bank_stp->p[b] = st_to.d_bank[b];
+            }
+            need(ls_hold_bank_out, sf.d_bank_out, st_to.d_bank_out, hbytes);
+            bank_stp->p[n_bank] = st_to.d_bank_out;
+        }
+        need(ls_hold_pos, sf.d_pos, st_to.d_pos, mbytes);
+        if (mode == 1) need(ls_hold_slots, sf.d_slots, st_to.d_slots, mbytes);
+
+        const bool p2p = m.stage_p2p[from_s][to_s];
+        size_t total = 0;
+        for (int i = 0; i < n; ++i) total += nb[i];
+        const bool pack = !p2p && n >= 2 && total <= ls_pack_cap && sf.d_ls_pack && st_to.d_ls_pack;
+        int max_words = 0;
+        if (pack) {
+            size_t off = 0;   // in words; every array is a whole number of 4-byte words
+            for (int i = 0; i < n; ++i) {
+                const int w = (int)(nb[i] / 4);
+                gl.src[i] = static_cast<const uint32_t*>(src[i]); gl.dst[i] = sf.d_ls_pack + off; gl.n_words[i] = w;
+                sl.src[i] = st_to.d_ls_pack + off;               sl.dst[i] = static_cast<uint32_t*>(dst[i]); sl.n_words[i] = w;
+                off += (size_t)w;
+                max_words = std::max(max_words, w);
+            }
+            gl.count = sl.count = n;
+        }
+        const dim3 pgrid((unsigned)std::min(64, std::max(1, (max_words + 255) / 256)), (unsigned)n);
+        if (pack) {
+            INK_CK(cudaSetDevice(m.stage_gpu[from_s]));
+            k_ink_ls_pack_copy<<<pgrid, 256, 0, sf.st>>>(gl);
+        }
+        if (ls_rec) ls_rec_close(from_s);   // the segment of the stage being left ends here (with the gather)
+        if (p2p) {
+            if (ls_rec) {
+                LsStep x{};
+                x.kind = 2; x.s = from_s; x.t = to_s;
+                ls_rec->steps.push_back(x);
+            } else {
+                ls_join(from_s, to_s);
+            }
+        }
+        if (pack) {
+            copy_between_stages(from_s, to_s, sf.d_ls_pack, st_to.d_ls_pack, total);
+        } else {
+            for (int i = 0; i < n; ++i) copy_between_stages(from_s, to_s, src[i], dst[i], nb[i]);
+        }
+        bind_stage(to_s);
+        if (ls_rec) ls_rec_open(to_s);      // and the segment of the stage entered starts (with the scatter)
+        if (pack) k_ink_ls_pack_copy<<<pgrid, 256, 0, st>>>(sl);
+        const uint32_t dir_bit = 1u << (from_s * InkCudaModel::kMaxStages + to_s);
+        if (M == 1 && !(ls_pack_logged & dir_bit)) {
+            ls_pack_logged |= dir_bit;
+            std::fprintf(stderr, "[InkCUDA] STRATA_INK_LS_PACK=1: one-token hand-off %d -> %d sends %d of %d arrays, %zu bytes, %s\n",
+                         from_s, to_s, n, n_all, total, pack ? "packed into one transfer" : (p2p ? "as direct P2P copies" : "as separate copies"));
+        }
     }
 
     // Stage t waits for everything stage s has queued (the P2P pair's join before its direct copies).
@@ -4314,6 +4421,12 @@ struct InkCudaRunner {
 
             INK_CK(cudaHostAlloc(&h_ls_bounce, MB * kInkHidden * sizeof(float), cudaHostAllocPortable));
             INK_CK(cudaHostAlloc(&h_ls_meta_bounce, MB * sizeof(int32_t), cudaHostAllocPortable));
+            if (ls_pack) {   // STRATA_INK_LS_PACK=1: a packed trip of up to kLsPackMaxM rows (14 hidden arrays + d_pos + d_slots), never more than the bounce buffer holds
+                const size_t rows = std::min(MB, (size_t)kLsPackMaxM);
+                ls_pack_cap = std::min<size_t>(rows * (14 * (size_t)kInkHidden * sizeof(float) + 2 * sizeof(int32_t)), MB * (size_t)kInkHidden * sizeof(float));
+                INK_CK(cudaSetDevice(m.stage_gpu[0]));
+                s0.d_ls_pack = dalloc<uint32_t>(ls_pack_cap / 4);
+            }
 
             for (int s = 1; s < m.n_stages; ++s) {
                 INK_CK(cudaSetDevice(m.stage_gpu[s]));
@@ -4361,6 +4474,7 @@ struct InkCudaRunner {
                 se.d_w_scratch = dalloc<__nv_bfloat16>((size_t)kInkDsparkInter * kInkHidden);
                 se.d_slots     = dalloc<int32_t>(MB);
                 se.d_pos       = dalloc<int32_t>(MB);
+                if (ls_pack) se.d_ls_pack = dalloc<uint32_t>(ls_pack_cap / 4);
                 se.ws.alloc(max_batch);
             }
             INK_CK(cudaSetDevice(m.primary_gpu));
@@ -6492,6 +6606,7 @@ struct InkCudaRunner {
                 INK_CK(cudaMemcpyAsync(d_blocks[n_blocks], d_cur, n_hid * 4, cudaMemcpyDeviceToDevice, st));
             }
             block_ptrs[n_blocks] = d_blocks[n_blocks];
+            if (ls_pack) ls_hold_blk[n_blocks] = (uint8_t)(1u << cur_stage);   // only this card holds the new block
             ++n_blocks;
         }
         if (wo_bf16_io) {
@@ -6762,6 +6877,7 @@ struct InkCudaRunner {
     // ---- Full 48-Visit Body (Capturable inside a SINGLE CUDA Graph on single GPU, or Pipeline Layer-Split on 2..4 GPUs!) ----
     void emit_48_visits(int M, int mode, int slot0, int tree_p0, bool want_taps) {
         if (m.ls_active && cur_stage != 0) bind_stage(0);
+        if (ls_pack) ls_hold_reset();
         const size_t n_hid = (size_t)M * kInkHidden;
         const auto& ei = m.tinfo("model.llm.embed.weight");
         k_ink_embed_norm<<<M, 256, 0, st>>>(
@@ -6837,6 +6953,11 @@ struct InkCudaRunner {
                 for (int b = 0; b < n_pre_blk; ++b) {
                     INK_CK(cudaMemcpyAsync(d_blocks[b], d_prelude_blocks[b], blk_bytes, cudaMemcpyDeviceToDevice, st));
                     block_ptrs[b] = d_blocks[b];
+                }
+                if (ls_pack) {   // written on this card just now: only this card counts as holding them (the restored prelude blocks too, to be safe)
+                    for (int b = 0; b < n_bank; ++b) ls_hold_bank[b] = (uint8_t)(1u << cur_stage);
+                    ls_hold_bank_out = (uint8_t)(1u << cur_stage);
+                    for (int b = 0; b < n_pre_blk; ++b) ls_hold_blk[b] = (uint8_t)(1u << cur_stage);
                 }
             }
             DepthStatePtrs bst{};
@@ -8498,12 +8619,13 @@ struct InkCudaRunner {
                 fr(se.d_attn_pm); fr(se.d_attn_pl); fr(se.d_attn_po);
                 fr(se.d_pf_q); fr(se.d_pf_k); fr(se.d_pf_v); fr(se.d_pf_p);
                 fr(se.d_pf_s); fr(se.d_pf_o); fr(se.d_pf_ot); fr(se.d_pf_m); fr(se.d_pf_l);
-                fr(se.d_x_bf16); fr(se.d_w_scratch); fr(se.d_slots); fr(se.d_pos);
+                fr(se.d_x_bf16); fr(se.d_w_scratch); fr(se.d_slots); fr(se.d_pos); fr(se.d_ls_pack);
                 if (se.ev_done) { cudaEventDestroy(se.ev_done); se.ev_done = nullptr; }
                 if (se.cublas) { cublasDestroy(se.cublas); se.cublas = nullptr; }
                 if (se.st) { cudaStreamDestroy(se.st); se.st = nullptr; }
             }
             cudaSetDevice(m.primary_gpu);
+            fr(ls_stages[0].d_ls_pack);
             if (h_ls_bounce) { cudaFreeHost(h_ls_bounce); h_ls_bounce = nullptr; }
             if (h_ls_meta_bounce) { cudaFreeHost(h_ls_meta_bounce); h_ls_meta_bounce = nullptr; }
         }

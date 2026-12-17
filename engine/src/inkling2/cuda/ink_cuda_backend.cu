@@ -878,6 +878,12 @@ public:
                 runner_->ls_graph = ok;
                 std::fprintf(stderr, "[InkCUDA] STRATA_INK_LS_GRAPH=1: layer-split decode step as CUDA graphs per stage %s\n", ok ? "on" : "off (NO_GRAPH, PROF or a card's graph rule)");
             }
+            if (const char* lp = std::getenv("STRATA_INK_LS_PACK"); model_.ls_active && lp && lp[0] == '1') {
+                // opt-in, off by default: a hand-off between the cards leaves out the arrays the receiving card already holds with the same bytes and packs the rest
+                // into one transfer each way (ink_runner.cuh, ls_pack_handoff). It only moves data, so the output is the same with and without it.
+                runner_->ls_pack = true;
+                std::fprintf(stderr, "[InkCUDA] STRATA_INK_LS_PACK=1: layer-split hand-off sends only what the receiving card lacks, packed into one transfer each way\n");
+            }
             if (const char* lt = std::getenv("STRATA_INK_LS_TC"); model_.ls_active && lt && lt[0] == '1') {
                 // opt-in, off by default: the tensor-core attention's default rule (FP8 K/V of 65,536+ positions, one-token step, one slot, no drafter) also on a
                 // layer split. Every stage's card must be sm_80+ (the rule checks the first card only). All stages use the first card's key-slice count, so a

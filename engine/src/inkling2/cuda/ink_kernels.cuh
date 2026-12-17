@@ -2319,4 +2319,22 @@ __global__ void __launch_bounds__(256) k_ink_dbg_hash_rows(const float* __restri
     if (threadIdx.x == 0) out[(size_t)blockIdx.x * nslots + slot] = sh[0];
 }
 
+// Layer split, opt-in STRATA_INK_LS_PACK=1 (ink_runner.cuh, ls_pack_handoff): copies up to 16 word arrays in one launch. The sending card gathers the arrays of a
+// hand-off into one contiguous staging buffer (one D2H then carries them all), the receiving card scatters them from its staging buffer back into place.
+// Plain 32-bit word copies, so the bytes arrive unchanged. Grid: (x blocks over the words, one y row per array), 256 threads.
+struct InkLsPackList {
+    const uint32_t* src[16];
+    uint32_t* dst[16];
+    int n_words[16];
+    int count;
+};
+__global__ void __launch_bounds__(256) k_ink_ls_pack_copy(InkLsPackList l) {
+    const int e = blockIdx.y;
+    if (e >= l.count) return;
+    const int n = l.n_words[e];
+    const uint32_t* __restrict__ s = l.src[e];
+    uint32_t* __restrict__ d = l.dst[e];
+    for (int i = blockIdx.x * 256 + threadIdx.x; i < n; i += gridDim.x * 256) d[i] = s[i];
+}
+
 }  // namespace strata::ink
