@@ -3603,6 +3603,8 @@ public:
         return true;
     }
 #endif
+    // forward_chunk failed because a cold expert read from the .strata file failed: nothing else is wrong, the step can be computed again
+    static bool cold_read_error(const std::string& e) { return e.find("cold expert read") != std::string::npos; }
     bool forward_chunk(const int32_t* tok_all, int p0, int T, std::string& err, const TreeSpec* tree = nullptr) {
         pf_cold_read_failed = false;
         const uint64_t cold_err0 = cpu.stats().cold_errors;  // the CPU pool's cold reads (decode, bounce-mode prefill) only count their failures
