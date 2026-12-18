@@ -22,6 +22,9 @@
 //         everywhere) must equal the recorded input of the down product bit for bit
 //   down  the recorded down input is coded and multiplied by the column-major sparse kernel and by the row-major
 //         dense kernel; both must equal the block-sum answer
+//   host  from the coded latent alone, run the plain AVX2 executor through both products. Compare raw up and
+//         down with experts.bin and hidden codes with the coded recorded activation. Replay RmDense block-sum
+//         down with those recorded codes via the half-resident interface (no card needed).
 // With --card the same checks run on one card's kernels too (all picked experts in full slots of that card, homes
 // with their real 16-bit numbers): k_up's sums, the codes k_up makes from them (against the host coding of the
 // activated block-sum answer) and k_down's outputs. Expert matrices are read with pread and dropped from the page
@@ -66,10 +69,11 @@ struct Record {
 // The exact shapes of an expert product of a span of `rows` rows: up input [768, 1, rows], down input
 // [4096, 10, rows]; picks [10, rows]; outputs [4096 or 768, 10, rows]. Checked before any allocation.
 void check_shape(const ExpertHeader& h, int expect_rows) {
+    if (!std::memchr(h.weight, 0, sizeof h.weight)) throw std::runtime_error("unterminated expert bank name");
     const bool up = std::strstr(h.weight, "ffn_up_exps") != nullptr;
     const int64_t K = up ? kIn : kHid, M = up ? kHid : kIn, n1 = up ? 1 : kUsed, rows = expect_rows;
     const int64_t in[4] = {K, n1, rows, 1}, ids[4] = {kUsed, rows, 1, 1}, out[4] = {M, kUsed, rows, 1};
-    if (std::memchr(h.weight, 0, sizeof h.weight) == nullptr || h.rows != expect_rows ||
+    if (h.rows != expect_rows ||
         std::memcmp(h.in_ne, in, sizeof in) != 0 || std::memcmp(h.ids_ne, ids, sizeof ids) != 0 || std::memcmp(h.out_ne, out, sizeof out) != 0)
         throw std::runtime_error(std::string("record of ") + std::string(h.weight, strnlen(h.weight, sizeof h.weight)) +
                                  " has another shape than a " + std::to_string(expect_rows) + "-row expert product");
@@ -204,7 +208,9 @@ int main(int argc, char** argv) {
                                      " bytes, the recording's index asks for " + std::to_string(want_bs));
 
         testing::RuntimeLock model_lock("nano-model.lock", model_lock_fd);   // before the model is mapped
-        testing::require_floor(nullptr, 64ull << 20, "before the run");
+        // Hold one up/down pair of banks for the selected IDs only. Include raw captures, masks and codes.
+        const uint64_t scratch = (64ull << 20) + uint64_t(max_rows) * kUsed * (2 * kMatrixBytes + (192ull << 10));
+        testing::require_floor(nullptr, scratch + kDefaultReserve - testing::kFloor, "at admission (12 GiB reserve)");
         Model model(model_path);
         std::vector<std::string> order;   // bank names of one decode, in the graph's order
         for (const Block& bl : model.blocks())
@@ -224,6 +230,18 @@ int main(int argc, char** argv) {
         }
 #endif
         Counts up_host, up3_host, act_skip, act_full, down_cm, down_rm, up_card, code_card, down_card;
+        Counts plain_up, plain_codes, plain_down, dense_down;
+        const auto plain = cpu::Options::plain_avx2();
+        cpu::Options dense;
+        dense.down = cpu::Down::RmDense;
+        cpu::CpuExperts host(0, true);  // no spinning workers during disk reads
+        const Placement all_host = Placement::all_host(28);
+        Placement half(28);
+        for (int i = 0; i < 28; ++i)
+            for (int e = 0; e < kExperts; ++e) half.set(i, e, make_home(Place::Half, e));
+        std::map<int32_t, std::vector<uint8_t>> up_mats;
+        std::vector<BlockQ8> latent;
+        std::vector<int32_t> up_ids;
         std::set<int> high;
         bool seen255 = false, seen256 = false, seen511 = false;
         long n = 0;
@@ -240,7 +258,7 @@ int main(int argc, char** argv) {
             check_shape(r.h, g.rows);
             if (!read_header(fb, b.h)) throw std::runtime_error("the block-sum answer ends early");
             if (std::memcmp(&r.h, &b.h, sizeof r.h) != 0) throw std::runtime_error("record " + std::to_string(n) + ": headers differ");
-            if (n % 56 == 0) testing::require_floor(&model, uint64_t(g.rows) * kUsed * (3 * kMatrixBytes / 2 + 64 * 1024), "before a decode");
+            if (n % 56 == 0) testing::require_floor(&model, scratch, "before a decode");
             read_body(fr, r, true);
             read_body(fb, b, false);
             if (n % 56 == 55 && uint64_t(std::ftell(fr)) != g.end)
@@ -321,12 +339,16 @@ int main(int argc, char** argv) {
                     }
                 }
 #endif
+                up_ids = r.ids;
+                up_mats = std::move(mats);
+                latent = std::move(x);
             } else {
                 std::string want = prev_up_bank;
                 const auto pos = want.find("ffn_up_exps");
                 if (pos == std::string::npos || want.replace(pos, 11, "ffn_down_exps") != r.h.weight)
                     throw std::runtime_error("record " + std::to_string(n) + ": a down product without its up product before it");
                 if (prev_plain_up.size() != r.in.size()) throw std::runtime_error("activation shapes differ");
+                if (up_ids != r.ids) throw std::runtime_error("up and down picks differ at record " + std::to_string(n));
                 std::vector<float> a = prev_plain_up, f = prev_plain_up;
                 cpu::activate<cpu::Act::Skip>(a.data(), int(a.size()));
                 cpu::activate<cpu::Act::Full>(f.data(), int(f.size()));
@@ -339,6 +361,24 @@ int main(int argc, char** argv) {
                         const size_t p = size_t(t) * kUsed + size_t(k);
                         cpu::quantize_q8_0(input(t, k), codes.data() + p * kHidBlocks, nz.data() + p * kHidBlocks, kHidBlocks);
                     }
+                const int block = int(n % 56) / 2;
+                HostTier tier(28);
+                for (const auto& [e, m] : mats) {
+                    tier.up[tier.at(block, e)] = up_mats.at(e).data();
+                    tier.down_rm[tier.at(block, e)] = m.data();
+                }
+                std::vector<float> raw(prev_plain_up.size()), result(r.out.size());
+                std::vector<BlockQ8> hid(codes.size());
+                host.run(assign(all_host, block, r.ids.data(), rows), tier, block, rows, latent.data(), nullptr,
+                         result.data(), hid.data(), plain, raw.data());
+                plain_up.add(raw.data(), prev_plain_up.data(), raw.size());
+                plain_codes.add(hid.data(), codes.data(), size_t(pairs) * kHidCodeBytes / 4);
+                plain_down.add(result.data(), r.out.data(), result.size());
+                // The independent block-sum down answer consumes the recording's plain activation.
+                host.run(assign(half, block, r.ids.data(), rows), tier, block, rows, nullptr, codes.data(),
+                         result.data(), nullptr, dense);
+                dense_down.add(result.data(), b.out.data(), result.size());
+                up_mats.clear();
                 std::vector<float> o(kIn);
                 for (int p = 0; p < pairs; ++p) {
                     const auto& m = mats[r.ids[size_t(p)]];
@@ -379,6 +419,10 @@ int main(int argc, char** argv) {
         ok &= line("activation, tanh everywhere", act_full);
         ok &= line("down, column-major sparse", down_cm);
         ok &= line("down, row-major dense", down_rm);
+        ok &= line("executor plain AVX2 up", plain_up);
+        ok &= line("executor plain hidden codes (words)", plain_codes);
+        ok &= line("executor plain AVX2 down", plain_down);
+        ok &= line("executor RmDense block-sum down", dense_down);
         if (card_dev >= 0) {
             std::printf("  card: device %d as place Card%d\n", card_dev, card_place);
             ok &= line("card up sums", up_card);
