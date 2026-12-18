@@ -127,6 +127,17 @@ class Inkling(Disk):
 
 
 class Hy4(Disk):
+    def test_last_directory_and_budget_are_effective_to_the_byte(self):
+        unused = self.tmp / "unused"
+        untouched = self.file(unused, HY4_A, 3 * GIB)
+        self.file(self.root / "ink", INK_A, GIB + 1)
+        args = ["--conversation-cache-dir", str(unused), "--conversation-cache-gib", "0.5",
+                "--conversation-cache-dir", str(self.tmp / "actual"), "--conversation-cache-gib", "40"]
+        out = self.bound({cd.KEY: 2}, args, "hy4")
+        self.assertTrue(untouched.exists())
+        self.assertEqual(out[:-1], args[:-1])
+        self.assertEqual(int(float(out[-1]) * GIB), GIB - 1)
+
     def test_relative_cache_directory_uses_the_engine_working_directory(self):
         cwd = self.tmp / "engine"
         parked = self.file(cwd / "cache", HY4_A, 2 * GIB)

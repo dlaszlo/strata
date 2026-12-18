@@ -112,10 +112,14 @@ def room(cap: int, own: Path | None, environ=None, say=None) -> int:
     return max(0, cap - others)
 
 
+def _value_index(args: list, flag: str) -> int | None:
+    # The native parsers assign on every occurrence. The last one wins.
+    return next((i + 1 for i in range(len(args) - 2, -1, -1) if args[i] == flag), None)
+
+
 def _value(args: list, flag: str):
-    if flag in args[:-1]:
-        return str(args[args.index(flag) + 1])
-    return None
+    i = _value_index(args, flag)
+    return str(args[i]) if i is not None else None
 
 
 def _without(args: list, flags: tuple) -> list:
@@ -130,9 +134,9 @@ def _without(args: list, flags: tuple) -> list:
 
 
 def _set(args: list, flag: str, value: str) -> list:
-    if flag in args[:-1]:
-        i = args.index(flag)
-        return args[:i + 1] + [value] + args[i + 2:]
+    i = _value_index(args, flag)
+    if i is not None:
+        return args[:i] + [value] + args[i + 1:]
     return args + [flag, value]
 
 
@@ -173,7 +177,10 @@ def bound(cfg: dict, args: list, exe: str | None, *, kind: str, announce: bool =
             if say:
                 say(f"conversation cache on disk: up to {left / (1 << 30):.2f} GB for this model (\"{KEY}\" {cap / (1 << 30):g} GB "
                     "across models)")
-            return _set(args, flag, f"{left / unit:.3f}")
+            # Both readers convert GiB back to bytes. Rounding to 0.001 GiB
+            # can grant more bytes than remain in the shared budget.
+            value = str(left / unit) if left % unit else f"{left // unit}.000"
+            return _set(args, flag, value)
         return args
     if kind == "strata" and _engine_takes(exe, "--conversation-spill-mib"):
         own_v = _value(args, "--conversation-spill-mib")
