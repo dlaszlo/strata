@@ -1176,7 +1176,10 @@ public:
         }
         return fr >= need_free;
     }
-    double t_cpu_wait = 0;  // host time spent waiting for the CPU experts after the GPU work was queued (layer sum)
+    double t_cpu_wait = 0;  // decode: host time from ev_hyb through the entire miss handler (layer sum)
+    double t_route_sync = 0;  // wait for host inputs and routes to become visible
+    double t_pool_join = 0;   // only the blocking part of cpu.wait(), excluding overlapped work
+    double t_slot_sync = 0;   // wait before reusing a PCIe scratch buffer
     // routed (row, expert) pairs of the layers that went through run_hybrid_miss_layer, by where the expert was computed; serve prints the decode part per request
     uint64_t pairs_vram = 0, pairs_peer = 0, pairs_pcie = 0, pairs_cpu = 0, pairs_cold = 0;
     uint64_t small_steps = 0, small_rows = 0;  // forward_chunk calls with T <= 8 (decode and verify steps) and their rows
@@ -2493,7 +2496,9 @@ public:
             const int b = ml % pf_nbuf;
             buf_used = b;
             if (ev_pf_done_set[b]) {
+                const double t_slot = now_s();
                 HCK(hipEventSynchronize(ev_pf_done[b]));
+                t_slot_sync += now_s() - t_slot;
                 ev_pf_done_set[b] = false;
             }
             // Sort GPU-bound experts by host address for sequential DDR5 reads & coalesced PCIe DMA runs
@@ -2597,10 +2602,11 @@ public:
             ev_pf_done_set[buf_used] = true;
         }
         if (n_cpu_pairs > 0) {
-            const double t_cw0 = want_cal ? now_s() : 0.0;
+            const double t_cw0 = now_s();
             cpu.wait();
+            const double t_cw1 = now_s();
+            t_pool_join += t_cw1 - t_cw0;
             if (want_cal && n_cpu_tier2 > 0) {
-                const double t_cw1 = now_s();
                 const double wait_ms = (t_cw1 - t_cw0) * 1000.0;
                 const double total_ms = (t_cw1 - t_cpu_sub) * 1000.0;
                 const double cpu_ms = (wait_ms > 0.015) ? total_ms : (0.75 * total_ms);
@@ -2932,6 +2938,7 @@ public:
         lin(pm + ".shared_experts.down_proj.weight", H1, F3s, T);  // [T][3072]
         double t0 = now_s();
         HCK(hipEventSynchronize(ev_hyb));
+        t_route_sync += now_s() - t0;
         const float* hz_p = use_pack ? reinterpret_cast<const float*>(h_hyb_pack) : h_z;
         const int32_t* hidx_p = use_pack ? reinterpret_cast<const int32_t*>(h_hyb_pack + (size_t)T * 1536) : h_idx;
         const float* hw_p = use_pack ? reinterpret_cast<const float*>(h_hyb_pack + (size_t)T * 1552) : h_w;
@@ -3636,6 +3643,7 @@ public:
                 HCK(hipGraphLaunch(ent->g_gpuexp[il - 1], st));
                 double t0 = now_s();
                 HCK(hipEventSynchronize(ev_hyb));
+                t_route_sync += now_s() - t0;
                 run_hybrid_miss_layer(il - 1, T, hz_p, hidx_p, hw_p);
                 t_cpu_wait += now_s() - t0;
 #if HY4_CUDA || HY4_HIP_PEERS
