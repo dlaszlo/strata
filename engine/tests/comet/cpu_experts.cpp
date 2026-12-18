@@ -64,12 +64,12 @@ bool grouped(const Bytes& up, const Bytes& down, int type, const float* latent, 
     if (cache.use_for_draft()) return false;
     int step = 0;
     bool tested_five = false;
-    for (int count : {1, 1, 1, 1, 1, 1, 1, 1, 1, 4, n, 4, 3, 2, 6, 5, 5, 1}) {
+    for (int count : {1, 1, 1, 1, 1, 1, 1, 1, 1, 4, n, 4, 3, 2, 9, 8, 7, 6, 5, 5, 1}) {
         if (step == 2) cache.allow_pack(true);
         if (step == 10) cache.allow_pack(false);
         ++step;
         // Preserve GPU-owned slots, including a token with no CPU work.
-        // Check full five- and six-row reductions before masking any IDs.
+        // Check all verification widths before masking any IDs.
         if (count == 5 && tested_five) {
             for (int i = 0; i < count*22; ++i)
                 if (i/22 == 2 || i%3 == 0) ids[i] = -1;

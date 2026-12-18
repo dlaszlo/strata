@@ -80,7 +80,7 @@ inline void run(Handle& handle,Workspace* w,float* state,const float* z,const fl
     constexpr int slice=mamba_detail::slice;
     mamba_detail::convolve_rows<<<dim3(40,(n+slice-1)/slice),256,0,stream>>>(
         history,z,conv,bias,xbc,n);
-    mamba_detail::prepare<<<(n+1)/2,256,0,stream>>>(history,z,dt_bias,a,all_steps,n,nullptr);
+    mamba_detail::prepare<<<(n+1)/2,256,0,stream>>>(history,z,dt_bias,a,all_steps,n,nullptr,0,history);
 
     // Every matrix below uses column-major BLAS layout. Batch strides
     // are in elements. Only the linear activation products use FP16 inputs.

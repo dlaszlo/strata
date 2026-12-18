@@ -38,6 +38,11 @@ if(STRATA_BUILD_TESTS)
 endif()
 
 if(STRATA_BUILD_TESTS)
+  add_executable(comet-mamba-batch ../../tests/comet/mamba_batch.cu)
+  set_target_properties(comet-mamba-batch PROPERTIES CUDA_STANDARD 20)
+  target_include_directories(comet-mamba-batch PRIVATE .)
+  target_compile_options(comet-mamba-batch PRIVATE --use_fast_math)
+
   add_executable(comet-rollback ../../tests/comet/rollback.cu placement.cu)
   set_target_properties(comet-rollback PROPERTIES CUDA_STANDARD 20)
   target_include_directories(comet-rollback PRIVATE . ../../include)

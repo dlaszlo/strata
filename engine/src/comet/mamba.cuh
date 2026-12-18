@@ -3,6 +3,13 @@
 
 namespace strata::comet {
 constexpr int state_size = 8192*128 + 3*10240;
+constexpr int mamba_projection = 18560;
+
+// A rejection can follow at most depth-1 accepted proposals. Keep the
+// state after the seed plus the projected inputs of that prefix.
+constexpr size_t replay_floats(int depth) {
+    return state_size + size_t(depth-1)*mamba_projection;
+}
 
 // Match the reference vectorized reduction. A block covers a single RMS group.
 __global__ void rms(const float* x, const float* w, float* out, int stride=0) {
@@ -99,23 +106,24 @@ static __global__ void convolve_rows(const float* history, const float* z, const
 // Compute the time step and decay just once per head per row. The first
 // 40 blocks also update the history, including tiles shorter than three.
 static __global__ void prepare(float* history, const float* z, const float* dt_bias,
-                               const float* a, float2* steps, int n, float* snapshots) {
+                               const float* a, float2* steps, int n, float* snapshots, int keep,
+                               const float* prior) {
     const int i=blockIdx.x*256+threadIdx.x;
     if (i<10240) {
         // Keep the original three convolution rows available until the
         // earlier speculative boundaries have been materialized.
-        if (snapshots) for (int end=1;end<n;end++) {
+        for (int end=1;end<=keep;end++) {
             auto* dst=snapshots+(end-1)*state_size+8192*128;
 #pragma unroll
             for (int j=0;j<3;j++) {
                 const int t=end-3+j;
-                dst[j*10240+i]=t<0 ? history[(t+3)*10240+i] : z[t*18560+8192+i];
+                dst[j*10240+i]=t<0 ? prior[(t+3)*10240+i] : z[t*18560+8192+i];
             }
         }
 #pragma unroll
         for (int j=0;j<3;j++) {
             const int t=n-3+j;
-            history[j*10240+i]=t<0 ? history[(t+3)*10240+i] : z[t*18560+8192+i];
+            history[j*10240+i]=t<0 ? prior[(t+3)*10240+i] : z[t*18560+8192+i];
         }
     }
     if (i<n*128) {
@@ -130,17 +138,20 @@ static __global__ void prepare(float* history, const float* z, const float* dt_b
 // 128-element state vectors distributed across lanes for the entire tile.
 // Only the first and last states cross device memory. Time order and the
 // four-term lane reductions stay identical to the single-token scan.
+template<bool Restore=false>
 static __global__ void scan_rows(float* __restrict__ state, const float2* __restrict__ steps,
                                  const float* __restrict__ xbc, const float* d,
-                                 float* __restrict__ y, int n, float* __restrict__ snapshots) {
+                                 float* __restrict__ y, int n, float* __restrict__ snapshots, int keep,
+                                 const float* seed) {
     const int i=2*(blockIdx.x*8+threadIdx.x/32), lane=threadIdx.x%32;
     const int head=i/64;
-    const float skip=d[head];
+    const float skip=Restore ? 0.f : d[head];
+    const float* input=Restore ? seed : state;
     float u[4], v[4];
 #pragma unroll
     for (int j=0;j<4;j++) {
-        u[j]=state[128*i+lane+32*j];
-        v[j]=state[128*(i+1)+lane+32*j];
+        u[j]=input[128*i+lane+32*j];
+        v[j]=input[128*(i+1)+lane+32*j];
     }
     for (int t=0;t<n;t++) {
         const float2 step=steps[t*128+head];
@@ -154,13 +165,15 @@ static __global__ void scan_rows(float* __restrict__ state, const float2* __rest
             const int k=lane+32*j;
             u[j]=__fmaf_rn(b[k],du,__fmul_rn(u[j],step.y));
             v[j]=__fmaf_rn(b[k],dv,__fmul_rn(v[j],step.y));
-            if (snapshots && t+1<n) {
+            if constexpr (Restore) continue;
+            if (t<keep) {
                 snapshots[t*state_size+128*i+k]=u[j];
                 snapshots[t*state_size+128*(i+1)+k]=v[j];
             }
             su+=u[j]*b[k+1024];
             sv+=v[j]*b[k+1024];
         }
+        if constexpr (Restore) continue;
         su=dense_detail::warp_sum(su);
         sv=dense_detail::warp_sum(sv);
         if (!lane) reinterpret_cast<float2*>(y+t*8192)[i/2]=
@@ -174,20 +187,43 @@ static __global__ void scan_rows(float* __restrict__ state, const float2* __rest
 }
 } // namespace mamba_detail
 
+// Read the saved boundary in place and write the committed state once.
+// Replay needs neither output reductions nor the gate and RMS kernels.
+inline void replay_mamba(float* state,const float* seed,const float* conv,const float* bias,
+                         const float* dt_bias,const float* a,float* xbc,float* scratch,
+                         int n,cudaStream_t stream) {
+    if (n<1 || n>mamba_detail::slice) throw std::invalid_argument("invalid Comet replay prefix");
+    const auto* z=seed+state_size;
+    const auto* prior=seed+8192*128;
+    auto* steps=reinterpret_cast<float2*>(scratch);
+    mamba_detail::convolve_rows<<<40,256,0,stream>>>(prior,z,conv,bias,xbc,n);
+    mamba_detail::prepare<<<40,256,0,stream>>>(state+8192*128,z,dt_bias,a,steps,n,nullptr,0,prior);
+    mamba_detail::scan_rows<true><<<512,256,0,stream>>>(state,steps,xbc,nullptr,nullptr,n,nullptr,0,seed);
+}
+
 // The caller supplies contiguous z, xbc, y and
 // normalized matrices with respectively 18560, 10240, 8192 and 8192
 // columns. The beginning of normalized holds steps until scan_rows returns.
 inline void mamba_batch(float* state,const float* z,const float* conv,const float* bias,
                         const float* dt_bias,const float* a,const float* d,const float* group_norm,
-                        float* xbc,float* y,float* normalized,int n,cudaStream_t stream,float* snapshots=nullptr) {
+                        float* xbc,float* y,float* normalized,int n,cudaStream_t stream,float* snapshots=nullptr,
+                        bool replay=false) {
     if (n<1 || n>2048) throw std::invalid_argument("invalid Comet Mamba batch");
     float* history=state+8192*128;
     auto* steps=reinterpret_cast<float2*>(normalized);
+    const int keep=snapshots ? (replay && n>1 ? 1 : n-1) : 0;
+    if (snapshots && replay && n>2) {
+        // The last proposal never needs a rollback snapshot. Copy before
+        // reusing z for the output projection, in the same stream.
+        const auto err=cudaMemcpyAsync(snapshots+state_size,z+mamba_projection,
+            size_t(n-2)*mamba_projection*sizeof(float),cudaMemcpyDeviceToDevice,stream);
+        if (err!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(err));
+    }
     constexpr int slice=mamba_detail::slice;
     mamba_detail::convolve_rows<<<dim3(40,(n+slice-1)/slice),256,0,stream>>>(
         history,z,conv,bias,xbc,n);
-    mamba_detail::prepare<<<n<80 ? 40 : (n+1)/2,256,0,stream>>>(history,z,dt_bias,a,steps,n,snapshots);
-    mamba_detail::scan_rows<<<512,256,0,stream>>>(state,steps,xbc,d,y,n,snapshots);
+    mamba_detail::prepare<<<n<80 ? 40 : (n+1)/2,256,0,stream>>>(history,z,dt_bias,a,steps,n,snapshots,keep,history);
+    mamba_detail::scan_rows<<<512,256,0,stream>>>(state,steps,xbc,d,y,n,snapshots,keep,nullptr);
     gate<<<dim3(32,n),256,0,stream>>>(z,y);
     rms<<<dim3(8,n),256,0,stream>>>(y,group_norm,normalized);
 }

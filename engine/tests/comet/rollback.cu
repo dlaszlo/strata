@@ -6,7 +6,7 @@
 int main(int argc,char** argv) try {
     using namespace strata::comet;
     Options opts(argc,argv);
-    if (opts.mtp<3 || opts.ctx<12) throw std::invalid_argument("use --mtp 3..5 --tokens 3149");
+    if (opts.mtp<2 || opts.ctx<7+opts.mtp) throw std::invalid_argument("need at least two drafts and room for correction");
     Engine engine(opts);
     if (opts.prompt.span) {
         // Simulate cancellation after the residual area has been overwritten.

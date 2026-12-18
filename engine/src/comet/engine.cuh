@@ -32,6 +32,8 @@ struct Arena {
 };
 
 struct Options {
+    static constexpr int max_replay_depth=8;
+    bool mtp_replay=false;
     bool server=false, time_decode=false, hold=false, auto_depth=false;
     std::string model, trace, routes, profile;
     PromptOptions prompt;
@@ -70,6 +72,7 @@ struct Options {
             else if (key=="--reuse") reuse=number(val);
             else if (key=="--kv-lend") kv_lend=number(val);
             else if (key=="--mtp") mtp=number(val);
+            else if (key=="--mtp-replay") mtp_replay=toggle();
             else if (key=="--mtp-auto") auto_depth=toggle();
             else if (key=="--batch-verify") batch_verify=number(val);
             else if (key=="--warm-map") warm=number(val);
@@ -97,7 +100,9 @@ struct Options {
             throw std::invalid_argument("route output aliases an input file");
         if (time_decode && !server) throw std::invalid_argument("--time-decode needs --serve");
         if (hold && !server) throw std::invalid_argument("--hold needs --serve");
-        if (auto_depth && (!server || mtp<2))
+        if (mtp_replay && (!batch_verify || mtp<2 || mtp>max_replay_depth))
+            throw std::invalid_argument("--mtp-replay needs --batch-verify 1 and --mtp 2..8");
+        if (auto_depth && (!server || mtp<2 || mtp>5))
             throw std::invalid_argument("--mtp-auto needs --serve and --mtp 2..5");
         if (adapt>32 || (adapt && (!server || !cache_mib)))
             throw std::invalid_argument("--adapt needs 0..32, --serve and a primary cache");
@@ -119,7 +124,7 @@ struct Options {
                                         "at most 131072 rows, enough primary cache and no traces");
         if (kv_lend>1 || (kv_lend && cache_mib<4))
             throw std::invalid_argument("--kv-lend needs 0 or 1 and at least 4 MiB primary cache when enabled");
-        if (reuse>1 || mtp>5 || tile<1 || tile>16 || model.empty() || ctx<1 || ctx>262144 || (server!=tokens.empty()) || generate<1 ||
+        if (reuse>1 || (!mtp_replay && mtp>5) || tile<1 || tile>16 || model.empty() || ctx<1 || ctx>262144 || (server!=tokens.empty()) || generate<1 ||
             tokens.size()+size_t(generate)-1>size_t(ctx))
             throw std::runtime_error("usage: strata-comet --model FILE (--serve | --tokens ID,...) [--generate N] [--trace DIR]");
     }
@@ -140,7 +145,9 @@ struct Engine {
     bool valid=false, boundary_valid=false;
     float* previous=arena.allocate(4096*4);
     float* chain=arena.allocate(4096*4);
-    std::array<int,6> verify{};
+    static_assert(Options::max_replay_depth+1<=limit);
+    static_assert(Options::max_replay_depth-1<=mamba_detail::slice);
+    std::array<int,Options::max_replay_depth+1> verify{};
     int offered=0, consumed=0;
     int accepted=0, rejected=0, proposed=0;
     struct DraftWindow {
@@ -213,7 +220,10 @@ struct Engine {
             if (kind==Kind::Mamba) {
                 state[i]=arena.allocate(state_size*4);
                 if (o.server && o.reuse) boundary[i]=arena.allocate(state_size*4);
-                if (o.mtp) snapshot[i]=arena.allocate(o.mtp*state_size*4);
+                if (o.mtp) {
+                    const size_t floats=o.mtp_replay ? replay_floats(o.mtp) : o.mtp*state_size;
+                    snapshot[i]=arena.allocate(floats*sizeof(float));
+                }
             }
             if (kind==Kind::Attention) cache[i]=arena.allocate(kv_bytes(opts.ctx,false));
         }
@@ -325,6 +335,8 @@ struct Engine {
     // One layer at a time. State and attention advance in token order,
     // while repeated expert requests can share the same packed rows.
     void forward(const int* tokens,int n,bool last_only=false,bool tentative=false) {
+        if (tentative && opts.mtp_replay && n>1)
+            throw std::logic_error("compact snapshots require batched verification");
         if (n<1 || n>limit || pos+n>opts.ctx) throw std::out_of_range("invalid context tile");
         // Include speculative rows before the first append or expert lookup.
         if (opts.kv_lend) placement->reserve_kv(kv_bytes(pos+n,false)/2);
@@ -397,8 +409,20 @@ struct Engine {
     }
     void discard_tentative() {
         if (consumed<offered) {
-            for (int i=0;i<88;i++)
-                if (state[i]) copy(state[i],snapshot[i]+consumed*state_size,state_size);
+            for (int i=0;i<88;i++) {
+                if (!state[i]) continue;
+                if (!opts.mtp_replay || !consumed) {
+                    copy(state[i],snapshot[i]+consumed*state_size,state_size);
+                } else {
+                    // Replay only accepted rows from the seed boundary.
+                    // Projection inputs are per layer. No expert, router,
+                    // logits, attention history or position is recomputed.
+                    const auto& b=model.blocks[i];
+                    replay_mamba(state[i],snapshot[i],b.conv.device,b.bias.device,
+                                 b.dt.device,b.a.device,wide->mixed,wide->tmp,consumed,nullptr);
+                    check(cudaGetLastError());
+                }
+            }
         }
         consumed=offered=0;
     }

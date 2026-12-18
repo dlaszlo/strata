@@ -39,12 +39,20 @@ struct PromptBatch {
         auto rows=[&](size_t cols){ return arena.allocate(n*cols*sizeof(float)); };
         if (opts.ssd) ssd=std::make_unique<ssd_detail::Handle>();
         x=rows(4096);
-        norm=rows(4096);
-        proj=rows(18560);
+        // The recurrent scan starts after b.in consumes norm on the same
+        // stream. Small SSD tiles may need more than the RMS output size.
+        const size_t norm_bytes=size_t(n)*4096*sizeof(float);
+        norm=arena.allocate(opts.ssd && n>=256 ?
+                            std::max(norm_bytes,sizeof(ssd_detail::Workspace)) : norm_bytes);
+        // The router and shared projections finish before the expert jobs
+        // write raw. Their streams join before combine reads raw, and only
+        // then does the expansion write proj. Mamba needs both slices live.
+        constexpr int projection=18560, temporary=8192;
+        static_assert(22*1024 <= projection+temporary);
+        raw=proj=rows(projection+temporary);
+        tmp=proj+size_t(n)*projection;
         mixed=rows(10240);
         y=rows(8192);
-        tmp=rows(8192);
-        raw=rows(22*1024);
         if (opts.dense) bounds=reinterpret_cast<int*>(arena.allocate(2*sizeof(int)));
         scratch=arena.allocate(opts.dense ? prompt_detail::pg::q8_bytes(n,8192) :
                               size_t(n)*8192/32*sizeof(dense_detail::Activation));
@@ -139,13 +147,12 @@ struct PromptBatch {
             project(b.in,n,norm,proj);
             timing.boundary(PromptTiming::Scan);
             if (ssd && !verify && n>=256) {
-                // The expert output buffer is idle in recurrent layers.
-                ssd_detail::run(*ssd,reinterpret_cast<ssd_detail::Workspace*>(raw),e.state[i],
+                ssd_detail::run(*ssd,reinterpret_cast<ssd_detail::Workspace*>(norm),e.state[i],
                     proj,b.conv.device,b.bias.device,b.dt.device,b.a.device,b.d.device,
                     b.group.device,mixed,y,tmp,n,nullptr);
             } else {
                 mamba_batch(e.state[i],proj,b.conv.device,b.bias.device,b.dt.device,b.a.device,b.d.device,
-                            b.group.device,mixed,y,tmp,n,nullptr,verify ? e.snapshot[i] : nullptr);
+                    b.group.device,mixed,y,tmp,n,nullptr,verify ? e.snapshot[i] : nullptr,e.opts.mtp_replay);
             }
             timing.boundary(PromptTiming::Dense);
             project(b.out,n,tmp,proj);

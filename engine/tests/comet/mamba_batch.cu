@@ -40,6 +40,27 @@ void run() {
         exact("normalized",norm,bn,n*8192);
         std::printf("Mamba %d rows exact\n",n);
     }
+    // Start from a nonzero history. Every possible rejection must produce
+    // the same scan and three convolution rows as full snapshot storage.
+    Buffer full(8*state_size), compact(replay_floats(8)), restored(state_size);
+    for (int depth=1;depth<=8;++depth) {
+        const int n=depth+1;
+        mamba_batch(state.p,z.p,conv.p,bias.p,dt_bias.p,a.p,d.p,group.p,
+                    xbc.p,y.p,norm.p,n,stream,full.p);
+        mamba_batch(batched.p,z.p,conv.p,bias.p,dt_bias.p,a.p,d.p,group.p,
+                    bx.p,by.p,bn.p,n,stream,compact.p,true);
+        check(cudaStreamSynchronize(stream));
+        exact("all accepted",state,batched,state_size);
+        exact("verification output",norm,bn,n*8192);
+        for (int used=0;used<depth;++used) {
+            if (used) replay_mamba(restored.p,compact.p,conv.p,bias.p,dt_bias.p,a.p,bx.p,bn.p,used,stream);
+            else check(cudaMemcpyAsync(restored.p,compact.p,state_size*sizeof(float),cudaMemcpyDeviceToDevice,stream));
+            check(cudaMemcpyAsync(saved.p,full.p+used*state_size,state_size*sizeof(float),cudaMemcpyDeviceToDevice,stream));
+            check(cudaStreamSynchronize(stream));
+            exact("replayed boundary",saved,restored,state_size);
+        }
+        std::printf("Mamba replay depth %d exact\n",depth);
+    }
     check(cudaStreamDestroy(stream));
 }
 } // namespace
