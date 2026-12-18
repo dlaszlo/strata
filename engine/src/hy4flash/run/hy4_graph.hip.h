@@ -728,6 +728,85 @@ public:
         }
         return &pf_groups[lo][k - pf_layer_first[lo]];
     }
+    // The batches of a gathered prefill chunk (pf_use_gather) at MoE layer ml: the host RAM experts the chunk routes (ecnt[e] > 0) and the card
+    // does not hold, in host address order, cut at pf_cap bytes. batch_eo[bi] lists (expert, offset in the batch). Batch 0 also runs every
+    // expert on the card and writes zout_f; each later batch adds into it, so the cut decides the order of the sums: every path that runs a
+    // gathered chunk takes its batches from here.
+    void pf_gather_batches(int ml, const int* ecnt, std::vector<PfGroup>& gbatches, std::vector<std::vector<std::pair<int, size_t>>>& batch_eo) {
+        auto al = [](size_t x) { return (x + 4095) & ~(size_t)4095; };
+        std::vector<std::pair<const uint8_t*, int>> need;
+        need.reserve(256);
+        for (int e = 0; e < 512; ++e) {
+            if (ecnt[e] > 0 && g.experts[ml * 512 + e].tier == 2 && !vram_flag[ml * 512 + e] && cpu.resident(ml, e)) {
+                CpuExpertView vw = cpu.view(ml, e);
+                if (vw.body) need.push_back({vw.body, e});
+            }
+        }
+        std::sort(need.begin(), need.end());  // sequential DDR5 address order + coalesced runs
+        gbatches.clear();
+        batch_eo.clear();
+        gbatches.emplace_back();
+        batch_eo.emplace_back();
+        size_t cur_off = 0;
+        for (const auto& pe : need) {
+            CpuExpertView vw = cpu.view(ml, pe.second);
+            const size_t sz = al(vw.body_bytes);
+            if (cur_off + sz > pf_cap && cur_off > 0) {
+                gbatches.back().total_bytes = cur_off;
+                gbatches.emplace_back();
+                batch_eo.emplace_back();
+                cur_off = 0;
+            }
+            PfGroup& G = gbatches.back();
+            if (!G.runs.empty() && G.runs.back().host + G.runs.back().bytes == pe.first) G.runs.back().bytes += sz;
+            else G.runs.push_back({pe.first, cur_off, sz});
+            batch_eo.back().push_back({pe.second, cur_off});
+            cur_off += sz;
+        }
+        gbatches.back().total_bytes = cur_off;
+    }
+    // The cold batches of a gathered chunk at MoE layer ml (cold experts computed on the card): the cold experts it routes in file order, at most
+    // pf_cap bytes each. cold_eo[cb] lists (expert, offset in the batch), cold_bytes[cb] the batch size. With cold_rd, the file ranges that read
+    // batch cb into h_bounce[cb % nhb] (adjacent bodies in one range). They run after the arena batches, each adding into zout_f.
+    void pf_cold_batches(int ml, const int* ecnt, std::vector<std::vector<std::pair<int, size_t>>>& cold_eo, std::vector<size_t>& cold_bytes,
+                         std::vector<std::vector<CpuExperts::FileRange>>* cold_rd) {
+        auto al = [](size_t x) { return (x + 4095) & ~(size_t)4095; };
+        const int nhb = h_bounce[1] ? 2 : 1;
+        cold_eo.clear();
+        cold_bytes.clear();
+        if (cold_rd) cold_rd->clear();
+        std::vector<std::pair<uint64_t, int>> cn;
+        for (int e = 0; e < 512; ++e) {
+            uint64_t fo = 0;
+            uint32_t bb = 0;
+            if (ecnt[e] > 0 && cold_flag[(size_t)ml * 512 + e] && cpu.cold_span(ml, e, fo, bb)) cn.push_back({fo, e});
+        }
+        std::sort(cn.begin(), cn.end());
+        size_t off = 0;
+        for (const auto& ce : cn) {
+            uint64_t fo = 0;
+            uint32_t bb = 0;
+            (void)cpu.cold_span(ml, ce.second, fo, bb);
+            const size_t sz = al(bb);
+            if (cold_eo.empty() || (off + sz > pf_cap && off > 0)) {
+                if (!cold_eo.empty()) cold_bytes.push_back(off);
+                cold_eo.emplace_back();
+                if (cold_rd) cold_rd->emplace_back();
+                off = 0;
+            }
+            if (cold_rd) {
+                uint8_t* dst = h_bounce[(cold_eo.size() - 1) % nhb] + off;
+                auto& rd = cold_rd->back();
+                if (!rd.empty() && rd.back().off + rd.back().len == fo) rd.back().len += sz;
+                else rd.push_back({fo, dst, sz});
+            }
+            cold_eo.back().push_back({ce.second, off});
+            off += sz;
+            pf_cold_gpu_bytes += bb;
+        }
+        if (!cold_eo.empty()) cold_bytes.push_back(off);
+        pf_cold_gpu_experts += cn.size();
+    }
 
     // ---- Adaptive Per-Layer VRAM Expert Cache (online decayed LFU + 4-slot async st2 promotion ring) ----
     // Parameters tuned from real 41-layer SQ-64 traces: core_frac=0 (100% dynamic when RAM allows), decay=0.965, max_swaps=2/layer.
@@ -2594,36 +2673,9 @@ public:
                     }
                 }
                 auto al = [](size_t x) { return (x + 4095) & ~(size_t)4095; };
-                std::vector<std::pair<const uint8_t*, int>> need;
-                need.reserve(256);
-                for (int e = 0; e < 512; ++e) {
-                    if (ecnt[e] > 0 && g.experts[ml * 512 + e].tier == 2 && !vram_flag[ml * 512 + e] && cpu.resident(ml, e)) {
-                        CpuExpertView vw = cpu.view(ml, e);
-                        if (vw.body) need.push_back({vw.body, e});
-                    }
-                }
-                std::sort(need.begin(), need.end());  // sequential DDR5 address order + coalesced runs
                 std::vector<PfGroup> gbatches;
                 std::vector<std::vector<std::pair<int, size_t>>> batch_eo;
-                gbatches.emplace_back();
-                batch_eo.emplace_back();
-                size_t cur_off = 0;
-                for (const auto& pe : need) {
-                    CpuExpertView vw = cpu.view(ml, pe.second);
-                    const size_t sz = al(vw.body_bytes);
-                    if (cur_off + sz > pf_cap && cur_off > 0) {
-                        gbatches.back().total_bytes = cur_off;
-                        gbatches.emplace_back();
-                        batch_eo.emplace_back();
-                        cur_off = 0;
-                    }
-                    PfGroup& G = gbatches.back();
-                    if (!G.runs.empty() && G.runs.back().host + G.runs.back().bytes == pe.first) G.runs.back().bytes += sz;
-                    else G.runs.push_back({pe.first, cur_off, sz});
-                    batch_eo.back().push_back({pe.second, cur_off});
-                    cur_off += sz;
-                }
-                gbatches.back().total_bytes = cur_off;
+                pf_gather_batches(ml, ecnt, gbatches, batch_eo);
                 const int nb = (int)gbatches.size();
                 const bool direct = !pf_bounce;
                 // cold batches: active cold experts in file order, at most pf_cap bytes each, read into h_bounce[cb % nhb] (adjacent bodies in one range)
@@ -2633,35 +2685,7 @@ public:
                 std::vector<size_t> cold_bytes;
                 std::vector<int> cold_ticket;
                 if (cold_gpu) {
-                    std::vector<std::pair<uint64_t, int>> cn;
-                    for (int e = 0; e < 512; ++e) {
-                        uint64_t fo = 0;
-                        uint32_t bb = 0;
-                        if (ecnt[e] > 0 && cold_flag[(size_t)ml * 512 + e] && cpu.cold_span(ml, e, fo, bb)) cn.push_back({fo, e});
-                    }
-                    std::sort(cn.begin(), cn.end());
-                    size_t off = 0;
-                    for (const auto& ce : cn) {
-                        uint64_t fo = 0;
-                        uint32_t bb = 0;
-                        (void)cpu.cold_span(ml, ce.second, fo, bb);
-                        const size_t sz = al(bb);
-                        if (cold_eo.empty() || (off + sz > pf_cap && off > 0)) {
-                            if (!cold_eo.empty()) cold_bytes.push_back(off);
-                            cold_eo.emplace_back();
-                            cold_rd.emplace_back();
-                            off = 0;
-                        }
-                        uint8_t* dst = h_bounce[(cold_eo.size() - 1) % nhb] + off;
-                        auto& rd = cold_rd.back();
-                        if (!rd.empty() && rd.back().off + rd.back().len == fo) rd.back().len += sz;
-                        else rd.push_back({fo, dst, sz});
-                        cold_eo.back().push_back({ce.second, off});
-                        off += sz;
-                        pf_cold_gpu_bytes += bb;
-                    }
-                    if (!cold_eo.empty()) cold_bytes.push_back(off);
-                    pf_cold_gpu_experts += cn.size();
+                    pf_cold_batches(ml, ecnt, cold_eo, cold_bytes, &cold_rd);
                     cold_ticket.assign(cold_eo.size(), 0);
                     for (int cb = 0; cb < (int)cold_eo.size() && cb < nhb; ++cb) {  // start the reads now: they overlap the arena batches
                         if (ev_cold_copy_set[cb]) HCK(hipEventSynchronize(ev_cold_copy[cb]));
