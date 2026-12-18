@@ -36,9 +36,10 @@ class Placement {
 public:
     // The model must outlive the placement. Budgets cover resident weights.
     // The optional profile contains one block number and 22 IDs per line.
+    // Optional expert_work supplies 18432 floats per prompt row for the duration of run_prompt.
     Placement(Model&, int cache_mib, int peer_mib, const std::string& profile,
               const std::vector<KvPlane>& planes = {}, int prompt_capacity = 0, bool tensor = false,
-              bool timing = false, bool expert_batch = false);
+              bool timing = false, bool expert_batch = false, float* expert_work = nullptr);
     ~Placement();
 
     // Reload borrowed slots only when all target rows are disposable.

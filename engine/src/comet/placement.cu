@@ -283,10 +283,11 @@ struct PromptWork {
     cudaEvent_t ready = nullptr;
     Job* jobs = nullptr;
     Scratch* work = nullptr;
+    bool owns_work = false;
     std::vector<Job> plan;
     int capacity = 0;
 
-    void allocate(int n,bool timing) {
+    void allocate(int n,bool timing,float* shared) {
         if (n < 1 || n > 2048) throw std::invalid_argument("invalid Comet prefill capacity");
         capacity = n;
         if (timing) {
@@ -296,7 +297,12 @@ struct PromptWork {
         plan.reserve(n * selected);
         check(cudaEventCreateWithFlags(&ready, cudaEventDisableTiming), "create prompt event");
         check(cudaMalloc(&jobs, n*selected*sizeof(Job)), "allocate prompt assignments");
-        check(cudaMalloc(&work, n*sizeof(Scratch)), "allocate prompt scratch");
+        static_assert(sizeof(Scratch) <= (10240+8192)*sizeof(float));
+        if (shared) work = reinterpret_cast<Scratch*>(shared);
+        else {
+            check(cudaMalloc(&work, n*sizeof(Scratch)), "allocate prompt scratch");
+            owns_work = true;
+        }
         for (auto& stage : stages) {
             check(cudaStreamCreateWithFlags(&stage.stream, cudaStreamNonBlocking), "create prompt stream");
             check(cudaMalloc(&stage.weights, chunk*max_body), "allocate prompt staging");
@@ -312,7 +318,7 @@ struct PromptWork {
         drain();
         if (ready) cudaEventDestroy(ready);
         if (jobs) cudaFree(jobs);
-        if (work) cudaFree(work);
+        if (owns_work) cudaFree(work);
     }
     void launch(int type, int first, int last, float* output, cudaStream_t stream) {
         if (last == first) return;
@@ -444,7 +450,7 @@ struct Placement::Impl {
     size_t active = 0;
 
     Impl(Model& model_, int cache_mib, int peer_mib, const std::string& profile,
-         const std::vector<KvPlane>& planes, int prompt_capacity, bool tensor, bool timing, bool expert_batch) : model(model_) {
+         const std::vector<KvPlane>& planes, int prompt_capacity, bool tensor, bool timing, bool expert_batch, float* expert_work) : model(model_) {
         sparse.allow_pack(false);
         Restore restore;
         if (cache_mib < 0 || peer_mib < 0) throw std::invalid_argument("negative Comet cache budget");
@@ -485,10 +491,10 @@ struct Placement::Impl {
             check(cudaSetDevice(0), "select primary for prompt");
             if (tensor) {
                 tensor_prompt = std::make_unique<PromptWork<expert_detail::TensorJob>>();
-                tensor_prompt->allocate(prompt_capacity,timing);
+                tensor_prompt->allocate(prompt_capacity,timing,expert_work);
             } else {
                 prompt = std::make_unique<PromptWork<expert_detail::Job>>();
-                prompt->allocate(prompt_capacity,timing);
+                prompt->allocate(prompt_capacity,timing,expert_work);
             }
         }
 
@@ -772,8 +778,8 @@ struct Placement::Impl {
 };
 
 Placement::Placement(Model& model, int cache_mib, int peer_mib, const std::string& profile,
-                     const std::vector<KvPlane>& planes, int prompt_capacity, bool tensor, bool timing, bool expert_batch)
-    : impl_(std::make_unique<Impl>(model, cache_mib, peer_mib, profile, planes, prompt_capacity, tensor, timing, expert_batch)) {}
+                     const std::vector<KvPlane>& planes, int prompt_capacity, bool tensor, bool timing, bool expert_batch, float* expert_work)
+    : impl_(std::make_unique<Impl>(model, cache_mib, peer_mib, profile, planes, prompt_capacity, tensor, timing, expert_batch, expert_work)) {}
 void Placement::run_prompt(int block, int tokens, const float* latent, int stride, const int* ids, float* outputs) {
     auto& p = *impl_;
     if ((!p.prompt && !p.tensor_prompt) || block<0 || block>=layers || !p.model.blocks[block].up.host)

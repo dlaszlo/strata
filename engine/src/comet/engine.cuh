@@ -72,6 +72,7 @@ struct Options {
             else if (key=="--reuse") reuse=number(val);
             else if (key=="--kv-lend") kv_lend=number(val);
             else if (key=="--mtp") mtp=number(val);
+            else if (key=="--share-expert-work") prompt.share_expert_work=toggle();
             else if (key=="--expert-batch") expert_batch=toggle();
             else if (key=="--mtp-replay") mtp_replay=toggle();
             else if (key=="--mtp-auto") auto_depth=toggle();
@@ -238,7 +239,8 @@ struct Engine {
             planes.push_back({static_cast<unsigned char*>(cache[i])+bytes,bytes});
         }
         if (o.prefill) wide=std::make_unique<PromptBatch>(arena,o.prefill,o.prompt);
-        placement=std::make_unique<Placement>(model,o.cache_mib,o.peer_mib,o.profile,planes,o.prefill,o.prompt.moe,o.prompt.timing,o.expert_batch);
+        placement=std::make_unique<Placement>(model,o.cache_mib,o.peer_mib,o.profile,planes,o.prefill,o.prompt.moe,o.prompt.timing,
+                                               o.expert_batch,wide ? wide->expert_work : nullptr);
         reset();
         if (reader.joinable()) reader.join();
     }
