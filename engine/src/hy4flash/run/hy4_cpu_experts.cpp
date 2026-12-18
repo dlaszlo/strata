@@ -1791,6 +1791,11 @@ struct CpuExperts::Impl {
     bool fast = false;              // kern != 0
     int kern = 0;                   // 0 = library gemm_sk_q8_1, 1 = AVX2 kernel (k2), 2 = AVX-512 kernel (k512); chosen at init
     bool hi = false;                // high-precision activations (STRATA_CPUEXP_ACT=hi / set_hi_activations)
+    // STRATA_HY4_COUNT_COLUMNS=1 (off by default; counting only): groups of four adjacent quantized hidden inputs of the down projection that are
+    // zero in every row that uses the expert in the job (both terms in the high-precision mode), [0] experts used by one row, [1] by several.
+    // A down-matrix layout that skips such groups (Comet's sparse host packing) can save at most this share of the down reads.
+    bool count_cols = false;
+    std::atomic<uint64_t> col_groups[2] = {}, col_zero[2] = {};
     ABuf<float> Y;                  // [P][1536]
     size_t cap_tok = 0;
     std::vector<int> cnt, aoff, act_e, act_o, act_n, pair_tok, posof;
@@ -2608,6 +2613,11 @@ void CpuExperts::Impl::gu_unit(int tid, const Job& J, int a, int b) {
         const uint16_t* h16 = (const uint16_t*)body + b * RB;
         for (int i = 0; i < RB; ++i) sq[i] = fp16_to_fp32(h16[i]);
     }
+    uint32_t col_nz = 0;  // count_cols: bit k = group k (inputs 4k..4k+3 of this block) is nonzero in some row
+    auto note_cols = [&](const BlockQ8_1_G64& q) {
+        for (int k = 0; k < 16; ++k)
+            if (q.qs[4 * k] | q.qs[4 * k + 1] | q.qs[4 * k + 2] | q.qs[4 * k + 3]) col_nz |= 1u << k;
+    };
     const int mgmax = fast ? MGF : MG;
     for (int g0 = 0; g0 < m; g0 += mgmax) {
         const int mg = std::min(mgmax, m - g0);
@@ -2666,9 +2676,11 @@ void CpuExperts::Impl::gu_unit(int tid, const Job& J, int a, int b) {
             if (fast) {
                 BlockQ8_1_G64 blk;
                 quantize_q8_1_g64(h, &blk, 64);
+                if (count_cols) note_cols(blk);
                 if (J.hi) {
                     BlockQ8_1_G64 blk2;
                     residual_blocks(h, &blk, &blk2, 1);
+                    if (count_cols) note_cols(blk2);
                     kern_store_hi(kern, h2A.p + (size_t)(p0 + g0 + i), b, blk, blk2);
                 } else {
                     kern_store(kern, h2A.p + (size_t)(p0 + g0 + i), b, blk);
@@ -2678,9 +2690,20 @@ void CpuExperts::Impl::gu_unit(int tid, const Job& J, int a, int b) {
             {
                 BlockQ8_1_G64* hb = h2q.p + (size_t)(p0 + g0 + i) * NB + b;
                 quantize_q8_1_g64(h, hb, 64);
-                if (J.hi) residual_blocks(h, hb, h2q2.p + (size_t)(p0 + g0 + i) * NB + b, 1);
+                if (count_cols) note_cols(*hb);
+                if (J.hi) {
+                    residual_blocks(h, hb, h2q2.p + (size_t)(p0 + g0 + i) * NB + b, 1);
+                    if (count_cols) note_cols(h2q2.p[(size_t)(p0 + g0 + i) * NB + b]);
+                }
             }
         }
+    }
+    if (count_cols) {
+        const int k = m > 1 ? 1 : 0;
+        col_groups[k].fetch_add(16, std::memory_order_relaxed);
+        int z = 0;
+        for (int g = 0; g < 16; ++g) z += (col_nz >> g & 1u) ? 0 : 1;
+        col_zero[k].fetch_add((uint64_t)z, std::memory_order_relaxed);
     }
 }
 
@@ -3432,6 +3455,7 @@ CpuExperts::~CpuExperts() = default;
 
 bool CpuExperts::init(const std::string& path, int n_threads, const std::vector<std::vector<bool>>* mask, std::string& err) {
     if (n_threads <= 0) n_threads = default_threads();
+    if (const char* e = std::getenv("STRATA_HY4_COUNT_COLUMNS")) p_->count_cols = std::atoi(e) != 0;
     return p_->load(path, n_threads, mask, err);
 }
 bool CpuExperts::resident(int layer, int e) const {
@@ -3544,6 +3568,10 @@ bool CpuExperts::hi_activations() const { return p_->hi; }
 
 CpuExpertStats CpuExperts::stats() const {
     CpuExpertStats s = p_->st;
+    for (int k = 0; k < 2; ++k) {
+        s.col_groups[k] = p_->col_groups[k].load(std::memory_order_relaxed);
+        s.col_zero[k] = p_->col_zero[k].load(std::memory_order_relaxed);
+    }
 #ifndef _WIN32
     if (p_->cp && p_->cs) {
         {

@@ -839,6 +839,14 @@ inline int hy4_serve_main(const ServeOpts& o) {
                             c1.cold_slots * (double)c1.cold_slot_bytes / 1048576.0, c1.cold_slots_lowest, (unsigned long long)c1.cold_shrinks, (unsigned long long)c1.cold_grows);
             }
         }
+        if (st_steps > 0 && r.hyb) {
+            const CpuExpertStats c1 = r.cpu.stats();
+            const uint64_t g1 = c1.col_groups[0] - st_cpu0.col_groups[0], g2 = c1.col_groups[1] - st_cpu0.col_groups[1];
+            if (g1 + g2 > 0)
+                fprintf(stderr, "[serve] decode hidden columns (STRATA_HY4_COUNT_COLUMNS): zero groups of 4 in every row using the expert: %.2f%% of %llu (experts of one row), %.2f%% of %llu (shared by rows)\n",
+                        g1 ? 100.0 * (c1.col_zero[0] - st_cpu0.col_zero[0]) / (double)g1 : 0.0, (unsigned long long)g1,
+                        g2 ? 100.0 * (c1.col_zero[1] - st_cpu0.col_zero[1]) / (double)g2 : 0.0, (unsigned long long)g2);
+        }
         if (o.expert_profile_save_min > 0.0 && now_s() - profile_saved_at >= o.expert_profile_save_min * 60.0) save_profile("after a request");
     }
     save_profile("end of input");
