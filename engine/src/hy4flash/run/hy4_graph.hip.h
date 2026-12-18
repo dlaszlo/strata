@@ -5,11 +5,13 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <condition_variable>
 #include <cstdio>
 #include <fstream>
 #include <future>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -2653,7 +2655,9 @@ public:
             peers_launch(il, T);
             bool cpu_submitted = false;
             double t_cpu0 = 0.0;
-            if (pf_use_gather(T)) {
+            if (span_on) {
+                span_gather(ml, T, mws);  // forward_span: the same batches, with the experts in the layer area
+            } else if (pf_use_gather(T)) {
                 // Active-expert gather (pf_min_T <= T < pf_gather_max_T): only DMA host experts with cnt[e] > 0 that are NOT already in VRAM/vcache!
                 // With a pinned arena the runs are DMA'd straight from it and the CPU experts (cold) start before the first batch, so their SSD reads and compute
                 // overlap the transfers and the GPU work of the batches. Without it, pf_pool (8 threads) packs into the pinned bounce ring and pipelines
@@ -3668,6 +3672,7 @@ public:
             return true;
         };
         if (!kv_is_host && p0 + T + 16 > kv_alloc_pos) kv_grow_to(p0 + T + 16);
+        if (span_any_dirty) span_restore();  // a layer span left other data in adaptive slots: their experts first
         if (T <= 8) {
             ++small_steps;
             small_rows += (uint64_t)T;
@@ -3746,6 +3751,518 @@ public:
         if (!cold_read_error(err)) return false;
         fprintf(stderr, "[hybrid] decode: %s; computing the step at %d (%d tokens) again\n", err.c_str(), p0, T);
         return forward_chunk(tok_all, p0, T, err, tree);
+    }
+    // ---- Layer-span prefill (HY4_LAYER_SPAN=N; off by default) ----
+    // A gathered chunk (pf_use_gather, 2,048 tokens by default) copies nearly every host expert of every MoE layer to the card: about 37 GB of
+    // RAM experts plus the routed cold experts from the SSD, once per chunk. forward_span reads up to N full chunks one layer at a time
+    // instead. Between layers each chunk's residual waits in pinned host memory. At each MoE layer the layer's cold and RAM experts go once into
+    // a layer area: the adaptive VRAM slots of the other layers (the layer's own slots first get their experts back). Every chunk still cuts
+    // its own batches (pf_gather_batches, pf_cold_batches) and runs the same kernels on the same inputs in the same order; only where the
+    // expert bytes sit changes, as with the prefetched group 0 of the per-chunk gather. An expert that does not fit into the area is copied for
+    // each chunk into d_scratch as before. Adaptive slots that held area data get their experts back (span_restore) before anything else
+    // reads them. A span never crosses a K/V growth: the K/V grows, and gives slots back, at the same chunks as on the per-chunk path.
+    int span_max = 0;                          // N (0 = off)
+    size_t span_min_area = (size_t)512 << 20;  // fewer adaptive slot bytes than this: chunk by chunk (HY4_LAYER_SPAN_MIN_MB)
+    bool span_on = false;                      // inside forward_span: moe_hybrid_tail runs span_gather
+    float* h_span_x = nullptr;                 // pinned [N][Tc][4 * HID]: the residuals of the span's chunks
+    std::unique_ptr<EPrep[]> sp_ep;            // [N]: Engram rows of the span's chunks, all four modules
+    std::vector<std::promise<void>> sp_pm;
+    std::vector<std::future<void>> sp_fm;
+    std::vector<uint8_t> sp_eng_got;
+    std::future<void> sp_eng_task;             // fetches the Engram rows of the span's chunks in chunk order
+    std::vector<uint8_t> span_dirty;           // [adaptive slot]: holds area data, not the expert of vslots[s]
+    bool span_any_dirty = false;
+    int span_ml = -1;                          // MoE layer whose experts are in the area
+    uint8_t* span_loc[512] = {};               // [expert of span_ml]: its place in the area, nullptr = not there
+    hipEvent_t ev_span_free = nullptr, ev_span_area = nullptr;
+    struct SpanCopy { uint8_t* dst; size_t off, len; };  // area <- h_bounce[] + off
+    struct SpanCold { std::vector<CpuExperts::FileRange> rd; std::vector<SpanCopy> cp; int ticket = 0; };
+    std::vector<SpanCold> span_cold;           // the area's cold experts, read through h_bounce[p % nhb] piece by piece
+    size_t span_cold_issued = 0;               // pieces whose read was started
+    bool span_cold_pending = false;            // their copies into the area are not queued yet (span_cold_finish)
+    uint64_t span_n = 0, span_chunks = 0, span_area_bytes = 0, span_area_experts = 0, span_extra_bytes = 0, span_extra_experts = 0, span_restore_bytes = 0;
+
+    bool span_init(int n) {
+        if (n < 2) return false;
+        if (!hyb || !pf_stream || pf_bounce || (has_cold && !pf_cold_gpu)) {
+            fprintf(stderr, "[span] HY4_LAYER_SPAN=%d needs the gathered prefill from a pinned expert arena with the cold experts on the card; layer spans off\n", n);
+            return false;
+        }
+        if (g.vcache_slabs.empty() || vcache_nslots <= 0) {
+            fprintf(stderr, "[span] HY4_LAYER_SPAN=%d: no adaptive VRAM slots to hold a layer's experts; layer spans off\n", n);
+            return false;
+        }
+        const size_t xb = (size_t)n * Tc * 4 * HID * sizeof(float);
+        const size_t eb = engram_ready ? (size_t)n * ((size_t)4 * Tc * 16 * 100 + (size_t)4 * Tc * 16) : 0;
+        const double avail = ram_avail_gb() * 1073741824.0;
+        if (avail < (double)(xb + eb) + (double)(8ull << 30)) {
+            fprintf(stderr, "[span] HY4_LAYER_SPAN=%d: %.2f GB of pinned host memory would leave less than 8 GiB free (%.1f GiB available); layer spans off\n", n,
+                    (xb + eb) / 1e9, avail / 1073741824.0);
+            return false;
+        }
+        if (hipHostMalloc((void**)&h_span_x, xb, hipHostMallocDefault) != hipSuccess) {
+            (void)hipGetLastError();
+            h_span_x = nullptr;
+            fprintf(stderr, "[span] HY4_LAYER_SPAN=%d: cannot pin %.2f GB for the residuals; layer spans off\n", n, xb / 1e9);
+            return false;
+        }
+        sp_ep.reset(new EPrep[n]);
+        if (engram_ready)
+            for (int s = 0; s < n; ++s) {
+                HCK(hipHostMalloc((void**)&sp_ep[s].raw, (size_t)4 * Tc * 16 * 100, hipHostMallocDefault));
+                HCK(hipHostMalloc((void**)&sp_ep[s].valid, (size_t)4 * Tc * 16, hipHostMallocDefault));
+                HCK(hipEventCreateWithFlags(&sp_ep[s].used, hipEventDisableTiming));
+            }
+        HCK(hipEventCreateWithFlags(&ev_span_free, hipEventDisableTiming));
+        HCK(hipEventCreateWithFlags(&ev_span_area, hipEventDisableTiming));
+        if (getenv("HY4_LAYER_SPAN_MIN_MB")) span_min_area = (size_t)std::max(0, atoi(getenv("HY4_LAYER_SPAN_MIN_MB"))) << 20;
+        span_max = n;
+        fprintf(stderr, "[span] HY4_LAYER_SPAN=%d: runs of %d..%d full chunks of %d tokens are read one layer at a time; %.2f GB of pinned host memory for their residuals "
+                        "and Engram rows; each MoE layer's host and cold experts go once per span into the adaptive VRAM slots (%.2f GB now, at least %.0f MiB needed)\n",
+                n, 2, n, Tc, (xb + eb) / 1e9, (double)vcache_nslots * vcache_slot_bytes / 1e9, span_min_area / 1048576.0);
+        return true;
+    }
+    // A span of chunks of T tokens may run now (forward_span checks again after the K/V growth of its first chunk)
+    bool span_ok(int T) const {
+        if (span_max < 2 || !h_span_x || T != Tc || !hyb || !pf_use_gather(T) || pf_bounce || (has_cold && !pf_cold_gpu)) return false;
+        if (dump || prof || prof2 || vis) return false;
+#ifdef STRATA_HY4_DISTRIBUTED
+        if (remote_experts) return false;
+#endif
+        return (size_t)vcache_nslots * vcache_slot_bytes >= span_min_area;
+    }
+    // Adaptive slots that held area data get their experts back (from the pinned arena), before anything reads them
+    void span_restore() {
+        if (!span_any_dirty) return;
+        HCK(hipEventRecord(ev_span_free, st));
+        HCK(hipStreamWaitEvent(st2, ev_span_free, 0));
+        const int ns = std::min<int>(vcache_nslots, (int)span_dirty.size());
+        for (int s = 0; s < ns; ++s) {
+            if (!span_dirty[s]) continue;
+            const int l = vslots[s].layer, e = vslots[s].expert;
+            if (l < 0) continue;
+            CpuExpertView vw = cpu.view(l, e);
+            HCK(hipMemcpyAsync(g.vcache_slot_ptr(s), vw.body, vw.body_bytes, hipMemcpyHostToDevice, st2));
+            span_restore_bytes += vw.body_bytes;
+        }
+        std::fill(span_dirty.begin(), span_dirty.end(), (uint8_t)0);
+        HCK(hipEventRecord(ev_span_area, st2));
+        HCK(hipStreamWaitEvent(st, ev_span_area, 0));
+        span_any_dirty = false;
+    }
+    // Wait for cold area reads that were started but not used (a span that ends early): h_bounce[] must be free again
+    void span_cold_drain() {
+        if (!span_cold_pending) return;
+        for (size_t p = 0; p < span_cold_issued; ++p) (void)cpu.read_ranges_wait(span_cold[p].ticket);  // none of them was waited for yet
+        span_cold.clear();
+        span_cold_issued = 0;
+        span_cold_pending = false;
+    }
+    // Fill the layer area for MoE layer ml: the layer's own adaptive slots get their experts back, then its cold experts (file order) and its
+    // host RAM experts (address order; the hottest by rank when not all fit) go into the slots of the other layers. The RAM part is queued on st2
+    // now; the cold reads start now and their copies are queued by the first chunk that needs them (span_cold_finish).
+    void span_layer_begin(int ml) {
+        auto al = [](size_t x) { return (x + 4095) & ~(size_t)4095; };
+        span_cold_drain();
+        span_ml = ml;
+        for (int e = 0; e < 512; ++e) span_loc[e] = nullptr;
+        // the previous layer's batches read the area: st2 writes it only after them
+        HCK(hipEventRecord(ev_span_free, st));
+        HCK(hipStreamWaitEvent(st2, ev_span_free, 0));
+        const int ns = vcache_nslots, sps = g.vcache_slots_per_slab;
+        if ((int)span_dirty.size() < ns) span_dirty.resize(ns, 0);
+        for (int s = 0; s < ns; ++s) {
+            if (vslots[s].layer != ml || !span_dirty[s]) continue;
+            CpuExpertView vw = cpu.view(ml, vslots[s].expert);
+            HCK(hipMemcpyAsync(g.vcache_slot_ptr(s), vw.body, vw.body_bytes, hipMemcpyHostToDevice, st2));
+            span_restore_bytes += vw.body_bytes;
+            span_dirty[s] = 0;
+        }
+        // the area: runs of slots that do not hold an expert of this layer, each inside one slab
+        struct Iv { uint8_t* lo; uint8_t* hi; int s0; };
+        std::vector<Iv> iv;
+        size_t cap = 0;
+        for (int s = 0; s < ns;) {
+            if (vslots[s].layer == ml) { ++s; continue; }
+            int s1 = s + 1;
+            while (s1 < ns && vslots[s1].layer != ml && s1 / sps == s / sps) ++s1;
+            iv.push_back({g.vcache_slot_ptr(s), g.vcache_slot_ptr(s1 - 1) + vcache_slot_bytes, s});
+            cap += (size_t)(s1 - s) * vcache_slot_bytes;
+            s = s1;
+        }
+        std::vector<std::pair<uint64_t, int>> cold;  // (file offset, expert)
+        size_t cold_b = 0;
+        if (has_cold)
+            for (int e = 0; e < 512; ++e) {
+                uint64_t fo = 0;
+                uint32_t bb = 0;
+                if (cold_flag[(size_t)ml * 512 + e] && cpu.cold_span(ml, e, fo, bb)) {
+                    cold.push_back({fo, e});
+                    cold_b += al(bb) + 4096;
+                }
+            }
+        std::sort(cold.begin(), cold.end());
+        std::vector<std::pair<const uint8_t*, int>> ram;  // (host body, expert)
+        size_t ram_b = 0;
+        for (int e = 0; e < 512; ++e) {
+            const int gi = ml * 512 + e;
+            if (g.experts[gi].tier != 2 || vram_flag[gi] || !cpu.resident(ml, e)) continue;
+            CpuExpertView vw = cpu.view(ml, e);
+            if (!vw.body) continue;
+            ram.push_back({vw.body, e});
+            ram_b += al(vw.body_bytes) + 4096;
+        }
+        if (cold_b + ram_b > cap) {  // not all fit: keep the hottest RAM experts (the bound counts one alignment gap per expert)
+            auto rank = [&](int e) { const size_t gi = (size_t)ml * 512 + e; return gi < g.expert_rank.size() ? g.expert_rank[gi] : e; };
+            std::sort(ram.begin(), ram.end(), [&](const auto& a, const auto& b) { return rank(a.second) < rank(b.second); });
+            size_t keep = 0, b = cold_b;
+            for (; keep < ram.size(); ++keep) {
+                const size_t sz = al(cpu.view(ml, ram[keep].second).body_bytes) + 4096;
+                if (b + sz > cap) break;
+                b += sz;
+            }
+            ram.resize(keep);
+        }
+        std::sort(ram.begin(), ram.end());
+        // first fit through the runs, in this order: cold experts, then RAM experts
+        size_t k = 0;
+        uint8_t* p = iv.empty() ? nullptr : iv[0].lo;
+        auto place = [&](size_t bytes) -> uint8_t* {
+            while (k < iv.size()) {
+                uint8_t* a = (uint8_t*)(((uintptr_t)p + 4095) & ~(uintptr_t)4095);
+                if (a + bytes <= iv[k].hi) {
+                    p = a + bytes;
+                    const int s_lo = iv[k].s0 + (int)((size_t)(a - iv[k].lo) / vcache_slot_bytes);
+                    const int s_hi = iv[k].s0 + (int)((size_t)(a + bytes - 1 - iv[k].lo) / vcache_slot_bytes);
+                    for (int s = s_lo; s <= s_hi && s < ns; ++s) span_dirty[s] = 1;
+                    span_any_dirty = true;
+                    return a;
+                }
+                if (++k < iv.size()) p = iv[k].lo;
+            }
+            return nullptr;
+        };
+        const int nhb = h_bounce[1] ? 2 : 1;
+        span_cold.clear();
+        span_cold_issued = 0;
+        size_t off = 0;
+        for (const auto& ce : cold) {
+            uint64_t fo = 0;
+            uint32_t bb = 0;
+            (void)cpu.cold_span(ml, ce.second, fo, bb);
+            const size_t sz = al(bb);
+            uint8_t* at = place(sz);
+            if (!at) break;
+            if (span_cold.empty() || off + sz > pf_cap) {
+                span_cold.emplace_back();
+                off = 0;
+            }
+            SpanCold& pc = span_cold.back();
+            uint8_t* hb = h_bounce[(span_cold.size() - 1) % nhb];
+            if (!pc.rd.empty() && pc.rd.back().off + pc.rd.back().len == fo && pc.rd.back().dst + pc.rd.back().len == hb + off) pc.rd.back().len += sz;
+            else pc.rd.push_back({fo, hb + off, sz});
+            if (!pc.cp.empty() && pc.cp.back().dst + pc.cp.back().len == at && pc.cp.back().off + pc.cp.back().len == off) pc.cp.back().len += sz;
+            else pc.cp.push_back({at, off, sz});
+            off += sz;
+            span_loc[ce.second] = at;
+            span_area_bytes += bb;
+            ++span_area_experts;
+        }
+        const uint8_t* run_h = nullptr;
+        uint8_t* run_d = nullptr;
+        size_t run_n = 0;
+        for (const auto& re : ram) {
+            CpuExpertView vw = cpu.view(ml, re.second);
+            const size_t sz = al(vw.body_bytes);
+            uint8_t* at = place(sz);
+            if (!at) break;
+            if (run_n > 0 && run_h + run_n == re.first && run_d + run_n == at) run_n += sz;
+            else {
+                if (run_n > 0) HCK(hipMemcpyAsync(run_d, run_h, run_n, hipMemcpyHostToDevice, st2));
+                run_h = re.first;
+                run_d = at;
+                run_n = sz;
+            }
+            span_loc[re.second] = at;
+            span_area_bytes += vw.body_bytes;
+            ++span_area_experts;
+        }
+        if (run_n > 0) HCK(hipMemcpyAsync(run_d, run_h, run_n, hipMemcpyHostToDevice, st2));
+        HCK(hipEventRecord(ev_span_area, st2));
+        for (size_t q = 0; q < span_cold.size() && (int)q < nhb; ++q) {
+            const int hb = (int)(q % nhb);
+            if (ev_cold_copy_set[hb]) HCK(hipEventSynchronize(ev_cold_copy[hb]));
+            span_cold[q].ticket = cpu.read_ranges_async(span_cold[q].rd);
+            span_cold_issued = q + 1;
+        }
+        span_cold_pending = !span_cold.empty();
+    }
+    // queue the copies of the layer area's cold experts (their reads started in span_layer_begin)
+    void span_cold_finish() {
+        const int nhb = h_bounce[1] ? 2 : 1;
+        for (size_t q = 0; q < span_cold.size(); ++q) {
+            const int hb = (int)(q % nhb);
+            const double t_r0 = now_s();
+            if (!cpu.read_ranges_wait(span_cold[q].ticket)) {
+                fprintf(stderr, "[hybrid] prefill: a cold expert read from the .strata file failed (layer %d, layer span); this span's result is invalid\n", span_ml);
+                pf_cold_read_failed = true;
+            }
+            t_pf_cold_read_wait += now_s() - t_r0;
+            for (const SpanCopy& cp : span_cold[q].cp) HCK(hipMemcpyAsync(cp.dst, h_bounce[hb] + cp.off, cp.len, hipMemcpyHostToDevice, st2));
+            HCK(hipEventRecord(ev_cold_copy[hb], st2));
+            ev_cold_copy_set[hb] = true;
+            if (q + nhb < span_cold.size()) {
+                HCK(hipEventSynchronize(ev_cold_copy[hb]));
+                span_cold[q + nhb].ticket = cpu.read_ranges_async(span_cold[q + nhb].rd);
+                span_cold_issued = q + nhb + 1;
+            }
+        }
+        HCK(hipEventRecord(ev_span_area, st2));
+        span_cold.clear();
+        span_cold_issued = 0;
+        span_cold_pending = false;
+    }
+    // The gather of one chunk inside a span (moe_hybrid_tail): the per-chunk gather's batches and calls, with each expert's bytes taken from the
+    // layer area, or copied for this chunk into d_scratch[b] when the area does not hold it
+    void span_gather(int ml, int T, void* mws) {
+        auto al = [](size_t x) { return (x + 4095) & ~(size_t)4095; };
+        const size_t nz = (size_t)T * 1536;
+        const double t_g0 = now_s();
+        HCK(hipEventSynchronize(ev_hyb));
+        int ecnt[512] = {};
+        for (size_t i = 0; i < (size_t)T * 16; ++i) {
+            const int e = h_idx[i];
+            if (e >= 0 && e < 512) {
+                ++ecnt[e];
+                if (vcache_nslots > 1 && !vcache_frozen) vscore[ml * 512 + e] += vcache_inv_scale;
+            }
+        }
+        std::vector<PfGroup> gbatches;
+        std::vector<std::vector<std::pair<int, size_t>>> batch_eo;
+        pf_gather_batches(ml, ecnt, gbatches, batch_eo);
+        const int nb = (int)gbatches.size();
+        std::vector<std::vector<std::pair<int, size_t>>> cold_eo;
+        std::vector<size_t> cold_bytes;
+        if (has_cold) pf_cold_batches(ml, ecnt, cold_eo, cold_bytes, nullptr);
+        if (span_cold_pending) span_cold_finish();
+        HCK(hipStreamWaitEvent(st, ev_span_area, 0));
+        pf_pre_layer = -1;
+        for (int bi = 0; bi < nb; ++bi) {
+            const int b = bi % pf_nbuf;
+            std::vector<uint8_t*> at(batch_eo[bi].size(), nullptr);
+            std::vector<PfRun> xr;
+            size_t xo = 0;
+            for (size_t j = 0; j < batch_eo[bi].size(); ++j) {
+                const int e = batch_eo[bi][j].first;
+                if (span_loc[e]) { at[j] = span_loc[e]; continue; }
+                CpuExpertView vw = cpu.view(ml, e);
+                const size_t sz = al(vw.body_bytes);
+                at[j] = d_scratch[b] + xo;
+                if (!xr.empty() && xr.back().host + xr.back().bytes == vw.body && xr.back().dev_off + xr.back().bytes == xo) xr.back().bytes += sz;
+                else xr.push_back({vw.body, xo, sz});
+                xo += sz;
+                span_extra_bytes += vw.body_bytes;
+                ++span_extra_experts;
+            }
+            if (!xr.empty()) {
+                if (ev_pf_done_set[b]) HCK(hipStreamWaitEvent(st2, ev_pf_done[b], 0));
+                for (const PfRun& r : xr) HCK(hipMemcpyAsync(d_scratch[b] + r.dev_off, r.host, r.bytes, hipMemcpyHostToDevice, st2));
+                HCK(hipEventRecord(ev_pf_copy[b], st2));
+                ev_pf_copy_set[b] = true;
+                HCK(hipStreamWaitEvent(st, ev_pf_copy[b], 0));
+            }
+            if (ev_pf_done_set[b]) HCK(hipEventSynchronize(ev_pf_done[b]));  // safe to overwrite h_pf_dyn_table[b]
+            ExpertDev* tbl = h_pf_dyn_table[b];
+            for (int e = 0; e < 512; ++e) {
+                const int gi = ml * 512 + e;
+                tbl[e] = h_experts[gi];
+                if (bi > 0 || !vram_flag[gi]) tbl[e].pad = 1;
+            }
+            for (size_t j = 0; j < batch_eo[bi].size(); ++j) {
+                const int e = batch_eo[bi][j].first;
+                tbl[e].body_off = (uint64_t)(uintptr_t)at[j] - (uint64_t)(uintptr_t)g.d_sec4;
+                tbl[e].pad = 0;
+            }
+            HCK(hipMemcpyAsync(d_pf_dyn_table[b], tbl, 512 * sizeof(ExpertDev), hipMemcpyHostToDevice, st));
+            { PS _q(this, "moe_experts(pf_gather)"); moe_experts(st, g.d_sec4, d_pf_dyn_table[b], z_h, moe_idx, moe_w, bi == 0 ? zout_f : d_zcpu, T, mws); }
+            if (bi > 0) hipLaunchKernelGGL(k_add_inplace, dim3((nz + 255) / 256), dim3(256), 0, st, zout_f, (const float*)d_zcpu, nz);
+            HCK(hipEventRecord(ev_pf_done[b], st));
+            ev_pf_done_set[b] = true;
+        }
+        const int nhb = h_bounce[1] ? 2 : 1;
+        for (int cb = 0; cb < (int)cold_eo.size(); ++cb) {
+            const int bi = nb + cb, b = bi % pf_nbuf, hb = cb % nhb;
+            std::vector<uint8_t*> at(cold_eo[cb].size(), nullptr);
+            std::vector<CpuExperts::FileRange> rd;
+            size_t xo = 0;
+            for (size_t j = 0; j < cold_eo[cb].size(); ++j) {
+                const int e = cold_eo[cb][j].first;
+                if (span_loc[e]) { at[j] = span_loc[e]; continue; }
+                uint64_t fo = 0;
+                uint32_t bb = 0;
+                (void)cpu.cold_span(ml, e, fo, bb);
+                const size_t sz = al(bb);
+                if (!rd.empty() && rd.back().off + rd.back().len == fo && rd.back().dst + rd.back().len == h_bounce[hb] + xo) rd.back().len += sz;
+                else rd.push_back({fo, h_bounce[hb] + xo, sz});
+                at[j] = d_scratch[b] + xo;
+                xo += sz;
+                span_extra_bytes += bb;
+                ++span_extra_experts;
+            }
+            if (!rd.empty()) {
+                if (ev_cold_copy_set[hb]) HCK(hipEventSynchronize(ev_cold_copy[hb]));
+                const double t_r0 = now_s();
+                if (!cpu.read_ranges_wait(cpu.read_ranges_async(rd))) {
+                    fprintf(stderr, "[hybrid] prefill: a cold expert read from the .strata file failed (layer %d, layer span); this span's result is invalid\n", ml);
+                    pf_cold_read_failed = true;
+                }
+                t_pf_cold_read_wait += now_s() - t_r0;
+                if (ev_pf_done_set[b]) HCK(hipStreamWaitEvent(st2, ev_pf_done[b], 0));
+                HCK(hipMemcpyAsync(d_scratch[b], h_bounce[hb], xo, hipMemcpyHostToDevice, st2));
+                HCK(hipEventRecord(ev_pf_copy[b], st2));
+                ev_pf_copy_set[b] = true;
+                HCK(hipEventRecord(ev_cold_copy[hb], st2));
+                ev_cold_copy_set[hb] = true;
+                HCK(hipStreamWaitEvent(st, ev_pf_copy[b], 0));
+            }
+            if (ev_pf_done_set[b]) HCK(hipEventSynchronize(ev_pf_done[b]));  // safe to overwrite h_pf_dyn_table[b]
+            ExpertDev* tbl = h_pf_dyn_table[b];
+            for (int e = 0; e < 512; ++e) {
+                tbl[e] = h_experts[ml * 512 + e];
+                tbl[e].pad = 1;
+            }
+            for (size_t j = 0; j < cold_eo[cb].size(); ++j) {
+                const int e = cold_eo[cb][j].first;
+                const ExpertRef& er = g.experts[(size_t)ml * 512 + e];
+                tbl[e].body_off = (uint64_t)(uintptr_t)at[j] - (uint64_t)(uintptr_t)g.d_sec4;
+                tbl[e].dn_off = er.dn_off;
+                tbl[e].gu_code = er.gu_code;
+                tbl[e].dn_code = er.dn_code;
+                tbl[e].pad = 0;
+            }
+            HCK(hipMemcpyAsync(d_pf_dyn_table[b], tbl, 512 * sizeof(ExpertDev), hipMemcpyHostToDevice, st));
+            { PS _q(this, "moe_experts(pf_cold)"); moe_experts(st, g.d_sec4, d_pf_dyn_table[b], z_h, moe_idx, moe_w, d_zcpu, T, mws); }
+            hipLaunchKernelGGL(k_add_inplace, dim3((nz + 255) / 256), dim3(256), 0, st, zout_f, (const float*)d_zcpu, nz);
+            HCK(hipEventRecord(ev_pf_done[b], st));
+            ev_pf_done_set[b] = true;
+        }
+        t_pf_gather += now_s() - t_g0;
+    }
+    // MLA work space of one prefill attention call (attention_layer sizes it from the same arguments)
+    size_t attn_ws_need(int il, int p0, int T) const {
+        MlaAttnArgs a;
+        const bool swa = c.is_swa[il];
+        const bool use_list = !swa && index_on && p0 + T > index_topk;
+        a.M = T;
+        a.NH = heads(il);
+        a.p0 = p0;
+        a.mode = swa ? MLA_WINDOW : (use_list ? MLA_LIST : MLA_CAUSAL);
+        a.window = c.window;
+        a.ring = swa ? ring : 0;
+        a.cache_slots = swa ? ring : slots_sparse;
+        a.kv_q8 = kv_q8;
+        if (use_list) a.kmax = index_topk;
+        return mla_workspace_bytes(a);
+    }
+    // Read the full chunks [p0, p0 + n * Tc), n <= nmax, as one span, one layer at a time. Returns the number of chunks read: n >= 2 for a span,
+    // 1 when only one chunk could go now (it went through forward_chunk), 0 on an error (err) or on a STOP (stopped); then no position of the
+    // span counts, and the caller reads it again.
+    int forward_span(const int32_t* tok_all, int p0, int nmax, std::string& err, const std::atomic<bool>* stop, bool& stopped) {
+        stopped = false;
+        const int T = Tc;
+        if (!kv_is_host && p0 + T + 16 > kv_alloc_pos) kv_grow_to(p0 + T + 16);
+        if (span_any_dirty && (int)span_dirty.size() > vcache_nslots) std::fill(span_dirty.begin() + vcache_nslots, span_dirty.end(), (uint8_t)0);
+        // the K/V grows (and takes adaptive slots back) only where the per-chunk path grows it: at the first chunk of a span
+        int n = 1;
+        while (n < nmax && (kv_is_host || p0 + (n + 1) * T + 16 <= kv_alloc_pos)) ++n;
+        if (n < 2 || !span_ok(T)) return forward_chunk(tok_all, p0, T, err) ? 1 : 0;
+        if (!vcache_frozen) vcache_flush();
+        // the MLA work space grows in the per-chunk order, so that the card's free memory at the next K/V growth is the same
+        for (int k = 0; k < n; ++k)
+            for (int il = 0; il < c.n_layers; ++il) ensure_mla_ws(attn_ws_need(il, p0 + k * T, T));
+        const uint64_t cold_err0 = cpu.stats().cold_errors;
+        pf_cold_read_failed = false;
+        if (engram_ready) {
+            if (sp_eng_task.valid()) sp_eng_task.wait();
+            sp_pm.clear();
+            sp_fm.clear();
+            sp_pm.resize(n);
+            for (int k = 0; k < n; ++k) {
+                sp_fm.push_back(sp_pm[k].get_future());
+                HCK(hipEventSynchronize(sp_ep[k].used));
+                sp_ep[k].p0 = p0 + k * T;
+                sp_ep[k].T = T;
+                sp_ep[k].staged = false;
+                sp_ep[k].tree = TreeSpec{};
+            }
+            sp_eng_got.assign(n, 0);
+            sp_eng_task = std::async(std::launch::async, [this, tok_all, p0, T, n]() {
+                for (int k = 0; k < n; ++k) {
+                    ep_compute(&sp_ep[k], tok_all, p0 + k * T, T);
+                    sp_pm[k].set_value();
+                }
+            });
+        }
+        auto end_span = [&]() {
+            span_on = false;
+            span_cold_drain();
+            if (sp_eng_task.valid()) sp_eng_task.wait();
+            HCK(hipStreamSynchronize(st));
+        };
+        span_on = true;
+        ++span_n;
+        span_chunks += (uint64_t)n;
+        const size_t xs = (size_t)T * 4 * HID;  // floats of one chunk's residual
+        for (int k = 0; k < n; ++k) {
+            HCK(hipMemcpyAsync(d_ids, tok_all + p0 + k * T, (size_t)T * 4, hipMemcpyHostToDevice, st));
+            hipLaunchKernelGGL(k_embed_hc, dim3(T), dim3(256), 0, st, (const uint8_t*)tw("model.embed_tokens.weight"), d_ids, x, T);
+            HCK(hipMemcpyAsync(h_span_x + (size_t)k * xs, x, xs * 4, hipMemcpyDeviceToHost, st));
+        }
+        for (int il = 0; il < c.n_layers; ++il) {
+            if (il >= 1) span_layer_begin(il - 1);
+            int mo = -1;
+            if (engram_ready)
+                for (int j = 0; j < 4; ++j)
+                    if (emeta.layers[j] == il) mo = j;
+            for (int k = 0; k < n; ++k) {
+                if (stop && stop->load()) {
+                    end_span();
+                    stopped = true;
+                    return 0;
+                }
+                HCK(hipMemcpyAsync(x, h_span_x + (size_t)k * xs, xs * 4, hipMemcpyHostToDevice, st));
+                if (mo >= 0) {
+                    if (!sp_eng_got[k]) {
+                        sp_fm[k].wait();
+                        sp_eng_got[k] = 1;
+                    }
+                    if (!sp_ep[k].ok) {
+                        err = sp_ep[k].err;
+                        end_span();
+                        return 0;
+                    }
+                    HCK(hipMemcpyAsync(d_eraw[mo], sp_ep[k].raw + (size_t)mo * Tc * 16 * 100, (size_t)T * 16 * 100, hipMemcpyHostToDevice, st));
+                    HCK(hipMemcpyAsync(d_evalid[mo], sp_ep[k].valid + (size_t)mo * Tc * 16, (size_t)T * 16, hipMemcpyHostToDevice, st));
+                    HCK(hipEventRecord(sp_ep[k].used, st));
+                    { PS _q(this, "engram_layer"); engram_layer(mo, il, T); }
+                }
+                attention_layer(il, p0 + k * T, T);
+                mlp_layer(il, T);
+                // the last layer leaves the last chunk in x for head(); the other chunks' final residuals are not needed
+                if (il + 1 < c.n_layers) HCK(hipMemcpyAsync(h_span_x + (size_t)k * xs, x, xs * 4, hipMemcpyDeviceToHost, st));
+            }
+        }
+        end_span();
+        if (pf_cold_read_failed || cpu.stats().cold_errors > cold_err0) {
+            pf_cold_read_failed = false;
+            err = "a cold expert read from the .strata file failed; the result of this span is invalid";
+            return 0;
+        }
+        if (vcache_nslots > 0 && !vcache_frozen) {
+            span_restore();
+            vcache_rebalance_prefill();
+        }
+        return n;
     }
     bool prof = false;
     double p_eng = 0, p_attn_swa = 0, p_attn_sp = 0, p_mlp0 = 0, p_moe = 0;
