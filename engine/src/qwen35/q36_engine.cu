@@ -657,6 +657,118 @@ __global__ void k_attn_part8(const float* q, const int8_t* kc, const int8_t* vc,
         pl[o] = l;
     }
 }
+/// k_attn_part8 for the G query heads of one KV head in one block (grid: chunks x rows * HKV).  k_attn_part8 runs a
+/// block per query head, so every K row and V column of the chunk is read from memory G times, one byte per load;
+/// here each is read once (K a row per thread, 16 bytes per load) and used for all G heads.  Every (row, head, chunk)
+/// result takes the same operations in the same order as there: the dot product over i = 0..255, the scale, the same
+/// block_max / block_sum trees, and the V sum over k = 0..n-1 - so pacc / pm / pl are bit for bit k_attn_part8's.
+/// STRATA_Q36_ATTN_PER_HEAD=1 keeps the per-head kernel (the A/B arm).
+template <int G>
+__global__ void __launch_bounds__(kChunkCells) k_attn_part8g(const float* q, const int8_t* kc, const int8_t* vc,
+                                                             const float* ksc, const float* vsc, const int32_t* pos0,
+                                                             int t0, int H, int HKV, int ctx, float scale, int n_chunk,
+                                                             float* pacc, float* pm, float* pl, RowSel rs) {
+    constexpr int HD = 256;
+    __shared__ float qs[G][HD], sc[G][kChunkCells], sh[kThreads];
+    const int c = blockIdx.x, rk = blockIdx.y;
+    const int t = t0 + rk / HKV, kvh = rk % HKV, h0 = kvh * G;
+    const int npos = (rs.cell ? rs.cell[t] : *pos0 + t) + 1;
+    if (rs.kc) {
+        kc = (const int8_t*) rs.kc[rs.slot[t]];
+        vc = (const int8_t*) rs.vc[rs.slot[t]];
+        ksc = rs.ksc[rs.slot[t]];
+        vsc = rs.vsc[rs.slot[t]];
+    }
+    const int p0 = c * kChunkCells;
+    if (p0 >= npos) return;
+    const int j = threadIdx.x;
+#pragma unroll
+    for (int g = 0; g < G; ++g) qs[g][j] = q[((size_t) t * H + h0 + g) * HD + j];
+    __syncthreads();
+    const int p = p0 + j;
+    float s[G];
+#pragma unroll
+    for (int g = 0; g < G; ++g) s[g] = -INFINITY;
+    if (p < npos) {
+        const int8_t* kp = kc + ((size_t) kvh * ctx + p) * HD;
+        float a[G];
+#pragma unroll
+        for (int g = 0; g < G; ++g) a[g] = 0.f;
+        if ((reinterpret_cast<uintptr_t>(kp) & 15) == 0) {
+            for (int i0 = 0; i0 < HD; i0 += 16) {
+                const int4 w = *reinterpret_cast<const int4*>(kp + i0);
+                const int8_t* b = reinterpret_cast<const int8_t*>(&w);
+#pragma unroll
+                for (int u = 0; u < 16; ++u) {
+                    const float kf = (float) b[u];
+#pragma unroll
+                    for (int g = 0; g < G; ++g) a[g] += qs[g][i0 + u] * kf;
+                }
+            }
+        } else {
+            for (int i = 0; i < HD; ++i) {
+                const float kf = (float) kp[i];
+#pragma unroll
+                for (int g = 0; g < G; ++g) a[g] += qs[g][i] * kf;
+            }
+        }
+        const float ks = ksc[(size_t) kvh * ctx + p];
+#pragma unroll
+        for (int g = 0; g < G; ++g) s[g] = a[g] * ks * scale;
+    }
+    float m[G], l[G];
+#pragma unroll
+    for (int g = 0; g < G; ++g) {
+        m[g] = block_max(s[g], sh);
+        const float e = p < npos ? expf(s[g] - m[g]) : 0.f;
+        sc[g][j] = e;
+        l[g] = block_sum(e, sh);
+    }
+    const int n = min(kChunkCells, npos - p0);
+    float acc[G];
+#pragma unroll
+    for (int g = 0; g < G; ++g) acc[g] = 0.f;
+    const int8_t* vp = vc + ((size_t) kvh * ctx + p0) * HD + j;
+    const float* vs = vsc + (size_t) kvh * ctx + p0;
+    for (int k = 0; k < n; ++k) {
+        const float vv = (float) vp[(size_t) k * HD];
+        const float sk = vs[k];
+#pragma unroll
+        for (int g = 0; g < G; ++g) acc[g] += sc[g][k] * sk * vv;
+    }
+#pragma unroll
+    for (int g = 0; g < G; ++g) {
+        const size_t o = ((size_t) (t - t0) * H + h0 + g) * n_chunk + c;
+        pacc[o * HD + j] = acc[g];
+        if (j == 0) {
+            pm[o] = m[g];
+            pl[o] = l[g];
+        }
+    }
+}
+/// The launch of k_attn_part8g for the model's G (false: no instance for it, the caller runs k_attn_part8).
+inline bool attn_part8_grouped(int nc, int nt, const float* q, const int8_t* kc, const int8_t* vc, const float* ksc,
+                               const float* vsc, const int32_t* pos0, int t0, int H, int HKV, int ctx, float scale,
+                               int n_chunk, float* pacc, float* pm, float* pl, RowSel rs, cudaStream_t st) {
+    static const bool per_head = [] {
+        const char* v = std::getenv("STRATA_Q36_ATTN_PER_HEAD");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    if (per_head || HKV <= 0 || H % HKV != 0) return false;
+    const dim3 grid((unsigned) nc, (unsigned) (nt * HKV));
+    switch (H / HKV) {
+    case 4:
+        k_attn_part8g<4><<<grid, kChunkCells, 0, st>>>(q, kc, vc, ksc, vsc, pos0, t0, H, HKV, ctx, scale, n_chunk, pacc,
+                                                       pm, pl, rs);
+        return true;
+    case 8:
+        k_attn_part8g<8><<<grid, kChunkCells, 0, st>>>(q, kc, vc, ksc, vsc, pos0, t0, H, HKV, ctx, scale, n_chunk, pacc,
+                                                       pm, pl, rs);
+        return true;
+    default:
+        return false;
+    }
+}
 
 /// k_attn_part with the cache in 4 bits (--kv fp4, q4_0 style): one fp16 scale per 32-value block.
 __global__ void k_attn_part4(const float* q, const int8_t* kc, const int8_t* vc, const __half* ksc, const __half* vsc,
@@ -2875,7 +2987,12 @@ struct Engine {
                                                                                 rows_mode ? nullptr : (const __half*) vc[li],
                                                                                 dpos, t0, H, HKV, ctx, 1.0f / sqrtf((float) HD),
                                                                                 n_chunk, pacc, pm, pl, rs);
-                    else if (kv_mode == KV_INT8)
+                    else if (kv_mode == KV_INT8 &&
+                             attn_part8_grouped(nc, nt, q, rows_mode ? nullptr : (const int8_t*) kc[li],
+                                                rows_mode ? nullptr : (const int8_t*) vc[li], rows_mode ? nullptr : ksc[li],
+                                                rows_mode ? nullptr : vsc[li], dpos, t0, H, HKV, ctx,
+                                                1.0f / sqrtf((float) HD), n_chunk, pacc, pm, pl, rs, st)) {
+                    } else if (kv_mode == KV_INT8)
                         k_attn_part8<<<dim3(nc, nt * H), kChunkCells, 0, st>>>(q, rows_mode ? nullptr : (const int8_t*) kc[li],
                                                                                rows_mode ? nullptr : (const int8_t*) vc[li],
                                                                                rows_mode ? nullptr : ksc[li],
