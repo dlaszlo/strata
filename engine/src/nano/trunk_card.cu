@@ -291,9 +291,14 @@ void TrunkCard::release(DevBlock& b) {
 RecState TrunkCard::new_state() {
     RecState s;
     s.conv = static_cast<float*>(alloc(16896ull * 3 * 4));
-    s.state = static_cast<float*>(alloc(24ull * 64 * 128 * 4));
-    check(cudaMemset(s.conv, 0, 16896ull * 3 * 4), "cudaMemset");
-    check(cudaMemset(s.state, 0, 24ull * 64 * 128 * 4), "cudaMemset");
+    try {
+        s.state = static_cast<float*>(alloc(24ull * 64 * 128 * 4));
+        check(cudaMemset(s.conv, 0, 16896ull * 3 * 4), "cudaMemset");
+        check(cudaMemset(s.state, 0, 24ull * 64 * 128 * 4), "cudaMemset");
+    } catch (...) {
+        release(s);   // frees what was taken (free of a null pointer does nothing)
+        throw;
+    }
     return s;
 }
 void TrunkCard::release(RecState& s) {
