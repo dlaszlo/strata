@@ -269,6 +269,13 @@ int main(int argc, char** argv) {
     // the segment clock starts with the process, which a runner starts right after taking the model lock: model
     // load and resume count against --segment-s, so a segment's lock hold is bounded by it plus one decode
     const auto t0 = std::chrono::steady_clock::now();
+    // provenance: the recorder's commit (NAME.commit next to the binary, written by the build), read at once, before
+    // a rebuild can replace the binary under a running segment; every segment of one recording must have the same
+    std::string commit = "unknown";
+    {
+        std::ifstream c(std::filesystem::read_symlink("/proc/self/exe").string() + ".commit");
+        if (c) std::getline(c, commit);
+    }
     std::string model_path, out_dir, tokens_file, text, text_file;
     std::vector<std::pair<int, int>> full_ranges;
     int span_a = -1, span_b = -2, max_rows = 0;
@@ -431,6 +438,11 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "--resume: no checkpoint in %s for these arguments and tokens\n", out_dir.c_str());
             return 2;
         }
+        if (kv["recorder_commit"] != commit || commit == "unknown") {
+            std::fprintf(stderr, "--resume: the checkpoint was written by recorder %s, this is %s\n", kv["recorder_commit"].c_str(),
+                         commit.c_str());
+            return 2;
+        }
         start = std::atoi(kv["row"].c_str());
         segments = std::atoi(kv["segments"].c_str()) + 1;
         rec.expert_total = std::atol(kv["expert_total"].c_str());
@@ -520,9 +532,9 @@ int main(int argc, char** argv) {
             FILE* ck = std::fopen((ck_tsv + ".tmp").c_str(), "w");
             if (!ck) return 1;
             std::fprintf(ck, "row\t%d\nsegments\t%d\nexpert_total\t%ld\nexpert_off\t%" PRIu64 "\nuntouched_low_mib\t%ld\n"
-                             "page_outs\t%ld\nfloor_breaches\t%ld\ntokens_hash\t%s\nargs\t%s\n",
+                             "page_outs\t%ld\nfloor_breaches\t%ld\ntokens_hash\t%s\nargs\t%s\nrecorder_commit\t%s\n",
                          p, segments, rec.expert_total, rec.expert_off, low_mib.load(), sheds.load(), breaches.load(),
-                         std::to_string(tok_hash).c_str(), args.c_str());
+                         std::to_string(tok_hash).c_str(), args.c_str(), commit.c_str());
             for (const char* f : rec_files) std::fprintf(ck, "%s\t%ju\n", f + 1, uintmax_t(std::filesystem::file_size(out_dir + f)));
             if (std::fclose(ck) != 0) return 1;
             std::filesystem::rename(ck_tsv + ".tmp", ck_tsv);
@@ -536,11 +548,6 @@ int main(int argc, char** argv) {
         return 1;
     }
     // provenance: the recorder's commit (NAME.commit next to the binary, written by the build), the model, the tokens
-    std::string commit = "unknown";
-    {
-        std::ifstream c(std::filesystem::read_symlink("/proc/self/exe").string() + ".commit");
-        if (c) std::getline(c, commit);
-    }
     // provenance sidecar: every loaded shared library of the reference (name, size, 64-bit hash of its bytes) and the
     // hash of the file's first 32 MiB (the GGUF metadata and tensor table, then the start of the weights)
     std::string libs;
