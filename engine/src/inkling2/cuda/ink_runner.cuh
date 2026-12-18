@@ -3938,7 +3938,7 @@ struct InkCudaRunner {
         kv_req_ctx = max_ctx;
         kv_offload_mode = kv_offload;
         max_batch = std::max(chunk, std::max(16, max_slots));
-        swa_ring = (max_slots >= 16) ? (kInkSwaWin + 32) : (kInkSwaWin + std::max(max_batch, 64));
+        swa_ring = (max_slots >= 16) ? (kInkSwaWin + 32) : (kInkSwaWin + std::max(ring_batch(), 64));
         kv_dtype = kvd;
         cur_stage = 0;
         cur_moe_ws = &moe_ws;
@@ -3976,11 +3976,11 @@ struct InkCudaRunner {
             if (!m.all_sf4_vram) {
                 if (vfree < (2200ull << 20) && max_batch > 512) {
                     max_batch = 512;
-                    swa_ring = (max_slots >= 16) ? (kInkSwaWin + 32) : (kInkSwaWin + max_batch);
+                    swa_ring = (max_slots >= 16) ? (kInkSwaWin + 32) : (kInkSwaWin + ring_batch());
                 }
                 if (vfree < (1200ull << 20) && max_batch > 256) {
                     max_batch = 256;
-                    swa_ring = (max_slots >= 16) ? (kInkSwaWin + 32) : (kInkSwaWin + max_batch);
+                    swa_ring = (max_slots >= 16) ? (kInkSwaWin + 32) : (kInkSwaWin + ring_batch());
                 }
             }
             const size_t per_visit_pos = kv_bytes_per_visit_pos(kv_dtype);
@@ -8078,6 +8078,9 @@ struct InkCudaRunner {
     // the hand-off; the last stage's stream: B(j) = the rest of the visits, then its rows of the trip back into the bounce buffer; stage 0's second stream:
     // the trip back into rows r0.. of stage 0's arrays, the output mix and norm into d_h_norm (and tap 48). The streams are ordered with events only, so
     // B(j) runs while stage 0 computes A(j + 1). The data and kernels of each micro-chunk are the ones a forward_seq call of n tokens at p0 + r0 uses.
+    // The window visits' K/V ring holds the window plus the most tokens one pass writes: with STRATA_INK_LS_PF_PIPE=N every prompt chunk runs as
+    // passes of at most N tokens (forward_seq), so the ring is the one of --chunk N and the window keys sit where they sit there.
+    int ring_batch() const { return (ls_pf_pipe > 0 && m.ls_active) ? std::min(max_batch, ls_pf_pipe) : max_batch; }
     bool ls_pipe_ok(int M) const {
         if (ls_pf_pipe <= 0 || !m.ls_active || m.n_stages != 2 || M <= ls_pf_pipe) return false;
         if (has_img_step || max_passes_override != 0 || dbg_hash_on || prof_enabled || m.n_host_experts != 0 || ls_rec) return false;
@@ -8105,6 +8108,8 @@ struct InkCudaRunner {
         for (auto& t : d_taps) if (t) t += h;
         d_h_norm += h;
         d_tok_ids += rows;
+        if (d_is_img) d_is_img += rows;
+        if (d_img_emb) d_img_emb += h;
     }
     void ls_pipe_ensure(int rows) {
         if (ls_pipe_cap >= rows) return;
@@ -8205,6 +8210,20 @@ struct InkCudaRunner {
 
     void forward_seq(const int32_t* tok_ids, int p0, int M, int slot0, bool want_taps) {
         if (m.ls_active && cur_stage != 0) bind_stage(0);
+        if (ls_pf_pipe > 0 && m.ls_active && M > ls_pf_pipe && !ls_pipe_ok(M)) {
+            // STRATA_INK_LS_PF_PIPE=N where the overlap does not apply (pictures, host experts, diagnostics): one call per N tokens, in order, on rows r0.. of
+            // the per-token arrays (the ring holds N tokens' passes only)
+            for (int r0 = 0; r0 < M; r0 += ls_pf_pipe) {
+                const int n = std::min(ls_pf_pipe, M - r0);
+                if (cur_stage != 0) bind_stage(0);
+                ls_pipe_shift(r0);
+                forward_seq(tok_ids + r0, p0 + r0, n, slot0, want_taps);
+                if (cur_stage != 0) bind_stage(0);
+                ls_pipe_shift(-(long)r0);
+            }
+            cur_max_pos = p0 + M - 1;
+            return;
+        }
         if (prof_prefill && M >= 64) prof_t0 = std::chrono::steady_clock::now();
         cur_max_pos = p0 + M - 1;
         int32_t* slot_buf = h_meta_pin + (meta_ring_idx++ & 63ull) * meta_ring_stride;
