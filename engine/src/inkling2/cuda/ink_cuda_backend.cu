@@ -790,6 +790,7 @@ public:
             }
         }
         if (!loaded_ok) return false;
+        model_.profile_counts_on();   // --expert-profile-save on a load without the adaptive tier: count the routed picks per card
 
         {   // --turbo / --turbo-max (STRATA_INK_TAIL_SKIP): the RTX 50 fast-path MoE kernels (the 5090's, and the 5060 Ti's all-VRAM COMPACT kernels) do not carry the tail-skip arguments:
             // say so once instead of being silently ineffective (the old path, STRATA_INK_SM120=0, runs the tail skip)

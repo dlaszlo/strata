@@ -383,15 +383,59 @@ struct InkCudaModel {
                                                  [&](int il) { return (il >= cs && il < ce) ? 3 : 1; }));
     }
     // At exit (free_all): this run's routed counts, plus the loaded profile's, to --expert-profile-save.
+    // --expert-profile-save without the adaptive tier (every expert on the cards, a layer split): count the routed picks on each card that runs a
+    // MoE visit (InkHeatCfg::cnt). Counting only: the tokens do not change. Called by the backend after the load.
+    void profile_counts_on() {
+        if (expert_profile_save_path.empty() || hybrid.tier_on) return;
+        InkHeatCfg& hc = ink_heat_cfg();
+        const size_t n = (size_t)man.c.n_phys * man.c.n_experts;
+        if (man.c.n_experts != kInkExperts || man.c.n_phys > 24) return;
+        const int ns = ls_active ? n_stages : 1;
+        for (int s = 0; s < ns; ++s) {
+            const int dev = ls_active ? stage_gpu[s] : primary_gpu;
+            if (dev < 0 || dev >= InkHeatCfg::kCntDevs || hc.cnt[dev]) continue;
+            INK_CK(cudaSetDevice(dev));
+            hc.cnt[dev] = dalloc<float>(n);
+            INK_CK(cudaMemset(hc.cnt[dev], 0, n * sizeof(float)));
+            hc.any_cnt = true;
+        }
+        INK_CK(cudaSetDevice(primary_gpu));
+        if (hc.any_cnt)
+            std::fprintf(stderr, "[InkProfile] the adaptive tier is off here: the routed picks are counted on %d card(s) for %s\n", ns, expert_profile_save_path.c_str());
+    }
+    // The counts of profile_counts_on summed over the cards; false when there are none. Frees them.
+    bool card_profile_counts(std::vector<double>& out) {
+        InkHeatCfg& hc = ink_heat_cfg();
+        if (!hc.any_cnt) return false;
+        const size_t n = (size_t)man.c.n_phys * man.c.n_experts;
+        out.assign(n, 0.0);
+        std::vector<float> h(n);
+        bool ok = true;
+        for (int d = 0; d < InkHeatCfg::kCntDevs; ++d) {
+            if (!hc.cnt[d]) continue;
+            cudaSetDevice(d);
+            if (cudaDeviceSynchronize() != cudaSuccess || cudaMemcpy(h.data(), hc.cnt[d], n * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+                (void)cudaGetLastError();
+                ok = false;
+            } else {
+                for (size_t k = 0; k < n; ++k) out[k] += (double)h[k];
+            }
+            cudaFree(hc.cnt[d]);
+            hc.cnt[d] = nullptr;
+        }
+        hc.any_cnt = false;
+        cudaSetDevice(primary_gpu);
+        return ok;
+    }
     void save_expert_profile() {
         if (expert_profile_save_path.empty()) return;
         const std::string path = expert_profile_save_path;
         expert_profile_save_path.clear();
         cudaSetDevice(primary_gpu);
         std::vector<double> c;
-        if (!hybrid.tier_profile_counts(c)) {
-            std::fprintf(stderr, "[InkProfile] nothing saved to %s: the adaptive expert tier is off here (every expert on the card, a layer split or two cards); "
-                                 "a profile saved by a one-card run can still be loaded with --expert-profile\n", path.c_str());
+        if (!hybrid.tier_profile_counts(c) && !card_profile_counts(c)) {
+            std::fprintf(stderr, "[InkProfile] nothing saved to %s: no routed counts were kept (neither the adaptive expert tier nor the per-card counts "
+                                 "of profile_counts_on ran, or reading them back failed)\n", path.c_str());
             return;
         }
         ink2::InkExpertProfile out;

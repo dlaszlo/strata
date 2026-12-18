@@ -4307,8 +4307,20 @@ inline InkTailArgs ink_tail_args_now(float* y_pair, const InkExpertDev* ex = nul
 struct InkHeatCfg {
     float* dev = nullptr;          // [24 * 128]
     float decay[24] = {};          // per visit of the layer
+    // --expert-profile-save where the adaptive tier keeps no counts (every expert on the cards, a layer split): the routed picks of the decode and
+    // verify steps, undecayed, one [24 * 128] array per CUDA device (indexed by its ordinal), as the tier counts them. Off (all nullptr) otherwise.
+    static constexpr int kCntDevs = 16;
+    float* cnt[kCntDevs] = {};
+    bool any_cnt = false;
 };
 inline InkHeatCfg& ink_heat_cfg() { static InkHeatCfg c; return c; }
+
+__global__ void __launch_bounds__(kInkExperts) k_ink_pick_count(const int32_t* __restrict__ topk_idx, int M, int layer, float* __restrict__ cnt) {
+    const int e = threadIdx.x;
+    float c = 0.0f;
+    for (int i = 0; i < M * kInkTopK; ++i) c += (topk_idx[i] == e) ? 1.0f : 0.0f;
+    if (c != 0.0f) cnt[(size_t)layer * kInkExperts + e] += c;
+}
 
 __global__ void __launch_bounds__(kInkExperts) k_ink_heat_add(const int32_t* __restrict__ topk_idx, int M, int layer, float decay, float* __restrict__ heat) {
     const int e = threadIdx.x;
@@ -4319,11 +4331,16 @@ __global__ void __launch_bounds__(kInkExperts) k_ink_heat_add(const int32_t* __r
 }
 inline void ink_heat_launch(cudaStream_t st, const int32_t* topk_idx, int M) {
     const InkHeatCfg& hc = ink_heat_cfg();
-    if (!hc.dev || M >= 16) return;
+    if ((!hc.dev && !hc.any_cnt) || M >= 16) return;
     const int tv = ink_tail_cur_visit();
     if (tv < 0 || tv >= kInkTailVisits) return;
     const int ip = ink_visit_phys(tv);
-    k_ink_heat_add<<<1, kInkExperts, 0, st>>>(topk_idx, M, ip, hc.decay[ip], hc.dev);
+    if (hc.dev) k_ink_heat_add<<<1, kInkExperts, 0, st>>>(topk_idx, M, ip, hc.decay[ip], hc.dev);
+    if (hc.any_cnt) {
+        int d = -1;
+        if (cudaGetDevice(&d) == cudaSuccess && d >= 0 && d < InkHeatCfg::kCntDevs && hc.cnt[d])
+            k_ink_pick_count<<<1, kInkExperts, 0, st>>>(topk_idx, M, ip, hc.cnt[d]);
+    }
 }
 
 // Calibration: after the dispatch, add the weighted outputs of the candidate slots (y_pair rows) to the layer's sums.
