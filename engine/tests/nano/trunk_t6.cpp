@@ -12,6 +12,11 @@
 //
 //   nano-trunk-t6 --model GGUF --rows DIR --card DEV [--from ROW] [--to ROW] [--span S] [--drift]
 //                 [--form 0|1] [--unroll 2|4|8] [--no-skip] [--seq-norm]
+//                 [--time REPS [--card2 DEV] [--out-second ROWS]]
+//
+// --time (for a quiet machine only; the numbers mean nothing on a busy one): after the checks, every block is
+// launched REPS times on spans of 1 and 8 rows and the output step REPS times, on the first card and, with --card2,
+// the second card's share of the output rows alone; mean milliseconds per call, launch costs included.
 //
 // --from 0 starts from the empty state; any other row starts from the recurrent state the oracle recorded in that
 // row's full recording (the row must be among the full rows). The plan's T6 asks for a non-zero start and at least
@@ -22,6 +27,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <chrono>
 #include <cstring>
 #include <fstream>
 #include <map>
@@ -168,6 +174,7 @@ int main(int argc, char** argv) {
         TrunkConfig cfg;
         if (const char* v = arg(argc, argv, "--form")) cfg.form = std::atoi(v);
         if (const char* v = arg(argc, argv, "--unroll")) cfg.unroll = std::atoi(v);
+        if (const char* v = arg(argc, argv, "--out-second")) cfg.out_rows_second = std::atoi(v);
         cfg.zero_skip = !flag(argc, argv, "--no-skip");
         cfg.force_seq_norm = flag(argc, argv, "--seq-norm");
         if (const std::string why = cfg.invalid(); !why.empty()) throw std::runtime_error("card config: " + why);
@@ -222,8 +229,14 @@ int main(int argc, char** argv) {
             }
         }
 
+        const int reps = int_arg(argc, argv, "--time", 0);
+        const char* card2 = arg(argc, argv, "--card2");
+        if (card2 && std::atoi(card2) == std::atoi(card)) throw std::runtime_error("--card2 must be another card");
+        if (card2 && (reps == 0 || cfg.out_rows_second == 0)) throw std::runtime_error("--card2 needs --time and a share");
+        if (reps > 0 && span < 8 && N >= 8) std::printf("note: --span %d, so spans of 8 are not timed\n", span);
         RuntimeLock gpu_lock("gpu.lock");
         TrunkCard c(std::atoi(card), cfg, span);
+        float* tb = reps > 0 ? static_cast<float*>(c.alloc(uint64_t(std::min(span, 8)) * kStreams * 4)) : nullptr;
         float* sa = static_cast<float*>(c.alloc(uint64_t(N) * kStreams * 4));
         float* sb = static_cast<float*>(c.alloc(uint64_t(N) * kStreams * 4));
         c.put(sa, s.data(), s.size() * 4);
@@ -310,12 +323,69 @@ int main(int argc, char** argv) {
             failures += bad + bad_state + over;
             std::printf("block %d: streams of %d of %d rows differ; %d state checks differ over %d spans; %d spans over "
                         "the budget of %d launches\n", b, bad, N, bad_state, spans, over, kBudget[b]);
+            if (reps > 0) {   // timing: the state is no longer checked, the output goes to a scratch buffer
+                for (int n : {1, 8}) {
+                    if (n > span || n > N) continue;
+                    c.sync();
+                    const auto t0 = std::chrono::steady_clock::now();
+                    for (int k = 0; k < reps; ++k)
+                        c.block(db, &st, sa, tb, n, nullptr, nullptr, nullptr, nullptr);
+                    c.sync();
+                    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                    std::printf("time block %d span %d: %.4f ms per call (%d calls)\n", b, n, ms / reps, reps);
+                }
+            }
             c.release(st);
             c.release(db);
             std::swap(sa, sb);
             if (bad || bad_state) break;   // the next block would only repeat this difference
         }
         std::printf("counters: norm sums redone %llu, down outputs redone %llu\n", c.norm_redos(), c.down_redos());
+        if (reps > 0) {   // the output step: the first card's rows, and the second card's share alone
+            const int V = Dims::vocab, second = card2 ? cfg.out_rows_second : 0, first = V - second;
+            const auto& w = wt.raw("output.weight");
+            float* hr = static_cast<float*>(c.alloc(12));
+            float* on = static_cast<float*>(c.alloc(3072 * 4));
+            c.put(hr, wt.f32("hc_head_read.weight"), 12);
+            c.put(on, wt.f32("output_norm.weight"), 3072 * 4);
+            uint16_t* w1 = static_cast<uint16_t*>(c.alloc(uint64_t(first) * 3072 * 2));
+            c.put(w1, w.data(), uint64_t(first) * 3072 * 2);
+            float* lg = static_cast<float*>(c.alloc(uint64_t(V) * 4));
+            float* x = static_cast<float*>(c.alloc(3072 * 4));
+            auto timed = [&](TrunkCard& cc, const char* what, auto&& call) {
+                cc.sync();
+                const auto t0 = std::chrono::steady_clock::now();
+                for (int k = 0; k < reps; ++k) call();
+                cc.sync();
+                const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                std::printf("time %s: %.4f ms per call (%d calls)\n", what, ms / reps, reps);
+            };
+            const std::string l1 = "output on card " + std::string(card) + " (" + std::to_string(first) + " rows)";
+            timed(c, l1.c_str(), [&] { c.output_from_streams(hr, on, sa, w1, first, lg, V, 1, x); });
+            c.free(w1);
+            c.free(lg);
+            c.free(hr);
+            c.free(on);
+            if (card2) {
+                TrunkCard c2(std::atoi(card2), cfg, 1);
+                uint16_t* w2 = static_cast<uint16_t*>(c2.alloc(uint64_t(second) * 3072 * 2));
+                c2.put(w2, w.data() + uint64_t(first) * 3072 * 2, uint64_t(second) * 3072 * 2);
+                float* x2 = static_cast<float*>(c2.alloc(3072 * 4));
+                float* lg2 = static_cast<float*>(c2.alloc(uint64_t(second) * 4));
+                std::vector<float> xh(3072);
+                c.sync();
+                c.get(xh.data(), x, 3072 * 4);
+                c2.put(x2, xh.data(), 3072 * 4);
+                const std::string l2 = "output on card " + std::string(card2) + " (" + std::to_string(second) + " rows)";
+                timed(c2, l2.c_str(), [&] { c2.output_from_x(x2, w2, second, lg2, second, 1); });
+                c2.free(w2);
+                c2.free(x2);
+                c2.free(lg2);
+            }
+            wt.drop("output.weight");
+            c.free(x);
+        }
+        c.free(tb);
         c.free(sa);
         c.free(sb);
     } catch (const std::exception& e) {
