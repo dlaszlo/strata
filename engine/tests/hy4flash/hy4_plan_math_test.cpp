@@ -20,6 +20,11 @@ int main() {
     CHECK(cold_can_start(12 * gib + 2 * slot, 8 * gib, slot));
     CHECK(!cold_can_start(14 * gib, 8 * gib - 1, slot));
     CHECK(!cold_can_start(14 * gib, 14 * gib, slot));
+    CHECK(cold_start_budget(11 * gib, 0, 0) == 0);
+    CHECK(cold_start_budget(14 * gib, 0, 0) == 2 * gib);
+    CHECK(cold_start_budget(14 * gib, 8 * gib, slot) == 2 * gib - 2 * slot);
+    CHECK(cold_start_budget(14 * gib, 13 * gib, slot) == gib - 2 * slot);
+    CHECK(cold_start_budget(14 * gib, 13 * gib, UINT64_MAX) == 0);
     int active = 2;
     for (int tick = 0; tick < 10; ++tick) {
         active = cold_slot_target(12 * gib, 8 * gib, 0, slot, active, 8192);

@@ -1700,7 +1700,9 @@ struct ColdPressure {
         const auto room = strata::platform::cgroup_mem::probe_cgroup_room(0);
         return cold_untouched_kib(avail, room.available_bytes >> 10, file, swap) << 10;
     }
+    std::mutex sample_mu;
     void tick() {
+        std::lock_guard<std::mutex> sample(sample_mu);  // startup pinning can also request a fresh limit
         const uint64_t sb = cs->slot_bytes;
         uint64_t filled = 0;
         int now = 0;
@@ -3735,6 +3737,22 @@ void CpuExperts::record_cold(ColdTrace* trace) {
 size_t CpuExperts::cold_slot_bytes() const { return p_->cs ? p_->cs->slot_bytes : 0; }
 int CpuExperts::cold_slots() const { return p_->cs ? p_->cs->nslots : 0; }
 bool CpuExperts::cold_elastic() const { return p_->cs && p_->cs->elastic; }
+
+// Called before the first request. The fixed pool has already been touched
+// on Linux. An elastic pool still needs room for at least two lazy slots.
+uint64_t CpuExperts::optional_pin_budget() const {
+#ifdef _WIN32
+    return cold_start_budget(ram_available_bytes(), 0, 0);
+#else
+    return cold_start_budget(ColdPressure::free_bytes(), p_->cp ? p_->cp->floor_b : 0,
+                             cold_elastic() ? p_->cs->slot_bytes : 0);
+#endif
+}
+void CpuExperts::refresh_cold_budget() {
+#ifndef _WIN32
+    if (p_->cp) p_->cp->tick();  // do not let the first burst use the pre-allocation slot limit
+#endif
+}
 
 
 void CpuExperts::prefetch_cold(int layer, const int32_t* experts, int n) {

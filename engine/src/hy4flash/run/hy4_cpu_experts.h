@@ -159,6 +159,8 @@ public:
     size_t cold_slot_bytes() const;
     int cold_slots() const;
     bool cold_elastic() const;
+    uint64_t optional_pin_budget() const;
+    void refresh_cold_budget();
 
 private:
     struct Impl;

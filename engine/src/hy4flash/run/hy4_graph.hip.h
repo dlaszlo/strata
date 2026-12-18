@@ -742,7 +742,13 @@ public:
         if (!mb_env) mb_env = getenv("STRATA_CPUEXP_COLD_CACHE_MB");
         const long long mb = mb_env ? std::max(0LL, atoll(mb_env)) : 256;
         const int min_slots = 8 * 16;  // one step: 8 rows x 16 routed experts, all of them cold at worst
-        const int nslots = std::max(min_slots, (int)std::min<long long>(1 << 20, ((long long)mb << 20) / (long long)slot));
+        const uint64_t bytes = std::min<uint64_t>(mb, UINT64_MAX >> 20) << 20;
+        const int nslots = std::max(min_slots, (int)std::min<uint64_t>(1 << 20, bytes / slot));
+        if ((uint64_t)nslots > cpu.optional_pin_budget() / slot) {
+            fprintf(stderr, "[hybrid] STRATA_HY4_DEC_COLD_GPU: insufficient untouched RAM for %.0f MiB ring; decode cold experts stay on the CPU\n",
+                    (double)nslots * slot / 1048576.0);
+            return;
+        }
         if (hipHostMalloc((void**)&dc_ring, (size_t)nslots * slot, hipHostMallocDefault) != hipSuccess) {
             (void)hipGetLastError();
             dc_ring = nullptr;
@@ -757,6 +763,7 @@ public:
         dc_pos.resize((size_t)nslots);
         for (int s = 0; s < nslots; ++s) dc_pos[s] = dc_lru.insert(dc_lru.end(), s);
         HCK(hipEventCreateWithFlags(&ev_dc_dma, hipEventDisableTiming));
+        cpu.refresh_cold_budget();
         dc_on = true;
         fprintf(stderr, "[hybrid] decode: the cold experts of a step (T <= 8) are computed on the card from a pinned ring of %d slots of %.2f MB (%.0f MiB; "
                         "misses read from the SSD into it) (STRATA_HY4_DEC_COLD_GPU=1, output changes)\n",
@@ -4104,14 +4111,15 @@ public:
             fprintf(stderr, "[span] HY4_LAYER_SPAN=%d: no adaptive VRAM slots to hold a layer's experts; layer spans off\n", n);
             return false;
         }
-        const size_t xb = (size_t)n * Tc * 4 * HID * sizeof(float);
-        const size_t eb = engram_ready ? (size_t)n * ((size_t)4 * Tc * 16 * 100 + (size_t)4 * Tc * 16) : 0;
-        const double avail = ram_avail_gb() * 1073741824.0;
-        if (avail < (double)(xb + eb) + (double)(8ull << 30)) {
-            fprintf(stderr, "[span] HY4_LAYER_SPAN=%d: %.2f GB of pinned host memory would leave less than 8 GiB free (%.1f GiB available); layer spans off\n", n,
-                    (xb + eb) / 1e9, avail / 1073741824.0);
+        const size_t x_per = (size_t)Tc * 4 * HID * sizeof(float);
+        const size_t e_per = engram_ready ? (size_t)4 * Tc * 16 * 101 : 0;
+        const uint64_t budget = cpu.optional_pin_budget();
+        if ((uint64_t)n > budget / (x_per + e_per)) {
+            fprintf(stderr, "[span] HY4_LAYER_SPAN=%d needs %.2f GB pinned, %.2f GB allowed after RAM reserve; layer spans off\n",
+                    n, n * (double)(x_per + e_per) / 1e9, budget / 1e9);
             return false;
         }
+        const size_t xb = n * x_per, eb = n * e_per;
         if (hipHostMalloc((void**)&h_span_x, xb, hipHostMallocDefault) != hipSuccess) {
             (void)hipGetLastError();
             h_span_x = nullptr;
@@ -4134,6 +4142,7 @@ public:
         }
         if (getenv("HY4_LAYER_SPAN_XBUF")) span_xbuf = atoi(getenv("HY4_LAYER_SPAN_XBUF")) != 0;
         if (getenv("HY4_LAYER_SPAN_MIN_MB")) span_min_area = (size_t)std::max(0, atoi(getenv("HY4_LAYER_SPAN_MIN_MB"))) << 20;
+        cpu.refresh_cold_budget();
         span_max = n;
         fprintf(stderr, "[span] HY4_LAYER_SPAN=%d: runs of %d..%d full chunks of %d tokens are read one layer at a time; %.2f GB of pinned host memory for their residuals "
                         "and Engram rows; each MoE layer's host and cold experts go once per span into the adaptive VRAM slots (%.2f GB now, at least %.0f MiB needed)\n",

@@ -11,8 +11,14 @@ inline uint64_t cold_untouched_kib(uint64_t avail, uint64_t cgroup, uint64_t map
     return limit - mapped - swapped;
 }
 
+inline uint64_t cold_start_budget(uint64_t free_b, uint64_t floor_b, uint64_t slot_bytes) {
+    const uint64_t reserve = std::max<uint64_t>(12ull << 30, floor_b);
+    if (free_b < reserve || slot_bytes > (free_b - reserve) / 2) return 0;
+    return free_b - reserve - 2 * slot_bytes;
+}
+
 inline bool cold_can_start(uint64_t free_b, uint64_t floor_b, uint64_t slot_bytes) {
-    return floor_b >= (8ull << 30) && free_b >= std::max<uint64_t>(12ull << 30, floor_b) + 2 * slot_bytes;
+    return floor_b >= (8ull << 30) && slot_bytes <= cold_start_budget(free_b, floor_b, 0) / 2 && slot_bytes != 0;
 }
 
 // An anonymous reservation costs RAM later, when an SSD read fills it. Count
