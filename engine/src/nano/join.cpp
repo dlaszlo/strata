@@ -33,6 +33,7 @@ constexpr int kW = Dims::width;
 constexpr int kS = 3 * kW;   // floats of one row's three streams
 constexpr uint32_t kCkptMagic = 0x4e4a434bu;   // "NJCK"
 constexpr uint32_t kCkptVersion = 1;
+constexpr uint64_t kRecBytes = (16896ull * 3 + 24ull * 64 * 128) * 4;   // one recurrent block's state
 
 // Memory the engine never touches (memory.hpp Guard::quantity): MemAvailable minus the model's resident mapped pages
 // (the GGUF is mapped; its header and stream constants are read through the mapping). The mapped count is a mincore
@@ -569,6 +570,8 @@ Session::Fetch pread_fetch(const Model& m) {
 
 std::vector<uint8_t> Session::snapshot() {
     Impl& s = *impl_;
+    if (s.cache.untouched() - int64_t(32 * kRecBytes) < int64_t(8 * kGiB))
+        throw std::runtime_error("memory floor: no room for a state snapshot");
     s.card.sync();
     std::vector<uint8_t> out(32 * ((16896ull * 3 + 24ull * 64 * 128) * 4));
     uint8_t* w = out.data();
@@ -601,7 +604,6 @@ void Session::restore(const std::vector<uint8_t>& snap, int position) {
 // block conv (16,896 x 3 F32) and state (24 x 64 x 128 F32), per attention block K, V (position x 256 F16) and index
 // keys (position x 128 F16). The hash (FNV-1a 64) covers the header fields before it, the tokens and the payload.
 namespace {
-constexpr uint64_t kRecBytes = (16896ull * 3 + 24ull * 64 * 128) * 4;
 uint64_t payload_bytes(uint64_t pos) { return 32 * kRecBytes + 8 * pos * (2 * Dims::att_head + Dims::idx_head) * 2; }
 struct CkptHead {
     uint32_t magic, version, pos, capacity;

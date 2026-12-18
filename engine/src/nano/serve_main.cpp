@@ -13,9 +13,14 @@
 // (30.19 MiB each; serve.hpp bounds their number) and cuts the attention history there. A failed request leaves
 // nothing committed and the next one starts from position 0.
 //
-// Sampling (Sampler below): temperature 0 is the first maximum; otherwise top_k, top_p, min_p, temperature, then a
-// draw from the softmax with std::mt19937 seeded by the request's seed, over the whole vocabulary (no candidate
-// cap). Not yet checked against the reference's sampler (T9).
+// Sampling (Sampler below): temperature 0 is the first maximum (the oracle recorder's argmax rule). Anything else is
+// a sketch that does NOT yet follow the reference's sampler (T9 open: the reference normalises and accumulates top_p
+// in F32 with expf, draws with expf of the F32 difference, an F64 sum and a >= target, and its candidate order on
+// ties matters), so it is refused unless the engine starts with --unverified-sampling: by default a request with
+// temperature > 0 gets ERR.
+//
+// Locks: --model-lock-fd FD --lock-fd FD adopt descriptors a launcher already holds (both, model lock first, each
+// checked to hold its lock); without them the engine takes the pair itself.
 #include "join.hpp"
 #include "locks.hpp"
 #include "memory.hpp"
@@ -36,7 +41,11 @@ namespace {
 
 class Sampler {
 public:
-    explicit Sampler(const serve::Sampling& s) : s_(s), rng_(uint32_t(s.seed)) {}
+    explicit Sampler(const serve::Sampling& s, bool allowed) : s_(s), rng_(uint32_t(s.seed)) {
+        if (s.temperature > 0 && !allowed)
+            throw std::invalid_argument("sampling with temperature > 0 is not verified yet (T9); this engine answers "
+                                        "temperature=0 only unless started with --unverified-sampling");
+    }
 
     int select(const float* logits) {
         const int n = serve::vocabulary;
@@ -81,12 +90,15 @@ public:
                 if (e.first >= cut) kept.push_back(e);
             if (!kept.empty()) c.swap(kept);
         }
-        for (auto& e : c) e.first = e.first / float(s_.temperature);
-        float mx = c[0].first;
-        for (const auto& e : c) mx = std::max(mx, e.first);
+        // temperature in double: a tiny positive value must not turn into a float zero
+        std::vector<double> l(c.size());
+        double mx = -INFINITY;
+        for (size_t i = 0; i < c.size(); ++i) mx = std::max(mx, l[i] = double(c[i].first) / s_.temperature);
+        if (!std::isfinite(mx)) return -1;
         std::vector<double> p(c.size());
         double sum = 0;
-        for (size_t i = 0; i < c.size(); ++i) sum += p[i] = std::exp(double(c[i].first) - double(mx));
+        for (size_t i = 0; i < c.size(); ++i) sum += p[i] = std::exp(l[i] - mx);
+        if (!std::isfinite(sum) || !(sum > 0)) return -1;
         const double r = std::uniform_real_distribution<double>(0.0, 1.0)(rng_) * sum;
         double cum = 0;
         for (size_t i = 0; i < c.size(); ++i) {
@@ -156,7 +168,8 @@ int main(int argc, char** argv) {
     std::string model_path, key;
     int ctx = 0, device = 0;
     double cache_gib = 16.0, wait = 60.0;
-    bool serve_mode = false;
+    bool serve_mode = false, sampling = false;
+    int model_fd = -1, gpu_fd = -1;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string { if (i + 1 >= argc) usage("missing value after " + a); return argv[++i]; };
@@ -167,6 +180,9 @@ int main(int argc, char** argv) {
         else if (a == "--device") device = std::stoi(next());
         else if (a == "--cache-gib") cache_gib = std::stod(next());
         else if (a == "--lock-wait-minutes") wait = std::stod(next());
+        else if (a == "--unverified-sampling") sampling = true;
+        else if (a == "--model-lock-fd") model_fd = std::stoi(next());
+        else if (a == "--lock-fd") gpu_fd = std::stoi(next());
         else usage("unknown argument " + a);
     }
     if (!serve_mode) usage("only --serve is supported");
@@ -176,7 +192,9 @@ int main(int argc, char** argv) {
     if (!std::isfinite(wait) || wait < 0 || wait > 24 * 60) usage("--lock-wait-minutes must be in 0..1440");
     try {
         locks::Pair locks;
-        if (!locks.take(wait)) usage("the lock pair (nano-model.lock, gpu.lock) was not free in time");
+        if ((model_fd >= 0) != (gpu_fd >= 0)) usage("--model-lock-fd and --lock-fd go together");
+        if (model_fd >= 0) locks.adopt(model_fd, gpu_fd);
+        else if (!locks.take(wait)) usage("the lock pair (nano-model.lock, gpu.lock) was not free in time");
         Model m(model_path);
         // fixed host footprint: the upload buffer (up to the 1.5 GiB output matrix), the snapshots serve.hpp may hold
         const uint64_t cache = join::admit(m, uint64_t(cache_gib * double(1ull << 30)),
@@ -190,7 +208,7 @@ int main(int argc, char** argv) {
         join::Session session(m, fetch, opt);
         fetch = {};
         Engine engine(session);
-        serve::serve(engine, [](const serve::Sampling& s) { return Sampler(s); }, ctx, key, std::cin, std::cout);
+        serve::serve(engine, [sampling](const serve::Sampling& s) { return Sampler(s, sampling); }, ctx, key, std::cin, std::cout);
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "strata-nano: %s\n", e.what());
