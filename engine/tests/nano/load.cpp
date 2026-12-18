@@ -1,8 +1,10 @@
-// nano-load: the strict binding of the Nano loader, run on the real file.
+// nano-load: the strict binding and the admission check of the Nano loader, run on the real file.
 //
 //   nano-load MODEL                      bind the file, print the census and the block kinds (milestone 1)
+//   nano-load MODEL --admission [--meminfo FILE] [--reserve-gib N] [--slots-4060 N] [--slots-4070 N]
+//                                        plan the footprint and admit or refuse (exit 3 when refused)
 // The model path is a parameter; nothing here names a location on the build machine.
-#include "model.hpp"
+#include "memory.hpp"
 
 #include <chrono>
 
@@ -15,6 +17,16 @@
 using namespace strata::nano;
 
 namespace {
+const char* arg(int argc, char** argv, const char* name) {
+    for (int i = 2; i + 1 < argc; ++i)
+        if (!std::strcmp(argv[i], name)) return argv[i + 1];
+    return nullptr;
+}
+bool flag(int argc, char** argv, const char* name) {
+    for (int i = 2; i < argc; ++i)
+        if (!std::strcmp(argv[i], name)) return true;
+    return false;
+}
 const char* kind_name(const Block& b) {
     if (b.mixer == Mixer::Recurrent && b.ffn == Ffn::Dense) return "recurrent+dense";
     if (b.mixer == Mixer::Recurrent && b.ffn == Ffn::None) return "recurrent";
@@ -25,7 +37,7 @@ const char* kind_name(const Block& b) {
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::fprintf(stderr, "usage: nano-load MODEL\n");
+        std::fprintf(stderr, "usage: nano-load MODEL [--admission ...]\n");
         return 2;
     }
     try {
@@ -44,6 +56,18 @@ int main(int argc, char** argv) {
         std::string kinds;
         for (const Block& b : m.blocks()) kinds += std::to_string(b.index) + ":" + kind_name(b) + " ";
         std::printf("blocks %s\n", kinds.c_str());
+
+        if (flag(argc, argv, "--admission")) {
+            const char* mi = arg(argc, argv, "--meminfo");
+            const MemInfo info = mi ? read_meminfo(mi) : read_meminfo();
+            const char* r = arg(argc, argv, "--reserve-gib");
+            SlotPlan slots;
+            if (const char* s = arg(argc, argv, "--slots-4060")) slots.slots_4060 = uint32_t(std::atoi(s));
+            if (const char* s = arg(argc, argv, "--slots-4070")) slots.slots_4070 = uint32_t(std::atoi(s));
+            const Admission a = admit(info, plan_layouts(slots), r ? uint64_t(std::atof(r) * double(kGiB)) : kDefaultReserve);
+            std::printf("%s", a.report.c_str());
+            if (!a.admitted) return 3;
+        }
 
         return 0;
     } catch (const std::exception& e) {
