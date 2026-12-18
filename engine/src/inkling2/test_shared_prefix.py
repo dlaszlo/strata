@@ -786,5 +786,93 @@ class ConversationCacheOnDisk(unittest.TestCase):
         self.assertEqual(tokens, self.cold(follow, [self.pic["b"]], vision=True))
 
 
+class RewindCheckpoints(unittest.TestCase):
+    """STRATA_INK_REWIND_CKPTS=N: N checkpoints near the end of each prompt (every STRATA_INK_REWIND_EVERY tokens), so a prompt whose END changed (same length, shorter,
+    longer) restores the last one inside the part it shares with the slot and reads on from there.  The mock's answer is a function of every token's state (its
+    recurrent hash) and a restore checks the K/V below the checkpoint is intact, so a reply equal to a cold read proves the restored state is exact."""
+    N, EVERY, LEN = 4, 64, 600
+
+    @staticmethod
+    def ids(n, seed):
+        out, x = [], seed
+        for _ in range(n):
+            x = (x * 1103515245 + 12345) % 2147483648
+            out.append(1 + (x >> 16) % 58)          # 1..58: no stop id, no picture id
+        return out
+
+    def eng(self, on=True, log=None):
+        env = {"STRATA_INK_REWIND_CKPTS": str(self.N), "STRATA_INK_REWIND_EVERY": str(self.EVERY)} if on else {}
+        if log:
+            env["INK_TEST_REWIND_LOG"] = log
+        e = Engine(extra_env=env)
+        self.addCleanup(e.close)
+        return e
+
+    def cold(self, ids):
+        e = Engine()
+        try:
+            return e.request(ids, pin=None)[0]
+        finally:
+            e.close()
+
+    def edited(self, base, at, seed):
+        tail = self.ids(len(base) - at, seed)
+        return base[:at] + [t % 58 + 1 if t == base[at] else t for t in tail[:1]] + tail[1:]
+
+    def test_same_length_shorter_and_longer_edits_answer_as_cold(self):
+        base = self.ids(self.LEN, 7)
+        e = self.eng()
+        self.assertEqual(e.request(base, pin=None), (self.cold(base), 0))
+        same = self.edited(base, 560, 11)                     # the same length, changed from 560
+        shorter = self.edited(base, 580, 13)[:590]            # 590 tokens, changed from 580
+        longer = self.edited(base, 550, 17) + self.ids(100, 19)   # 700 tokens, changed from 550
+        # checkpoints of the first read: 384, 448, 512, 576 (the last 4 x 64 tokens before the end)
+        for ids, want_reuse in ((same, 512), (shorter, 512), (longer, 512), (base, 512)):
+            tokens, reuse = e.request(ids, pin=None)
+            self.assertEqual(reuse, want_reuse)
+            self.assertEqual(tokens, self.cold(ids))
+
+    def test_an_edit_before_every_checkpoint_reads_everything_and_answers_as_cold(self):
+        base = self.ids(self.LEN, 23)
+        e = self.eng()
+        e.request(base, pin=None)
+        early = self.edited(base, 300, 29)
+        self.assertEqual(e.request(early, pin=None), (self.cold(early), 0))
+
+    def test_a_later_checkpoint_past_the_edit_is_never_used(self):
+        # after a read restored at 512 the entries past 512 were taken again from the NEW tokens; the next prompt, edited at 540, must not use 576 of the old read
+        base = self.ids(self.LEN, 31)
+        e = self.eng()
+        e.request(base, pin=None)
+        a = self.edited(base, 530, 37)
+        self.assertEqual(e.request(a, pin=None)[1], 512)
+        b = a[:540] + self.ids(60, 41)
+        tokens, reuse = e.request(b, pin=None)
+        self.assertEqual(reuse, 512)
+        self.assertEqual(tokens, self.cold(b))
+
+    def test_a_continuation_still_takes_the_prompt_end_checkpoint(self):
+        base = self.ids(self.LEN, 43)
+        e = self.eng()
+        e.request(base, pin=None)
+        follow = base + self.ids(20, 47)
+        self.assertEqual(e.request(follow, pin=None), (self.cold(follow), self.LEN - 1))
+
+    def test_without_the_switch_an_edited_end_reads_everything(self):
+        base = self.ids(self.LEN, 53)
+        e = self.eng(on=False)
+        e.request(base, pin=None)
+        same = self.edited(base, 560, 59)
+        self.assertEqual(e.request(same, pin=None), (self.cold(same), 0))
+
+    def test_checkpoints_are_taken_only_near_the_end(self):
+        with tempfile.TemporaryDirectory() as d:
+            log = os.path.join(d, "rw.log")
+            e = self.eng(log=log)
+            e.request(self.ids(self.LEN, 61), pin=None)
+            with open(log) as f:
+                self.assertEqual([ln.split()[2] for ln in f if ln.startswith("save")], ["384", "448", "512", "576"])
+
+
 if __name__ == "__main__":
     unittest.main()

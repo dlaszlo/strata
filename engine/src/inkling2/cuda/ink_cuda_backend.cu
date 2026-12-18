@@ -1069,6 +1069,7 @@ public:
             snap_active_[slot] = false;
             if (slot < (int)prompt_ckpts_.size()) prompt_ckpts_[slot] = PromptCkpt{};
             if (slot < (int)shared_ckpts_.size()) shared_ckpts_[slot] = PromptCkpt{};
+            if ((size_t)slot < rewind_ckpts_.size()) rewind_ckpts_[(size_t)slot].clear();
             if (slot == 0) tree_snap_ready_ = false;
         }
     }
@@ -1079,27 +1080,45 @@ public:
         snap_active_[slot] = false;
         if (slot < (int)prompt_ckpts_.size()) prompt_ckpts_[slot].valid = false;
         if (slot < (int)shared_ckpts_.size()) shared_ckpts_[slot].valid = false;
+        if ((size_t)slot < rewind_ckpts_.size()) for (auto& rc : rewind_ckpts_[(size_t)slot]) rc.valid = false;   // (the memory stays for the next saves)
         if (slot >= 0 && slot < (int)slot_hists_.size()) slot_hists_[slot].clear();
         if (slot == 0) { dspark_slot_ = -1; tree_snap_ready_ = false; pld_hist_.clear(); slot0_hist_.clear(); }
         if (bspec_) bspec_->reset_slot(slot);
     }
 
+private:
+    struct PromptCkpt;   // (below, with the other state)
+public:
     // #6627: Save/restore slot's ShortConv (3.83 MB) + 40 SWA KV ring windows (<=160 MiB in host RAM) + DSpark SWA KV
     // so multi-turn chats and exact repeats reuse the full prior prompt even if hidden thinking or trailing tokens diverged!
     bool save_prompt_checkpoint(int slot, int seq_len) override {
-        return save_checkpoint(slot, seq_len, false);
+        return slot >= 0 && slot < (int)prompt_ckpts_.size() && save_checkpoint(slot, seq_len, prompt_ckpts_[slot]);
     }
     bool restore_prompt_checkpoint(int slot, int seq_len) override {
-        return restore_checkpoint(slot, seq_len, false);
+        return slot >= 0 && slot < (int)prompt_ckpts_.size() && restore_checkpoint(slot, seq_len, prompt_ckpts_[slot]);
+    }
+    // STRATA_INK_REWIND_CKPTS (ink_serve.h): the same state at more positions of a prompt, entry `idx` of the slot's store (made at the first save: about 90 MiB of
+    // page-locked host memory per entry with an FP8 cache, the SWA window of 1,024 positions in 40 visits plus the ShortConv state, at any context length)
+    bool supports_rewind_checkpoints() const override { return supports_shared_checkpoint(); }
+    bool save_rewind_checkpoint(int slot, int idx, int seq_len) override {
+        if (!supports_rewind_checkpoints() || slot < 0 || slot >= max_slots_ || idx < 0 || idx >= 64) return false;
+        if (rewind_ckpts_.size() < (size_t)max_slots_) rewind_ckpts_.resize((size_t)max_slots_);
+        auto& v = rewind_ckpts_[(size_t)slot];
+        if (v.size() <= (size_t)idx) v.resize((size_t)idx + 1);
+        return save_checkpoint(slot, seq_len, v[(size_t)idx]);
+    }
+    bool restore_rewind_checkpoint(int slot, int idx, int seq_len) override {
+        if (slot < 0 || (size_t)slot >= rewind_ckpts_.size() || idx < 0 || (size_t)idx >= rewind_ckpts_[(size_t)slot].size()) return false;
+        return restore_checkpoint(slot, seq_len, rewind_ckpts_[(size_t)slot][(size_t)idx]);
     }
     bool supports_shared_checkpoint() const override {
         return initialized_ && (model_.ls_active || d_sconv_snap_ != nullptr) && max_slots_ <= 8;   // (a layer split: the per-stage copies of save_checkpoint)
     }
     bool save_shared_checkpoint(int slot, int seq_len) override {
-        return save_checkpoint(slot, seq_len, true);
+        return slot >= 0 && slot < (int)shared_ckpts_.size() && save_checkpoint(slot, seq_len, shared_ckpts_[slot]);
     }
     bool restore_shared_checkpoint(int slot, int seq_len) override {
-        return restore_checkpoint(slot, seq_len, true);
+        return slot >= 0 && slot < (int)shared_ckpts_.size() && restore_checkpoint(slot, seq_len, shared_ckpts_[slot]);
     }
 
     // Layer split (--layer-split, 2+ GPUs): visit v's ShortConv state and SWA ring live on the GPU of the stage that owns its layer, so the
@@ -1135,10 +1154,9 @@ public:
         }
     }
 
-    bool save_checkpoint(int slot, int seq_len, bool shared) {
+    bool save_checkpoint(int slot, int seq_len, PromptCkpt& ck) {
         if (!initialized_ || slot < 0 || slot >= max_slots_ || (!model_.ls_active && !d_sconv_snap_)) return false;
         if (seq_len <= 0 || max_slots_ > 8) return false;
-        auto& ck = (shared ? shared_ckpts_ : prompt_ckpts_)[slot];
         ck.valid = false;
         ck.seq_len = seq_len;
         if (model_.ls_active) ckpt_sync();             // the stage streams finished the step before the state is read
@@ -1252,11 +1270,8 @@ public:
         return true;
     }
 
-    bool restore_checkpoint(int slot, int seq_len, bool shared) {
+    bool restore_checkpoint(int slot, int seq_len, const PromptCkpt& ck) {
         if (!initialized_ || slot < 0 || slot >= max_slots_ || (!model_.ls_active && !d_sconv_snap_)) return false;
-        const auto& ckpts = shared ? shared_ckpts_ : prompt_ckpts_;
-        if (slot >= (int)ckpts.size()) return false;
-        const auto& ck = ckpts[slot];
         if (!ck.valid || ck.seq_len != seq_len) return false;
         snap_active_[slot] = false;
         if (slot == 0) tree_snap_ready_ = false;
@@ -1462,7 +1477,7 @@ public:
         if (!kv_park_io(false, slot, seq_len, parked->kv.data())) return false;
         prompt_ckpts_[slot] = std::move(parked->ck);
         parked->ck = PromptCkpt{};
-        return restore_checkpoint(slot, seq_len, false);
+        return restore_checkpoint(slot, seq_len, prompt_ckpts_[slot]);
     }
 
     // The drafter's ShortConv snapshot and commit. One card: one kernel over the 48 visits on the runner's stream, as always. A layer split with STRATA_INK_LS_DRAFT=1:
@@ -3377,6 +3392,7 @@ private:
     std::vector<int> snap_M_;
     std::vector<PromptCkpt> prompt_ckpts_;
     std::vector<PromptCkpt> shared_ckpts_;
+    std::vector<std::vector<PromptCkpt>> rewind_ckpts_;   // per slot: the STRATA_INK_REWIND_CKPTS entries (ink_serve.h chooses the entry)
     bool tree_snap_ready_ = false;
     int tree_snap_p0_ = 0;
     int tree_snap_M_ = 0;

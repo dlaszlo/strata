@@ -157,6 +157,20 @@ public:
         return false;
     }
 
+    // Rewind checkpoints (STRATA_INK_REWIND_CKPTS=N, opt-in, ink_serve.h): up to N more checkpoints per slot, the state save_prompt_checkpoint keeps
+    // (ShortConv, the sliding-window K/V window, drafter state) at fixed positions near the end of a prompt. A later prompt whose end changed (same
+    // length, shorter or longer) restores the last one inside the part it shares with the slot's K/V and reads on from there. `idx` (0..N-1) is the
+    // entry the serve loop chose; a restore checks it holds `seq_len`. Valid only while the slot's global K/V below seq_len is intact.
+    virtual bool supports_rewind_checkpoints() const { return false; }
+    virtual bool save_rewind_checkpoint(int slot, int idx, int seq_len) {
+        (void)slot; (void)idx; (void)seq_len;
+        return false;
+    }
+    virtual bool restore_rewind_checkpoint(int slot, int idx, int seq_len) {
+        (void)slot; (void)idx; (void)seq_len;
+        return false;
+    }
+
     // Separate shared-prefix snapshot; valid only while this slot's global KV prefix is intact.
     virtual bool supports_shared_checkpoint() const { return false; }
     virtual bool save_shared_checkpoint(int slot, int seq_len) {

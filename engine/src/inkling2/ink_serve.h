@@ -502,6 +502,11 @@ struct ActiveReq {
     bool shared_pending = false;
     bool ckpt_pending = false;                // true while prefilling up to ckpt_at to save the prompt checkpoint
     int ckpt_at = 0;                          // where that checkpoint is taken: prompt_len - 1, or one token before the trailing level turn (--tail-role-token)
+    // STRATA_INK_REWIND_CKPTS: the slot's rewind checkpoints (entry i of the backend's store: its position, 0 = none, and a hash of the tokens before it). Every entry
+    // lies inside the slot's resident K/V (cached_prefix): an admission drops the ones past what it reuses, as those positions are written again.
+    struct RewindCk { int pos = 0; uint64_t key = 0; };
+    std::vector<RewindCk> rewind;
+    int rewind_next = -1;                     // the next position this prompt's read stops at to save one (-1: none)
     double t_start = 0.0;
     double prompt_ms = 0.0;
     double decode_t0 = 0.0;
@@ -580,6 +585,26 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
     constexpr bool kPicReuseDefault = true;
     const char* pic_reuse_env = std::getenv("STRATA_INK_PIC_REUSE");
     const bool pic_reuse = (pic_reuse_env && *pic_reuse_env) ? (pic_reuse_env[0] != '0') : kPicReuseDefault;
+    // STRATA_INK_REWIND_CKPTS=N (opt-in, off by default; 1..16): N rewind checkpoints per slot, taken every STRATA_INK_REWIND_EVERY tokens (default 1024, at least 64) inside the last
+    // N x EVERY tokens of each prompt read (text prompts). A later prompt whose end changed (same length, shorter or longer: an edited last turn) restores the last one inside
+    // the part it shares with the slot's resident tokens and reads on from there, instead of reading the whole prompt (the prompt-end checkpoint serves only a prompt that
+    // continues the previous one). Each checkpoint holds what the prompt-end one holds (CUDA: about 90 MiB of host memory with an FP8 cache, at any context length).
+    const int rewind_n = [&] {
+        const char* e = std::getenv("STRATA_INK_REWIND_CKPTS");
+        const int n = e ? std::atoi(e) : 0;
+        return (n > 0 && backend.supports_rewind_checkpoints()) ? std::min(n, 16) : 0;
+    }();
+    const int rewind_every = [] {
+        const char* e = std::getenv("STRATA_INK_REWIND_EVERY");
+        const int n = e ? std::atoi(e) : 1024;
+        return std::max(64, n);
+    }();
+    if (rewind_n > 0) std::fprintf(stderr, "[ink-serve] rewind checkpoints: %d per slot, every %d tokens near the end of a prompt (STRATA_INK_REWIND_CKPTS)\n", rewind_n, rewind_every);
+    auto prefix_key = [](const std::vector<int32_t>& ids, int n) {   // FNV-1a over the first n token ids
+        uint64_t h = 1469598103934665603ull;
+        for (int i = 0; i < n; ++i) h = (h ^ static_cast<uint32_t>(ids[static_cast<size_t>(i)])) * 1099511628211ull;
+        return h;
+    };
     PicCache pic_cache(256ull << 20);
     if (const char* e = std::getenv("STRATA_INK_PIC_CACHE_MB"); e && *e) pic_cache.set_cap(static_cast<size_t>(std::max(0, std::atoi(e))) << 20);
     const bool use_dspark = (cfg.draft_mode != "off") && backend.dspark_ready();   // the backend says whether a drafter runs: DSpark from the model file, or the DFlash 2 sidecar beside it
@@ -939,11 +964,22 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                 std::equal(rq.shared_prefix.begin(), rq.shared_prefix.end(), rq.prompt_ids.begin())) {
                 shared_match = pg.pin;
             }
+            // STRATA_INK_REWIND_CKPTS: the last rewind checkpoint inside what this prompt shares with the slot's resident tokens (and before its last token, which is read for the logits)
+            int rewind_match = 0, rewind_idx = -1;
+            if (pg.images.empty() && rewind_n > 0 && !rq.rewind.empty()) {
+                const int clen = std::min(static_cast<int>(rq.cached_prefix.size()), rq.prompt_len - 1);
+                int lcp = 0;
+                while (lcp < clen && rq.cached_prefix[static_cast<size_t>(lcp)] == rq.prompt_ids[static_cast<size_t>(lcp)]) ++lcp;
+                for (int i = 0; i < static_cast<int>(rq.rewind.size()); ++i) {
+                    const auto& rc = rq.rewind[static_cast<size_t>(i)];
+                    if (rc.pos > 0 && rc.pos <= lcp && rc.pos > rewind_match && rc.key == prefix_key(rq.prompt_ids, rc.pos)) { rewind_match = rc.pos; rewind_idx = i; }
+                }
+            }
             // #7620 (--slot-cache-mib): a parked conversation this prompt starts with, longer than anything the slot itself offers, comes back; and the slot's
             // own conversation is parked first when this request is about to overwrite it (neither its stream nor its checkpoint continues into this prompt)
             bool parked_done = false;
             if (park_budget > 0 || disk_on) {
-                const int best_here = std::max({full_match, ckpt_match, shared_match});
+                const int best_here = std::max({full_match, ckpt_match, shared_match, rewind_match});
                 int pi = -1, pl = 0;
                 for (size_t i = 0; i < parked.size(); ++i) {
                     const int n = static_cast<int>(parked[i].prefix.size());
@@ -1000,12 +1036,18 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                         rq.shared_prefix.clear();
                         std::fprintf(stderr, "[ink-serve] slot %d: the parked conversation of %d tokens could not be put back\n", rq.slot, pl);
                     }
-                } else if (full_match == 0 && ckpt_match == 0) {
+                } else if (full_match == 0 && ckpt_match == 0 && rewind_match == 0) {
                     park_current(rq);
                 }
             }
             if (parked_done) {
                 // decided above
+                for (auto& rc : rq.rewind) rc.pos = 0;   // the slot's K/V is another conversation now
+            } else if (rewind_match > std::max({full_match, ckpt_match, shared_match}) && backend.restore_rewind_checkpoint(rq.slot, rewind_idx, rewind_match)) {
+                // an edited end: the state at the rewind checkpoint, the K/V below it as it is; what follows is read again (and overwritten)
+                reuse = rewind_match;
+                rq.cached_prefix.resize(static_cast<size_t>(rewind_match));
+                if (static_cast<int>(rq.prompt_ckpt_prefix.size()) > rewind_match) rq.prompt_ckpt_prefix.clear();   // its K/V past rewind_match is written again
             } else if (shared_match > full_match && shared_match > ckpt_match &&
                 backend.restore_shared_checkpoint(rq.slot, shared_match)) {
                 reuse = shared_match;
@@ -1053,6 +1095,18 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
         rq.ckpt_pending = (ckpt_ok && !pg.no_ckpt && rq.prompt_len >= 16 && reuse < rq.ckpt_at);
         rq.prefill_pos = reuse;
         rq.cur_pos = reuse;
+        // rewind checkpoints: the ones past `reuse` are gone (those positions are read again); this prompt takes new ones at the multiples of rewind_every inside its last
+        // rewind_n x rewind_every tokens (before its last token; not where the prompt-end checkpoint is taken)
+        if (rewind_n > 0) {
+            if (static_cast<int>(rq.rewind.size()) != rewind_n) rq.rewind.assign(static_cast<size_t>(rewind_n), {});
+            for (auto& rc : rq.rewind) if (rc.pos > reuse) rc.pos = 0;
+        }
+        rq.rewind_next = -1;
+        if (rewind_n > 0 && pg.images.empty()) {
+            const int lo = std::max(reuse + 1, rq.prompt_len - rewind_n * rewind_every);
+            const int first = ((lo + rewind_every - 1) / rewind_every) * rewind_every;
+            if (first <= rq.prompt_len - 2) rq.rewind_next = first;
+        }
         backend.hint_prompt_len(rq.slot, rq.prompt_len);
         rq.hist = rq.prompt_ids;
         rq.next_tok = -1;
@@ -1111,6 +1165,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                     reqs[s].shared_prefix.clear();
                     reqs[s].cached_pics.clear();
                     reqs[s].ckpt_pics.clear();
+                    for (auto& rc : reqs[s].rewind) rc.pos = 0;
                     if (backend.supports_bco_prewarm() && !cids.empty() && static_cast<int>(cids.size()) < eff_max_ctx) {
                         std::string berr;
                         if (backend.bco_prewarm(s, cids.data(), static_cast<int>(cids.size()), berr)) {
@@ -1594,6 +1649,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                     if (rq.shared_pending && rq.prefill_pos < rq.pin) {
                         take = std::min(take, rq.pin - rq.prefill_pos);
                     }
+                    if (rq.rewind_next > 0 && rq.prefill_pos < rq.rewind_next && rq.prefill_pos + take > rq.rewind_next) take = rq.rewind_next - rq.prefill_pos;
                     const int img_base = static_cast<int>(merged_img_embeds.size()) / c.hidden;
                     if (!rq.img_embeds.empty()) {
                         merged_img_embeds.insert(merged_img_embeds.end(), rq.img_embeds.begin(), rq.img_embeds.end());
@@ -1629,6 +1685,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                         if (rq.shared_pending && rq.prefill_pos < rq.pin) {
                             take = std::min(take, rq.pin - rq.prefill_pos);
                         }
+                        if (rq.rewind_next > 0 && rq.prefill_pos < rq.rewind_next && rq.prefill_pos + take > rq.rewind_next) take = rq.rewind_next - rq.prefill_pos;
                         const int img_base = static_cast<int>(merged_img_embeds.size()) / c.hidden;
                         if (!rq.img_embeds.empty()) {
                             merged_img_embeds.insert(merged_img_embeds.end(), rq.img_embeds.begin(), rq.img_embeds.end());
@@ -1705,6 +1762,20 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                     if (backend.save_shared_checkpoint(rq.slot, rq.pin)) {
                         rq.shared_prefix.assign(rq.prompt_ids.begin(), rq.prompt_ids.begin() + rq.pin);
                     }
+                }
+                if (rq.rewind_next > 0 && rq.prefill_pos == rq.rewind_next) {
+                    // a rewind checkpoint: into an empty entry, else over the one at the lowest position (the newest ones near the end of the prompt stay)
+                    size_t idx = 0;
+                    for (size_t i = 0; i < rq.rewind.size(); ++i) {
+                        if (rq.rewind[i].pos == 0) { idx = i; break; }
+                        if (rq.rewind[i].pos < rq.rewind[idx].pos) idx = i;
+                    }
+                    const double rw_c0 = now_s();
+                    if (backend.save_rewind_checkpoint(rq.slot, static_cast<int>(idx), rq.rewind_next)) rq.rewind[idx] = {rq.rewind_next, prefix_key(rq.prompt_ids, rq.rewind_next)};
+                    else rq.rewind[idx].pos = 0;
+                    admit_ckpt_ms += (now_s() - rw_c0) * 1000.0;
+                    rq.rewind_next += rewind_every;
+                    if (rq.rewind_next > rq.prompt_len - 2) rq.rewind_next = -1;
                 }
                 if (rq.ckpt_pending && (rq.prefill_pos == rq.ckpt_at || (backend.prefers_async_prompt_ckpt() && rq.ckpt_at == rq.prompt_len - 1 && rq.prefill_pos == rq.prompt_len))) {
                     rq.ckpt_pending = false;
