@@ -46,9 +46,26 @@ struct CcHeader {
     uint8_t engram_sha[32];         // section 4 of the loaded Engram shard, or zero when off
     int32_t index_topk, tail_skip, det_mix, engram_on;
     uint64_t token_hash;
-    uint8_t pad[200];
+    uint64_t placement_hash;  // zero in older snapshots with unknown expert placement
+    uint8_t pad[192];
 };
 static_assert(sizeof(CcHeader) == 512, "CcHeader is 512 bytes");
+
+// CPU and GPU experts round differently. Bind to the profile actually loaded,
+// even if --expert-profile-save subsequently replaces the file at the same path.
+inline uint64_t cc_placement_hash(const std::vector<uint32_t>& order, const std::vector<uint8_t>& tiers,
+                                  int adaptive_slots, bool frozen, bool profiled) {
+    uint64_t h = 1469598103934665603ull;
+    auto add = [&](uint64_t x) { h = (h ^ x) * 1099511628211ull; };
+    add(profiled);
+    add(frozen);
+    add(adaptive_slots);
+    add(order.size());
+    for (auto i : order) add(i);
+    add(tiers.size());
+    for (auto t : tiers) add(t);
+    return h ? h : 1;
+}
 
 inline int cc_common(const int32_t* a, int na, const std::vector<int32_t>& b) {
     const int n = std::min(na, (int)b.size());

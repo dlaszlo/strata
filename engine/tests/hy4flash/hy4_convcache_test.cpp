@@ -206,6 +206,29 @@ static void budget(const fs::path& dir) {
     std::puts("oversized admission and scan eviction: checked");
 }
 
+static void placement(const fs::path& dir) {
+    const auto q = ids(65, 1);
+    auto g = geometry();
+    const auto profile = cc_placement_hash({1, 0}, {2, 0}, 4, true, true);
+    g.placement_hash = profile;
+    CcStore writer;
+    CHECK(writer.init(dir.string(), 1000000, g, 256));
+    CHECK(writer.park(q, 64, 44, payload));
+    for (uint64_t key : {uint64_t{0}, cc_placement_hash({1, 0}, {2, 0}, 4, true, false),
+                         cc_placement_hash({0, 1}, {2, 0}, 4, true, true),
+                         cc_placement_hash({1, 0}, {0, 2}, 4, true, true),
+                         cc_placement_hash({1, 0}, {2, 0}, 3, true, true),
+                         cc_placement_hash({1, 0}, {2, 0}, 4, false, true)}) {
+        g.placement_hash = key;
+        CcStore reader;
+        CHECK(reader.init(dir.string(), 1000000, g, 256));
+        CHECK(!reader.best(q));
+    }
+    g.placement_hash = profile;
+    CcStore same;
+    CHECK(same.init(dir.string(), 1000000, g, 256) && same.best(q));
+}
+
 static void compatibility(const fs::path& dir) {
     const auto q = ids(65, 1);
     CcStore store;
@@ -342,6 +365,7 @@ int main() {
     abandoned_temp_files(dir / "temporary");
     budget(dir / "budget");
     compatibility(dir / "compatibility");
+    placement(dir / "placement");
     failed_io(dir / "failure");
     fs::remove_all(dir);
     if (failed) return 1;
