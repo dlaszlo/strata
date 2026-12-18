@@ -3044,6 +3044,12 @@ void CpuExperts::Impl::run_job(int tid) {
 }
 
 bool CpuExperts::Impl::set_cold(const std::vector<std::vector<bool>>& cold, std::string& err) {
+    // Both helpers borrow cs. Join them before freeing the store, including
+    // when the new set is empty or fails validation.
+#ifndef _WIN32
+    cp.reset();
+#endif
+    rr.reset();
     cs.reset();  // joins the readers
     for (Rec& r : recs)
         if (r.cold) r = Rec();
@@ -3078,7 +3084,6 @@ bool CpuExperts::Impl::set_cold(const std::vector<std::vector<bool>>& cold, std:
     if (const char* e = std::getenv("STRATA_CPUEXP_COLD_FLOOR_MB")) floor_mb = (uint64_t)std::max(0, std::atoi(e));
     // elastic: the cap is the configured size, or every cold expert
     if (floor_mb > 0 && !cache_env) cache_mb = (size_t)(((uint64_t)n * maxsz + (1u << 20) - 1) >> 20);
-    cp.reset();  // it watches the old store
 #endif
     int readers = 8, mode = 0;
     if (const char* e = std::getenv("STRATA_CPUEXP_COLD_READERS")) readers = std::max(1, std::atoi(e));
@@ -3087,7 +3092,6 @@ bool CpuExperts::Impl::set_cold(const std::vector<std::vector<bool>>& cold, std:
         else if (!std::strcmp(e, "fadvise")) mode = 2;
     }
     const int nslots = (int)std::max<size_t>(2, (cache_mb << 20) / maxsz);
-    rr.reset();  // its readers use the old store
     cold_readers = readers;
     cs.reset(new ColdStore);
     cs->elastic = floor_mb > 0;
