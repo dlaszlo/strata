@@ -9,8 +9,12 @@
 //                                        how much of the mapping became resident and the guard quantity
 //   nano-load MODEL --upload-trunk DEV [--threads N]
 //                                        read the trunk (O_DIRECT) straight onto card DEV, compare the host's and the
-//                                        card's position-keyed hash, mark milestone 2 (first safe request); takes the
-//                                        shared GPU lock ${XDG_RUNTIME_DIR:-/run/user/UID}/gpu.lock and waits for it
+//                                        card's position-keyed hash, mark "trunk on card" (a part of milestone 2; the
+//                                        first safe request also needs residents and the cold path); takes the shared
+//                                        GPU lock ${XDG_RUNTIME_DIR:-/run/user/UID}/gpu.lock, waits for it, holds it
+//                                        until the card memory is freed, and leaves the wait out of the times
+// Every real-work option passes live admission (12 GiB reserve by default) first, and checks the owner's 8 GiB
+// floor (untouched memory) before and after its work; a breach fails the run.
 // The model path is a parameter; nothing here names a location on the build machine.
 #include "loader.hpp"
 #include "memory.hpp"
@@ -43,17 +47,43 @@ bool flag(int argc, char** argv, const char* name) {
     return false;
 }
 #if defined(NANO_CUDA)
-// The shared GPU lock of the machine: exclusive flock, file opened in a creating mode (its folder is a tmpfs).
-int take_gpu_lock() {
-    const char* rt = std::getenv("XDG_RUNTIME_DIR");
-    const std::string dir = rt && *rt ? rt : "/run/user/" + std::to_string(getuid());
-    const int fd = open((dir + "/gpu.lock").c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
-    if (fd < 0) throw std::runtime_error("cannot open the GPU lock in " + dir);
-    std::fprintf(stderr, "waiting for the GPU lock\n");
-    if (flock(fd, LOCK_EX) != 0) throw std::runtime_error("flock on the GPU lock failed");
-    return fd;
-}
+// The shared GPU lock of the machine: exclusive flock, file opened in a creating mode (its folder is a tmpfs). Held
+// by the object; declared before any card memory, so it is released only after that memory is freed.
+struct GpuLock {
+    int fd = -1;
+    double waited_s = 0;
+    GpuLock() {
+        const char* rt = std::getenv("XDG_RUNTIME_DIR");
+        const std::string dir = rt && *rt ? rt : "/run/user/" + std::to_string(getuid());
+        fd = open((dir + "/gpu.lock").c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+        if (fd < 0) throw std::runtime_error("cannot open the GPU lock in " + dir);
+        std::fprintf(stderr, "waiting for the GPU lock\n");
+        const auto t0 = Clock::now();
+        if (flock(fd, LOCK_EX) != 0) { close(fd); throw std::runtime_error("flock on the GPU lock failed"); }
+        waited_s = std::chrono::duration<double>(Clock::now() - t0).count();
+    }
+    ~GpuLock() { close(fd); }
+    GpuLock(const GpuLock&) = delete;
+    GpuLock& operator=(const GpuLock&) = delete;
+};
 #endif
+
+// The owner's floor: memory that the engine never touches (MemAvailable minus the model's resident mapped pages)
+// stays at least 8 GiB. Checked before work with the bytes the work may add, and after it; a breach fails the run.
+constexpr uint64_t kFloor = 8 * kGiB;
+uint64_t mapped_resident(const Model& m) {
+    uint64_t r = 0;
+    for (const Tensor& t : m.tensors()) r += resident_bytes(m.data(t), t.bytes);
+    return r;
+}
+void require_floor(const Model& m, uint64_t extra, const char* when) {
+    const MemInfo info = read_meminfo();
+    if (info.available == 0) throw std::runtime_error("no MemAvailable sample; refused");
+    const int64_t q = Guard::quantity(info, mapped_resident(m)) - int64_t(extra);
+    if (q < int64_t(kFloor))
+        throw std::runtime_error(std::string("memory floor: ") + std::to_string(q >> 20) + " MiB untouched " + when +
+                                 ", below the owner's 8 GiB");
+}
 const char* kind_name(const Block& b) {
     if (b.mixer == Mixer::Recurrent && b.ffn == Ffn::Dense) return "recurrent+dense";
     if (b.mixer == Mixer::Recurrent && b.ffn == Ffn::None) return "recurrent";
@@ -84,7 +114,12 @@ int main(int argc, char** argv) {
         for (const Block& b : m.blocks()) kinds += std::to_string(b.index) + ":" + kind_name(b) + " ";
         std::printf("blocks %s\n", kinds.c_str());
 
-        if (flag(argc, argv, "--admission")) {
+        const bool work = flag(argc, argv, "--read-trunk") || arg(argc, argv, "--warm-block") || arg(argc, argv, "--upload-trunk");
+        if (const char* r = arg(argc, argv, "--reserve-gib"); r && std::atof(r) < 8.0)
+            throw std::runtime_error("--reserve-gib below the owner's 8 GiB is refused");
+        if (work && arg(argc, argv, "--meminfo"))
+            throw std::runtime_error("--meminfo (a simulated machine) only with --admission alone, never before real work");
+        if (flag(argc, argv, "--admission") || work) {      // real work always passes live admission first
             const char* mi = arg(argc, argv, "--meminfo");
             const MemInfo info = mi ? read_meminfo(mi) : read_meminfo();
             const char* r = arg(argc, argv, "--reserve-gib");
@@ -111,6 +146,7 @@ int main(int argc, char** argv) {
             std::printf("trunk read: %llu bytes in %llu requests, %.2f s (functional only, not a timing run); "
                         "non-finite values %llu\n",
                         (unsigned long long) s.bytes, (unsigned long long) s.requests, s.seconds, (unsigned long long) bad);
+            require_floor(m, 0, "after the trunk read");
             for (const Tensor* t : trunk_down_matrices(m)) {
                 for (size_t i = 0; i < ts.size(); ++i)
                     if (ts[i] == t)
@@ -128,12 +164,14 @@ int main(int argc, char** argv) {
             const uint8_t* up = m.data(*b.up_exps);
             const uint8_t* down = m.data(*b.down_exps);
             const uint64_t before = resident_bytes(up, b.up_exps->bytes) + resident_bytes(down, b.down_exps->bytes);
+            require_floor(m, b.up_exps->bytes + b.down_exps->bytes - before, "if the block became resident");
             std::vector<ReadItem> items;
             for (int e = 0; e < Dims::experts; ++e) expert_items(b, e, 0, items);
             std::vector<TensorCheck> checks(1);
             QueuedReader reader(argv[1], 4, 8ull << 20, false);
             const ReadStats s = reader.run(items, [](const ReadItem&, uint64_t, const uint8_t*, uint64_t) {}, checks);
             const uint64_t after = resident_bytes(up, b.up_exps->bytes) + resident_bytes(down, b.down_exps->bytes);
+            require_floor(m, 0, "after warming the block");
             const MemInfo info = read_meminfo();
             std::printf("block %d host tier: %llu bytes read in %.2f s, NaN scales %llu; resident before %s, after %s; "
                         "guard quantity (MemAvailable - resident mapped) %s\n",
@@ -144,7 +182,9 @@ int main(int argc, char** argv) {
         }
         if (const char* dv = arg(argc, argv, "--upload-trunk")) {
 #if defined(NANO_CUDA)
-            const int lock = take_gpu_lock();
+            require_floor(m, 0, "before the upload");
+            GpuLock lock;                          // released after the arena below is freed
+            ms.exclude(lock.waited_s);
             const auto ts = trunk_tensors(m);
             std::vector<ReadItem> items = whole_tensors(ts);
             uint64_t arena = 0;
@@ -164,14 +204,14 @@ int main(int argc, char** argv) {
             uint64_t bad = 0;
             for (const TensorCheck& k : checks) bad += k.bad;
             const uint64_t dh = card.device_hash();
-            if (dh == host_hash.load() && bad == 0 && s.bytes == c.trunk_bytes) ms.mark_first_safe();
+            if (dh == host_hash.load() && bad == 0 && s.bytes == c.trunk_bytes) ms.mark_trunk_on_card();
+            require_floor(m, 0, "after the upload");
             std::printf("trunk on card %s: %llu bytes in %llu requests, arena %llu bytes, non-finite values %llu, "
-                        "hash host %016llx card %016llx: %s\n%s(functional only, not a timing run)\n",
+                        "hash host %016llx card %016llx: %s\n%s(functional only, not a timing run; GPU lock wait %.1f s excluded)\n",
                         dv, (unsigned long long) s.bytes, (unsigned long long) s.requests, (unsigned long long) arena,
                         (unsigned long long) bad, (unsigned long long) host_hash.load(), (unsigned long long) dh,
-                        dh == host_hash.load() ? "equal" : "DIFFERENT", ms.report().c_str());
-            close(lock);
-            if (ms.first_safe_s < 0) return 1;
+                        dh == host_hash.load() ? "equal" : "DIFFERENT", ms.report().c_str(), lock.waited_s);
+            if (ms.trunk_on_card_s < 0) return 1;
 #else
             (void) dv;
             throw std::runtime_error("--upload-trunk needs a build with CUDA");
