@@ -1,7 +1,7 @@
 // Routed experts of Mistral 5 Nano on the CPU: the block-sum kernels of plan R4 step 5 (items 2, 3, 4, 17) and the
 // host executor. The arithmetic is experts.hpp's specification, bit for bit; the forms come from the step-0 bench
-// (engine/bench/nano/nano_cpu_experts.hpp on branch nano-step0), without its plain-arithmetic arms and timing
-// candidates.
+// (engine/bench/nano/nano_cpu_experts.hpp on branch nano-step0). The plain T2 control replaces both products
+// with Strata's AVX2 dot and uses the same activation, coding, grouping and rank layout.
 //
 //   up      dense block-sum, 8 rows per pass, up to three inputs sharing one read of the weights (rows of a span
 //           that picked the same expert)
@@ -23,6 +23,7 @@
 #pragma once
 
 #include "experts.hpp"
+#include "strata/quant/dot.hpp"
 
 #include <immintrin.h>
 
@@ -63,6 +64,19 @@ struct Options {
     Down down = Down::Cm;
     int up_chunk = 512;     // up rows per job (a multiple of 32)
     int down_tiles = 4;     // 32-row tiles of the down product per job
+    quant::DotFn plain_dot = nullptr;  // null means block-sum, including Down::RmDense
+
+    // Resolve once on the caller, outside the worker pool. T2 uses Placement::all_host and the original
+    // row-major banks. A mixed placement only changes the host products, never the card arithmetic.
+    static Options plain_avx2() {
+        const auto* kernel = quant::dot_kernel(quant::Type::MXFP4, quant::Arith::Avx2, quant::Isa::Avx2);
+        if (!kernel || !kernel->fn || kernel->isa != quant::Isa::Avx2 || kernel->act != quant::Type::Q8_0)
+            throw std::runtime_error("CpuExperts: plain MXFP4 x Q8_0 AVX2 dot unavailable");
+        Options opt;
+        opt.down = Down::RmDense;
+        opt.plain_dot = kernel->fn;
+        return opt;
+    }
 };
 
 // ---------------------------------------------------------------- column-major down matrix
@@ -418,6 +432,7 @@ private:
 //               [row][rank]; only read for those pairs (may be null when there are none)
 //   out         rows x 10 x 768 floats, one result row per (row, rank); only the host's pairs are written
 //   hid_out     optional, rows x 10 x 128 blocks: the hidden codes the host used, for stage comparisons (T3)
+//   up_out      optional, rows x 10 x 4096 floats: raw host products before activation (T1)
 class CpuExperts {
 public:
     explicit CpuExperts(int workers = 5, bool host_works = true) : pool_(workers, host_works) {}
@@ -427,7 +442,9 @@ public:
     };
 
     Stats run(const Work& work, const HostTier& tier, int b, int rows, const BlockQ8* latent, const BlockQ8* half_codes,
-              float* out, BlockQ8* hid_out = nullptr, const Options& opt = {}) {
+              float* out, BlockQ8* hid_out = nullptr, const Options& opt = {}, float* up_out = nullptr) {
+        if (opt.plain_dot && opt.down != Down::RmDense)
+            throw std::invalid_argument("CpuExperts: plain AVX2 requires dense row-major down weights");
         if (opt.up_chunk <= 0 || opt.up_chunk % 32 || kHid % opt.up_chunk || opt.down_tiles <= 0 || kTiles % opt.down_tiles)
             throw std::invalid_argument("CpuExperts: chunk sizes must divide the matrices");
         Ctx c;
@@ -435,6 +452,7 @@ public:
         c.b = b;
         c.latent = latent;
         c.out = out;
+        c.up_out = up_out;
         c.opt = opt;
         const size_t pairs = size_t(rows) * kUsed;
         if (hid_out) {
@@ -488,6 +506,7 @@ private:
         int b;
         const BlockQ8* latent;
         float* out;
+        float* up_out;
         BlockQ8* hid;
         uint32_t* nz;
         Options opt;
@@ -514,6 +533,16 @@ private:
         return g;
     }
 
+    // The oracle accumulates four-product groups into alternating AVX2 vectors. Preserve the whole
+    // row in one dot, including zero blocks. Job partitions split output coordinates only.
+    template <int NR, int Width>
+    static void plain_rows(quant::DotFn dot, const uint8_t* w, int r0, int r1, const BlockQ8* const* a, float* const* out) {
+        constexpr size_t stride = Width / kQK * kMxBlock;
+        for (int r = r0; r < r1; ++r)
+            for (int k = 0; k < NR; ++k)
+                dot(Width, out[k] + (r - r0), w + size_t(r) * stride, a[k]);
+    }
+
     template <int NR, Int IP, Act A>
     static void up_n(const Ctx& c, const Group& g, int r0, int r1) {
         const uint8_t* w = c.tier->up[c.tier->at(c.b, g.expert)];
@@ -523,10 +552,12 @@ private:
         for (int k = 0; k < NR; ++k) { o[k] = tmp[k]; x[k] = c.latent + size_t(g.row[k]) * kInBlocks; }
         for (int s = r0; s < r1; s += 512) {
             const int e = std::min(r1, s + 512);
-            up_bs<NR, IP>(w, s, e, x, o);
+            if (c.opt.plain_dot) plain_rows<NR, kIn>(c.opt.plain_dot, w, s, e, x, o);
+            else up_bs<NR, IP>(w, s, e, x, o);
             for (int k = 0; k < NR; ++k) {
-                activate<A>(o[k], e - s);
                 const size_t p = g.pair[k];
+                if (c.up_out) std::memcpy(c.up_out + p * kHid + s, o[k], size_t(e - s) * sizeof(float));
+                activate<A>(o[k], e - s);
                 quantize_q8_0(o[k], c.hid + p * kHidBlocks + size_t(s / kQK), c.nz + p * kHidBlocks + size_t(s / kQK), (e - s) / kQK);
             }
         }
@@ -544,6 +575,10 @@ private:
             o[k] = c.out + p * kIn + size_t(t0) * kTile;
         }
         const size_t at = c.tier->at(c.b, g.expert);
+        if (c.opt.plain_dot) {
+            plain_rows<NR, kHid>(c.opt.plain_dot, c.tier->down_rm[at], t0 * kTile, t1 * kTile, a, o);
+            return;
+        }
         switch (c.opt.down) {
         case Down::Cm: down_cm_bs<NR, IP>(c.tier->down_cm[at], t0, t1, a, nz, o); break;
         case Down::RmSkip: down_rm_bs<NR, IP, true>(c.tier->down_rm[at], t0 * kTile, t1 * kTile, a, nz, o); break;

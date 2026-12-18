@@ -8,6 +8,7 @@
 //   activation  tanh skipped for inputs that are not positive, against fn::relu2 on special and random inputs
 //   executor    CpuExperts over a three-row span with shared experts, host and half-resident pairs, every option,
 //               against expert_ref, result rows and hidden codes byte for byte
+//   plain       AVX2 against an independent scalar sum, including split ownership and shared experts
 #include "experts.hpp"
 #include "experts_cpu.hpp"
 #include "router.hpp"
@@ -304,6 +305,88 @@ void test_executor() {
                 }
 }
 
+// One group of four products per lane. Combine alternating blocks before the horizontal reduction.
+float plain_ref(const uint8_t* w, const BlockQ8* x, int blocks) {
+    float acc[2][8]{};
+    for (int i = 0; i < blocks; ++i, w += kMxBlock) {
+        const float scale = e8m0_half_ref(*w) * f16_to_f32_ref(x[i].d);
+        for (int lane = 0; lane < 8; ++lane) {
+            int sum = 0;
+            for (int j = 4 * lane; j < 4 * lane + 4; ++j) sum += mx_code(w, j) * x[i].qs[j];
+            float& v = acc[i % 2][lane];
+            v = std::fma(float(sum), scale, v);
+        }
+    }
+    for (int i = 0; i < 8; ++i) acc[0][i] += acc[1][i];
+    for (int n : {4, 2, 1})
+        for (int i = 0; i < n; ++i) acc[0][i] += acc[0][i + n];
+    return acc[0][0];
+}
+
+void test_plain() {
+    constexpr int rows = 3, pairs = rows * kUsed, b = 27;
+    const int32_t picks[pairs] = {256, 511, 255, 0, 17, 1, 2, 3, 4, 5,
+                                  0, 256, 511, 17, 1, 2, 3, 4, 5, 6,
+                                  17, 1, 2, 3, 4, 5, 6, 7, 0, 256};
+    Placement pl(28);
+    for (int i = 1; i <= 7; ++i) pl.set(b, i, make_home(i % 2 ? Place::Card0 : Place::Card1, i));
+    pl.set(b, 17, make_home(Place::Half, 0, 1));
+    HostTier tier(28);
+    std::map<int, std::vector<uint8_t>> up, down;
+    auto matrix = [](uint64_t seed) {
+        auto m = random_matrix(seed);
+        for (size_t j = 0; j < m.size(); j += kMxBlock) m[j] = uint8_t(100 + m[j] % 24);
+        return m;
+    };
+    for (int e : {0, 255, 256, 511, 17}) {
+        if (e != 17) tier.up[tier.at(b, e)] = (up[e] = matrix(10 + e)).data();
+        tier.down_rm[tier.at(b, e)] = (down[e] = matrix(50 + e)).data();
+    }
+    std::vector<BlockQ8> latent(rows * kInBlocks), half(pairs * kHidBlocks), hid(half.size());
+    quantize_q8_0_ref(random_latent(rows * kIn, 42).data(), latent.data(), rows * kInBlocks);
+    quantize_q8_0_ref(random_latent(pairs * kHid, 43).data(), half.data(), pairs * kHidBlocks);
+    std::vector<float> raw(pairs * kHid, -7.f), out(pairs * kIn, -7.f);
+    auto expected_raw = raw, expected_out = out;
+    auto expected_hid = hid;
+    bool differs = false;
+    for (int p = 0; p < pairs; ++p) {
+        const int e = picks[p];
+        if (down_exec(pl.at(b, e)) != Exec::Host) continue;
+        auto* codes = expected_hid.data() + p * kHidBlocks;
+        if (e == 17) {
+            std::memcpy(codes, half.data() + p * kHidBlocks, kHidCodeBytes);
+        } else {
+            const auto* x = latent.data() + p / kUsed * kInBlocks;
+            float act[kHid];
+            for (int i = 0; i < kHid; ++i) {
+                const auto* w = up.at(e).data() + i * kUpRowBytes;
+                const float v = plain_ref(w, x, kInBlocks);
+                expected_raw[p * kHid + i] = v;
+                act[i] = act_ref(v);
+                if (!differs && v != dot_bs_ref(w, x, kInBlocks)) differs = true;
+            }
+            quantize_q8_0_ref(act, codes, kHidBlocks);
+        }
+        for (int i = 0; i < kIn; ++i)
+            expected_out[p * kIn + i] = plain_ref(down.at(e).data() + i * kDownRowBytes, codes, kHidBlocks);
+    }
+    CHECK(differs, "fixture must distinguish plain from block-sum");
+    const Work work = assign(pl, b, picks, rows);
+    auto opt = cpu::Options::plain_avx2();
+    opt.up_chunk = 1024;
+    opt.down_tiles = 3;
+    cpu::CpuExperts host(2);
+    host.run(work, tier, b, rows, latent.data(), half.data(), out.data(), hid.data(), opt, raw.data());
+    CHECK(same(raw.data(), expected_raw.data(), raw.size() * sizeof(float)), "plain raw up or non-host rank changed");
+    CHECK(same(hid.data(), expected_hid.data(), hid.size() * sizeof(BlockQ8)), "plain hidden codes");
+    CHECK(same(out.data(), expected_out.data(), out.size() * sizeof(float)), "plain down or non-host rank changed");
+    opt.down = cpu::Down::RmSkip;
+    bool rejected = false;
+    try { host.run(work, tier, b, rows, latent.data(), half.data(), out.data(), nullptr, opt); }
+    catch (const std::invalid_argument&) { rejected = true; }
+    CHECK(rejected, "plain must reject sparse down");
+}
+
 void test_router_spec() {
     // dot_f32 against a direct 8-lane emulation written another way: four accumulators of 8 lanes over steps of 32
     const auto w = random_latent(3072, 900), x = random_latent(3072, 901);
@@ -332,6 +415,7 @@ int main() {
     test_activation();
     test_kernels();
     test_executor();
+    test_plain();
     test_router_spec();
     std::printf("nano-experts-unit: %d failures\n", failures);
     return failures ? 1 : 0;
