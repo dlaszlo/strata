@@ -22,8 +22,9 @@
 // n_ubatch = its length, so nodes.tsv of the rows before it is the check that this setting changes nothing there.
 //
 // Run it inside a memory-limited scope (systemd-run --user --scope -p MemoryMax=...): mapped expert pages beyond the
-// limit are dropped instead of filling RAM. A guard thread stops the run when MemAvailable minus this process's
-// resident file pages falls below --floor-gib (memory nobody touches; default 8).
+// limit are dropped instead of filling RAM. A guard thread watches MemAvailable minus this process's resident file
+// pages (memory nobody touches): within 1 GiB of --floor-gib (default 8) it pages out this process's mappings of the
+// model file (madvise MADV_PAGEOUT; the run goes on, slower), and it stops the run if that is not enough.
 #include <llama.h>
 #include <ggml.h>
 #include <ggml-backend.h>
@@ -45,6 +46,8 @@
 #include <sstream>
 #include <string>
 #include <thread>
+
+#include <sys/mman.h>
 #include <vector>
 
 namespace {
@@ -185,6 +188,17 @@ struct Rec {
     }
 };
 
+// Pages out every mapping of `path` in this process (clean file pages are dropped; the run reads them again).
+void shed_mappings(const std::string& path) {
+    std::ifstream maps("/proc/self/maps");
+    std::string line;
+    while (std::getline(maps, line)) {
+        if (line.size() < path.size() || line.compare(line.size() - path.size(), path.size(), path) != 0) continue;
+        unsigned long a = 0, b = 0;
+        if (std::sscanf(line.c_str(), "%lx-%lx", &a, &b) == 2) madvise(reinterpret_cast<void*>(a), b - a, MADV_PAGEOUT);
+    }
+}
+
 long read_kib(const char* file, const char* key) {
     std::ifstream in(file);
     std::string line;
@@ -242,11 +256,19 @@ int main(int argc, char** argv) {
 
     std::atomic<bool> stop{false};
     std::atomic<long> low_mib{1L << 40};
+    std::atomic<long> sheds{0};
+    const std::string model_abs = std::filesystem::canonical(model_path).string();
+    auto untouched_mib = [] {
+        return (read_kib("/proc/meminfo", "MemAvailable:") - read_kib("/proc/self/status", "RssFile:")) / 1024;
+    };
     std::thread guard([&] {
         while (!stop) {
-            const long avail = read_kib("/proc/meminfo", "MemAvailable:");
-            const long file = read_kib("/proc/self/status", "RssFile:");
-            const long untouched = (avail - file) / 1024;
+            long untouched = untouched_mib();
+            if (untouched < long(floor_gib * 1024) + 1024) {
+                shed_mappings(model_abs);
+                ++sheds;
+                untouched = untouched_mib();
+            }
             if (untouched < low_mib) low_mib = untouched;
             if (untouched < long(floor_gib * 1024)) {
                 std::fprintf(stderr, "memory guard: %ld MiB untouched, below the %.1f GiB floor; stopping\n", untouched, floor_gib);
@@ -335,8 +357,8 @@ int main(int argc, char** argv) {
         p += n;
         std::fflush(logits_f);
         std::fflush(rec.nodes);
-        std::fprintf(stderr, "row %d/%zu, %.0f s, untouched low %ld MiB\n", p, toks.size(),
-                     std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), low_mib.load());
+        std::fprintf(stderr, "row %d/%zu, %.0f s, untouched low %ld MiB, page-outs %ld\n", p, toks.size(),
+                     std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), low_mib.load(), sheds.load());
     }
     std::fclose(rec.nodes);
     std::fclose(logits_f);
