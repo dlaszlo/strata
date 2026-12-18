@@ -24,6 +24,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -109,7 +110,19 @@ int main(int argc, char** argv) {
     if (device >= 0) { std::fprintf(stderr, "this build has no card part\n"); return 2; }
 #endif
     const size_t chunk = size_t(1) << chunk_log2;
-    if (first + count > (1ull << 32) || chunk % 4096) { std::fprintf(stderr, "bad range\n"); return 2; }
+    if (count == 0 || first + count > (1ull << 32) || chunk % 4096) { std::fprintf(stderr, "bad range\n"); return 2; }
+    if (!only.empty()) {                     // every named function must exist; an empty selection is refused
+        std::stringstream names(only);
+        std::string name;
+        int named = 0;
+        while (std::getline(names, name, ',')) {
+            bool known = false;
+            for (const Function& f : functions()) known |= name == f.name;
+            if (!known) { std::fprintf(stderr, "unknown function %s\n", name.c_str()); return 2; }
+            ++named;
+        }
+        if (named == 0) { std::fprintf(stderr, "empty --fn\n"); return 2; }
+    }
     if (card_against_host && device < 0) { std::fprintf(stderr, "--card-against-host needs --device\n"); return 2; }
     std::printf("%s: ggml %s, %d threads; inputs 0x%08llx + %llu\n",
                 card_against_host ? "card against the host routines" : "oracle", ggml_version(), threads,
@@ -166,6 +179,7 @@ int main(int argc, char** argv) {
         ggml_free(ctx);
         std::fflush(stdout);
     }
-    std::printf("%s\n", all_ok ? "T5 functions: all bit-identical" : "T5 functions: DIFFERENCES");
+    std::printf("%s\n", all_ok ? "T5 functions: all bit-identical (NaN results counted apart: equal as NaN, payloads may "
+                                  "differ)" : "T5 functions: DIFFERENCES");
     return all_ok ? 0 : 1;
 }
