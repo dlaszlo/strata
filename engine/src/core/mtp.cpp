@@ -2913,7 +2913,8 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
             n = j + 1;
             prefetch_ple(dj);
         }
-        if (cond_missing || top2_env()) {
+        // The recorder consumes the pinned route copies immediately below.
+        if (cond_missing || top2_env() || expert_trace_ids_) {
             if (cudaStreamSynchronize(cs_) != cudaSuccess) {
                 err = std::string("mtp draft (cond): ") + cudaGetErrorString(cudaGetLastError());
                 return false;
@@ -3057,7 +3058,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     }
     if (expert_trace::get_recorder())
         trace_draft(expert_trace_slot_ >= 0 ? expert_trace_slot_ : expert_trace::request_slot, int(p + a), 0,
-                    (min_p <= 0.0f || halo_pipe_minp) && !chain_rule_ ? std::max(0, max_steps) : n);
+                    expert_trace::draft_route_rows(cond_exec != nullptr, halo_pipe_minp, max_steps, n));
     for (int j = n; j < max_t_ - 1; ++j) { drafts[j] = 0; if (probs) probs[j] = 0.0f; }
     if (n_drafts) *n_drafts = n;
     if (result) *result = {n, max_steps};

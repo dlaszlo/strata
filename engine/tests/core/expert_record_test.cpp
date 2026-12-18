@@ -110,17 +110,19 @@ void capture(FILE* file, bool detailed, std::string_view scenario) {
     for (int layer = 18; layer < 24; ++layer) visits.push_back(layer);
 
     constexpr int experts = 128, top_k = 8;
+    const bool split = scenario == "split";
     er::Pool card{"static", "gpu0", "static", 256};
-    er::Pool peer{"peer", "gpu1", "peer", 256};
+    er::Pool other{split ? "gpu1-static" : "peer", "gpu1", split ? "static" : "peer", 256};
     er::Pool ram{"ram-backing", "ram", "backing", 256, std::vector<int>(experts, -1)};
     ram.active.resize(experts);
     for (int layer = 0; layer < 24; ++layer) {
-        card.owners.push_back(layer * experts);
-        peer.owners.push_back(layer * experts + 1);
+        card.owners.push_back(split && layer >= 12 ? -1 : layer * experts);
+        if (!split) other.owners.push_back(layer * experts + 1);
+        else if (layer >= 12) other.owners.push_back(layer * experts);
     }
     card.owners.push_back(104); // Keep the loan fixture independent of routed experts.
     er::Writer writer(file, detailed, experts, top_k, visits, std::vector<size_t>(24 * experts, 256),
-                      {card, peer, ram});
+                      {card, other, ram});
     writer.header("inkling", "host-test");
 
     auto step = [&](uint64_t seq, uint64_t stamp, const er::Row* rows, int n, bool verification,
@@ -131,7 +133,7 @@ void capture(FILE* file, bool detailed, std::string_view scenario) {
             for (int k = 0; k < top_k; ++k) {
                 // Branch-private experts make shifts and swapped attribution distinguishable.
                 const int expert = verification ? k + r * top_k + top_k : k;
-                const int lane = verification && k < 2 ? er::mapped : k == 7 ? er::staged_direct : k;
+                const int lane = ((verification && k < 2) || (split && k == 1)) ? er::mapped : k == 7 ? er::staged_direct : k;
                 picks[r * top_k + k] = uint16_t(expert | (lane << er::lane_shift));
             }
         }
@@ -139,13 +141,17 @@ void capture(FILE* file, bool detailed, std::string_view scenario) {
         if (route_case == "tail" || route_case == "short-with-tail") picks[2] = er::tail_dropped;
         if (route_case == "short" || route_case == "short-with-tail") picks[3] = er::skipped;
         const std::vector<int> chunks = seq == 1 && n == 3 ? std::vector<int>{1, 3} : std::vector<int>{};
-        for (int v = 0; v < static_cast<int>(visits.size()); ++v)
-            writer.record_routes(seq, stamp, v, 0, 0, rows, n, picks, totals, chunks, tail, chunk, window);
+        for (int v = 0; v < static_cast<int>(visits.size()); ++v) {
+            // Cross the split on each pass through the core. Physical device order is reversed.
+            const int stage = split && visits[v] >= 12;
+            writer.record_routes(seq, stamp, v, stage, split ? 1 - stage : 0, rows, n,
+                                 picks, totals, chunks, tail, chunk, window);
+        }
         writer.record_rows(seq, stamp, rows, n, totals, static_cast<int>(visits.size()), tail);
     };
 
     writer.begin_request(0, "test-0", 1, 1);
-    if (scenario != "valid") {
+    if (scenario != "valid" && !split) {
         const er::Row row{0, 1, scenario == "unresolved" ? 0 : -1,
                           scenario == "unresolved" ? er::verify : er::decode};
         step(1, 2, &row, 1, scenario == "unresolved", scenario);

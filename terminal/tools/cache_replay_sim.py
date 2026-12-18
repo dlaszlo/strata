@@ -437,6 +437,8 @@ class Replay:
     def run(self):
         events = self.trace.events
         native_main = self.trace.observed and self.trace.engine in ("strata", "hy4")
+        ink = self.trace.observed and self.trace.engine in ("inkling", "tess")
+        layer_stages, stage_devices = {}, {}
         ornith = self.trace.observed and self.trace.engine == "ornith"
         ornith_pools = defaultdict(lambda: defaultdict(list))
         if ornith:
@@ -462,6 +464,17 @@ class Replay:
                         self.policy.route(event, route)
                     if self.name == "engine" and "row_info" in event:
                         cards = [pool for pool in self.pools.values() if self.trace.tiers[pool.tier] == "card"]
+                        # Inkling names its pools by logical stage, even when the GPUs
+                        # are reversed. Older v1 captures can lack both routing fields.
+                        ink_stage = ink and ("stage" in event or "device" in event)
+                        if ink_stage:
+                            stage = integer(event.get("stage"), "Inkling stage")
+                            device = integer(event.get("device"), "Inkling device")
+                            require(layer_stages.setdefault(event["layer"], stage) == stage,
+                                    "Inkling layer changed stage between visits")
+                            require(stage_devices.setdefault(stage, device) == device,
+                                    "Inkling stage changed device between visits")
+                            require(self.trace.tiers.get(f"gpu{stage}") == "card", "unknown Inkling stage")
                         for row, info in zip(route.rows, event["row_info"]):
                             for key, lane in zip(row, info["lanes"]):
                                 self.execution[EXECUTION[lane]] += 1
@@ -480,6 +493,10 @@ class Replay:
                                     else:
                                         resident = any(key in pool.resident for pool in cards)
                                         require(resident == (lane < 2), f"card snapshot disagrees with routed body {key}")
+                                        if ink_stage and resident:
+                                            local = f"gpu{stage}"
+                                            require(any((p.tier == local) == (lane == 0) and key in p.resident
+                                                        for p in cards), f"wrong Inkling stage for routed body {key}")
                                     self.summary["checked_card_assignments"] += 1
                 elif kind == "capacity":
                     self.capacity(event)

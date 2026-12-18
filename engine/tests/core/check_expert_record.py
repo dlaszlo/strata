@@ -9,12 +9,12 @@ import sys
 def main():
     executable, prefix, mode = sys.argv[1:]
     tool = Path(__file__).resolve().parents[3] / "terminal/tools/replay_cache_policy.py"
-    for scenario in ("valid", "short", "unavailable", "short-with-tail", "unresolved"):
+    for scenario in ("valid", "split", "short", "unavailable", "short-with-tail", "unresolved"):
         path = Path(f"{prefix}-{scenario}.jsonl")
         subprocess.run([executable, str(path), mode, scenario], check=True)
         run = subprocess.run([sys.executable, "-IB", str(tool), "check", str(path)],
                              capture_output=True, text=True)
-        if scenario != "valid":
+        if scenario not in ("valid", "split"):
             if run.returncode != 2 or "expert-use stream is incomplete" not in run.stderr:
                 raise ValueError(f"{scenario}: expected rejected capture, got {run.stdout or run.stderr}")
             # Writer invalidation itself is required in both modes.
@@ -44,6 +44,12 @@ def main():
                     raise ValueError(f"{request}: wrong per-expert commitment: {c}")
         print("card loans/refills/admissions=1/1/1, RAM admissions=1; stop=3/5 length=5/3 nonfinite=0/8")
         if mode == "detailed":
+            if scenario == "split":
+                routes = [e for e in events if e["type"] == "route"]
+                if {(e["stage"], e["device"]) for e in routes} != {(0, 1), (1, 0)}:
+                    raise ValueError("missing split stage or wrong physical device")
+                if any(e["stage"] != int(e["layer"] >= 12) for e in routes):
+                    raise ValueError("recurrent visit recorded on the wrong stage")
             replay = json.loads(subprocess.check_output([sys.executable, "-IB", str(tool), "detailed", str(path),
                                                          "--policies", "engine", "--scales", "1"], text=True))
             result = replay["full_capacity"][0]

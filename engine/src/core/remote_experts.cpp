@@ -444,7 +444,7 @@ bool RemoteExperts::copy_cached_blobs(const int32_t* layers, const int32_t* expe
     }
     if (submitted) for (size_t i = 0; i < n; ++i) {
         if (!hit[i]) continue;
-        expert_record::Movement m{"card", "ram", "remote-prompt-copy", lay.blob_bytes(layers[i]),
+        expert_record::Movement m{"card", "ram", "remote-prompt-copy", lay.blob_bytes(layers[i], experts[i]),
                                   int(layers[i] * n_expert_ + experts[i])};
         m.submitted_ns = submitted;
         m.submission_lower_bound = true;

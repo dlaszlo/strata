@@ -16,6 +16,12 @@ namespace er = strata::expert_record;
 
 using er::valid_request_id;
 
+// Only the eager pipeline issues the whole chain before testing its confidence.
+// A conditional graph or host loop can stop on cumulative probability alone.
+inline int draft_route_rows(bool conditional, bool pipelined_min_p, int max_steps, int produced) {
+    return !conditional && pipelined_min_p ? max_steps : produced;
+}
+
 struct Visit {
     int stage = -1, device = -1;
     std::vector<uint16_t> picks;
