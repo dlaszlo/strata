@@ -12,6 +12,9 @@ from serve import conversation_disk as cd  # noqa: E402
 
 GIB = 1 << 30
 MIB = 1 << 20
+INK_A = "conv-0000000000000001.inc"
+INK_B = "conv-0000000000000002.inc"
+HY4_A = "0123456789abcdef-0011223344556677.h4cc"
 
 
 class Disk(unittest.TestCase):
@@ -43,7 +46,7 @@ class Disk(unittest.TestCase):
 
 class Setting(Disk):
     def test_no_setting_no_change(self):
-        a = self.file(self.root / "ink", "conv-a", 9 * GIB)
+        a = self.file(self.root / "ink", INK_A, 9 * GIB)
         args = ["--native", "m", "--conversation-cache-dir", str(self.root / "ink"), "--conversation-cache-gb", "8"]
         for cfg in ({}, {cd.KEY: 0}, {cd.KEY: None}, {cd.KEY: True}, {cd.KEY: "4"}, {cd.KEY: -1}):
             with self.subTest(cfg=cfg):
@@ -57,24 +60,35 @@ class Setting(Disk):
 
 
 class Trim(Disk):
+    def test_only_conversation_files_count_and_active_writes_survive(self):
+        folder = self.root / "shared"
+        keep = [self.file(folder, name, GIB) for name in
+                ("notes.txt", "conv-report.inc", "notes.h4cc", "other.tmp")]
+        old = self.file(folder, "0123456789abcdef.h4cc", GIB)
+        current = self.file(folder, HY4_A, GIB)
+        writing = self.file(folder, HY4_A + ".123.456.tmp", GIB)
+        self.assertEqual(cd.trim([folder], GIB), GIB)
+        self.assertFalse(old.exists() or current.exists())
+        self.assertTrue(writing.exists() and all(p.exists() for p in keep))
+
     def test_oldest_first_across_models(self):
-        a1 = self.file(self.root / "ink", "conv-1", 3 * GIB)
-        t1 = self.file(self.root / "tess", "conv-1", 3 * GIB)
-        a2 = self.file(self.root / "ink", "conv-2", 3 * GIB)
-        t2 = self.file(self.root / "tess", "conv-2", 3 * GIB)
+        a1 = self.file(self.root / "ink", INK_A, 3 * GIB)
+        t1 = self.file(self.root / "tess", INK_A, 3 * GIB)
+        a2 = self.file(self.root / "ink", INK_B, 3 * GIB)
+        t2 = self.file(self.root / "tess", INK_B, 3 * GIB)
         held = cd.trim(cd.shared_folders(self.env), 7 * GIB)
         self.assertEqual(held, 6 * GIB)
         self.assertEqual([p.exists() for p in (a1, t1, a2, t2)], [False, False, True, True])
 
     def test_a_file_being_written_is_counted_but_kept(self):
-        tmp = self.file(self.root / "ink", "conv-x.tmp", 4 * GIB)
-        old = self.file(self.root / "ink", "conv-1", 2 * GIB)
-        new = self.file(self.root / "tess", "conv-1", 2 * GIB)
+        tmp = self.file(self.root / "ink", INK_A + ".tmp", 4 * GIB)
+        old = self.file(self.root / "ink", INK_A, 2 * GIB)
+        new = self.file(self.root / "tess", INK_A, 2 * GIB)
         self.assertEqual(cd.trim(cd.shared_folders(self.env), 6 * GIB), 6 * GIB)
         self.assertEqual([p.exists() for p in (tmp, old, new)], [True, False, True])
 
     def test_under_the_cap_nothing_goes(self):
-        a = self.file(self.root / "ink", "conv-1", GIB)
+        a = self.file(self.root / "ink", INK_A, GIB)
         self.assertEqual(cd.trim(cd.shared_folders(self.env), 2 * GIB), GIB)
         self.assertTrue(a.exists())
 
@@ -85,38 +99,46 @@ class Inkling(Disk):
         return a + (["--conversation-cache-gb", gb] if gb is not None else [])
 
     def test_own_cap_is_what_the_others_leave(self):
-        self.file(self.root / "tess", "conv-1", 5 * GIB)
-        self.file(self.root / "ink", "conv-1", 2 * GIB)
+        self.file(self.root / "tess", INK_A, 5 * GIB)
+        self.file(self.root / "ink", INK_A, 2 * GIB)
         out = self.bound({cd.KEY: 8}, self.args(gb="8"), "inkling")
         self.assertEqual(out[-2:], ["--conversation-cache-gb", "3.000"])
         self.assertEqual(self.held(self.root / "tess", self.root / "ink"), 7 * GIB)
 
     def test_the_engine_default_counts_when_no_cap_flag(self):
-        self.file(self.root / "tess", "conv-1", 3 * GIB)
+        self.file(self.root / "tess", INK_A, 3 * GIB)
         out = self.bound({cd.KEY: 8}, self.args(), "inkling")
         self.assertEqual(out[-2:], ["--conversation-cache-gb", "5.000"])
         out = self.bound({cd.KEY: 20}, self.args(), "inkling")
         self.assertEqual(out, self.args())          # 17 GiB left is more than the engine's own 8
 
     def test_over_the_total_the_oldest_go_then_the_cap(self):
-        old = self.file(self.root / "tess", "conv-1", 6 * GIB)
-        mine = self.file(self.root / "ink", "conv-1", 4 * GIB)
-        new = self.file(self.root / "tess", "conv-2", 3 * GIB)
+        old = self.file(self.root / "tess", INK_A, 6 * GIB)
+        mine = self.file(self.root / "ink", INK_A, 4 * GIB)
+        new = self.file(self.root / "tess", INK_B, 3 * GIB)
         out = self.bound({cd.KEY: 8}, self.args(gb="8"), "inkling")
         self.assertEqual([p.exists() for p in (old, mine, new)], [False, True, True])
         self.assertEqual(out[-2:], ["--conversation-cache-gb", "5.000"])
 
     def test_no_room_no_disk_parking(self):
-        self.file(self.root / "tess", "conv-1", 2 * GIB)
+        self.file(self.root / "tess", INK_A, 2 * GIB)
         out = self.bound({cd.KEY: 2}, self.args(gb="8"), "inkling")
         self.assertEqual(out, ["--native", "m"])
 
 
 class Hy4(Disk):
+    def test_relative_cache_directory_uses_the_engine_working_directory(self):
+        cwd = self.tmp / "engine"
+        parked = self.file(cwd / "cache", HY4_A, 2 * GIB)
+        args = ["--native", "h", "--conversation-cache-dir", "cache"]
+        out = self.bound({cd.KEY: 1, "cwd": str(cwd)}, args, "hy4")
+        self.assertFalse(parked.exists())
+        self.assertEqual(out, args + ["--conversation-cache-gib", "1.000"])
+
     def test_own_folder_outside_the_state_folder(self):
         own = self.tmp / "hy4" / "resident-rewind"
-        self.file(self.root / "ink", "conv-1", 3 * GIB)
-        self.file(own, "cc-1", GIB)
+        self.file(self.root / "ink", INK_A, 3 * GIB)
+        self.file(own, HY4_A, GIB)
         args = ["--native", "h", "--conversation-cache-dir", str(own), "--conversation-cache-gib", "40"]
         out = self.bound({cd.KEY: 4}, args, "hy4")
         self.assertEqual(out[-2:], ["--conversation-cache-gib", "1.000"])
@@ -135,16 +157,16 @@ class Spill(Disk):
         return str(p)
 
     def test_the_tier_gets_what_the_others_leave(self):
-        self.file(self.root / "ink", "conv-1", 3 * GIB)
+        self.file(self.root / "ink", INK_A, 3 * GIB)
         out = self.bound({cd.KEY: 4}, ["--pack", "p"], "strata", self.exe())
         self.assertEqual(out, ["--pack", "p", "--conversation-spill-mib", str(GIB // MIB)])
 
     def test_a_large_total_keeps_the_engine_default(self):
-        self.file(self.root / "ink", "conv-1", 3 * GIB)
+        self.file(self.root / "ink", INK_A, 3 * GIB)
         self.assertEqual(self.bound({cd.KEY: 100}, ["--pack", "p"], "strata", self.exe()), ["--pack", "p"])
 
     def test_no_room_turns_the_tier_off(self):
-        self.file(self.root / "ink", "conv-1", 4 * GIB)
+        self.file(self.root / "ink", INK_A, 4 * GIB)
         out = self.bound({cd.KEY: 4}, ["--pack", "p"], "strata", self.exe())
         self.assertEqual(out[-2:], ["--conversation-spill-mib", "0"])
 
@@ -154,7 +176,7 @@ class Spill(Disk):
             self.assertEqual(self.bound({cd.KEY: 4}, args, "strata", self.exe()), args)
 
     def test_an_engine_without_the_flag_is_left_alone(self):
-        self.file(self.root / "ink", "conv-1", 3 * GIB)
+        self.file(self.root / "ink", INK_A, 3 * GIB)
         self.assertEqual(self.bound({cd.KEY: 4}, ["--pack", "p"], "strata", self.exe(takes=False)), ["--pack", "p"])
 
 

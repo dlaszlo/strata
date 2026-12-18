@@ -18,6 +18,7 @@ folder belongs to the running process and goes when it ends); only its own cap i
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 
 KEY = "conversation_disk_total_gb"
@@ -25,6 +26,13 @@ MIN_BYTES = 64 << 20                  # less room than this: no disk parking for
 INKLING_DEFAULT_BYTES = 8 << 30        # --conversation-cache-gb's default (the engine reads its "GB" as GiB: inkling2/ink_main.cpp)
 HY4_DEFAULT_BYTES = 40 << 30           # --conversation-cache-gib's default (hy4flash/run/hy4_serve.hip.h cc_gib)
 SPILL_DEFAULT_MAX = 32 << 30           # the SSD tier's default is at most this (core/conversation_spill.hpp spill_default_budget)
+
+# Match the files actually published by ink_conv_disk.h and hy4_convcache_store.h.
+# Older Hy4 writers omitted the fingerprint and the temporary writer ID.
+_PARK = re.compile(
+    r"conv-[0-9a-f]{16}\.inc(?:\.tmp)?|"
+    r"[0-9a-f]{16}(?:-[0-9a-f]{16})?\.h4cc(?:\.[0-9]+\.-?[0-9]+\.tmp|\.tmp)?"
+)
 
 
 def total_bytes(cfg: dict) -> int | None:
@@ -36,7 +44,7 @@ def total_bytes(cfg: dict) -> int | None:
 
 
 def _files(folder: Path) -> list[tuple[float, int, Path]]:
-    """(mtime, size, path) of the regular files directly in `folder` (none if it is missing or unreadable)."""
+    """Return only engine conversation files. A custom cache directory can contain unrelated data."""
     out = []
     try:
         entries = list(os.scandir(folder))
@@ -44,7 +52,7 @@ def _files(folder: Path) -> list[tuple[float, int, Path]]:
         return out
     for e in entries:
         try:
-            if e.is_file(follow_symlinks=False):
+            if _PARK.fullmatch(e.name) and e.is_file(follow_symlinks=False):
                 st = e.stat(follow_symlinks=False)
                 out.append((st.st_mtime, st.st_size, Path(e.path)))
         except OSError:
@@ -144,8 +152,9 @@ def bound(cfg: dict, args: list, exe: str | None, *, kind: str, announce: bool =
         return args
     args = [str(a) for a in args]
     say = (lambda text: print(f"[strata] {text}", flush=True)) if announce else None
-    if kind in ("inkling", "hy4") and "--conversation-cache-dir" in args[:-1]:
-        own = Path(_value(args, "--conversation-cache-dir"))
+    if kind in ("inkling", "hy4") and (directory := _value(args, "--conversation-cache-dir")):
+        # The engine interprets a relative --conversation-cache-dir in its own cwd.
+        own = Path(cfg.get("cwd") or ".") / directory
         if kind == "inkling":
             flag, unit, default = "--conversation-cache-gb", 1 << 30, INKLING_DEFAULT_BYTES
         else:
