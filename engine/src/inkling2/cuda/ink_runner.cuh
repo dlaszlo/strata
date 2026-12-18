@@ -7,6 +7,7 @@
 #include "ink_attn.cuh"
 #include "ink_attn_shared.cuh"   // opt-in STRATA_INK_VERIFY_SHARED_KV: one KV read per verify step
 #include "ink_attn_tc.cuh"       // fast-only STRATA_INK_SM120_TC_ATTN: tensor-core split-K decode attention of the global visits
+#include "ink_attn_pf_gqa.cuh"     // opt-in STRATA_INK_PF_FA: fused prompt attention, one block per KV head
 #include "ink_attn_probe.cuh"   // debug only (STRATA_INK_ATTN_PROBE), no effect unless that env var is set
 #include "ink_cuda.cuh"
 #include "ink_dflash2_path.cuh"
@@ -3278,8 +3279,8 @@ struct InkCudaRunner {
     // STRATA_INK_LS_TC=1 (read by the backend, off by default): the rule also on a layer split, every stage's card sm_80+, all stages on the first card's slice count
     // (tcattn::splits_pin). Each stage launches it on its own stream, K/V and partial buffers (bind_stage), as one card does.
     bool ls_tc = false;
-    // STRATA_INK_PF_FA=1 (read by the backend, off by default): prompt chunks (M >= 64) of every visit run the fused tensor-core flash attention k_ink_flash_pf_mma
-    // (FP16 Q/K/V/P, FP32 sums, no score matrix in memory) on any sm_80+ card, not only on the RTX 50 cards whose table row asks for it. Without it an sm_80/89 card
+    // STRATA_INK_PF_FA=1 (read by the backend, off by default): prompt chunks (M >= 64) of every visit run the fused tensor-core flash attention k_ink_flash_pf_gqa
+    // (ink_attn_pf_gqa.cuh: FP16 Q/K/V/P, FP32 sums, no score matrix in memory, one block per KV head) on any sm_80+ card. Without it an sm_80/89 card
     // computes the prompt attention with cuBLAS BF16 GEMMs over 2048-key tiles and writes the FP32 scores of every tile to memory. The arithmetic differs
     // (FP16 against BF16 rounding, another summation order), so the answers differ slightly: opt-in until task runs show no quality change.
     bool pf_fa = false;
@@ -6634,9 +6635,13 @@ struct InkCudaRunner {
                 }
             } else if (mode == 0 && M >= 64 && cur_cc >= 80 && ((m.all_sf4_vram && ink_rtx5060ti_cfg(m.primary_gpu).prefill_lm) || pf_fa) && !t2_attn) {
                 // 5060 Ti family, or any sm_80+ card with STRATA_INK_PF_FA=1: fused hardware-FP8->FP16x2 register-Q Flash-Attention-2 (64x32 tile, no d_pf_s/d_pf_p DRAM traffic, no pack_kv)
+                if (pf_fa) {   // one block per KV head: each K/V tile read once for its 3 query heads (ink_attn_pf_gqa.cuh)
+                    launch_ink_flash_pf_gqa(st, d_q, kv_desc[visit], d_rel_table, d_sinks, d_gate_attn, slot0, p0_val, M, is_swa, d_attn_out);
+                } else {
                 k_ink_flash_pf_mma<<<dim3((M + 63) / 64, kInkHeads), 128, 0, st>>>(
                     d_q, kv_desc[visit], d_rel_table, d_sinks, d_gate_attn,
                     slot0, p0_val, M, is_swa, d_attn_out);
+                }
             } else if (mode == 0 && (M >= 128 || t2_attn) && (cur_cc >= 70 || cur_cc == 60) && ensure_pf_attn(kInkPfKvTile)) {
                 // O(1)-VRAM KV-Tiled Online-Softmax Tensor Core Prefill Attention (fixed <= ~114 MiB even at 256K+ ctx!)
                 const bool use_fp16_pf = (cur_cc < 80);
