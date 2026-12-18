@@ -14,7 +14,9 @@
 #include <unistd.h>
 
 #include <array>
+#include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <list>
@@ -30,13 +32,38 @@ constexpr int kS = 3 * kW;   // floats of one row's three streams
 constexpr uint32_t kCkptMagic = 0x4e4a434bu;   // "NJCK"
 constexpr uint32_t kCkptVersion = 1;
 
+// Memory the engine never touches (memory.hpp Guard::quantity): MemAvailable minus the model's resident mapped pages
+// (the GGUF is mapped; its header and stream constants are read through the mapping). The mapped count is a mincore
+// walk, refreshed at most every 5 s.
+class Untouched {
+public:
+    explicit Untouched(const Model& m) : m_(m) {}
+    int64_t now() {
+        const auto t = std::chrono::steady_clock::now();
+        if (!have_ || t - at_ > std::chrono::seconds(5)) {
+            uint64_t r = 0;
+            for (const Tensor& tt : m_.tensors()) r += resident_bytes(m_.data(tt), tt.bytes);
+            mapped_ = r;
+            at_ = t;
+            have_ = true;
+        }
+        return Guard::quantity(read_meminfo(), mapped_);
+    }
+
+private:
+    const Model& m_;
+    uint64_t mapped_ = 0;
+    bool have_ = false;
+    std::chrono::steady_clock::time_point at_{};
+};
+
 // Host copies of expert matrices (up then down, row-major, as in the file), read with pread on demand and kept
 // least-recently-used within a byte budget. The page cache of the reads is dropped (POSIX_FADV_DONTNEED), and no
-// weight page is mapped. Growth stops while MemAvailable would fall below the 12 GiB admission line, and a read
-// that would cross the owner's 8 GiB floor is an error.
+// weight page is mapped. Growth stops while the untouched memory (Untouched) would fall below the 12 GiB admission
+// line, and a read that would cross the owner's 8 GiB floor is an error.
 class ExpertCache {
 public:
-    ExpertCache(const Model& m, uint64_t budget) : m_(m), budget_(budget) {
+    ExpertCache(const Model& m, uint64_t budget) : m_(m), mem_(m), budget_(budget) {
         fd_ = ::open(m.file().path().c_str(), O_RDONLY | O_CLOEXEC);
         if (fd_ < 0) throw std::runtime_error("cannot open " + m.file().path() + " for expert reads");
         if (budget_ < uint64_t(xp::kUsed) * xp::kExpertBytes) throw std::runtime_error("expert cache below ten experts");
@@ -117,16 +144,17 @@ private:
     }
     void make_room(int r, const int32_t* picks, int n) {
         while (bytes_ + xp::kExpertBytes > budget_) evict_one(r, picks, n);
-        const uint64_t avail = read_meminfo().available;
-        if (avail < 12 * kGiB + xp::kExpertBytes && map_.size() > size_t(xp::kUsed)) {
+        const int64_t need = int64_t(xp::kExpertBytes);
+        if (mem_.now() < int64_t(12 * kGiB) + need && map_.size() > size_t(xp::kUsed)) {
             budget_ = bytes_;   // stop growing: the admission line
             evict_one(r, picks, n);
         }
-        if (read_meminfo().available < 8 * kGiB + xp::kExpertBytes)
+        if (mem_.now() < int64_t(8 * kGiB) + need)
             throw std::runtime_error("expert cache: a read would cross the owner's 8 GiB memory floor");
     }
 
     const Model& m_;
+    Untouched mem_;
     uint64_t budget_;
     int fd_ = -1;
     std::unordered_map<uint32_t, Entry> map_;
@@ -177,7 +205,52 @@ struct Session::Impl {
           cpu(o.expert_workers, true), xopt(xp::cpu::Options::plain_avx2()),
           placement(xp::Placement::all_host(int(model.routed_blocks().size()))),
           tier(int(model.routed_blocks().size())), out_h(size_t(xp::kUsed) * xp::kIn),
-          probs_h(xp::kExperts), sel_h(xp::kExperts), codes_h(xp::kInBlocks) {}
+          probs_h(xp::kExperts), sel_h(xp::kExperts), codes_h(xp::kInBlocks) {
+        own.reserve(128);   // push_back after an allocation never throws
+        rec.reserve(Dims::blocks);
+        aw.reserve(Dims::blocks);
+        hist.reserve(Dims::blocks);
+        router_w.reserve(Dims::blocks);
+        router_b.reserve(Dims::blocks);
+        model_id = identity_of(model);
+        arith_id = arithmetic_of(o);
+    }
+    // Everything this session took on the card, also after a constructor that failed half way.
+    ~Impl() {
+        try { card.sync(); } catch (...) {}
+        for (auto& b : blocks) card.release(b);
+        for (auto& r : rec) card.release(r);
+        for (void* p : own) card.free(p);
+    }
+    Impl(const Impl&) = delete;
+    Impl& operator=(const Impl&) = delete;
+
+    // what a checkpoint is valid for: the model file's tensor table, and every option that could change arithmetic
+    static uint64_t identity_of(const Model& model) {
+        uint64_t h = 0x6a6f696e;
+        auto mixs = [&](const void* p, size_t n) { h = fnv(h, p, n); };
+        for (const Tensor& t : model.tensors()) {
+            mixs(t.name.data(), t.name.size());
+            mixs(&t.type, sizeof t.type);
+            mixs(&t.offset, sizeof t.offset);
+            mixs(&t.bytes, sizeof t.bytes);
+        }
+        return h;
+    }
+    static uint64_t arithmetic_of(const Options& o) {
+        const std::string a = "join-control-1 plain_avx2 all_host lower_index_ties=0 form=" + std::to_string(o.trunk.form) +
+                              " unroll=" + std::to_string(o.trunk.unroll) + " zero_skip=" + std::to_string(o.trunk.zero_skip) +
+                              " force_seq_norm=" + std::to_string(o.trunk.force_seq_norm) +
+                              " threads=" + std::to_string(o.trunk.threads) + " down_threads=" + std::to_string(o.trunk.down_threads) +
+                              " grid_per_sm=" + std::to_string(o.trunk.grid_per_sm) + " chain_split=" + std::to_string(o.chain_split);
+        return fnv(0x61726974, a.data(), a.size());
+    }
+    static uint64_t fnv(uint64_t h, const void* p, size_t n) {
+        const auto* b = static_cast<const uint8_t*>(p);
+        for (size_t i = 0; i < n; ++i) { h ^= b[i]; h *= 0x100000001b3ull; }
+        return h;
+    }
+    uint64_t model_id = 0, arith_id = 0;
 
     template <typename T>
     T* buf(uint64_t count) {
@@ -286,14 +359,7 @@ Session::Session(const Model& m, const Fetch& fetch, const Options& o) : impl_(n
     reset();
 }
 
-Session::~Session() {
-    if (!impl_) return;
-    Impl& s = *impl_;
-    try { s.card.sync(); } catch (...) {}
-    for (auto& b : s.blocks) s.card.release(b);
-    for (auto& r : s.rec) s.card.release(r);
-    for (void* p : s.own) s.card.free(p);
-}
+Session::~Session() = default;
 
 int Session::position() const { return impl_->pos; }
 int Session::capacity() const { return impl_->opt.capacity; }
@@ -386,6 +452,10 @@ void Session::step(int token, float* logits, const Probe& probe) {
             own += visible > Dims::idx_top_k ? 5 : 4;
             s.card.stream_write(db, s.att_y, s_in, dst, 1, nullptr);
             v.x_att = s.x_att;
+            v.hist_k = s.hist[size_t(a)].k;
+            v.hist_v = s.hist[size_t(a)].v;
+            v.hist_ik = s.hist[size_t(a)].ik;
+            v.hist_capacity = s.hist[size_t(a)].capacity;
             v.att = s.scratch.att;
             v.att_y = s.att_y;
         }
@@ -437,67 +507,94 @@ Session::Stats Session::stats() {
     return st;
 }
 
-// Checkpoint layout: magic, version, position, capacity, then per recurrent block conv (16,896 x 3 F32) and state
-// (24 x 64 x 128 F32), then per attention block K, V (position x 256 F16) and index keys (position x 128 F16).
-void Session::save(const std::string& path) {
+// Checkpoint layout (little endian): magic, version, position, capacity (u32 each), model identity, arithmetic
+// identity, payload bytes, payload hash (u64 each), the position's input tokens (i32), then the payload: per recurrent
+// block conv (16,896 x 3 F32) and state (24 x 64 x 128 F32), per attention block K, V (position x 256 F16) and index
+// keys (position x 128 F16). The hash (FNV-1a 64) covers the header fields before it, the tokens and the payload.
+namespace {
+constexpr uint64_t kRecBytes = (16896ull * 3 + 24ull * 64 * 128) * 4;
+uint64_t payload_bytes(uint64_t pos) { return 32 * kRecBytes + 8 * pos * (2 * Dims::att_head + Dims::idx_head) * 2; }
+struct CkptHead {
+    uint32_t magic, version, pos, capacity;
+    uint64_t model, arith, payload, hash;
+};
+static_assert(sizeof(CkptHead) == 48, "checkpoint header layout");
+}  // namespace
+
+void Session::save(const std::string& path, const int* tokens) {
     Impl& s = *impl_;
     s.card.sync();
+    const uint64_t pos = uint64_t(s.pos);
+    std::vector<uint8_t> pay(payload_bytes(pos));
+    uint8_t* w = pay.data();
+    for (auto& r : s.rec) {
+        s.card.get(w, r.conv, 16896ull * 3 * 4);
+        w += 16896ull * 3 * 4;
+        s.card.get(w, r.state, 24ull * 64 * 128 * 4);
+        w += 24ull * 64 * 128 * 4;
+    }
+    for (auto& a : s.hist) {
+        const uint64_t kv = pos * Dims::att_head * 2, ik = pos * Dims::idx_head * 2;
+        if (kv) { s.card.get(w, a.k, kv); w += kv; s.card.get(w, a.v, kv); w += kv; }
+        if (ik) { s.card.get(w, a.ik, ik); w += ik; }
+    }
+    if (w != pay.data() + pay.size()) throw std::logic_error("checkpoint payload size");
+    CkptHead h{kCkptMagic, kCkptVersion, uint32_t(pos), uint32_t(s.opt.capacity), s.model_id, s.arith_id, pay.size(), 0};
+    uint64_t x = Impl::fnv(0xcbf29ce484222325ull, &h, offsetof(CkptHead, hash));
+    x = Impl::fnv(x, tokens, pos * 4);
+    h.hash = Impl::fnv(x, pay.data(), pay.size());
     const std::string tmp = path + ".tmp";
     FILE* f = std::fopen(tmp.c_str(), "wb");
     if (!f) throw std::runtime_error("cannot write " + tmp);
-    auto put = [&](const void* p, size_t n) {
-        if (std::fwrite(p, 1, n, f) != n) { std::fclose(f); throw std::runtime_error("short write of " + tmp); }
-    };
-    const uint32_t head[4] = {kCkptMagic, kCkptVersion, uint32_t(s.pos), uint32_t(s.opt.capacity)};
-    put(head, sizeof head);
-    std::vector<uint8_t> h(std::max<uint64_t>(24ull * 64 * 128 * 4, uint64_t(s.pos) * Dims::att_head * 2));
-    for (auto& r : s.rec) {
-        s.card.get(h.data(), r.conv, 16896ull * 3 * 4);
-        put(h.data(), 16896ull * 3 * 4);
-        s.card.get(h.data(), r.state, 24ull * 64 * 128 * 4);
-        put(h.data(), 24ull * 64 * 128 * 4);
-    }
-    for (auto& a : s.hist) {
-        const uint64_t kv = uint64_t(s.pos) * Dims::att_head * 2, ik = uint64_t(s.pos) * Dims::idx_head * 2;
-        if (kv) { s.card.get(h.data(), a.k, kv); put(h.data(), kv); s.card.get(h.data(), a.v, kv); put(h.data(), kv); }
-        if (ik) { s.card.get(h.data(), a.ik, ik); put(h.data(), ik); }
-    }
-    if (std::fclose(f) != 0) throw std::runtime_error("cannot close " + tmp);
+    const bool ok = std::fwrite(&h, sizeof h, 1, f) == 1 && (pos == 0 || std::fwrite(tokens, 4, pos, f) == pos) &&
+                    std::fwrite(pay.data(), 1, pay.size(), f) == pay.size() && std::fflush(f) == 0 && fsync(fileno(f)) == 0;
+    if (std::fclose(f) != 0 || !ok) { std::remove(tmp.c_str()); throw std::runtime_error("cannot write " + tmp); }
     if (std::rename(tmp.c_str(), path.c_str()) != 0) throw std::runtime_error("cannot rename " + tmp);
 }
 
-void Session::load(const std::string& path) {
+int Session::load(const std::string& path, const int* tokens, int count) {
     Impl& s = *impl_;
-    reset();
     FILE* f = std::fopen(path.c_str(), "rb");
     if (!f) throw std::runtime_error("cannot read " + path);
-    auto get = [&](void* p, size_t n) {
-        if (std::fread(p, 1, n, f) != n) { std::fclose(f); throw std::runtime_error("short checkpoint " + path); }
-    };
-    uint32_t head[4];
-    get(head, sizeof head);
-    if (head[0] != kCkptMagic || head[1] != kCkptVersion || int(head[2]) > s.opt.capacity) {
-        std::fclose(f);
-        throw std::runtime_error("not a usable join checkpoint: " + path);
-    }
-    const int pos = int(head[2]);
-    std::vector<uint8_t> h(std::max<uint64_t>(24ull * 64 * 128 * 4, uint64_t(pos) * Dims::att_head * 2));
-    for (auto& r : s.rec) {
-        get(h.data(), 16896ull * 3 * 4);
-        s.card.put(r.conv, h.data(), 16896ull * 3 * 4);
-        get(h.data(), 24ull * 64 * 128 * 4);
-        s.card.put(r.state, h.data(), 24ull * 64 * 128 * 4);
+    struct Closer { FILE* f; ~Closer() { std::fclose(f); } } closer{f};
+    CkptHead h;
+    if (std::fread(&h, sizeof h, 1, f) != 1) throw std::runtime_error("checkpoint without a header: " + path);
+    if (h.magic != kCkptMagic || h.version != kCkptVersion) throw std::runtime_error("not a join checkpoint: " + path);
+    // every bound before any allocation or state change
+    if (h.capacity != uint32_t(s.opt.capacity) || h.pos > h.capacity || h.pos > uint32_t(count))
+        throw std::runtime_error("checkpoint position or capacity does not fit this session: " + path);
+    if (h.model != s.model_id) throw std::runtime_error("checkpoint of another model file: " + path);
+    if (h.arith != s.arith_id) throw std::runtime_error("checkpoint made with other arithmetic options: " + path);
+    const uint64_t pos = h.pos;
+    if (h.payload != payload_bytes(pos)) throw std::runtime_error("checkpoint payload size wrong: " + path);
+    if (std::fseek(f, 0, SEEK_END) != 0) throw std::runtime_error("cannot seek " + path);
+    const long size = std::ftell(f);
+    if (size < 0 || uint64_t(size) != sizeof h + pos * 4 + h.payload) throw std::runtime_error("checkpoint length wrong: " + path);
+    std::fseek(f, long(sizeof h), SEEK_SET);
+    std::vector<int32_t> tok(pos);
+    std::vector<uint8_t> pay(h.payload);
+    if ((pos && std::fread(tok.data(), 4, pos, f) != pos) || std::fread(pay.data(), 1, pay.size(), f) != pay.size())
+        throw std::runtime_error("short checkpoint " + path);
+    uint64_t x = Impl::fnv(0xcbf29ce484222325ull, &h, offsetof(CkptHead, hash));
+    x = Impl::fnv(x, tok.data(), pos * 4);
+    if (Impl::fnv(x, pay.data(), pay.size()) != h.hash) throw std::runtime_error("checkpoint corrupt (hash): " + path);
+    for (uint64_t i = 0; i < pos; ++i)
+        if (tok[i] != tokens[i]) throw std::runtime_error("checkpoint of another token prefix (position " + std::to_string(i) + "): " + path);
+    reset();
+    const uint8_t* r = pay.data();
+    for (auto& st : s.rec) {
+        s.card.put(st.conv, r, 16896ull * 3 * 4);
+        r += 16896ull * 3 * 4;
+        s.card.put(st.state, r, 24ull * 64 * 128 * 4);
+        r += 24ull * 64 * 128 * 4;
     }
     for (auto& a : s.hist) {
-        const uint64_t kv = uint64_t(pos) * Dims::att_head * 2, ik = uint64_t(pos) * Dims::idx_head * 2;
-        if (kv) { get(h.data(), kv); s.card.put(a.k, h.data(), kv); get(h.data(), kv); s.card.put(a.v, h.data(), kv); }
-        if (ik) { get(h.data(), ik); s.card.put(a.ik, h.data(), ik); }
+        const uint64_t kv = pos * Dims::att_head * 2, ik = pos * Dims::idx_head * 2;
+        if (kv) { s.card.put(a.k, r, kv); r += kv; s.card.put(a.v, r, kv); r += kv; }
+        if (ik) { s.card.put(a.ik, r, ik); r += ik; }
     }
-    char extra;
-    const bool tail = std::fread(&extra, 1, 1, f) == 1;
-    std::fclose(f);
-    if (tail) throw std::runtime_error("checkpoint longer than its header says: " + path);
-    s.pos = pos;
+    s.pos = int(pos);
+    return s.pos;
 }
 
 }  // namespace strata::nano::join

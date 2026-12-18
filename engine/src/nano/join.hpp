@@ -61,6 +61,8 @@ struct BlockView {
     const float* expert_out = nullptr;  // host, 10 x 768: unweighted expert results in rank order
     const float* conv = nullptr;        // device, 16,896 x 3: recurrent blocks' new convolution history
     const float* state = nullptr;       // device, 24 x 64 x 128: recurrent blocks' new state (value rows j < 64)
+    const uint16_t *hist_k = nullptr, *hist_v = nullptr, *hist_ik = nullptr;   // device: attention blocks' whole
+    int hist_capacity = 0;              // F16 history planes (capacity x 256, 256, 128), the new row included
 };
 
 class Session {
@@ -82,9 +84,12 @@ public:
     // Evaluates `token` at the current position and writes the 262,144 logits (host), then advances.
     void step(int token, float* logits, const Probe& probe = {});
 
-    // Checkpoint of the session state (position, recurrent states, attention histories below the position).
-    void save(const std::string& path);
-    void load(const std::string& path);
+    // Checkpoint of the session state (position, recurrent states, attention histories below the position), with
+    // the model's and the arithmetic options' identity, the input tokens of the positions and a payload hash.
+    // save: `tokens` holds the position's input tokens. load: refuses another model, other options, a corrupt file
+    // or a token prefix that differs from tokens[0..count); returns the position.
+    void save(const std::string& path, const int* tokens);
+    int load(const std::string& path, const int* tokens, int count);
 
     void get(void* host, const void* dev, uint64_t bytes);   // device to host (synchronous)
     unsigned long long launches() const;                       // card-0 kernel launches of the last step
