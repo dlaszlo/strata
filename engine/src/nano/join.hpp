@@ -33,6 +33,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace strata::nano::join {
 
@@ -81,7 +82,8 @@ public:
     void reset();                      // empty history, zero state, position 0
     int position() const;
     int capacity() const;
-    // Evaluates `token` at the current position and writes the 262,144 logits (host), then advances.
+    // Evaluates `token` at the current position and writes the 262,144 logits (host; nullptr: no output step),
+    // then advances.
     void step(int token, float* logits, const Probe& probe = {});
 
     // Checkpoint of the session state (position, recurrent states, attention histories below the position), with
@@ -90,6 +92,14 @@ public:
     // or a token prefix that differs from tokens[0..count); returns the position.
     void save(const std::string& path, const int* tokens);
     int load(const std::string& path, const int* tokens, int count);
+    // the position a checkpoint's header names (load() validates everything else); both check the memory floor
+    // for their buffer (32 recurrent states plus 10,240 bytes a position) first
+    static int checkpoint_position(const std::string& path);
+
+    // The recurrent state of all 32 recurrent blocks (30.19 MiB), and its restoration for a position at or below the
+    // current one whose attention history rows are still those of the same token prefix (rewind).
+    std::vector<uint8_t> snapshot();
+    void restore(const std::vector<uint8_t>& snap, int position);
 
     void get(void* host, const void* dev, uint64_t bytes);   // device to host (synchronous)
     unsigned long long launches() const;                       // card-0 kernel launches of the last step
@@ -107,5 +117,14 @@ private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
+
+// Admission of a session on this machine (owner rules): drops the model file's clean page cache (the caller holds
+// nano-model.lock, so no other Nano job reads it), then needs `fixed` bytes plus the expert cache plus 12 GiB of
+// untouched memory (MemAvailable minus the model's resident pages). Returns the expert cache budget: `want`, or
+// less when only less fits (at least 1 GiB, else an error).
+uint64_t admit(const Model& m, uint64_t want_cache, uint64_t fixed);
+
+// A Fetch that reads each tensor with pread into one reused buffer and drops its page cache afterwards.
+Session::Fetch pread_fetch(const Model& m);
 
 }  // namespace strata::nano::join

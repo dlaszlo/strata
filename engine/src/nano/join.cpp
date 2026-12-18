@@ -21,6 +21,7 @@
 #include <cstdio>
 #include <cstring>
 #include <list>
+#include <memory>
 #include <stdexcept>
 #include <unordered_map>
 #include <vector>
@@ -503,9 +504,13 @@ void Session::step(int token, float* logits, const Probe& probe) {
         if (probe) probe(v);
         std::swap(s_in, s_out);
     }
-    s.card.output_from_streams(s.head_read, s.out_norm, s_in, s.w_out, Dims::vocab, s.logits, Dims::vocab, 1, nullptr);
-    s.card.sync();
-    s.card.get(logits, s.logits, uint64_t(Dims::vocab) * 4);
+    if (logits) {   // the output step only when the logits are wanted (a prompt row before the last needs none)
+        s.card.output_from_streams(s.head_read, s.out_norm, s_in, s.w_out, Dims::vocab, s.logits, Dims::vocab, 1, nullptr);
+        s.card.sync();
+        s.card.get(logits, s.logits, uint64_t(Dims::vocab) * 4);
+    } else {
+        s.card.sync();
+    }
     s.launches = s.card.launches() + own;
     s.pos = p + 1;
 }
@@ -521,6 +526,74 @@ Session::Stats Session::stats() {
     st.trunk_norm_redos = s.card.norm_redos();
     st.trunk_down_redos = s.card.down_redos();
     return st;
+}
+
+uint64_t admit(const Model& m, uint64_t want, uint64_t fixed) {
+    const int fd = ::open(m.file().path().c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) throw std::runtime_error("admission: cannot open " + m.file().path());
+    ::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+    ::close(fd);
+    uint64_t mapped = 0;
+    for (const Tensor& t : m.tensors()) mapped += resident_bytes(m.data(t), t.bytes);
+    const int64_t q = Guard::quantity(read_meminfo(), mapped);
+    const int64_t room = q - int64_t(fixed) - int64_t(12 * kGiB);
+    if (room < int64_t(1 * kGiB))
+        throw std::runtime_error("admission: " + std::to_string(q >> 20) + " MiB untouched (model pages " +
+                                 std::to_string(mapped >> 20) + " MiB counted as used), needs " +
+                                 std::to_string((fixed >> 20) + 1024 + 12 * 1024) + " MiB");
+    if (int64_t(want) > room) {
+        std::fprintf(stderr, "admission: expert cache %.2f GiB (asked %.2f)\n", double(room) / double(kGiB), double(want) / double(kGiB));
+        return uint64_t(room);
+    }
+    return want;
+}
+
+Session::Fetch pread_fetch(const Model& m) {
+    struct State {
+        int fd = -1;
+        std::vector<uint8_t> buf;
+        ~State() { if (fd >= 0) ::close(fd); }
+    };
+    auto st = std::make_shared<State>();
+    st->fd = ::open(m.file().path().c_str(), O_RDONLY | O_CLOEXEC);
+    if (st->fd < 0) throw std::runtime_error("cannot open " + m.file().path());
+    return [st, &m](const std::string& name, uint64_t bytes) -> const uint8_t* {
+        const Tensor* t = m.find(name);
+        if (!t || t->bytes != bytes) throw std::runtime_error("fetch: " + name);
+        st->buf.resize(bytes);
+        if (!m.file().pread_at(t->offset, st->buf.data(), bytes)) throw std::runtime_error("short read of " + name);
+        ::posix_fadvise(st->fd, off_t(t->offset), off_t(bytes), POSIX_FADV_DONTNEED);   // no model page stays cached
+        return st->buf.data();
+    };
+}
+
+std::vector<uint8_t> Session::snapshot() {
+    Impl& s = *impl_;
+    s.card.sync();
+    std::vector<uint8_t> out(32 * ((16896ull * 3 + 24ull * 64 * 128) * 4));
+    uint8_t* w = out.data();
+    for (auto& r : s.rec) {
+        s.card.get(w, r.conv, 16896ull * 3 * 4);
+        w += 16896ull * 3 * 4;
+        s.card.get(w, r.state, 24ull * 64 * 128 * 4);
+        w += 24ull * 64 * 128 * 4;
+    }
+    return out;
+}
+
+void Session::restore(const std::vector<uint8_t>& snap, int position) {
+    Impl& s = *impl_;
+    if (snap.size() != 32 * ((16896ull * 3 + 24ull * 64 * 128) * 4)) throw std::invalid_argument("join: not a state snapshot");
+    if (position < 0 || position > s.pos) throw std::invalid_argument("join: a snapshot restores only a position already evaluated");
+    s.card.sync();
+    const uint8_t* r = snap.data();
+    for (auto& st : s.rec) {
+        s.card.put(st.conv, r, 16896ull * 3 * 4);
+        r += 16896ull * 3 * 4;
+        s.card.put(st.state, r, 24ull * 64 * 128 * 4);
+        r += 24ull * 64 * 128 * 4;
+    }
+    s.pos = position;   // history rows past it are cut: the next step overwrites them, nothing reads them before
 }
 
 // Checkpoint layout (little endian): magic, version, position, capacity (u32 each), model identity, arithmetic
@@ -541,6 +614,8 @@ void Session::save(const std::string& path, const int* tokens) {
     Impl& s = *impl_;
     s.card.sync();
     const uint64_t pos = uint64_t(s.pos);
+    if (s.cache.untouched() - int64_t(payload_bytes(pos)) < int64_t(8 * kGiB))
+        throw std::runtime_error("memory floor: no room for the checkpoint buffer");
     std::vector<uint8_t> pay(payload_bytes(pos));
     uint8_t* w = pay.data();
     for (auto& r : s.rec) {
@@ -568,6 +643,17 @@ void Session::save(const std::string& path, const int* tokens) {
     if (std::rename(tmp.c_str(), path.c_str()) != 0) throw std::runtime_error("cannot rename " + tmp);
 }
 
+int Session::checkpoint_position(const std::string& path) {
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) throw std::runtime_error("cannot read " + path);
+    CkptHead h;
+    const bool got = std::fread(&h, sizeof h, 1, f) == 1;
+    std::fclose(f);
+    if (!got || h.magic != kCkptMagic || h.version != kCkptVersion || h.pos > h.capacity)
+        throw std::runtime_error("not a join checkpoint: " + path);
+    return int(h.pos);
+}
+
 int Session::load(const std::string& path, const int* tokens, int count) {
     Impl& s = *impl_;
     FILE* f = std::fopen(path.c_str(), "rb");
@@ -587,6 +673,8 @@ int Session::load(const std::string& path, const int* tokens, int count) {
     const long size = std::ftell(f);
     if (size < 0 || uint64_t(size) != sizeof h + pos * 4 + h.payload) throw std::runtime_error("checkpoint length wrong: " + path);
     std::fseek(f, long(sizeof h), SEEK_SET);
+    if (s.cache.untouched() - int64_t(h.payload + pos * 4) < int64_t(8 * kGiB))
+        throw std::runtime_error("memory floor: no room for the checkpoint buffer");
     std::vector<int32_t> tok(pos);
     std::vector<uint8_t> pay(h.payload);
     if ((pos && std::fread(tok.data(), 4, pos, f) != pos) || std::fread(pay.data(), 1, pay.size(), f) != pay.size())

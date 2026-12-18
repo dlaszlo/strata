@@ -18,7 +18,7 @@
 // upload and the closing checkpoint are inside the bound. A segment ends with a checkpoint of the session state
 // (--state FILE) only when every row so far was equal; the next one starts with --from at its position.
 //
-//   nano-join-t2 --model GGUF --rows DIR --from A --to B [--state FILE] [--minutes 9] [--wait-minutes 120]
+//   nano-join-t2 --model GGUF --rows DIR (--from A | --resume) --to B --state FILE [--minutes 9] [--wait-minutes 120]
 //                [--device 0] [--cache-gib 16] [--capacity 4096] [--keep-going]
 //
 // Locks: nano-model.lock and gpu.lock as a pair, both taken without blocking (on a busy GPU lock the model lock is
@@ -27,8 +27,10 @@
 // Exit 0: rows from..to-1 all evaluated and equal; 1: a difference or a launch count off the ledger; 2: usage or run
 // error; 75: a resumable partial run (some rows, all equal, checkpoint written); 76: no row evaluated (locks not
 // obtained in time, or the bound ran out before the first row); 77: the watchdog ended a segment that overran
-// --minutes (nothing saved). --state is required, so every partial run can be resumed.
+// --minutes (the checkpoint may or may not have advanced: restart with --resume, which takes the position the
+// checkpoint itself holds). --state is required, so every partial run can be resumed.
 #include "join.hpp"
+#include "locks.hpp"
 #include "trunk_common.hpp"
 
 #include <fcntl.h>
@@ -162,40 +164,6 @@ std::vector<int> full_rows(const std::string& dir) {
     return out;
 }
 
-// nano-model.lock and gpu.lock as a pair, in that order, both without blocking: when the GPU lock is busy the model
-// lock is released again, so no other Nano job waits behind a holder that itself waits. Retried every 5 s.
-struct LockPair {
-    int model = -1, gpu = -1;
-    static int open_lock(const char* file) {
-        const char* rt = std::getenv("XDG_RUNTIME_DIR");
-        const std::string path = (rt && *rt ? std::string(rt) : "/run/user/" + std::to_string(getuid())) + "/" + file;
-        const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
-        if (fd < 0) throw std::runtime_error("cannot open " + path);
-        return fd;
-    }
-    bool take(double wait_minutes) {
-        model = open_lock("nano-model.lock");
-        gpu = open_lock("gpu.lock");
-        const auto until = std::chrono::steady_clock::now() + std::chrono::duration<double>(wait_minutes * 60.0);
-        for (bool said = false;; said = true) {
-            if (flock(model, LOCK_EX | LOCK_NB) == 0) {
-                if (flock(gpu, LOCK_EX | LOCK_NB) == 0) {
-                    std::fprintf(stderr, "holding nano-model.lock and gpu.lock\n");
-                    return true;
-                }
-                flock(model, LOCK_UN);
-            }
-            if (std::chrono::steady_clock::now() > until) return false;
-            if (!said) std::fprintf(stderr, "waiting for nano-model.lock and gpu.lock (at most %.0f min)\n", wait_minutes);
-            std::this_thread::sleep_for(std::chrono::seconds(5));
-        }
-    }
-    ~LockPair() {   // released in the reverse order
-        if (gpu >= 0) ::close(gpu);
-        if (model >= 0) ::close(model);
-    }
-};
-
 struct Tally {
     uint64_t compared = 0, differ = 0, missing = 0, bytes_compared = 0, bytes_differ = 0;
 };
@@ -206,7 +174,7 @@ int main(int argc, char** argv) {
     std::string model_path, dir, state;
     int from = -1, to = -1, device = 0, capacity = 4096;
     double minutes = 9.0, cache_gib = 16.0, wait_minutes = 120.0;
-    bool keep_going = false;
+    bool keep_going = false, resume = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string { if (i + 1 >= argc) usage("missing value after " + a); return argv[++i]; };
@@ -221,9 +189,16 @@ int main(int argc, char** argv) {
         else if (a == "--cache-gib") cache_gib = std::stod(next());
         else if (a == "--capacity") capacity = std::stoi(next());
         else if (a == "--keep-going") keep_going = true;
+        else if (a == "--resume") resume = true;
         else usage("unknown argument " + a);
     }
-    if (model_path.empty() || dir.empty() || from < 0 || to <= from) usage("needs --model, --rows, --from and --to > --from");
+    if (resume) {   // the position comes from the checkpoint itself (its header; load() validates the rest)
+        if (from >= 0) usage("--resume takes the position from --state; no --from");
+        if (state.empty()) usage("--resume needs --state");
+        try { from = join::Session::checkpoint_position(state); } catch (const std::exception& e) { usage(e.what()); }
+        std::fprintf(stderr, "resuming at position %d\n", from);
+    }
+    if (model_path.empty() || dir.empty() || from < 0 || to <= from) usage("needs --model, --rows, --from (or --resume) and --to > --from");
     if (!std::isfinite(minutes) || minutes < 1.0 || minutes > 10.0) usage("--minutes must be in 1..10 (segments of at most ten minutes)");
     if (!std::isfinite(wait_minutes) || wait_minutes < 0.0 || wait_minutes > 24 * 60) usage("--wait-minutes must be in 0..1440");
     if (!std::isfinite(cache_gib) || cache_gib < 1.0 || cache_gib > 64.0) usage("--cache-gib must be in 1..64");
@@ -246,7 +221,7 @@ int main(int argc, char** argv) {
         const std::vector<int> fulls = full_rows(dir);
         std::fprintf(stderr, "%zu full rows in the recording\n", fulls.size());
 
-        LockPair locks;
+        locks::Pair locks;
         if (!locks.take(wait_minutes)) {
             std::printf("nano-join-t2: no row evaluated: the lock pair was not free within %.1f minutes\n", wait_minutes);
             return 76;
@@ -262,44 +237,16 @@ int main(int argc, char** argv) {
             std::_Exit(77);
         }).detach();
         Model m(model_path);
-        // admission: untouched memory (MemAvailable minus the model file's resident pages, which the mapping can
-        // reach) must hold the planned footprint (expert cache, one weight tensor, one full row) and 12 GiB beside it.
-        // The expert cache shrinks to fit when it must (at least one routed block's worth).
-        const int fd = ::open(model_path.c_str(), O_RDONLY | O_CLOEXEC);
-        if (fd < 0) usage("cannot open " + model_path);
-        struct Fd { int fd; ~Fd() { ::close(fd); } } fd_guard{fd};
-        {
-            // the model's clean page cache is dropped first (this process holds the model lock: no other Nano job
-            // reads it now), so pages earlier runs left behind do not count against this one
-            ::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
-            uint64_t mapped = 0;
-            for (const Tensor& t : m.tensors()) mapped += resident_bytes(m.data(t), t.bytes);
-            const int64_t q = Guard::quantity(read_meminfo(), mapped);
-            const int64_t fixed = int64_t(3 * kGiB), room = q - fixed - int64_t(12 * kGiB);
-            const uint64_t want = uint64_t(cache_gib * double(1ull << 30));
-            if (room < int64_t(1 * kGiB))
-                throw std::runtime_error("admission: " + std::to_string(q >> 20) + " MiB untouched (model pages " +
-                                         std::to_string(mapped >> 20) + " MiB counted as used), needs 3 GiB + 1 GiB cache + 12 GiB");
-            if (int64_t(want) > room) {
-                cache_gib = double(room) / double(1ull << 30);
-                std::fprintf(stderr, "admission: expert cache %.2f GiB (asked %.2f)\n", cache_gib, double(want) / double(1ull << 30));
-            }
-        }
-        std::vector<uint8_t> wbuf;
-        auto fetch = [&](const std::string& name, uint64_t bytes) -> const uint8_t* {
-            const Tensor* t = m.find(name);
-            if (!t || t->bytes != bytes) throw std::runtime_error("fetch: " + name);
-            wbuf.resize(bytes);
-            if (!m.file().pread_at(t->offset, wbuf.data(), bytes)) throw std::runtime_error("short read of " + name);
-            ::posix_fadvise(fd, off_t(t->offset), off_t(bytes), POSIX_FADV_DONTNEED);   // no model page stays cached
-            return wbuf.data();
-        };
+        // admission (join::admit): the planned footprint (one weight tensor, one full row: 3 GiB, and the expert
+        // cache, shrunk to fit if it must) and 12 GiB beside it, untouched; the model's clean page cache dropped first
+        const uint64_t cache_bytes = join::admit(m, uint64_t(cache_gib * double(1ull << 30)), 3 * kGiB);
+        auto fetch = join::pread_fetch(m);
         join::Options opt;
         opt.device = device;
         opt.capacity = capacity;
-        opt.expert_cache_bytes = uint64_t(cache_gib * double(1ull << 30));
+        opt.expert_cache_bytes = cache_bytes;
         join::Session s(m, fetch, opt);
-        std::vector<uint8_t>().swap(wbuf);
+        fetch = {};   // frees the reader's buffer (up to the output matrix, 1.5 GiB)
         const auto t_up = std::chrono::steady_clock::now();
         std::fprintf(stderr, "trunk on card %d after %.1f s\n", device, std::chrono::duration<double>(t_up - t0).count());
         if (from > 0) {
@@ -457,11 +404,7 @@ int main(int argc, char** argv) {
         const int evaluated = p - from;
         const bool clean = !first_reported && !launch_bad && !count_bad;
         // the checkpoint only ever advances over rows that were all equal
-        if (clean && evaluated > 0) {
-            if (s.untouched() - int64_t(64ull << 20) < int64_t(8 * kGiB))   // the checkpoint's buffer (56 MiB at 2,401 rows)
-                throw std::runtime_error("memory floor: no room for the checkpoint");
-            s.save(state, tokens.data());
-        }
+        if (clean && evaluated > 0) s.save(state, tokens.data());   // checks the floor for its buffer itself
         const join::Session::Stats st = s.stats();
         std::printf("nano-join-t2 rows %d..%d of %s (stopped at %d)\n", from, p - 1, dir.c_str(), p);
         for (int k = 0; k < kStages + 2; ++k) {
