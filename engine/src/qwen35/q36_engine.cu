@@ -1094,11 +1094,8 @@ __global__ void k_kv_q4_f16(const int8_t* kc, const int8_t* vc, const __half* ks
 }
 /// The prompt's causal softmax: row (h, t) of S (ld floats, P cells) -> softmax(S * scale) over the cells
 /// [0, pos0 + t], 0 past them, as FP16 probabilities (S16, the same row offsets, ld halves).  grid (T, H), block 256.
-__global__ void k_attn_softmax16(const float* S, __half* S16, int ld, int T, int P, int pos0, float scale) {
-    __shared__ float sh[kThreads];
-    const int t = blockIdx.x, h = blockIdx.y;
-    const float* row = S + ((size_t) h * T + t) * ld;
-    __half* out = S16 + ((size_t) h * T + t) * ld;
+__device__ __forceinline__ void attn_softmax16_row(const float* row, __half* out, int t, int P, int pos0, float scale,
+                                                   float* sh) {
     const int n = min(P, pos0 + t + 1);
     float mx = -INFINITY;
     for (int p = threadIdx.x; p < n; p += blockDim.x) mx = fmaxf(mx, row[p] * scale);
@@ -1108,6 +1105,34 @@ __global__ void k_attn_softmax16(const float* S, __half* S16, int ld, int T, int
     sum = block_sum(sum, sh);
     const float inv = 1.0f / sum;
     for (int p = threadIdx.x; p < P; p += blockDim.x) out[p] = __float2half(p < n ? expf(row[p] * scale - mx) * inv : 0.f);
+}
+__global__ void k_attn_softmax16(const float* S, __half* S16, int ld, int T, int P, int pos0, float scale) {
+    __shared__ float sh[kThreads];
+    const int t = blockIdx.x, h = blockIdx.y;
+    attn_softmax16_row(S + ((size_t) h * T + t) * ld, S16 + ((size_t) h * T + t) * ld, t, P, pos0, scale, sh);
+}
+/// k_attn_softmax16 for the grouped prompt attention (STRATA_Q36_ATTN_GQA_GEMM): the score rows of a KV head's G query
+/// heads lie token-major, row ((kvh * T + t) * G + g) for query head kvh * G + g.
+__global__ void k_attn_softmax16_g(const float* S, __half* S16, int ld, int T, int P, int pos0, float scale, int G) {
+    __shared__ float sh[kThreads];
+    const int t = blockIdx.x, h = blockIdx.y;
+    const size_t r = ((size_t) (h / G) * T + t) * G + h % G;
+    attn_softmax16_row(S + r * ld, S16 + r * ld, t, P, pos0, scale, sh);
+}
+/// The prompt's queries in FP16, KV-head-major for the grouped prompt attention: q16[kvh][t][g][d] from q[t][h][d],
+/// h = kvh * G + g, so a KV head's queries are one (T * G) x HD matrix.  grid1(T * H * HD).
+__global__ void k_to_f16_kvmajor(const float* x, __half* y, int T, int H, int G, int HD) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (int64_t) T * H * HD) return;
+    const int d = (int) (i % HD), h = (int) ((i / HD) % H), t = (int) (i / ((int64_t) H * HD));
+    y[(((size_t) (h / G) * T + t) * G + h % G) * HD + d] = __float2half(x[i]);
+}
+/// The grouped prompt attention's output back in place: att[t0 + t][h][d] from o[kvh][t][g][d] (nt tokens).
+__global__ void k_attn_out_kvmajor(const float* o, float* att, int t0, int nt, int H, int G, int HD) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (int64_t) nt * H * HD) return;
+    const int d = (int) (i % HD), h = (int) ((i / HD) % H), t = (int) (i / ((int64_t) H * HD));
+    att[((size_t) (t0 + t) * H + h) * HD + d] = o[(((size_t) (h / G) * nt + t) * G + h % G) * HD + d];
 }
 /// att *= sigmoid(gate) (the attention output gate), n values.
 __global__ void k_gate_mul(float* att, const float* gate, int64_t n) {
@@ -3061,6 +3086,47 @@ struct Engine {
                                                                             (__half*) ksc[li], (__half*) vsc[li],
                                                                             k16, v16, ctx, P, HD, HKV);
                 }
+                // STRATA_Q36_ATTN_GQA_GEMM=1 (opt-in): a KV head's G query heads as ONE product over its K and V
+                // (the queries KV-head-major), instead of a batch of G products that each read the whole K and V:
+                // at a long context those reads are the prompt's cost (P x HD halves per head per query slice).  Other
+                // GEMM shapes, so the bits can differ from the batched form: off by default.
+                static const bool gqa_gemm = [] {
+                    const char* v = std::getenv("STRATA_Q36_ATTN_GQA_GEMM");
+                    return v != nullptr && std::atoi(v) != 0;
+                }();
+                if (gqa_gemm) {
+                    k_to_f16_kvmajor<<<grid1((int64_t) T * H * HD), kThreads, 0, st>>>(q, q16, T, H, G, HD);
+                    for (int t0 = 0; t0 < T; t0 += tq) {
+                        const int nt = std::min(tq, T - t0);
+                        const int cols = nt * G;
+                        for (int kvh = 0; kvh < HKV; ++kvh) {
+                            const __half* Kh = k16 + (size_t) kvh * P * HD;
+                            const __half* Qh = q16 + ((size_t) kvh * T + t0) * G * HD;
+                            float* Sh = att_s + (size_t) kvh * cols * ldp;
+                            if (cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, P, cols, HD, &one, Kh, CUDA_R_16F, HD, Qh,
+                                             CUDA_R_16F, HD, &zero, Sh, CUDA_R_32F, ldp, CUBLAS_COMPUTE_32F,
+                                             CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS) {
+                                std::fprintf(stderr, "strata-q36: attention scores GEMM (grouped) failed\n");
+                                std::exit(1);
+                            }
+                        }
+                        k_attn_softmax16_g<<<dim3(nt, H), kThreads, 0, st>>>(att_s, att_p16, ldp, nt, P, (int) p0 + t0,
+                                                                             1.0f / sqrtf((float) HD), G);
+                        // the products land KV-head-major in q's own buffer (q16 holds the queries from here on)
+                        for (int kvh = 0; kvh < HKV; ++kvh) {
+                            const __half* Vh = v16 + (size_t) kvh * P * HD;
+                            const __half* Sh = att_p16 + (size_t) kvh * cols * ldp;
+                            float* Oh = q + (size_t) kvh * cols * HD;
+                            if (cublasGemmEx(blas, CUBLAS_OP_N, CUBLAS_OP_N, HD, cols, P, &one, Vh, CUDA_R_16F, HD, Sh,
+                                             CUDA_R_16F, ldp, &zero, Oh, CUDA_R_32F, HD, CUBLAS_COMPUTE_32F,
+                                             CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS) {
+                                std::fprintf(stderr, "strata-q36: attention values GEMM (grouped) failed\n");
+                                std::exit(1);
+                            }
+                        }
+                        k_attn_out_kvmajor<<<grid1((int64_t) nt * H * HD), kThreads, 0, st>>>(q, att, t0, nt, H, G, HD);
+                    }
+                } else {
                 k_to_f16<<<grid1((int64_t) T * H * HD), kThreads, 0, st>>>(q, q16, (int64_t) T * H * HD);
                 for (int t0 = 0; t0 < T; t0 += tq) {
                     const int nt = std::min(tq, T - t0);
@@ -3090,6 +3156,7 @@ struct Engine {
                             std::exit(1);
                         }
                     }
+                }
                 }
                 k_gate_mul<<<grid1((int64_t) T * H * HD), kThreads, 0, st>>>(att, gate, (int64_t) T * H * HD);
             } else {
