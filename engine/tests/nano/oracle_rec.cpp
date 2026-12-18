@@ -26,8 +26,9 @@
 //
 // Run it inside a memory-limited scope (systemd-run --user --scope -p MemoryMax=...): mapped expert pages beyond the
 // limit are dropped instead of filling RAM. A guard thread watches MemAvailable minus this process's resident file
-// pages (memory nobody touches): within 1 GiB of --floor-gib (default 8) it pages out this process's mappings of the
-// model file (madvise MADV_PAGEOUT; the run goes on, slower), and it stops the run if that is not enough.
+// pages (memory nobody touches): within 2 GiB of --floor-gib (default and least 8) it pages out this process's
+// mappings of the model file (madvise MADV_PAGEOUT; the run goes on, slower), and any sample below the floor stops
+// the run (exit 3), even one that a page-out would have recovered.
 #include <llama.h>
 #include <ggml.h>
 #include <ggml-backend.h>
@@ -296,6 +297,13 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (zstd && out_dir.find('\'') != std::string::npos) { std::fprintf(stderr, "--zstd: no quote in DIR\n"); return 2; }
+    if (!(floor_gib >= 8.0)) { std::fprintf(stderr, "--floor-gib below the owner's 8 GiB is refused\n"); return 2; }
+    for (auto [a, b] : full_ranges)       // a full row inside a span would never be written: refuse it
+        for (int r = a; r <= b; ++r)
+            if (span_a >= 0 && r > span_a && r <= span_b) {
+                std::fprintf(stderr, "full row %d lies inside the span %d-%d; name the span's first row\n", r, span_a, span_b);
+                return 2;
+            }
     std::filesystem::create_directories(out_dir + "/full");
 
     std::atomic<bool> stop{false};
@@ -303,14 +311,30 @@ int main(int argc, char** argv) {
     std::atomic<long> sheds{0}, breaches{0};
     const std::string model_abs = std::filesystem::canonical(model_path).string();
     auto untouched_mib = [] {
-        return (read_kib("/proc/meminfo", "MemAvailable:") - read_kib("/proc/self/status", "RssFile:")) / 1024;
+        const long avail = read_kib("/proc/meminfo", "MemAvailable:"), file = read_kib("/proc/self/status", "RssFile:");
+        if (avail < 0 || file < 0) {          // a missing sample is not a pass
+            std::fprintf(stderr, "memory guard: no MemAvailable or RssFile sample; stopping\n");
+            std::_Exit(3);
+        }
+        return (avail - file) / 1024;
     };
-    std::thread guard([&] {
+    // A sample below the floor stops the run at once, even if paging out would recover it: the floor is the owner's
+    // and is never crossed. Paging out starts 2 GiB above it, so that a recording can go on under pressure.
+    struct Joiner {
+        std::atomic<bool>& stop;
+        std::thread t;
+        ~Joiner() { stop = true; if (t.joinable()) t.join(); }
+    };
+    Joiner guard{stop, std::thread([&] {
         while (!stop) {
             long untouched = untouched_mib();
             if (untouched < low_mib) low_mib = untouched;           // the low point before any page-out
-            if (untouched < long(floor_gib * 1024)) ++breaches;
-            if (untouched < long(floor_gib * 1024) + 1024) {
+            if (untouched < long(floor_gib * 1024)) {
+                ++breaches;
+                std::fprintf(stderr, "memory guard: %ld MiB untouched, below the %.1f GiB floor; stopping\n", untouched, floor_gib);
+                std::_Exit(3);
+            }
+            if (untouched < long(floor_gib * 1024) + 2048) {
                 shed_mappings(model_abs);
                 ++sheds;
                 untouched = untouched_mib();
@@ -322,7 +346,7 @@ int main(int argc, char** argv) {
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(250));
         }
-    });
+    })};
 
     llama_backend_init();
     for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
@@ -404,8 +428,10 @@ int main(int argc, char** argv) {
                          hash_bytes(reinterpret_cast<const uint8_t*>(lg), size_t(n_vocab) * 4, 0x6c6f67), best);
         }
         p += n;
-        std::fflush(logits_f);
-        std::fflush(rec.nodes);
+        if (std::ferror(logits_f) || std::ferror(rec.nodes) || std::fflush(logits_f) != 0 || std::fflush(rec.nodes) != 0) {
+            std::fprintf(stderr, "writing nodes.tsv or logits.tsv failed\n");
+            return 1;
+        }
         std::fprintf(stderr, "row %d/%zu, %.0f s, untouched low %ld MiB, page-outs %ld\n", p, toks.size(),
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), low_mib.load(), sheds.load());
     }
@@ -421,23 +447,60 @@ int main(int argc, char** argv) {
         if (c) std::getline(c, commit);
     }
     const uint64_t tok_hash = hash_bytes(reinterpret_cast<const uint8_t*>(toks.data()), toks.size() * sizeof(llama_token), 0x746f6b);
+    // arguments without locations or prompt text: paths become their file names, a --text becomes its hash
     std::string args;
-    for (int i = 1; i < argc; ++i) args += (i > 1 ? " " : "") + std::string(argv[i]);
+    for (int i = 1; i < argc; ++i) {
+        std::string a = argv[i];
+        const std::string prev = i > 1 ? argv[i - 1] : "";
+        if (prev == "--text") a = "hash:" + std::to_string(hash_bytes(reinterpret_cast<const uint8_t*>(a.data()), a.size(), 0));
+        else if (prev == "--model" || prev == "--out" || prev == "--tokens" || prev == "--text-file")
+            a = std::filesystem::path(a).filename().string();
+        args += (i > 1 ? " " : "") + a;
+    }
+    // provenance sidecar: every loaded shared library of the reference (name, size, 64-bit hash of its bytes) and the
+    // hash of the file's first 32 MiB (the GGUF metadata and tensor table, then the start of the weights)
+    std::string libs;
+    {
+        std::ifstream maps("/proc/self/maps");
+        std::string line;
+        std::map<std::string, bool> seen_lib;
+        while (std::getline(maps, line)) {
+            const auto slash = line.find('/');
+            if (slash == std::string::npos) continue;
+            const std::string path = line.substr(slash);
+            const std::string name = std::filesystem::path(path).filename().string();
+            if (name.find("ggml") == std::string::npos && name.find("llama") == std::string::npos) continue;
+            if (seen_lib.count(path)) continue;
+            seen_lib[path] = true;
+            std::ifstream f(path, std::ios::binary);
+            std::string bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+            char h[17];
+            std::snprintf(h, sizeof h, "%016" PRIx64, hash_bytes(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), 0));
+            libs += "lib\t" + name + "\t" + std::to_string(bytes.size()) + "\t" + h + "\n";
+        }
+    }
+    uint64_t header_hash = 0;
+    {
+        std::ifstream f(model_abs, std::ios::binary);
+        std::vector<char> head(32u << 20);
+        f.read(head.data(), std::streamsize(head.size()));
+        header_hash = hash_bytes(reinterpret_cast<const uint8_t*>(head.data()), size_t(f.gcount()), 0);
+    }
     const std::string tmp = out_dir + "/meta.txt.tmp";
     std::FILE* meta = std::fopen(tmp.c_str(), "w");
     if (!meta) return 1;
     std::fprintf(meta, "system_info\t%s\nrows\t%zu\nctx\t%d\nthreads\t1\nubatch\t%u\nflash_attn\ton\nkv\tf16\nextra_bufts\toff\n"
                        "load\tmmap\nspan\t%d-%d\nuntouched_low_mib\t%ld\nfloor_gib\t%.1f\nfloor_breaches\t%ld\npage_outs\t%ld\n"
                        "expert_records\t%ld\nexpert_bytes\t%" PRIu64 "\nrecorder_commit\t%s\nmodel_file\t%s\nmodel_bytes\t%ju\n"
-                       "tokens_hash\t%016" PRIx64 "\nargs\t%s\ncomplete\t1\n",
+                       "tokens_hash\t%016" PRIx64 "\nmodel_header_hash\t%016" PRIx64 "\nargs\t%s\n%scomplete\t1\n",
                  llama_print_system_info(), toks.size(), ctx, cp.n_ubatch, span_a, span_b, low_mib.load(), floor_gib,
                  breaches.load(), sheds.load(), rec.expert_total, rec.expert_off, commit.c_str(),
                  std::filesystem::path(model_abs).filename().c_str(), uintmax_t(std::filesystem::file_size(model_abs)), tok_hash,
-                 args.c_str());
+                 header_hash, args.c_str(), libs.c_str());
     if (std::fclose(meta) != 0) return 1;
     std::filesystem::rename(tmp, out_dir + "/meta.txt");
     stop = true;
-    guard.join();
+    guard.t.join();
     llama_free(lctx);
     llama_model_free(model);
     return 0;
