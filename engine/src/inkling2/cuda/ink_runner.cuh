@@ -5904,6 +5904,18 @@ struct InkCudaRunner {
     // ---- Execute 1 virtual visit (visit in 0..47, phys layer ip in 0..23) ----
     // mode: 0 = single-slot sequential (prefill or M=1 decode), 1 = batched multi-slot (B=1..64, 1 tok/slot), 2 = Tree-32 verify,
     //       3 = opt-in batched multi-slot speculative chain verify (B slots x K chain tokens = M)
+    // the physical layer of visit v in emit_48_visits' order (prelude, n_passes x core, coda), -1 past the end
+    int visit_layer(int v) const {
+        const auto& c = m.man.c;
+        const int ncore = c.core_end - c.core_start;
+        const int np = (max_passes_override > 0 && max_passes_override < c.num_passes) ? max_passes_override : c.num_passes;
+        if (v < 0) return -1;
+        if (v < c.core_start) return v;
+        if (v < c.core_start + np * ncore) return c.core_start + (v - c.core_start) % ncore;
+        const int ip = c.core_end + (v - c.core_start - np * ncore);
+        return ip < c.n_phys ? ip : -1;
+    }
+
     void run_visit(int visit, int ip, const DepthStatePtrs* bank_stp, int M, int mode, int slot0, int p0_val,
                    int& n_blocks, const float* (&block_ptrs)[8], bool pf_bf16_res = false, bool lm_stop_at_router = false) {
         const std::string p = "model.llm.layers." + std::to_string(ip);
@@ -7140,11 +7152,17 @@ struct InkCudaRunner {
             prof_mark_end(5); prof_mark_start();
             run_sconv_uniform(d_moe_raw, m.d_sconv_mlp[ip], nullptr, d_cur, kInkHidden, 2 * kInkKVDim + kInkHidden, 0, true);
         } else if (m.layer_has_host[ip] && m.hybrid.active && cur_stage == 0) {
+            // STRATA_INK_HYB_PF_XVISIT: the next visit's layer when its MoE also streams host experts on this card (prompt chunks only)
+            int next_ip = -1;
+            if (mode == 0 && M > 16 && !m.ls_active) {
+                next_ip = visit_layer(visit + 1);
+                if (next_ip >= 0 && !m.layer_has_host[next_ip]) next_ip = -1;
+            }
             launch_ink_moe_hybrid(
                 st, cublas, m.d_sec4, m.d_experts[ip], m.moe_info[ip], ip, m.hybrid,
                 (const float*)m.trunk_ptr_stage(cur_stage, p + ".mlp.gate.weight"),
                 (const float*)m.trunk_ptr_stage(cur_stage, p + ".mlp.gate.bias"),
-                d_moe_in, d_moe_raw, M, *cur_moe_ws, m.man.c.route_scale, (mode == 2), route_sink, visit);
+                d_moe_in, d_moe_raw, M, *cur_moe_ws, m.man.c.route_scale, (mode == 2), route_sink, visit, next_ip);
             prof_mark_end(5); prof_mark_start();
             run_sconv_uniform(d_moe_raw, m.d_sconv_mlp[ip], nullptr, d_cur, kInkHidden, 2 * kInkKVDim + kInkHidden, 0, true);
         } else {

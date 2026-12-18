@@ -922,6 +922,11 @@ public:
                 runner_->ls_pf_pipe = std::max(16, std::atoi(lpp));
                 std::fprintf(stderr, "[InkCUDA] STRATA_INK_LS_PF_PIPE=%d: prompt chunks on the layer split run as pipelined micro-chunks of %d tokens\n", runner_->ls_pf_pipe, runner_->ls_pf_pipe);
             }
+            if (const char* xv = std::getenv("STRATA_INK_HYB_PF_XVISIT"); model_.hybrid.active && xv && std::atoi(xv) > 0) {
+                // opt-in, off by default (read in ink_hybrid.cuh, launch_ink_moe_hybrid): a prompt chunk's MoE sends the next visit's first chunk of host experts
+                // to the card right after its own, so the copy overlaps that visit's attention. It only moves copies earlier: the output is the same.
+                std::fprintf(stderr, "[InkCUDA] STRATA_INK_HYB_PF_XVISIT=1: prompt chunks send the next visit's host experts while the current visit computes\n");
+            }
             if (const char* lt = std::getenv("STRATA_INK_LS_TC"); model_.ls_active && lt && lt[0] == '1') {
                 // opt-in, off by default: the tensor-core attention's default rule (FP8 K/V of 65,536+ positions, one-token step, one slot, no drafter) also on a
                 // layer split. Every stage's card must be sm_80+ (the rule checks the first card only). All stages use the first card's key-slice count, so a
