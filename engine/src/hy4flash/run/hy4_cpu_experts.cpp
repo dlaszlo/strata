@@ -1,6 +1,7 @@
 // hy4_cpu_experts.cpp - see hy4_cpu_experts.h
 #include "hy4_cpu_experts.h"
 #include "hy4_cpu_k512.h"
+#include "hy4_cold_budget.h"
 
 #include <algorithm>
 #include <atomic>
@@ -1298,13 +1299,14 @@ static inline void residual_blocks(const float* x, const BlockQ8_1_G64* q, Block
 // ==================================================================================================== cold experts
 // On-demand reader for experts that live in the .strata file instead of the arena: a small slot cache (LRU, slot = one expert
 // body, 4 KiB aligned) filled by a few reader threads with large preads (O_DIRECT by default, so the page cache does not eat the
-// RAM budget). Slot management is done by pool thread 0 only; the readers only see (dst, offset, length) requests.
+// RAM budget). Demand, prefetch and the pressure monitor share slot_mu.
 struct ColdStore {
     struct Slot {
         int64_t key = -1;  // layer * 512 + expert, -1 = empty
         uint64_t tick = 0;
         int pin = 0;       // > 0: needed by the wave being computed / in flight
         int io_active = 0; // > 0: reader thread currently writing into this slot
+        size_t filled = 0; // successful prefix high-water mark since the last discard
     };
 #ifdef _WIN32
     HANDLE h = INVALID_HANDLE_VALUE;
@@ -1320,6 +1322,7 @@ struct ColdStore {
     // moves `active` with the free memory (shrink_to / grow_to, both under slot_mu)
     int active = 0;
     bool elastic = false;
+    std::vector<int> retiring;  // monitor only: slots above the new limit still held by a job
     uint8_t* mem = nullptr;
     std::mutex slot_mu;
     std::vector<Slot> slots;
@@ -1541,6 +1544,7 @@ struct ColdStore {
             [this](const strata::core::StreamExpertReq& req, bool ok, bool /*was_pf*/) {
                 if (req.slot >= 0 && req.slot < nslots) {
                     std::lock_guard<std::mutex> lk(slot_mu);
+                    if (elastic && ok) slots[req.slot].filled = std::max(slots[req.slot].filled, req.total_bytes);
                     if (slots[req.slot].io_active > 0) slots[req.slot].io_active--;
                     if (!ok && slots[req.slot].key == req.key) {
                         forget_slot(req.slot);
@@ -1571,25 +1575,41 @@ struct ColdStore {
     }
 
 #ifndef _WIN32
-    // elastic cache: drop the slots [n, active) that no job holds and no read fills, from the top down (a busy slot ends the shrink for now),
-    // and give their pages back. Returns the slots dropped.
+    // Only the monitor changes active. Close the entire tail to new users
+    // immediately. A busy top slot must not prevent release of lower idle slots.
     int shrink_to(int n) {
-        n = std::max(2, n);
-        int from = 0, to = 0;
+        std::vector<std::pair<int, int>> ranges;
+        int dropped = 0;
         {
             std::lock_guard<std::mutex> lk(slot_mu);
-            to = active;
-            while (active > n && slots[active - 1].pin == 0 && slots[active - 1].io_active == 0) {
-                forget_slot(active - 1);
-                --active;
+            n = std::min(active, std::max(2, n));
+            dropped = active - n;
+            for (int s = active - 1; s >= n; --s) {
+                forget_slot(s);
+                retiring.push_back(s);
             }
-            from = active;
+            active = n;
+            size_t keep = 0;
+            for (int s : retiring) {
+                if (slots[s].pin || slots[s].io_active) {
+                    retiring[keep++] = s;
+                    continue;
+                }
+                slots[s].filled = 0;
+                if (!ranges.empty() && ranges.back().first == s + 1) ranges.back().first = s;
+                else ranges.emplace_back(s, s + 1);
+            }
+            retiring.resize(keep);
         }
-        if (to > from) ::madvise(mem + (size_t)from * slot_bytes, (size_t)(to - from) * slot_bytes, MADV_DONTNEED);  // no reader writes there: not below `active`
-        return to - from;
+        for (auto [lo, hi] : ranges) {
+            if (::madvise(mem + (size_t)lo * slot_bytes, (size_t)(hi - lo) * slot_bytes, MADV_DONTNEED) != 0)
+                std::fprintf(stderr, "[cpuexp] cold cache: cannot discard slots %d..%d (errno %d)\n", lo, hi - 1, errno);
+        }
+        return dropped;
     }
     int grow_to(int n) {
         std::lock_guard<std::mutex> lk(slot_mu);
+        if (!retiring.empty()) return 0;
         n = std::min(n, nslots);
         const int was = active;
         if (n > active) active = n;
@@ -1616,7 +1636,7 @@ struct ColdStore {
 #ifndef _WIN32
 // STRATA_CPUEXP_COLD_FLOOR_MB=F (off by default): the cold-expert cache follows the free memory instead of keeping a fixed size. Free memory is
 // MemAvailable less this process's file-backed resident pages (they count as used: the owner's floor is memory the engine never touches). Every
-// 200 ms: below F the cache drops its least-recently placed top slots and gives their pages back; above F + 1 GiB it may use more slots, up to its
+// 200 ms: reserve F + 1 GiB including the cost of filling empty slots, up to the
 // cap (STRATA_CPUEXP_COLD_CACHE_MB, or every cold expert when that is not set). Which reads hit the cache changes, the arithmetic does not.
 struct ColdPressure {
     ColdStore* cs = nullptr;
@@ -1630,36 +1650,47 @@ struct ColdPressure {
 
     static uint64_t meminfo_kb(const char* file, const char* key) {
         std::FILE* f = std::fopen(file, "r");
-        if (!f) return 0;
+        if (!f) return UINT64_MAX;
         char line[256];
         const size_t kl = std::strlen(key);
-        uint64_t v = 0;
-        while (std::fgets(line, sizeof line, f))
-            if (!std::strncmp(line, key, kl)) { v = std::strtoull(line + kl, nullptr, 10); break; }
+        uint64_t v = UINT64_MAX;
+        while (std::fgets(line, sizeof line, f)) {
+            if (std::strncmp(line, key, kl)) continue;
+            unsigned long long kb = 0;
+            if (std::sscanf(line + kl, "%llu", &kb) == 1 && kb <= (UINT64_MAX >> 10)) v = kb;
+            break;
+        }
         std::fclose(f);
         return v;
     }
     static uint64_t free_bytes() {
-        const uint64_t avail = meminfo_kb("/proc/meminfo", "MemAvailable:") << 10, file = meminfo_kb("/proc/self/status", "RssFile:") << 10;
-        return avail > file ? avail - file : 0;
+        const uint64_t avail = meminfo_kb("/proc/meminfo", "MemAvailable:");
+        const uint64_t file = meminfo_kb("/proc/self/status", "RssFile:");
+        const uint64_t swap = meminfo_kb("/proc/self/status", "VmSwap:");
+        const auto room = strata::platform::cgroup_mem::probe_cgroup_room(0);
+        return cold_untouched_kib(avail, room.available_bytes >> 10, file, swap) << 10;
     }
     void tick() {
-        const uint64_t fr = free_bytes(), sb = cs->slot_bytes;
+        const uint64_t sb = cs->slot_bytes;
+        uint64_t filled = 0;
         int now = 0;
         {
             std::lock_guard<std::mutex> lk(cs->slot_mu);
             now = cs->active;
+            for (int s = 0; s < now; ++s) filled += cs->slots[s].filled;
         }
-        if (fr < floor_b) {
-            const int drop = (int)((floor_b - fr + (64ull << 20) + sb - 1) / sb);
-            const int d = cs->shrink_to(now - drop);
+        // Sample free space AFTER the credit snapshot. A concurrent fill
+        // can then only make the estimate more conservative.
+        const uint64_t fr = free_bytes();
+        const int target = cold_slot_target(fr, floor_b, filled, sb, now, cs->nslots);
+        if (target < now || !cs->retiring.empty()) {
+            const int d = cs->shrink_to(target);
             if (d > 0) {
                 shrinks.fetch_add(1);
-                std::fprintf(stderr, "[cpuexp] cold cache: %.0f MiB free < floor %.0f MiB -> %d slots (%.0f MiB)\n", fr / 1048576.0, floor_b / 1048576.0, now - d, (now - d) * (double)sb / 1048576.0);
+                std::fprintf(stderr, "[cpuexp] cold cache: %.0f MiB free, floor %.0f MiB -> %d slots (%.0f MiB)\n", fr / 1048576.0, floor_b / 1048576.0, now - d, (now - d) * (double)sb / 1048576.0);
             }
-        } else if (fr > floor_b + (1ull << 30) && now < cs->nslots) {
-            const int add = (int)((fr - floor_b - (1ull << 30)) / sb);
-            if (add > 0 && cs->grow_to(now + add) > 0) grows.fetch_add(1);
+        } else if (target > now) {
+            if (cs->grow_to(target) > 0) grows.fetch_add(1);
         }
         int lo = lowest.load();
         {
@@ -3081,7 +3112,23 @@ bool CpuExperts::Impl::set_cold(const std::vector<std::vector<bool>>& cold, std:
     if (cache_env) cache_mb = (size_t)std::max(1, std::atoi(cache_env));
     uint64_t floor_mb = 0;
 #ifndef _WIN32
-    if (const char* e = std::getenv("STRATA_CPUEXP_COLD_FLOOR_MB")) floor_mb = (uint64_t)std::max(0, std::atoi(e));
+    if (const char* e = std::getenv("STRATA_CPUEXP_COLD_FLOOR_MB"); e && *e) {
+        char* end = nullptr;
+        floor_mb = std::strtoull(e, &end, 10);
+        if (*end || floor_mb > (UINT64_MAX >> 21) || (floor_mb && floor_mb < 8192)) {
+            err = "STRATA_CPUEXP_COLD_FLOOR_MB must be 0 (off) or at least 8192";
+            return false;
+        }
+    }
+    if (floor_mb) {
+        const long page = ::sysconf(_SC_PAGESIZE);
+        if (page <= 0) { err = "cannot determine cold cache page size"; return false; }
+        maxsz = (maxsz + page - 1) / page * page;  // MADV_DONTNEED must not reach an adjacent slot
+        if (!cold_can_start(ColdPressure::free_bytes(), floor_mb << 20, maxsz)) {
+            err = "insufficient untouched RAM for elastic cold cache admission (12 GiB minimum plus two slots)";
+            return false;
+        }
+    }
     // elastic: the cap is the configured size, or every cold expert
     if (floor_mb > 0 && !cache_env) cache_mb = (size_t)(((uint64_t)n * maxsz + (1u << 20) - 1) >> 20);
 #endif
@@ -3091,7 +3138,8 @@ bool CpuExperts::Impl::set_cold(const std::vector<std::vector<bool>>& cold, std:
         if (!std::strcmp(e, "buffered")) mode = 1;
         else if (!std::strcmp(e, "fadvise")) mode = 2;
     }
-    const int nslots = (int)std::max<size_t>(2, (cache_mb << 20) / maxsz);
+    const size_t requested = (cache_mb << 20) / maxsz;
+    const int nslots = (int)std::max<size_t>(2, floor_mb ? std::min<size_t>(n, requested) : requested);
     cold_readers = readers;
     cs.reset(new ColdStore);
     cs->elastic = floor_mb > 0;
