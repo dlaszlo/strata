@@ -154,3 +154,6 @@ endif()
 
 # Step 3: the trunk (recurrent mixer, stream reads/writes, dense FFN, head).
 include(trunk.cmake)
+
+# Step 6: the joined token.
+include(join.cmake)

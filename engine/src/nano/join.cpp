@@ -1,0 +1,503 @@
+// The joined Nano token, unfused control path (join.hpp). Host scheduler; the kernels are the trunk's
+// (trunk_card.cu), the attention mixer's (attn.cu) and join_dev.cu's.
+#include "join.hpp"
+
+#include "attn.hpp"
+#include "experts.hpp"
+#include "experts_cpu.hpp"
+#include "join_dev.hpp"
+#include "memory.hpp"
+#include "router.hpp"
+#include "trunk_card.hpp"
+
+#include <fcntl.h>
+#include <unistd.h>
+
+#include <array>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <list>
+#include <stdexcept>
+#include <unordered_map>
+#include <vector>
+
+namespace strata::nano::join {
+namespace {
+
+constexpr int kW = Dims::width;
+constexpr int kS = 3 * kW;   // floats of one row's three streams
+constexpr uint32_t kCkptMagic = 0x4e4a434bu;   // "NJCK"
+constexpr uint32_t kCkptVersion = 1;
+
+// Host copies of expert matrices (up then down, row-major, as in the file), read with pread on demand and kept
+// least-recently-used within a byte budget. The page cache of the reads is dropped (POSIX_FADV_DONTNEED), and no
+// weight page is mapped. Growth stops while MemAvailable would fall below the 12 GiB admission line, and a read
+// that would cross the owner's 8 GiB floor is an error.
+class ExpertCache {
+public:
+    ExpertCache(const Model& m, uint64_t budget) : m_(m), budget_(budget) {
+        fd_ = ::open(m.file().path().c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd_ < 0) throw std::runtime_error("cannot open " + m.file().path() + " for expert reads");
+        if (budget_ < uint64_t(xp::kUsed) * xp::kExpertBytes) throw std::runtime_error("expert cache below ten experts");
+    }
+    ~ExpertCache() { if (fd_ >= 0) ::close(fd_); }
+
+    // Makes the picked experts of routed block r (ordinal) resident and points the tier at them.
+    void need(int r, const int32_t* picks, int n, xp::HostTier& tier) {
+        const int b = m_.routed_blocks().at(size_t(r));
+        const Block& blk = m_.blocks()[size_t(b)];
+        for (int k = 0; k < n; ++k) {
+            const int e = picks[k];
+            if (e < 0 || e >= xp::kExperts) throw std::out_of_range("expert pick outside 0..511");
+            const uint32_t key = uint32_t(r) * xp::kExperts + uint32_t(e);
+            auto it = map_.find(key);
+            if (it != map_.end()) {
+                ++hits_;
+                lru_.splice(lru_.begin(), lru_, it->second.pos);
+            } else {
+                ++misses_;
+                make_room(r, picks, n);
+                Entry en;
+                en.buf.reset(new uint8_t[xp::kExpertBytes]);
+                read(Model::expert_offset(*blk.up_exps, e), en.buf.get());
+                read(Model::expert_offset(*blk.down_exps, e), en.buf.get() + xp::kMatrixBytes);
+                lru_.push_front(key);
+                en.pos = lru_.begin();
+                it = map_.emplace(key, std::move(en)).first;
+                bytes_ += xp::kExpertBytes;
+            }
+            tier.up[tier.at(r, e)] = it->second.buf.get();
+            tier.down_rm[tier.at(r, e)] = it->second.buf.get() + xp::kMatrixBytes;
+        }
+    }
+    void forget_tier(int r, const int32_t* picks, int n, xp::HostTier& tier) {
+        for (int k = 0; k < n; ++k) {
+            tier.up[tier.at(r, picks[k])] = nullptr;
+            tier.down_rm[tier.at(r, picks[k])] = nullptr;
+        }
+    }
+    uint64_t hits() const { return hits_; }
+    uint64_t misses() const { return misses_; }
+    uint64_t bytes_read() const { return read_; }
+    uint64_t bytes() const { return bytes_; }
+
+private:
+    struct Entry {
+        std::unique_ptr<uint8_t[]> buf;
+        std::list<uint32_t>::iterator pos;
+    };
+    void read(uint64_t off, uint8_t* dst) {
+        if (!m_.file().pread_at(off, dst, xp::kMatrixBytes)) {
+            // the mapping's own descriptor failed: read through ours
+            for (size_t got = 0; got < xp::kMatrixBytes;) {
+                const ssize_t k = ::pread(fd_, dst + got, xp::kMatrixBytes - got, off_t(off + got));
+                if (k <= 0) throw std::runtime_error("short read of an expert matrix");
+                got += size_t(k);
+            }
+        }
+        ::posix_fadvise(fd_, off_t(off), off_t(xp::kMatrixBytes), POSIX_FADV_DONTNEED);
+        read_ += xp::kMatrixBytes;
+    }
+    bool current(uint32_t key, int r, const int32_t* picks, int n) const {
+        for (int k = 0; k < n; ++k)
+            if (key == uint32_t(r) * xp::kExperts + uint32_t(picks[k])) return true;
+        return false;
+    }
+    void evict_one(int r, const int32_t* picks, int n) {
+        for (auto it = lru_.end(); it != lru_.begin();) {
+            --it;
+            if (current(*it, r, picks, n)) continue;
+            map_.erase(*it);
+            lru_.erase(it);
+            bytes_ -= xp::kExpertBytes;
+            return;
+        }
+        throw std::runtime_error("expert cache: nothing to evict");
+    }
+    void make_room(int r, const int32_t* picks, int n) {
+        while (bytes_ + xp::kExpertBytes > budget_) evict_one(r, picks, n);
+        const uint64_t avail = read_meminfo().available;
+        if (avail < 12 * kGiB + xp::kExpertBytes && map_.size() > size_t(xp::kUsed)) {
+            budget_ = bytes_;   // stop growing: the admission line
+            evict_one(r, picks, n);
+        }
+        if (read_meminfo().available < 8 * kGiB + xp::kExpertBytes)
+            throw std::runtime_error("expert cache: a read would cross the owner's 8 GiB memory floor");
+    }
+
+    const Model& m_;
+    uint64_t budget_;
+    int fd_ = -1;
+    std::unordered_map<uint32_t, Entry> map_;
+    std::list<uint32_t> lru_;
+    uint64_t bytes_ = 0, hits_ = 0, misses_ = 0, read_ = 0;
+};
+
+}  // namespace
+
+struct Session::Impl {
+    const Model& m;
+    Options opt;
+    TrunkCard card;
+    std::array<DevBlock, Dims::blocks> blocks;
+    std::array<int, Dims::blocks> rec_of{}, att_of{}, routed_of{};   // physical block -> compact index or -1
+    std::vector<RecState> rec;
+    std::vector<attn::DevWeights> aw;
+    std::vector<attn::DevHistory> hist;
+    attn::DevScratch scratch;
+    void* scratch_base = nullptr;
+    attn::Options aopt;
+    std::vector<const float*> router_w, router_b;
+    std::vector<void*> own;   // allocations of this class (weights besides the trunk's DevBlocks, buffers)
+    const uint16_t* w_out = nullptr;
+    const float *head_read = nullptr, *out_norm = nullptr;
+    // buffers (one row)
+    float *s_a = nullptr, *s_b = nullptr, *s_mid = nullptr, *proj = nullptr, *y = nullptr, *x_att = nullptr,
+          *att_y = nullptr, *x_moe = nullptr, *latent = nullptr, *d = nullptr, *moe_sum = nullptr, *r_host = nullptr,
+          *probs = nullptr, *sel = nullptr, *rw = nullptr, *logits = nullptr;
+    uint16_t *emb = nullptr, *home = nullptr;
+    uint8_t* codes = nullptr;
+    int32_t *picks = nullptr, *tie = nullptr;
+    unsigned* done = nullptr;
+    // host side of the experts
+    ExpertCache cache;
+    xp::cpu::CpuExperts cpu;
+    xp::cpu::Options xopt;
+    xp::Placement placement;
+    xp::HostTier tier;
+    std::vector<float> out_h, probs_h, sel_h;
+    std::vector<xp::BlockQ8> codes_h;
+    int pos = 0;
+    unsigned long long launches = 0;
+    uint64_t ties = 0;
+
+    Impl(const Model& model, const Options& o)
+        : m(model), opt(o), card(o.device, o.trunk, 1), cache(model, o.expert_cache_bytes),
+          cpu(o.expert_workers, true), xopt(xp::cpu::Options::plain_avx2()),
+          placement(xp::Placement::all_host(int(model.routed_blocks().size()))),
+          tier(int(model.routed_blocks().size())), out_h(size_t(xp::kUsed) * xp::kIn),
+          probs_h(xp::kExperts), sel_h(xp::kExperts), codes_h(xp::kInBlocks) {}
+
+    template <typename T>
+    T* buf(uint64_t count) {
+        void* p = card.alloc(count * sizeof(T));
+        own.push_back(p);
+        return static_cast<T*>(p);
+    }
+    template <typename T>
+    const T* upload(const Fetch& fetch, const Tensor* t, uint32_t type) {
+        if (!t) throw std::runtime_error("join: a tensor the block needs is missing");
+        if (t->type != type) throw std::runtime_error("join: " + t->name + " has an unexpected type");
+        void* p = card.alloc(t->bytes);
+        own.push_back(p);
+        card.put(p, fetch(t->name, t->bytes), t->bytes);
+        return static_cast<const T*>(p);
+    }
+};
+
+Session::Session(const Model& m, const Fetch& fetch, const Options& o) : impl_(new Impl(m, o)) {
+    Impl& s = *impl_;
+    if (o.capacity < 1) throw std::runtime_error("join: capacity must be positive");
+    const auto& routed = m.routed_blocks();
+    s.rec_of.fill(-1);
+    s.att_of.fill(-1);
+    s.routed_of.fill(-1);
+    for (size_t r = 0; r < routed.size(); ++r) s.routed_of[size_t(routed[r])] = int(r);
+    for (const Block& blk : m.blocks()) {
+        const int b = blk.index;
+        s.blocks[size_t(b)] = s.card.upload(m, b, fetch);
+        if (blk.mixer == Mixer::Recurrent) {
+            s.rec_of[size_t(b)] = int(s.rec.size());
+            s.rec.push_back(s.card.new_state());
+        } else {
+            s.att_of[size_t(b)] = int(s.aw.size());
+            attn::DevWeights w;
+            w.wq = s.upload<uint16_t>(fetch, blk.attn_q, kBF16);
+            w.wk = s.upload<uint16_t>(fetch, blk.attn_k, kBF16);
+            w.wv = s.upload<uint16_t>(fetch, blk.attn_v, kBF16);
+            w.wik = s.upload<uint16_t>(fetch, blk.idx_attn_k, kBF16);
+            w.wiqb = s.upload<uint16_t>(fetch, blk.idx_attn_q_b, kBF16);
+            w.wo = s.upload<uint16_t>(fetch, blk.attn_output, kBF16);   // the attention block's one output projection
+            w.wproj = s.upload<float>(fetch, blk.idx_proj, kF32);
+            w.iqn_w = s.upload<float>(fetch, blk.idx_q_norm, kF32);
+            w.iqn_b = s.upload<float>(fetch, blk.idx_q_norm_b, kF32);
+            w.ikn_w = s.upload<float>(fetch, blk.idx_k_norm, kF32);
+            w.ikn_b = s.upload<float>(fetch, blk.idx_k_norm_b, kF32);
+            w.proj_scale = 1.0f / std::sqrt(512.0f);
+            w.iq_eps = 1e-6f;
+            w.ik_eps = 1e-6f;
+            s.aw.push_back(w);
+            attn::DevHistory h;
+            h.capacity = o.capacity;
+            h.k = s.buf<uint16_t>(uint64_t(o.capacity) * Dims::att_head);
+            h.v = s.buf<uint16_t>(uint64_t(o.capacity) * Dims::att_head);
+            h.ik = s.buf<uint16_t>(uint64_t(o.capacity) * Dims::idx_head);
+            s.hist.push_back(h);
+        }
+        if (blk.ffn == Ffn::Routed) {
+            if (blk.router->shape.size() < 2 || blk.router->shape[0] != uint64_t(kW) || blk.router->shape[1] != uint64_t(xp::kExperts))
+                throw std::runtime_error("join: unexpected router shape in block " + std::to_string(b));
+            s.router_w.push_back(s.upload<float>(fetch, blk.router, kF32));
+            s.router_b.push_back(s.upload<float>(fetch, blk.router_bias, kF32));
+        }
+    }
+    if (s.rec.size() != 32 || s.aw.size() != 8 || routed.size() != 28)
+        throw std::runtime_error("join: the model's block kinds are not 32 recurrent, 8 attention, 28 routed");
+    s.w_out = s.upload<uint16_t>(fetch, &m.output(), kBF16);
+    s.head_read = s.upload<float>(fetch, &m.hc_head_read(), kF32);
+    s.out_norm = s.upload<float>(fetch, &m.output_norm(), kF32);
+    // attention scratch (256-byte aligned base)
+    const size_t sb = attn::scratch_bytes(1, o.capacity);
+    s.scratch_base = s.card.alloc(sb + 256);
+    s.own.push_back(s.scratch_base);
+    void* base = reinterpret_cast<void*>((reinterpret_cast<uintptr_t>(s.scratch_base) + 255) & ~uintptr_t(255));
+    s.scratch = attn::scratch_layout(base, 1, o.capacity);
+    attn::scratch_clear(s.scratch, nullptr);
+    s.aopt.lower_index_ties = false;
+    s.aopt.chain_split = o.chain_split;
+    // row buffers
+    s.s_a = s.buf<float>(kS);
+    s.s_b = s.buf<float>(kS);
+    s.s_mid = s.buf<float>(kS);
+    s.proj = s.buf<float>(18528);
+    s.y = s.buf<float>(Dims::rec_inner);
+    s.x_att = s.buf<float>(kW);
+    s.att_y = s.buf<float>(kW);
+    s.x_moe = s.buf<float>(kW);
+    s.latent = s.buf<float>(xp::kIn);
+    s.d = s.buf<float>(kW);
+    s.moe_sum = s.buf<float>(xp::kIn);
+    s.r_host = s.buf<float>(uint64_t(xp::kUsed) * xp::kIn);
+    s.probs = s.buf<float>(xp::kExperts);
+    s.sel = s.buf<float>(xp::kExperts);
+    s.rw = s.buf<float>(xp::kUsed);
+    s.logits = s.buf<float>(Dims::vocab);
+    s.emb = s.buf<uint16_t>(kW);
+    s.home = s.buf<uint16_t>(xp::kExperts);
+    s.codes = s.buf<uint8_t>(xp::kInCodeBytes);
+    s.picks = s.buf<int32_t>(xp::kUsed);
+    s.tie = s.buf<int32_t>(1);
+    s.done = s.buf<unsigned>(1);
+    const std::vector<uint16_t> home0(xp::kExperts, xp::make_home(xp::Place::Host));   // every expert on the host
+    s.card.put(s.home, home0.data(), home0.size() * 2);
+    const unsigned zero = 0;
+    s.card.put(s.done, &zero, sizeof zero);
+    reset();
+}
+
+Session::~Session() {
+    if (!impl_) return;
+    Impl& s = *impl_;
+    try { s.card.sync(); } catch (...) {}
+    for (auto& b : s.blocks) s.card.release(b);
+    for (auto& r : s.rec) s.card.release(r);
+    for (void* p : s.own) s.card.free(p);
+}
+
+int Session::position() const { return impl_->pos; }
+int Session::capacity() const { return impl_->opt.capacity; }
+unsigned long long Session::launches() const { return impl_->launches; }
+void Session::get(void* host, const void* dev, uint64_t bytes) { impl_->card.sync(); impl_->card.get(host, dev, bytes); }
+
+void Session::reset() {
+    Impl& s = *impl_;
+    s.card.sync();
+    const std::vector<uint8_t> z(std::max<uint64_t>(24ull * 64 * 128 * 4, uint64_t(s.opt.capacity) * Dims::att_head * 2), 0);
+    for (auto& r : s.rec) {
+        s.card.put(r.conv, z.data(), 16896ull * 3 * 4);
+        s.card.put(r.state, z.data(), 24ull * 64 * 128 * 4);
+    }
+    for (auto& h : s.hist) {   // future rows are never read; zero them anyway so a stale history cannot leak
+        s.card.put(h.k, z.data(), uint64_t(h.capacity) * Dims::att_head * 2);
+        s.card.put(h.v, z.data(), uint64_t(h.capacity) * Dims::att_head * 2);
+        s.card.put(h.ik, z.data(), uint64_t(h.capacity) * Dims::idx_head * 2);
+    }
+    s.pos = 0;
+}
+
+void Session::step(int token, float* logits, const Probe& probe) {
+    Impl& s = *impl_;
+    if (token < 0 || token >= Dims::vocab) throw std::out_of_range("join: token outside the vocabulary");
+    const int p = s.pos;
+    if (p >= s.opt.capacity) throw std::runtime_error("join: the history is full");
+    s.card.reset_launches();
+    unsigned long long own = 0;
+    // token entry: the embedding row (BF16) widened and repeated into the three streams
+    {
+        std::vector<uint16_t> row(kW);
+        const Tensor& e = s.m.embedding();
+        if (!s.m.file().pread_at(e.offset + uint64_t(token) * kW * 2, row.data(), size_t(kW) * 2))
+            throw std::runtime_error("join: short read of the embedding row");
+        s.card.put(s.emb, row.data(), size_t(kW) * 2);
+        dev::embed(s.emb, s.s_a, kW, nullptr);
+        ++own;
+    }
+    float* s_in = s.s_a;
+    float* s_out = s.s_b;
+    const int visible = p + 1;
+    for (const Block& blk : s.m.blocks()) {
+        const int b = blk.index;
+        const DevBlock& db = s.blocks[size_t(b)];
+        const int r = s.routed_of[size_t(b)];
+        BlockView v;
+        v.block = b;
+        v.routed = r;
+        v.position = p;
+        int32_t picks_h[xp::kUsed];
+        float weights_h[xp::kUsed];
+        int32_t tie_h = 0;
+        if (r >= 0) {
+            // E: routed input, latent, router on the F32 input, latent codes
+            s.card.moe_in(db, s_in, s.latent, s.x_moe, 1);
+            dev::router(s.router_w[size_t(r)], s.router_b[size_t(r)], s.x_moe, 1, nullptr, s.probs, s.sel, s.done,
+                        s.picks, s.rw, s.tie, nullptr);
+            dev::code_q8(s.latent, xp::kIn, 1, s.codes, nullptr);
+            own += 2;
+            // P (host): the route and the codes; a flagged row is replayed before any consumer reads it
+            s.card.sync();
+            s.card.get(&tie_h, s.tie, sizeof tie_h);
+            s.card.get(picks_h, s.picks, sizeof picks_h);
+            s.card.get(weights_h, s.rw, sizeof weights_h);
+            s.card.get(s.codes_h.data(), s.codes, xp::kInCodeBytes);
+            if (tie_h) {
+                s.card.get(s.probs_h.data(), s.probs, xp::kExperts * 4);
+                s.card.get(s.sel_h.data(), s.sel, xp::kExperts * 4);
+                router::replay_ties(1, s.probs_h.data(), s.sel_h.data(), picks_h, weights_h, &tie_h);
+                s.card.put(s.picks, picks_h, sizeof picks_h);
+                s.card.put(s.rw, weights_h, sizeof weights_h);
+                ++s.ties;
+            }
+        }
+        float* dst = blk.ffn == Ffn::None ? s_out : s.s_mid;
+        if (blk.mixer == Mixer::Recurrent) {
+            s.card.proj(db, s_in, s.proj, 1, nullptr);
+            const RecState& st = s.rec[size_t(s.rec_of[size_t(b)])];
+            s.card.recurrent(db, const_cast<RecState&>(st), s.proj, s.y, 1, nullptr);
+            s.card.out_write(db, s.y, s_in, dst, 1, nullptr);
+            v.conv = st.conv;
+            v.state = st.state;
+        } else {
+            const int a = s.att_of[size_t(b)];
+            s.card.read_norm(db, s_in, s.x_att, 1);
+            const char* err = nullptr;
+            if (!attn::forward(s.aw[size_t(a)], s.hist[size_t(a)], s.scratch, s.x_att, s.att_y, p, 1, s.aopt, nullptr, &err))
+                throw std::runtime_error(std::string("join: ") + (err ? err : "attention launch failed"));
+            own += visible > Dims::idx_top_k ? 5 : 4;
+            s.card.stream_write(db, s.att_y, s_in, dst, 1, nullptr);
+            v.x_att = s.x_att;
+            v.att = s.scratch.att;
+            v.att_y = s.att_y;
+        }
+        if (blk.ffn == Ffn::Dense) {
+            s.card.ffn_up(db, s.s_mid, 1, nullptr);
+            s.card.ffn_down(db, s.s_mid, s_out, nullptr, 1, nullptr);
+        } else if (blk.ffn == Ffn::Routed) {
+            s.card.ffn_up(db, s.s_mid, 1, nullptr);
+            s.card.ffn_down(db, s.s_mid, nullptr, s.d, 1, nullptr);
+            // X (host, while the card runs the mixer and the shared expert): the ten experts in plain arithmetic
+            const xp::Work work = xp::assign(s.placement, r, picks_h, 1);
+            s.cache.need(r, picks_h, xp::kUsed, s.tier);
+            s.cpu.run(work, s.tier, r, 1, s.codes_h.data(), nullptr, s.out_h.data(), nullptr, s.xopt);
+            s.cache.forget_tier(r, picks_h, xp::kUsed, s.tier);
+            // J: the host results by rank, then the routed tail with the one FFN stream write
+            s.card.put(s.r_host, s.out_h.data(), s.out_h.size() * 4);
+            dev::combine(s.home, s.picks, s.rw, 1, nullptr, nullptr, s.r_host, s.moe_sum, nullptr);
+            ++own;
+            s.card.routed_tail(db, s.moe_sum, s.d, s.s_mid, s_out, 1, nullptr);
+            v.x_moe = s.x_moe;
+            v.latent = s.latent;
+            v.moe_sum = s.moe_sum;
+            v.picks = picks_h;
+            v.weights = weights_h;
+            v.tie = tie_h;
+            v.expert_out = s.out_h.data();
+        }
+        v.streams = s_out;
+        if (probe) probe(v);
+        std::swap(s_in, s_out);
+    }
+    s.card.output_from_streams(s.head_read, s.out_norm, s_in, s.w_out, Dims::vocab, s.logits, Dims::vocab, 1, nullptr);
+    s.card.sync();
+    s.card.get(logits, s.logits, uint64_t(Dims::vocab) * 4);
+    s.launches = s.card.launches() + own;
+    s.pos = p + 1;
+}
+
+Session::Stats Session::stats() {
+    Impl& s = *impl_;
+    Stats st;
+    st.expert_hits = s.cache.hits();
+    st.expert_misses = s.cache.misses();
+    st.expert_bytes_read = s.cache.bytes_read();
+    st.expert_cached_bytes = s.cache.bytes();
+    st.ties = s.ties;
+    st.trunk_norm_redos = s.card.norm_redos();
+    st.trunk_down_redos = s.card.down_redos();
+    return st;
+}
+
+// Checkpoint layout: magic, version, position, capacity, then per recurrent block conv (16,896 x 3 F32) and state
+// (24 x 64 x 128 F32), then per attention block K, V (position x 256 F16) and index keys (position x 128 F16).
+void Session::save(const std::string& path) {
+    Impl& s = *impl_;
+    s.card.sync();
+    const std::string tmp = path + ".tmp";
+    FILE* f = std::fopen(tmp.c_str(), "wb");
+    if (!f) throw std::runtime_error("cannot write " + tmp);
+    auto put = [&](const void* p, size_t n) {
+        if (std::fwrite(p, 1, n, f) != n) { std::fclose(f); throw std::runtime_error("short write of " + tmp); }
+    };
+    const uint32_t head[4] = {kCkptMagic, kCkptVersion, uint32_t(s.pos), uint32_t(s.opt.capacity)};
+    put(head, sizeof head);
+    std::vector<uint8_t> h(std::max<uint64_t>(24ull * 64 * 128 * 4, uint64_t(s.pos) * Dims::att_head * 2));
+    for (auto& r : s.rec) {
+        s.card.get(h.data(), r.conv, 16896ull * 3 * 4);
+        put(h.data(), 16896ull * 3 * 4);
+        s.card.get(h.data(), r.state, 24ull * 64 * 128 * 4);
+        put(h.data(), 24ull * 64 * 128 * 4);
+    }
+    for (auto& a : s.hist) {
+        const uint64_t kv = uint64_t(s.pos) * Dims::att_head * 2, ik = uint64_t(s.pos) * Dims::idx_head * 2;
+        if (kv) { s.card.get(h.data(), a.k, kv); put(h.data(), kv); s.card.get(h.data(), a.v, kv); put(h.data(), kv); }
+        if (ik) { s.card.get(h.data(), a.ik, ik); put(h.data(), ik); }
+    }
+    if (std::fclose(f) != 0) throw std::runtime_error("cannot close " + tmp);
+    if (std::rename(tmp.c_str(), path.c_str()) != 0) throw std::runtime_error("cannot rename " + tmp);
+}
+
+void Session::load(const std::string& path) {
+    Impl& s = *impl_;
+    reset();
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) throw std::runtime_error("cannot read " + path);
+    auto get = [&](void* p, size_t n) {
+        if (std::fread(p, 1, n, f) != n) { std::fclose(f); throw std::runtime_error("short checkpoint " + path); }
+    };
+    uint32_t head[4];
+    get(head, sizeof head);
+    if (head[0] != kCkptMagic || head[1] != kCkptVersion || int(head[2]) > s.opt.capacity) {
+        std::fclose(f);
+        throw std::runtime_error("not a usable join checkpoint: " + path);
+    }
+    const int pos = int(head[2]);
+    std::vector<uint8_t> h(std::max<uint64_t>(24ull * 64 * 128 * 4, uint64_t(pos) * Dims::att_head * 2));
+    for (auto& r : s.rec) {
+        get(h.data(), 16896ull * 3 * 4);
+        s.card.put(r.conv, h.data(), 16896ull * 3 * 4);
+        get(h.data(), 24ull * 64 * 128 * 4);
+        s.card.put(r.state, h.data(), 24ull * 64 * 128 * 4);
+    }
+    for (auto& a : s.hist) {
+        const uint64_t kv = uint64_t(pos) * Dims::att_head * 2, ik = uint64_t(pos) * Dims::idx_head * 2;
+        if (kv) { get(h.data(), kv); s.card.put(a.k, h.data(), kv); get(h.data(), kv); s.card.put(a.v, h.data(), kv); }
+        if (ik) { get(h.data(), ik); s.card.put(a.ik, h.data(), ik); }
+    }
+    char extra;
+    const bool tail = std::fread(&extra, 1, 1, f) == 1;
+    std::fclose(f);
+    if (tail) throw std::runtime_error("checkpoint longer than its header says: " + path);
+    s.pos = pos;
+}
+
+}  // namespace strata::nano::join
