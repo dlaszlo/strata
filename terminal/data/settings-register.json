@@ -63134,6 +63134,62 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_Q36_ATTN_PER_HEAD",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/qwen35/q36_engine.cu",
+     "line": 866,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "rollback",
+   "owner": "qwen35",
+   "note": "=1: the old decode attention kernel k_attn_part8 (one block per query head and row) instead of k_attn_part8g, which reads each fp8 K/V chunk once for a KV head's query heads (default on). Output byte-identical either way; Checked on Ornith-1.5 requests A and E (2026-12-18).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q36_ATTN_ROWS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/qwen35/q36_engine.cu",
+     "line": 870,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "rollback",
+   "owner": "qwen35",
+   "note": "=0: one row per block in decode attention instead of k_attn_part8gr, which reads each fp8 K/V chunk once for all rows of an MTP verify window (default on). Output byte-identical either way; Checked on Ornith-1.5 requests A and E (2026-12-18).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_Q36_BLAS_F32",
    "backends": [
     "cuda-hip"
