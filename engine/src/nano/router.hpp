@@ -54,6 +54,19 @@ inline void finish(const float* probs, const float* sel, int32_t* picks, float* 
     for (int k = 0; k < kUsed; ++k) weights[k] = (probs[picks[k]] / s) * kWeightsScale;
 }
 
+// The host fallback for the card router's flagged rows (plan 4.6): rows x 512 probs and scores, rows x 10 picks and
+// weights, rows tie flags. A flagged row's picks and weights are replaced by the oracle's sort; returns the number of
+// rows replayed. Every consumer of the card router's picks runs this before the picks are used.
+inline int replay_ties(int rows, const float* probs, const float* sel, int32_t* picks, float* weights, const int32_t* tie) {
+    int n = 0;
+    for (int r = 0; r < rows; ++r)
+        if (tie[r]) {
+            finish(probs + size_t(r) * kExperts, sel + size_t(r) * kExperts, picks + size_t(r) * kUsed, weights + size_t(r) * kUsed);
+            ++n;
+        }
+    return n;
+}
+
 // The whole router for one row. W: 512 x 3072 (row e at W + e * 3072), bias: 512, x: 3072.
 inline void route(const float* W, const float* bias, const float* x, float* logits, float* probs, float* sel,
                   int32_t* picks, float* weights) {

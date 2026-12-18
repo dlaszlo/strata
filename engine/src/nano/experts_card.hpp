@@ -40,7 +40,7 @@ public:
     void combine(const int32_t* picks, int rows, const float* weights, const float* r_card0, const float* r_card1,
                  const float* r_host, float* out);
     // The router: W 512 x 3072, bias 512, x rows x 3072. Outputs rows x 512 (logits, probs, sel), rows x 10 (picks,
-    // weights; valid where tie[row] == 0).
+    // weights; valid where tie[row] == 0: router::replay_ties fills the flagged rows from probs and sel).
     void route(const float* W, const float* bias, const float* x, int rows, float* logits, float* probs, float* sel,
                int32_t* picks, float* weights, int32_t* tie);
 

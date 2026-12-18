@@ -287,15 +287,15 @@ __device__ __forceinline__ void router_select_row(int row, const float* probs, c
         int rank = 0;
         for (int j = 0; j < kExperts; ++j) rank += s[j] > v;
         if (v != v) atomicOr(&bad, 1);
-        if (rank <= kUsed) {
+        if (rank < kUsed) {
             const int before = atomicAdd(&cnt[rank], 1);
-            if (before == 0 && rank < kUsed) pk[rank] = i;
+            if (before == 0) pk[rank] = i;
         }
     }
     __syncthreads();
     if (threadIdx.x == 0) {
         int t = bad;
-        for (int r = 0; r <= kUsed; ++r) t |= cnt[r] != 1;
+        for (int r = 0; r < kUsed; ++r) t |= cnt[r] != 1;   // = select::router_tie: ten distinct leaders, the 11th below
         tie[row] = t;
         if (!t) {
             double sum = 0.0;
