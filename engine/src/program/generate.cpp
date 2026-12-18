@@ -18875,19 +18875,31 @@ int main(int argc, char** argv) {
         };
         // #477: write the learned profile (between requests and at QUIT: a prompt's lent slots are back by then).
         // A swap still in flight counts as done - its expert is resident once the copy lands.  `why`: for the log.
+        // STRATA_PROFILE_SAVE_BY_HEAT=1 (opt-in): rank by the routing counted alone, not "resident in VRAM now first".
+        // The resident-first order makes the file a picture of the layout it was learned on (one card, an old split,
+        // a peer that holds part of the hot set): every pair the primary held at save time outranks every other pair,
+        // however rarely it was routed, so a start with another split or slot count loads the old split's choice.
+        // By heat, the order is the model's routing on the workload, which any layout can cut at its own slot count.
+        // The running engine is not affected (only the saved file changes); off: the order is as before.
+        static const bool save_by_heat = [] {
+            const char* v = std::getenv("STRATA_PROFILE_SAVE_BY_HEAT");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
         auto save_profile = [&](const char* why) {
             if (heat.empty()) return;
             std::vector<uint8_t> resident(host_res.size(), 0);
-            for (size_t i = 0; i < host_res.size(); ++i) resident[i] = host_res[i] >= 0;
-            for (const auto& p : pending) resident[(size_t) p.first] = 1;
-            if (astate == AState::SwapIn)   // --adapt-async: the same for a round past its step 2
-                for (const ASwap& w : aswaps) resident[(size_t) w.layer * g.n_expert + w.in] = 1;
+            if (!save_by_heat) {
+                for (size_t i = 0; i < host_res.size(); ++i) resident[i] = host_res[i] >= 0;
+                for (const auto& p : pending) resident[(size_t) p.first] = 1;
+                if (astate == AState::SwapIn)   // --adapt-async: the same for a round past its step 2
+                    for (const ASwap& w : aswaps) resident[(size_t) w.layer * g.n_expert + w.in] = 1;
+            }
             std::string e;
             const auto ranked = strata::core::rank_learned_profile(g.n_layers, g.n_expert, resident, heat,
                                                                    profile_loaded);
             if (strata::core::write_expert_profile(o.expert_profile_save, g.n_layers, g.n_expert, ranked, e))
-                std::fprintf(stderr, "strata serve: expert profile saved to %s (%s)\n", o.expert_profile_save.c_str(),
-                             why);
+                std::fprintf(stderr, "strata serve: expert profile saved to %s (%s%s)\n", o.expert_profile_save.c_str(),
+                             why, save_by_heat ? "; ranked by the routing counted, STRATA_PROFILE_SAVE_BY_HEAT" : "");
             else
                 std::fprintf(stderr, "strata serve: the expert profile was not saved: %s\n", e.c_str());
             profile_saved_at = Clock::now();

@@ -42,6 +42,13 @@ int main() {
     check(r0.size() == 12 && r0[0] == Pair(0, 2) && r0[1] == Pair(1, 1) && r0[2] == Pair(2, 0) &&
           r0[3] == Pair(1, 3) && r0[4] == Pair(0, 1) && r0[5] == Pair(0, 0), "without heat: resident, then prior");
 
+    // STRATA_PROFILE_SAVE_BY_HEAT: no pair counted as resident - the counted routing alone, then the prior, then the index
+    const std::vector<Pair> rh = strata::core::rank_learned_profile(L, E, std::vector<uint8_t>(12, 0), heat, prior);
+    const std::vector<Pair> hh = {{2, 3}, {1, 1}, {0, 0}, {0, 2}, {2, 0}, {1, 3}, {0, 1}, {0, 3}};
+    check(rh.size() == 12, "by heat alone: every pair is ranked");
+    for (size_t i = 0; i < hh.size() && i < rh.size(); ++i)
+        check(rh[i] == hh[i], "by heat alone: (2, 3) first although not resident, then heat, the prior, the index");
+
     const std::filesystem::path dir = std::filesystem::temp_directory_path() / "strata_profile_save_test";
     std::filesystem::create_directories(dir);
     const std::string path = (dir / "learned.bin").string();
