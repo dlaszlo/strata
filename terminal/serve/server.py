@@ -4233,11 +4233,11 @@ def nodraft_retry_args(cfg: dict, exe: str | None, extra: list[str] | None = Non
     return alt if alt != first + list(extra or []) else None
 
 
-def measured_engine_args(cfg, exe, measurement, role):
+def measured_engine_args(cfg, exe, measurement, role, env):
     if measurement is None:
         return engine_args(cfg, exe)
     decisions = []
-    measurement.preflight(exe, cfg.get("cwd"), child_env(cfg), role=role)
+    measurement.preflight(exe, cfg.get("cwd"), env, role=role)
     args = engine_args(cfg, exe, decisions=decisions)
     measurement.normalized_config("engine_args", cfg, role=role, executable=exe, args=args, decisions=decisions)
     return args
@@ -9882,12 +9882,12 @@ def start_engine_or_fallback(cfg: dict, exe: str, effort_end: list[str] | None, 
     normal one instead, so a start never fails because of the option. Any other config starts exactly as before."""
     observed = {"measurement": measurement} if measurement is not None else {}
     if comet_kind.is_comet(cfg):
-        return StrataEngine(exe, measured_engine_args(cfg, exe, measurement, "main"), cwd=cfg.get("cwd"),
+        return StrataEngine(exe, measured_engine_args(cfg, exe, measurement, "main", env), cwd=cfg.get("cwd"),
                             log=cfg.get("log"), env=env, lazy=lazy, comet=True, **observed)
     fb = cfg.get("split_fallback")
     extra = [*(effort_end or []), *loop_think_id_args(cfg, exe, tok)]
     try:
-        return StrataEngine(exe, measured_engine_args(cfg, exe, measurement, "main") + extra, cwd=cfg.get("cwd"), log=cfg.get("log"), env=env, lazy=lazy,
+        return StrataEngine(exe, measured_engine_args(cfg, exe, measurement, "main", env) + extra, cwd=cfg.get("cwd"), log=cfg.get("log"), env=env, lazy=lazy,
                             retry_args=mtp_retry_args(cfg, exe, extra or None), retry_vram_args=nodraft_retry_args(cfg, exe, extra or None),
                             inkling=inkling_kind.is_inkling(cfg), **observed)
     except Exception as e:
@@ -9924,7 +9924,7 @@ def start_engine_or_fallback(cfg: dict, exe: str, effort_end: list[str] | None, 
         measurement.preflight(exe2, cfg2.get("cwd"), env2)
     effort2 = effort_end_args(cfg2, exe2, tok)
     extra2 = [*(effort2 or []), *loop_think_id_args(cfg2, exe2, tok)]
-    engine = StrataEngine(exe2, measured_engine_args(cfg2, exe2, measurement, "main") + extra2, cwd=cfg2.get("cwd"), log=cfg2.get("log"), env=env2, lazy=lazy,
+    engine = StrataEngine(exe2, measured_engine_args(cfg2, exe2, measurement, "main", env2) + extra2, cwd=cfg2.get("cwd"), log=cfg2.get("log"), env=env2, lazy=lazy,
                           retry_args=mtp_retry_args(cfg2, exe2, extra2 or None), retry_vram_args=nodraft_retry_args(cfg2, exe2, extra2 or None),
                           inkling=inkling_kind.is_inkling(cfg2), **observed)
     engine.info["split_fallback"] = True
@@ -9954,8 +9954,8 @@ def start_replicas(cfg: dict, groups: list[list[int]], exe: str, effort_end: lis
         try:
             role = f"replica-{i}"
             observed = {"measurement": measurement, "engine_role": role, "launch_reason": reason} if measurement is not None else {}
-            args = measured_engine_args(rc, exe, measurement, role)
             env = child_env(rc, offline=offline, measurement=measurement, role=role) if observed else child_env(rc, offline=offline)
+            args = measured_engine_args(rc, exe, measurement, role, env)
             engines[i] = StrataEngine(exe, args + effort_end, cwd=rc.get("cwd"), log=rc.get("log"),
                                       env=env, lazy=lazy, cpus=cpus[i] if cpus else None,
                                       retry_args=mtp_retry_args(rc, exe, effort_end), retry_vram_args=nodraft_retry_args(rc, exe, effort_end),
@@ -10029,8 +10029,8 @@ def start_split(cfg: dict, spec: dict, exe: str, effort_end: list[str], lazy: bo
             if role == "prefill":
                 warn_budget_over_ram(engine_args(rc, announce=False) if "args" in rc else [])
             observed = {"measurement": measurement, "engine_role": role} if measurement is not None else {}
-            args = measured_engine_args(rc, exe, measurement, role)
             env = child_env(rc, offline=offline, measurement=measurement, role=role) if observed else child_env(rc, offline=offline)
+            args = measured_engine_args(rc, exe, measurement, role, env)
             engines[role] = StrataEngine(exe, args + effort_end, cwd=rc.get("cwd"), log=rc.get("log"),
                                          env=env, lazy=lazy, retry_args=mtp_retry_args(rc, exe, effort_end),
                                          retry_vram_args=nodraft_retry_args(rc, exe, effort_end), inkling=inkling_kind.is_inkling(rc), **observed)
@@ -10423,7 +10423,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         exe_before_tokenizer = cfg["exe"]
         if engine_component.is_reference(exe_before_tokenizer):
             exe_before_tokenizer = _component_exe(exe_before_tokenizer, cfg)
-        measurement.preflight(exe_before_tokenizer, cfg.get("cwd"), child_env(cfg))
+        measurement.preflight(exe_before_tokenizer, cfg.get("cwd"), child_env(cfg, offline=a.offline))
     _ds = retired.config_reason(cfg) if a.config else None
     if _ds:                                             # DeepSeek: this Strata no longer runs it; stop before the engine starts (retired.py)
         print(retired.server_line(_ds), flush=True)
