@@ -4,6 +4,7 @@
 #include "../../src/comet/cuda_experts.cuh"
 
 #include "../../src/comet/prompt_experts.cuh"
+#include "../../src/comet/draft_top.cuh"
 #include <cmath>
 #include <algorithm>
 #include <cstdio>
@@ -91,6 +92,40 @@ bool tensor_groups(int type,const std::vector<Byte>& up,const std::vector<Byte>&
     return worst<0.02; // kernel smoke threshold only, never a quality verdict
 }
 
+bool draft_maxima() {
+    namespace top = strata::comet::draft_top;
+    std::vector<unsigned> scores(top::vocab, 0xbf800000u);
+    Device<unsigned> gpu(scores.size());
+    Device<top::Key> scratch(top::blocks+1);
+    auto test = [&](int expected) {
+        check(cudaMemcpy(gpu.p, scores.data(), scores.size()*sizeof(unsigned), cudaMemcpyHostToDevice));
+        top::Key result;
+        auto* p = top::launch(reinterpret_cast<const float*>(gpu.p), scratch.p);
+        check(cudaGetLastError());
+        check(cudaMemcpy(&result, p, sizeof(result), cudaMemcpyDeviceToHost));
+        return top::token(result) == expected;
+    };
+    if (!test(0)) return false;
+    scores.back() = 0x80000001u;
+    if (!test(top::vocab-1)) return false;
+    scores[255] = 0x80000000u;
+    scores[256] = 0;
+    if (!test(255)) return false;
+    scores[29] = 0x7fc00000u;
+    scores[319] = 1;
+    scores.back() = 1;
+    if (!test(319)) return false;
+    scores[0] = 0x7fc00000u;
+    if (!test(-1)) return false;
+    scores[0] = 0;
+    scores.back() = 0x7f800000u;
+    if (!test(-1)) return false;
+    std::fill(scores.begin(), scores.end(), 0xff800000u);
+    if (!test(-1)) return false;
+    std::puts("draft argmax ties, subnormals and nonfinite scores passed");
+    return true;
+}
+
 bool compare(int type) {
     std::mt19937 random(123);
     const auto up = weights(144, random);
@@ -132,11 +167,38 @@ bool compare(int type) {
         }
         std::printf("type %d count %d matches CPU bitwise\n", type, count);
     }
+    // Also cover empty rows on one card, a sparse last row, repeated
+    // weights at different token offsets and the largest full tile.
+    for (int tokens : {2, 6, 9, 16}) {
+        std::vector<float> rows(tokens*1024), expected(tokens*n*1024), actual(expected.size());
+        for (auto& f : rows) f = (int(random()%2048)-1024)/512.f;
+        std::vector<int> packed;
+        for (int t = 0; t < tokens; ++t) {
+            const int count = tokens == 16 || t == 0 ? n : (t == 1 ? 0 : (t*3)%n);
+            if (!count) continue;
+            strata::comet::cpu_experts(up.data(), down.data(), type, rows.data()+t*1024, ids, count,
+                                        expected.data()+packed.size()*1024);
+            for (int i = 0; i < count; ++i) packed.push_back(((t*n+i) << 8) | gpu_ids[i]);
+        }
+        Device<float> x(rows.size(), rows.data()), out(actual.size());
+        Device<int> list(packed.size(), packed.data());
+        Device<strata::comet::expert_detail::Scratch> work(tokens);
+        strata::comet::expert_detail::packed_launch(u_table.p, d_table.p, type, x.p, list.p, tokens,
+                                                   int(packed.size()), out.p, work.p, nullptr);
+        check(cudaGetLastError());
+        const size_t bytes = packed.size()*1024*sizeof(float);
+        check(cudaMemcpy(actual.data(), out.p, bytes, cudaMemcpyDeviceToHost));
+        if (std::memcmp(expected.data(), actual.data(), bytes)) {
+            std::fprintf(stderr, "type %d packed tile %d mismatch\n", type, tokens);
+            return false;
+        }
+    }
+    std::printf("type %d packed tiles match CPU bitwise\n", type);
     return tensor_groups(type,up,down,u.p,d.p,random);
 }
 
 } // namespace
 
 int main() {
-    return compare(6) && compare(8) ? 0 : 1;
+    return draft_maxima() && compare(6) && compare(8) ? 0 : 1;
 }

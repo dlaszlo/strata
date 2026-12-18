@@ -36,8 +36,10 @@ class Placement {
 public:
     // The model must outlive the placement. Budgets cover resident weights.
     // The optional profile contains one block number and 22 IDs per line.
+    // Optional expert_work supplies 18432 floats per prompt row for the duration of run_prompt.
     Placement(Model&, int cache_mib, int peer_mib, const std::string& profile,
-              const std::vector<KvPlane>& planes = {}, int prompt_capacity = 0, bool tensor = false, bool timing = false);
+              const std::vector<KvPlane>& planes = {}, int prompt_capacity = 0, bool tensor = false,
+              bool timing = false, bool expert_batch = false, float* expert_work = nullptr);
     ~Placement();
 
     // Reload borrowed slots only when all target rows are disposable.
@@ -53,7 +55,7 @@ public:
     void run(int block, const float* latent, const int* ids, float* outputs);
     // 1..16 tokens. Per token the layout matches run(). Each token counts
     // as one call in stats, including when several use the same expert.
-    void run_batch(int block, int count, const float* latent, const int* ids, float* outputs);
+    void run_batch(int block, int count, const float* latent, const int* ids, float* outputs, bool paired_up = false);
     // Contiguous host IDs in token order. Latent inputs and unweighted
     // output rows stay on device 0, ordered on its default stream.
     void run_prompt(int block, int tokens, const float* latent, int stride,

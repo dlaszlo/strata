@@ -26,6 +26,7 @@ static __global__ void append_draft(void* cache,int capacity,int start,const flo
 // per prompt position. The diagnostic CLI still requests all its small rows.
 struct PromptBatch {
     float *x,*norm,*proj,*mixed,*y,*tmp,*raw,*scratch;
+    float* expert_work=nullptr;
     Routing* routing;
     int* device_ids;
     int* bounds=nullptr;
@@ -42,8 +43,20 @@ struct PromptBatch {
         // The recurrent scan starts after b.in consumes norm on the same
         // stream. Small SSD tiles may need more than the RMS output size.
         const size_t norm_bytes=size_t(n)*4096*sizeof(float);
-        norm=arena.allocate(opts.ssd && n>=256 ?
-                            std::max(norm_bytes,sizeof(ssd_detail::Workspace)) : norm_bytes);
+        const size_t scan_bytes=opts.ssd && n>=256 ?
+            std::max(norm_bytes,sizeof(ssd_detail::Workspace)) : norm_bytes;
+        if (opts.share_expert_work) {
+            // The MoE shared projection leaves 4096 floats per row live
+            // in mixed. Once it consumes norm, the rest of mixed, y and norm
+            // can hold the expert quantizer. The staging streams join before
+            // combine writes y. The primary projection stays on stream zero.
+            mixed=arena.allocate(size_t(n)*(10240+8192)*sizeof(float)+scan_bytes);
+            y=mixed+size_t(n)*10240;
+            norm=y+size_t(n)*8192;
+            expert_work=mixed+size_t(n)*4096;
+        } else {
+            norm=arena.allocate(scan_bytes);
+        }
         // The router and shared projections finish before the expert jobs
         // write raw. Their streams join before combine reads raw, and only
         // then does the expansion write proj. Mamba needs both slices live.
@@ -51,8 +64,10 @@ struct PromptBatch {
         static_assert(22*1024 <= projection+temporary);
         raw=proj=rows(projection+temporary);
         tmp=proj+size_t(n)*projection;
-        mixed=rows(10240);
-        y=rows(8192);
+        if (!opts.share_expert_work) {
+            mixed=rows(10240);
+            y=rows(8192);
+        }
         if (opts.dense) bounds=reinterpret_cast<int*>(arena.allocate(2*sizeof(int)));
         scratch=arena.allocate(opts.dense ? prompt_detail::pg::q8_bytes(n,8192) :
                               size_t(n)*8192/32*sizeof(dense_detail::Activation));
@@ -106,7 +121,7 @@ struct PromptBatch {
         project(b.shared_down,n,tmp,mixed);
         timing.boundary(PromptTiming::Experts);
         if (compact) {
-            e.placement->run_batch(i,n,e.latent.data(),ids.data(),e.rows.data());
+            e.placement->run_batch(i,n,e.latent.data(),ids.data(),e.rows.data(),e.opts.paired_up);
             ensure(cudaMemcpy(raw,e.rows.data(),size_t(n)*22*1024*sizeof(float),cudaMemcpyHostToDevice));
         } else {
             e.placement->run_prompt(i,n,routing->latent,stride,ids.data(),raw);

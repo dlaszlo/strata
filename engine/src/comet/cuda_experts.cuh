@@ -100,7 +100,7 @@ struct Job {
     int slots[batch];
 };
 
-template<bool Grouped>
+template<bool Grouped, bool Packed = false>
 static __global__ void up_kernel(const void* const* matrices, const int* ids, Scratch* work,
                                  const Job* jobs) {
     constexpr int n = Grouped ? Job::batch : 1;
@@ -108,12 +108,14 @@ static __global__ void up_kernel(const void* const* matrices, const int* ids, Sc
     const int lane = threadIdx.x % 8;
     const int row = threadIdx.x / 8;
     const int rank = blockIdx.y;
-    const auto* base = Grouped ? jobs[rank].up : static_cast<const Byte*>(matrices[ids[rank]]);
+    static_assert(!(Packed && Grouped));
+    const int id = Grouped ? 0 : ids[rank];
+    const auto* base = Grouped ? jobs[rank].up : static_cast<const Byte*>(matrices[Packed ? id & 255 : id]);
     const auto* p = base + (blockIdx.x * 32 + row) * 576;
     float acc[n]{}, mins[n]{};
     int slot[n];
 #pragma unroll
-    for (int k=0;k<n;k++) slot[k]=Grouped ? jobs[rank].slots[k] : rank;
+    for (int k=0;k<n;k++) slot[k]=Grouped ? jobs[rank].slots[k] : (Packed ? id >> 8 : rank);
 #pragma unroll
     for (int b = 0; b < 4; ++b, p += 144) {
         const auto* s = p + 4;
@@ -175,7 +177,7 @@ __device__ inline int weights(const Byte* p, int lane) {
     return int(lo | ((bits ^ 0x01010101u) * 0xf0u));
 }
 
-template<bool Q5, bool Grouped = false>
+template<bool Q5, bool Grouped = false, bool Packed = false>
 static __global__ void down_kernel(const void* const* matrices, const int* ids,
                                   const Scratch* work, float* out, const Job* jobs) {
     constexpr int stride = Q5 ? 22 : 34;
@@ -183,12 +185,14 @@ static __global__ void down_kernel(const void* const* matrices, const int* ids,
     const int rank = blockIdx.y;
     const int row = blockIdx.x * 16 + threadIdx.x / 8;
     const int lane = threadIdx.x % 8;
-    const auto* base = Grouped ? jobs[rank].down : static_cast<const Byte*>(matrices[ids[rank]]);
+    static_assert(!(Packed && Grouped));
+    const int id = Grouped ? 0 : ids[rank];
+    const auto* base = Grouped ? jobs[rank].down : static_cast<const Byte*>(matrices[Packed ? id & 255 : id]);
     const auto* p = base + row*blocks*stride;
     float acc[n]{};
     int slot[n];
 #pragma unroll
-    for (int k=0;k<n;k++) slot[k]=Grouped ? jobs[rank].slots[k] : rank;
+    for (int k=0;k<n;k++) slot[k]=Grouped ? jobs[rank].slots[k] : (Packed ? id >> 8 : rank);
 #pragma unroll 4
     for (int j = 0; j < blocks; ++j, p += stride) {
         const int w=weights<Q5>(p,lane);
@@ -204,8 +208,23 @@ static __global__ void down_kernel(const void* const* matrices, const int* ids,
 #pragma unroll
     for (int k=0;k<n;k++) {
         const float result = reduce<4>(acc[k]);
-        if (!lane && slot[k]>=0) out[slot[k]*width+row] = result;
+        if (!lane && slot[k]>=0) out[(Packed ? rank : slot[k])*width+row] = result;
     }
+}
+
+// One launch per operation for all rows resident on this card. The low
+// byte selects the device's weight slot. The remaining bits select a
+// unique scratch row (token * 22 + local rank). Only outputs are packed.
+inline void packed_launch(const void* const* up, const void* const* down, int type,
+                          const float* latent, const int* ids, int tokens, int count,
+                          float* out, Scratch* work, cudaStream_t stream) {
+    if (tokens < 1 || count < 1 || count > 22*tokens || (type != 6 && type != 8))
+        throw std::invalid_argument("invalid Comet packed experts");
+    quantize_input<<<dim3(4,tokens),32,0,stream>>>(latent,work,width);
+    up_kernel<false,true><<<dim3(blocks,count),256,0,stream>>>(up,ids,work,nullptr);
+    const dim3 grid(width/16,count);
+    if (type == 6) down_kernel<true,false,true><<<grid,128,0,stream>>>(down,ids,work,out,nullptr);
+    else down_kernel<false,false,true><<<grid,128,0,stream>>>(down,ids,work,out,nullptr);
 }
 
 } // namespace expert_detail

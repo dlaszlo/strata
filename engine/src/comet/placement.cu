@@ -104,6 +104,21 @@ struct Buffers {
     float output[selected * width];
 };
 
+struct PackedInput {
+    int ids[max_expert_tokens * selected];
+    float latent[max_expert_tokens * width];
+};
+
+struct PackedIO {
+    PackedInput input;
+    float output[max_expert_tokens * selected * width];
+};
+
+struct PackedWork {
+    PackedIO io;
+    expert_detail::Scratch scratch[max_expert_tokens];
+};
+
 struct Tables {
     const void* up[layers][experts];
     const void* down[layers][experts];
@@ -136,6 +151,8 @@ struct Card {
     Byte* arena = nullptr;
     Workspace* work = nullptr;
     Buffers* pinned = nullptr;
+    PackedWork* packed = nullptr;
+    PackedIO* staging = nullptr;
 
     ~Card() {
         if (index < 0) return;
@@ -148,22 +165,46 @@ struct Card {
         if (arena) cudaFree(arena);
         if (work) cudaFree(work);
         if (pinned) cudaFreeHost(pinned);
+        if (packed) cudaFree(packed);
+        if (staging) cudaFreeHost(staging);
     }
 
-    void allocate(int device, size_t bytes) {
+    void allocate(int device, size_t bytes, bool batch) {
         check(cudaSetDevice(device), "select device");
         index = device;
         check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "create stream");
         size_t available, total;
         check(cudaMemGetInfo(&available, &total), "query memory");
         constexpr size_t reserve = 128*mib;
-        if (bytes + sizeof(Workspace) + reserve > available)
+        const size_t required = bytes + sizeof(Workspace) + reserve + (batch ? sizeof(PackedWork) : 0);
+        if (required > available)
             throw std::runtime_error("Comet GPU " + std::to_string(index) + " needs " +
-                std::to_string(bytes + sizeof(Workspace) + reserve) +
+                std::to_string(required) +
                 " free bytes including 128 MiB reserve, available " + std::to_string(available));
         check(cudaMalloc(&arena, bytes), "allocate resident weights");
         check(cudaMalloc(&work, sizeof(Workspace)), "allocate workspace");
         check(cudaHostAlloc(&pinned, max_expert_tokens*sizeof(Buffers), cudaHostAllocDefault), "allocate staging");
+        if (batch) {
+            check(cudaMalloc(&packed, sizeof(PackedWork)), "allocate packed experts");
+            check(cudaHostAlloc(&staging, sizeof(PackedIO), cudaHostAllocDefault), "allocate packed staging");
+        }
+    }
+
+    void start_tile(int block, int type, const float* latent, const Batch* batches, int tokens) {
+        auto& input = staging->input;
+        int count = 0;
+        for (int t = 0; t < tokens; ++t)
+            for (int i = 0; i < batches[t].count; ++i)
+                input.ids[count++] = ((t*selected+i) << 8) | batches[t].ids[i];
+        std::memcpy(input.latent, latent, tokens*width*sizeof(float));
+        auto& io = packed->io;
+        check(cudaMemcpyAsync(&io.input, &input, offsetof(PackedInput,latent)+tokens*width*sizeof(float),
+                              cudaMemcpyHostToDevice, stream), "upload packed activations");
+        expert_detail::packed_launch(work->tables.up[block], work->tables.down[block], type,
+                                     io.input.latent, io.input.ids, tokens, count, io.output, packed->scratch, stream);
+        check(cudaGetLastError(), "launch packed experts");
+        check(cudaMemcpyAsync(staging->output, io.output, count*width*sizeof(float),
+                              cudaMemcpyDeviceToHost, stream), "return packed expert rows");
     }
 
     void start(int block, int type, const float* latent, const Batch& batch, int token) {
@@ -185,8 +226,12 @@ struct Card {
     void finish(const Batch* batches, int tokens, float* outputs) {
         check(cudaSetDevice(index), "select worker");
         check(cudaStreamSynchronize(stream), "wait for experts");
-        for (int t = 0; t < tokens; ++t)
-            batches[t].scatter(pinned[t].output, outputs + t*selected*width);
+        int offset = 0;
+        for (int t = 0; t < tokens; ++t) {
+            const float* rows = packed && tokens > 1 ? staging->output + offset : pinned[t].output;
+            batches[t].scatter(rows, outputs + t*selected*width);
+            offset += batches[t].count*width;
+        }
     }
 };
 
@@ -238,10 +283,11 @@ struct PromptWork {
     cudaEvent_t ready = nullptr;
     Job* jobs = nullptr;
     Scratch* work = nullptr;
+    bool owns_work = false;
     std::vector<Job> plan;
     int capacity = 0;
 
-    void allocate(int n,bool timing) {
+    void allocate(int n,bool timing,float* shared) {
         if (n < 1 || n > 2048) throw std::invalid_argument("invalid Comet prefill capacity");
         capacity = n;
         if (timing) {
@@ -251,7 +297,12 @@ struct PromptWork {
         plan.reserve(n * selected);
         check(cudaEventCreateWithFlags(&ready, cudaEventDisableTiming), "create prompt event");
         check(cudaMalloc(&jobs, n*selected*sizeof(Job)), "allocate prompt assignments");
-        check(cudaMalloc(&work, n*sizeof(Scratch)), "allocate prompt scratch");
+        static_assert(sizeof(Scratch) <= (10240+8192)*sizeof(float));
+        if (shared) work = reinterpret_cast<Scratch*>(shared);
+        else {
+            check(cudaMalloc(&work, n*sizeof(Scratch)), "allocate prompt scratch");
+            owns_work = true;
+        }
         for (auto& stage : stages) {
             check(cudaStreamCreateWithFlags(&stage.stream, cudaStreamNonBlocking), "create prompt stream");
             check(cudaMalloc(&stage.weights, chunk*max_body), "allocate prompt staging");
@@ -267,7 +318,7 @@ struct PromptWork {
         drain();
         if (ready) cudaEventDestroy(ready);
         if (jobs) cudaFree(jobs);
-        if (work) cudaFree(work);
+        if (owns_work) cudaFree(work);
     }
     void launch(int type, int first, int last, float* output, cudaStream_t stream) {
         if (last == first) return;
@@ -399,7 +450,7 @@ struct Placement::Impl {
     size_t active = 0;
 
     Impl(Model& model_, int cache_mib, int peer_mib, const std::string& profile,
-         const std::vector<KvPlane>& planes, int prompt_capacity, bool tensor, bool timing) : model(model_) {
+         const std::vector<KvPlane>& planes, int prompt_capacity, bool tensor, bool timing, bool expert_batch, float* expert_work) : model(model_) {
         sparse.allow_pack(false);
         Restore restore;
         if (cache_mib < 0 || peer_mib < 0) throw std::invalid_argument("negative Comet cache budget");
@@ -440,10 +491,10 @@ struct Placement::Impl {
             check(cudaSetDevice(0), "select primary for prompt");
             if (tensor) {
                 tensor_prompt = std::make_unique<PromptWork<expert_detail::TensorJob>>();
-                tensor_prompt->allocate(prompt_capacity,timing);
+                tensor_prompt->allocate(prompt_capacity,timing,expert_work);
             } else {
                 prompt = std::make_unique<PromptWork<expert_detail::Job>>();
-                prompt->allocate(prompt_capacity,timing);
+                prompt->allocate(prompt_capacity,timing,expert_work);
             }
         }
 
@@ -451,7 +502,7 @@ struct Placement::Impl {
         // Allocate on both cards before touching any expert pages. Upload
         // in file order within each matrix to keep host access sequential.
         for (int d = 0; d < host; ++d)
-            if (stats.resident[d]) cards[d].allocate(d, stats.resident_bytes[d]);
+            if (stats.resident[d]) cards[d].allocate(d, stats.resident_bytes[d], expert_batch);
         for (int d = 0; d < host; ++d) {
             if (!stats.resident[d]) continue;
             auto& card = cards[d];
@@ -660,7 +711,7 @@ struct Placement::Impl {
         stats.adapt_ms+=std::chrono::duration<double,std::milli>(Clock::now()-start).count();
     }
 
-    void run(int block, int tokens, const float* latent, const int* ids, float* outputs) {
+    void run(int block, int tokens, const float* latent, const int* ids, float* outputs, bool paired_up=false) {
         Restore restore;
         if (block < 0 || block >= layers || !model.blocks[block].up.host || !latent || !ids || !outputs ||
             tokens < 1 || tokens > max_expert_tokens)
@@ -689,6 +740,10 @@ struct Placement::Impl {
             for (int d = 0; d < host; ++d) {
                 if (!picks[d]) continue;
                 check(cudaSetDevice(d), "select worker");
+                if (cards[d].packed && tokens > 1) {
+                    cards[d].start_tile(block, b.down.type, latent, batches[d], tokens);
+                    continue;
+                }
                 for (int t = 0; t < tokens; ++t) {
                     const auto& batch = batches[d][t];
                     if (batch.count) cards[d].start(block, b.down.type, latent + t*width, batch, t);
@@ -701,7 +756,7 @@ struct Placement::Impl {
                             cpu.count == selected ? outputs : cpu_rows);
                 if (cpu.count != selected) cpu.scatter(cpu_rows, outputs);
             } else if (picks[host]) {
-                cpu_experts_batch(b.up.host, b.down.host, b.down.type, latent, tile_ids, tokens, outputs, &sparse);
+                cpu_experts_batch(b.up.host, b.down.host, b.down.type, latent, tile_ids, tokens, outputs, &sparse, paired_up);
             }
             for (int d = 0; d < host; ++d)
                 if (picks[d]) cards[d].finish(batches[d], tokens, outputs);
@@ -723,8 +778,8 @@ struct Placement::Impl {
 };
 
 Placement::Placement(Model& model, int cache_mib, int peer_mib, const std::string& profile,
-                     const std::vector<KvPlane>& planes, int prompt_capacity, bool tensor, bool timing)
-    : impl_(std::make_unique<Impl>(model, cache_mib, peer_mib, profile, planes, prompt_capacity, tensor, timing)) {}
+                     const std::vector<KvPlane>& planes, int prompt_capacity, bool tensor, bool timing, bool expert_batch, float* expert_work)
+    : impl_(std::make_unique<Impl>(model, cache_mib, peer_mib, profile, planes, prompt_capacity, tensor, timing, expert_batch, expert_work)) {}
 void Placement::run_prompt(int block, int tokens, const float* latent, int stride, const int* ids, float* outputs) {
     auto& p = *impl_;
     if ((!p.prompt && !p.tensor_prompt) || block<0 || block>=layers || !p.model.blocks[block].up.host)
@@ -785,9 +840,9 @@ void Placement::run(int block, const float* latent, const int* ids, float* outpu
     require_restored();
     impl_->run(block, 1, latent, ids, outputs);
 }
-void Placement::run_batch(int block, int count, const float* latent, const int* ids, float* outputs) {
+void Placement::run_batch(int block, int count, const float* latent, const int* ids, float* outputs, bool paired_up) {
     require_restored();
-    impl_->run(block, count, latent, ids, outputs);
+    impl_->run(block, count, latent, ids, outputs, paired_up);
 }
 
 } // namespace strata::comet

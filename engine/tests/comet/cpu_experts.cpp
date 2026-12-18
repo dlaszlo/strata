@@ -78,6 +78,15 @@ bool grouped(const Bytes& up, const Bytes& down, int type, const float* latent, 
         std::fill(actual.begin(), actual.end(), -1.f);
         strata::comet::cpu_experts_batch(up.data(), down.data(), type, x.data(), ids, count, actual.data(), &cache);
         if (step <= 9 && cache.packed()) return false;
+        if (count > 1) {
+            std::vector<float> paired(actual.size(), -1.f);
+            strata::comet::cpu_experts_batch(up.data(), down.data(), type, x.data(), ids, count,
+                                             paired.data(), nullptr, true);
+            if (std::memcmp(paired.data(), actual.data(), actual.size()*sizeof(float))) {
+                std::printf("paired Q4_K mismatch type %d count %d\n", type, count);
+                return false;
+            }
+        }
         for (int i = 0; i < n*22*1024; ++i) {
             float expected = i/1024 >= count*22 || ids[i/1024] == -1 ? -1.f : reference[i];
             if (std::memcmp(&actual[i], &expected, sizeof(float))) {

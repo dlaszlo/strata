@@ -8,7 +8,8 @@ struct PromptOptions {
     bool moe=false;
     bool attention=false;
     bool ssd=false;
+    bool share_expert_work=false;
 
-    bool enabled() const { return timing || dense || moe || attention || ssd; }
+    bool enabled() const { return timing || dense || moe || attention || ssd || share_expert_work; }
 };
 } // namespace strata::comet
