@@ -314,7 +314,7 @@ struct InkCudaModel {
     size_t ls_kv_pos_bytes = 0;
     int ls_kv_init_ctx = 0;
     // STRATA_INK_LS_KV_GROW=1 (off by default; set by the backend before the load, one slot): a layer split places the experts first (ls_kv_ctx = 0) and the global K/V
-    // of the first card's visits lives in CUDA virtual memory: mapped at the start for what fits beside the experts and the drafter, grown later without a copy. The
+    // of the first card's visits lives in CUDA virtual memory: a small part mapped at the start, grown later without a copy (the drafter loads beside it). The
     // later cards hold the global K/V of their visits for the whole context from the start, as before (the virtual memory is opened on the first card only).
     bool ls_kv_grow = false;
     // Elastic expert pool (ink_elastic_sec4.hpp): d_sec4 in virtual memory, the coldest tail goes to the K/V when it grows. The hybrid engine
@@ -4120,9 +4120,11 @@ struct InkCudaRunner {
                 kv_alloc_ctx = kv_dev_ctx;
                 if (m.ls_active) std::fprintf(stderr, "[InkCUDA] layer split: global K/V of the whole context on the cards from the start (%d tokens)\n", kv_dev_ctx);
             } else if (ls_grow) {
-                // STRATA_INK_LS_KV_GROW=1: the first card's global K/V in virtual memory, mapped now for what fits (the short requests run as with a smaller context), the later cards'
-                // for the whole context. A request that needs more maps more chunks (kv_vmm_grow); what the card cannot give goes to a host K/V tail as on one card.
-                kv_dev_ctx = std::max(256, std::min(max_ctx - 1, ls_fit0) & ~255);
+                // STRATA_INK_LS_KV_GROW=1: the first card's global K/V in virtual memory, the later cards' for the whole context. It starts small, as on one card (c1_init_dev_cap
+                // tokens), and a request that needs more maps more chunks (kv_vmm_grow): the free memory above the growth floor first, then the coldest experts (elastic pool),
+                // else a host K/V tail. Mapping what the plan said fits at the start (ls_fit0) left 424 MiB on the 4070 at 262,144 (137,728 tokens: the plan's estimate plus
+                // the 2 MiB rounding of 28 buffers), and DFlash 2 needs its 432 MiB plus 128 MiB free after its rings: the drafter did not come up (2026-12-18).
+                kv_dev_ctx = std::max(256, std::min(std::min(max_ctx - 1, ls_fit0), c1_init_dev_cap) & ~255);
                 kv_host_ctx = 0;
                 kv_alloc_ctx = kv_dev_ctx;
                 ls_kv_vmm = true;

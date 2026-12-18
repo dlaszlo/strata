@@ -13,6 +13,7 @@ class MockBackend final : public ink2::InkBackend {
     uint64_t recurrent[2] = {};
     int position[2] = {};
     Checkpoint prompt[2], shared[2];
+    std::vector<Checkpoint> rewind[2];   // STRATA_INK_REWIND_CKPTS entries
     bool save(int s, int n, Checkpoint& ck) {
         require(position[s] == n);
         if (std::getenv("INK_TEST_NO_CHECKPOINT")) return false;
@@ -57,7 +58,7 @@ public:
     bool init(const ink2::InkModelFile& m, const ink2::BackendOpts&, std::string&) override { hidden = m.m.c.hidden; return true; }
     bool alloc_slot(int s, int, ink2::KvDtype, std::string&) override { reset_slot(s); return true; }
     void free_slot(int s) override { reset_slot(s); }
-    void reset_slot(int s) override { global[s].clear(); recurrent[s] = 0; position[s] = 0; prompt[s] = {}; shared[s] = {}; }
+    void reset_slot(int s) override { global[s].clear(); recurrent[s] = 0; position[s] = 0; prompt[s] = {}; shared[s] = {}; rewind[s].clear(); }
     void snapshot_slot(int) override {}
     void rollback_slot(int, int) override { std::abort(); }
     bool selfcheck(std::string&) override { return true; }
@@ -66,6 +67,18 @@ public:
     bool supports_shared_checkpoint() const override { return !std::getenv("INK_TEST_NO_CHECKPOINT"); }
     bool save_shared_checkpoint(int s, int n) override { return save(s, n, shared[s]); }
     bool restore_shared_checkpoint(int s, int n) override { return restore(s, n, shared[s]); }
+    bool supports_rewind_checkpoints() const override { return !std::getenv("INK_TEST_NO_CHECKPOINT"); }
+    bool save_rewind_checkpoint(int s, int i, int n) override {
+        if (i < 0) return false;
+        if (rewind[s].size() <= static_cast<size_t>(i)) rewind[s].resize(static_cast<size_t>(i) + 1);
+        if (const char* lf = std::getenv("INK_TEST_REWIND_LOG")) { if (FILE* f = std::fopen(lf, "a")) { std::fprintf(f, "save %d %d\n", i, n); std::fclose(f); } }
+        return save(s, n, rewind[s][static_cast<size_t>(i)]);
+    }
+    bool restore_rewind_checkpoint(int s, int i, int n) override {
+        if (i < 0 || static_cast<size_t>(i) >= rewind[s].size()) return false;
+        if (const char* lf = std::getenv("INK_TEST_REWIND_LOG")) { if (FILE* f = std::fopen(lf, "a")) { std::fprintf(f, "restore %d %d\n", i, n); std::fclose(f); } }
+        return restore(s, n, rewind[s][static_cast<size_t>(i)]);
+    }
     // the picture reader of the test: rows = the grid, every value a function of the pixels (so two pictures differ, the same picture gives the same rows);
     // one line per call into INK_TEST_ENCODE_LOG (the test counts them: a picture served from the cache does not come here)
     bool encode_image(const ink2::ImageRec& img, std::vector<float>& out, std::string&) override {
