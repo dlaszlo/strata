@@ -1,6 +1,6 @@
 """Test T7 of the Nano plan: Strata's tokenizer and rendered prompt against the reference and against mistral_common.
 
-    python t7.py --model GGUF --ref-bin DIR [--ref-lib DIR] [--mistral-python PY --tekken TEKKEN_JSON] [--out FILE]
+    python t7.py --model GGUF --ref-bin DIR [--ref-lib DIR] --mistral-python PY --tekken TEKKEN_JSON [--out FILE]
 
   --ref-bin         folder with nano-tok-ref (built from this tree with the reference)
   --ref-lib         the reference's library folder (LD_LIBRARY_PATH of nano-tok-ref)
@@ -11,8 +11,10 @@ Every location is a parameter; this file finds Strata's own modules from its own
 Strata's terminal Python (it needs `regex` and `jinja2`). Exit 0 only when Strata equals the reference on every text
 case and on the rendered prompt and token IDs of every chat request, except where the reference and mistral_common
 disagree and Strata gives mistral_common's tokens (owner decision 2026-12-18: where the two differ, Strata follows the
-maker's library; the one known case is a JSON schema, which the reference leaves out of [MODEL_SETTINGS]); those
-cases are listed, not passed silently. A request mistral_common cannot encode fails the test. Token IDs of chat requests are compared too: the reference's server tokenizes
+maker's library; the one known case is a JSON schema, which the reference leaves out of [MODEL_SETTINGS]). That case
+is pinned ("maker": the maker's tokens are required, so an omitted schema fails even though it matches the
+reference); any other case where the reference and mistral_common differ fails until the owner decides it. A request
+mistral_common cannot encode, or a mistral_common other than 1.13.1, fails the test. Token IDs of chat requests are compared too: the reference's server tokenizes
 each rendered part on its own and parses special tokens only outside the request's own text, while Strata's present
 encoder tokenizes the rendered string as a whole, with the server's own rule for control-token text inside a message
 (serve/frontend.py mark_think_literals: such text stays text); the template gets bos_token and eos_token from the
@@ -77,7 +79,10 @@ CHATS = [
                   {"role": "tool", "tool_call_id": "b2", "content": "found"},
                   {"role": "tool", "tool_call_id": "a1", "content": "12:00"}], "tools": TOOLS},
     {"messages": [{"role": "user", "content": "Give JSON."}],
-     "json_schema": {"type": "object", "properties": {"answer": {"type": "integer"}}, "required": ["answer"]}},
+     "json_schema": {"type": "object", "properties": {"answer": {"type": "integer"}}, "required": ["answer"]},
+     # owner decision 2026-12-18: the reference leaves the schema out of [MODEL_SETTINGS], the maker's library writes
+     # it; Strata must give the maker's tokens here, so an omitted schema fails even though it matches the reference
+     "maker": True},
     {"messages": [{"role": "user", "content": "Hello"},
                   {"role": "assistant", "content": "Hi! How can I help?", "reasoning_content": "Greet back."},
                   {"role": "user", "content": "Count to 12345."}]},
@@ -147,8 +152,8 @@ def main():
     ap.add_argument("--model", required=True)
     ap.add_argument("--ref-bin", required=True)
     ap.add_argument("--ref-lib")
-    ap.add_argument("--mistral-python")
-    ap.add_argument("--tekken")
+    ap.add_argument("--mistral-python", required=True)
+    ap.add_argument("--tekken", required=True)
     ap.add_argument("--out")
     args = ap.parse_args()
 
@@ -168,7 +173,11 @@ def main():
         cases.append(dict(c, id=f"chat-{i}"))
 
     ref = run_reference(args, cases)
-    mis = run_mistral(args, cases) if args.mistral_python and args.tekken else {}
+    version = subprocess.run([args.mistral_python, "-I", "-c", "import mistral_common; print(mistral_common.__version__)"],
+                             capture_output=True, text=True, check=True).stdout.strip()
+    if version != "1.13.1":
+        sys.exit(f"T7 needs mistral_common 1.13.1 (the converter's pinned version), found {version}")
+    mis = run_mistral(args, cases)
     report = {"text_equal": 0, "text_differ": [], "render_equal": 0, "render_differ": [], "chat_tokens_equal": 0,
               "chat_tokens_differ": [], "mistral_vs_reference_differ": [], "mistral_errors": [], "reference_errors": []}
     for c in cases:
@@ -205,13 +214,17 @@ def main():
             if m is not None and "tokens" in m:
                 report.setdefault("strata_vs_mistral_equal", []).append(c["id"]) if got == m["tokens"] else None
             mt = (mis.get(c["id"]) or {}).get("tokens")
-            if got == r["tokens"]:
+            if c.get("maker"):
+                # pinned by the owner's decision: the maker's tokens, whatever the reference gives
+                if mt is not None and got == mt:
+                    report["chat_tokens_equal"] += got == r["tokens"]
+                    report.setdefault("references_disagree", []).append(
+                        {"id": c["id"], "strata_follows": "mistral_common (owner decision)", "strata_render": stripped,
+                         "reference_render": r["prompt"]})
+                else:
+                    report["chat_tokens_differ"].append({"id": c["id"], "reason": "the maker's tokens are required here"})
+            elif got == r["tokens"]:
                 report["chat_tokens_equal"] += 1
-            elif mt is not None and got == mt and mt != r["tokens"]:
-                # the two references disagree and Strata gives the maker's tokens: written down for a decision
-                report.setdefault("references_disagree", []).append(
-                    {"id": c["id"], "strata_follows": "mistral_common", "strata_render": stripped,
-                     "reference_render": r["prompt"]})
             else:
                 first = next((i for i, (a, b) in enumerate(zip(got, r["tokens"])) if a != b), min(len(got), len(r["tokens"])))
                 report["chat_tokens_differ"].append({"id": c["id"], "first_difference": first,
@@ -224,6 +237,12 @@ def main():
             elif "tokens" in m and m["tokens"] != r["tokens"]:
                 report["mistral_vs_reference_differ"].append({"id": c["id"], "mistral": m["tokens"][:40],
                                                               "reference": r["tokens"][:40]})
+                if not c.get("maker"):        # a new disagreement waits for a decision: it fails until then
+                    report.setdefault("new_disagreements", []).append(c["id"])
+            elif "tokens" not in m and not ("text" in c and c["special"]):
+                report["mistral_errors"].append({"id": c["id"], "error": "not covered by mistral_common"})
+        elif not ("text" in c and c["special"]):
+            report["mistral_errors"].append({"id": c["id"], "error": "no mistral_common result"})
     text_cases = sum(1 for c in cases if "text" in c)
     chat_cases = len(cases) - text_cases
     print(f"text: {report['text_equal']}/{text_cases} equal to the reference")
@@ -242,8 +261,11 @@ def main():
     disagree = {d["id"] for d in report.get("references_disagree", [])}
     for d in report.get("references_disagree", []):
         print("references_disagree", json.dumps(d, ensure_ascii=False)[:600])
+    for i in report.get("new_disagreements", []):
+        print("new_disagreement (the reference and mistral_common differ; needs an owner decision)", i)
     ok = (not report["text_differ"] and not report["chat_tokens_differ"] and not report["reference_errors"]
-          and not report["mistral_errors"] and all(d["id"] in disagree for d in report["render_differ"]))
+          and not report["mistral_errors"] and not report.get("new_disagreements")
+          and all(d["id"] in disagree for d in report["render_differ"]))
     print("T7:", ("Strata equals the reference on every case" + (f", except {len(disagree)} where the references "
                   "disagree and Strata gives the maker's tokens (owner decision)" if disagree else "")) if ok else "DIFFERENCES")
     return 0 if ok else 1
