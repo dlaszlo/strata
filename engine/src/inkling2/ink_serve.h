@@ -622,6 +622,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
     };
     PicCache pic_cache(256ull << 20);
     if (const char* e = std::getenv("STRATA_INK_PIC_CACHE_MB"); e && *e) pic_cache.set_cap(static_cast<size_t>(std::max(0, std::atoi(e))) << 20);
+    const bool use_lookup = backend.split_lookup_ready();
     const bool use_dspark = (cfg.draft_mode != "off") && backend.dspark_ready();   // the backend says whether a drafter runs: DSpark from the model file, or the DFlash 2 sidecar beside it
     // STRATA_INK_SPEC=block: measurement switch, greedy requests use the linear block-8 drafter + batch verify instead of the beam tree
     const char* spec_env = std::getenv("STRATA_INK_SPEC");
@@ -1298,11 +1299,13 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
         }
 
         // 2. Fast-path: Single-stream DSpark Adaptive Beam Tree (greedy) / Block-8 Rejection Sampling (temperature >= 0) (#6633)!
-        if (use_dspark && n_active == 1 && reqs[sole_slot].prefill_pos >= reqs[sole_slot].prompt_len &&
+        const bool lookup_step = use_lookup && spec_tree && n_active == 1 &&
+                                 reqs[sole_slot].s.greedy() && !reqs[sole_slot].s.penalties();
+        if ((use_dspark || lookup_step) && n_active == 1 && reqs[sole_slot].prefill_pos >= reqs[sole_slot].prompt_len &&
             reqs[sole_slot].generated + 2 <= reqs[sole_slot].max_new &&
             reqs[sole_slot].cur_pos + 8 < eff_max_ctx &&
             !backend.draft_plain_now(reqs[sole_slot].cur_pos) &&   // the one drafter rule: a plain step skips the whole block (the tree step AND the dspark_draft path below)
-            !(spec_adapt && (reqs[sole_slot].gov_plain_left > 0 || reqs[sole_slot].gov_calib_left > 0))) {
+            !(spec_adapt && use_dspark && (reqs[sole_slot].gov_plain_left > 0 || reqs[sole_slot].gov_calib_left > 0))) {
             auto& rq = reqs[sole_slot];
             // 2a. Zero-D2H fused greedy Beam Tree speculative step (when greedy, no penalties, and headroom >= 12)
             //     A reasoning budget (hold) caps the step one token short of it, so the plain step still makes the budget's decision (as 2a-cand below).
@@ -1314,15 +1317,18 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                 int max_emit = std::min(rq.max_new - rq.generated, std::max(1, eff_max_ctx - rq.cur_pos - 2));
                 if (rq.s.hold_budget > 0) max_emit = std::min(max_emit, rq.s.hold_budget - 1 - rq.generated);
                 const double gov_t0 = now_s();
-                const int n_emit = backend.dspark_spec_step_greedy(
-                    rq.slot, rq.next_tok, rq.cur_pos, max_emit, emitted, &drafted, serr);
+                int n_emit = lookup_step ? backend.split_lookup_greedy(
+                    rq.hist, rq.slot, rq.next_tok, rq.cur_pos, max_emit, emitted, &drafted) : 0;
+                if (!n_emit && use_dspark)
+                    n_emit = backend.dspark_spec_step_greedy(
+                        rq.slot, rq.next_tok, rq.cur_pos, max_emit, emitted, &drafted, serr);
                 if (n_emit < 0) {
                     proto("ERR fatal GPU error: %s", serr.c_str());
                     return 1;
                 }
                 if (n_emit > 0) {
                     rq.drafts_offered += drafted;
-                    if (spec_adapt) gov_step(rq, n_emit, (now_s() - gov_t0) * 1000.0);
+                    if (spec_adapt && use_dspark) gov_step(rq, n_emit, (now_s() - gov_t0) * 1000.0);
                     int kept = 0;
                     bool done = false;
                     const char* fin = nullptr;
@@ -1471,7 +1477,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
             int max_d = std::min(7, rq.max_new - rq.generated - 1);
             if (rq.s.hold_budget > 0) max_d = std::min(max_d, rq.s.hold_budget - 2 - rq.generated);
             const double gov_b0 = now_s();
-            int nd = (rq.s.hold_budget > 0 && max_d <= 0) ? 0 : backend.dspark_draft(rq.slot, rq.next_tok, rq.cur_pos, max_d, draft_ids, derr);
+            int nd = (!use_dspark || (rq.s.hold_budget > 0 && max_d <= 0)) ? 0 : backend.dspark_draft(rq.slot, rq.next_tok, rq.cur_pos, max_d, draft_ids, derr);
             if (nd > 0) {
                 backend.snapshot_slot(rq.slot);
                 batch.clear();

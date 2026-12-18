@@ -29685,6 +29685,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_INK_LS_DIRECT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/cuda/ink_runner.cuh",
+     "line": 1850,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "inkling2",
+   "note": "Set to 1 to upload only the final primary trunk on a layer split. Off by default.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_INK_LS_DRAFT",
    "backends": [
     "cuda-hip"
@@ -29793,6 +29821,34 @@
    "status": "opt-in",
    "owner": "inkling2",
    "note": "Grow the first card's KV cache on demand for a single slot.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_LS_LOOKUP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/cuda/ink_cuda_backend.cu",
+     "line": 874,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "inkling2",
+   "note": "Set to 1 to verify greedy suffix matches across two stages, before DFlash 2 if present. One slot only. Off by default.",
    "retire_after": "",
    "retired_in": ""
   },

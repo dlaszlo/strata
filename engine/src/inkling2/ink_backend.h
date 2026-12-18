@@ -182,6 +182,12 @@ public:
         return false;
     }
 
+    // Greedy suffix lookup can verify a chain without a separate draft model.
+    // The request owns history, including the pending anchor. Zero means no proposal.
+    virtual bool split_lookup_ready() const { return false; }
+    virtual int split_lookup_greedy(const std::vector<int32_t>&, int, int32_t, int, int,
+                                    int32_t*, int*) { return 0; }
+
     // Returns true when the on-device DSpark drafter is initialized and ready to serve drafts (#6633).
     virtual bool dspark_ready() const { return false; }
 
