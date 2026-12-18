@@ -348,6 +348,7 @@ from serve import commit_limit  # noqa: E402
 from serve import oomd_pacer  # noqa: E402
 from serve import lastrun  # noqa: E402
 from serve import hy4_kind  # noqa: E402
+from serve import conversation_disk  # noqa: E402
 from serve import hy4_dialect  # noqa: E402
 from serve import inkling_kind  # noqa: E402
 from serve import inkling_dialect  # noqa: E402
@@ -4244,6 +4245,25 @@ def measured_engine_args(cfg, exe, measurement, role):
 
 
 def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True, decisions=None) -> list[str]:
+    """_engine_args, then the run config's total disk cap for parked conversations (serve/conversation_disk.py; no change
+    when "conversation_disk_total_gb" is not set)."""
+    args = _engine_args(cfg, exe, announce=announce, decisions=decisions)
+    if conversation_disk.total_bytes(cfg) is None:
+        return args
+    if comet_kind.is_comet(cfg) or (qwen4_kind.is_strata_build(cfg) and not cfg.get(qwen4_kind.SPLIT_MARK)):
+        kind = None                                  # Comet and the standalone strata-q4-lite park nothing on disk
+    elif hy4_kind.is_hy4(cfg):
+        kind = "hy4"
+    elif inkling_kind.is_inkling(cfg):
+        kind = "inkling"
+    elif ling32_kind.is_ling32(cfg) or cfg.get("arch") == "hy4-flash":
+        kind = None
+    else:
+        kind = "strata"
+    return conversation_disk.bound(cfg, args, exe, kind=kind, announce=announce) if kind else args
+
+
+def _engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True, decisions=None) -> list[str]:
     """The engine's arguments: the config's, and with several GPUs the layer split across them ("layer_split" in the
     config: "auto" by default, or the first layer of each later GPU's share, e.g. "18" or "16,32"; see
     layer_split_value). `exe` is the engine program that will start: the drafter's flags follow what that program takes
@@ -4261,7 +4281,7 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True, dec
         return qwen4_kind.strata_engine_args(cfg, exe, announce=announce)
     if qwen4_kind.is_qwen4(cfg) and not cfg.get(qwen4_kind.SPLIT_MARK):    # Qwen4-35B-A3B runs on the Strata engine program: the generic start, then its sidecar / Loop / picture flags (serve/qwen4_kind.py)
         selected("qwen4_gguf")
-        return qwen4_kind.extra_args(cfg, engine_args(qwen4_kind.split_config(cfg), exe, announce=announce, decisions=decisions), exe, announce=announce)
+        return qwen4_kind.extra_args(cfg, _engine_args(qwen4_kind.split_config(cfg), exe, announce=announce, decisions=decisions), exe, announce=announce)
     if hy4_kind.is_hy4(cfg):                     # the Hy4-Flash engine takes none of the Flash-Next flags below (serve/hy4_kind.py)
         selected("hy4")
         return hy4_kind.engine_args(cfg, exe, announce=announce, **({"decisions": decisions} if decisions is not None else {}))
