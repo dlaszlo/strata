@@ -56,3 +56,17 @@ if(STRATA_BUILD_TESTS AND STRATA_NANO_REFERENCE AND STRATA_NANO_REFERENCE_BUILD)
     target_link_libraries(nano-fn-oracle PRIVATE CUDA::cudart)
   endif()
 endif()
+
+# The whole-model oracle of step 1 runs on the reference's CPU-only build; the recorder links that build alone, and
+# refuses at run time if any backend other than the CPU registers.
+set(STRATA_NANO_REFERENCE_CPU_BUILD "" CACHE PATH "build folder of the reference's CPU-only build (bin/ holds its libraries)")
+if(STRATA_BUILD_TESTS AND STRATA_NANO_REFERENCE AND STRATA_NANO_REFERENCE_CPU_BUILD)
+  foreach(lib IN ITEMS llama ggml ggml-base)
+    add_library(nano-refcpu-${lib} SHARED IMPORTED)
+    set_target_properties(nano-refcpu-${lib} PROPERTIES IMPORTED_LOCATION ${STRATA_NANO_REFERENCE_CPU_BUILD}/bin/lib${lib}.so
+      INTERFACE_INCLUDE_DIRECTORIES "${STRATA_NANO_REFERENCE}/include;${STRATA_NANO_REFERENCE}/ggml/include")
+  endforeach()
+  add_executable(nano-oracle-rec ../../tests/nano/oracle_rec.cpp)
+  target_link_libraries(nano-oracle-rec PRIVATE nano-refcpu-llama nano-refcpu-ggml nano-refcpu-ggml-base Threads::Threads)
+  target_link_options(nano-oracle-rec PRIVATE "-Wl,-rpath-link,${STRATA_NANO_REFERENCE_CPU_BUILD}/bin")
+endif()
