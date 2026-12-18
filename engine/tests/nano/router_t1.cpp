@@ -9,6 +9,8 @@
 //   logits (node ffn_gate_inp x input), probs (ffn_moe_probs), scores (ffn_moe_probs_biased), picks (ffn_moe_topk),
 //   weights (ffn_moe_weights_scaled): router::route on the host; with --card also k_router on that card, its tie
 //   flags against select::router_tie, the host fallback (router::replay_ties) for flagged rows;
+//   The router input is checked to be the F32 product with ffn_pre_exp_norm that ffn_latent_down also reads (the
+//   original F32 vector, before the latent projection's BF16 rounding).
 //   combined output (ffn_moe_out): router::combine, and with --card k_combine, of the oracle's own expert results
 //   (ffn_moe_down) with Strata's picks and weights.
 // Every compared node's bytes are first checked against the hash the recording lists for it; each row must have 28
@@ -26,6 +28,7 @@
 
 #include <zstd.h>
 
+#include <algorithm>
 #include <cinttypes>
 #include <cstdio>
 #include <cstring>
@@ -307,6 +310,16 @@ int main(int argc, char** argv) {
                 if (k.pr->op != "SIGMOID" || k.lg->op != "MUL_MAT" || k.lg->srcs.empty() || k.lg->srcs[0] != "l:blk." + L + ".ffn_gate_inp.weight")
                     throw std::runtime_error("row " + std::to_string(row) + ": block " + L + ": the router nodes are not where expected");
                 k.x = &src(*k.lg, 1);
+                // the router input is the F32 product with ffn_pre_exp_norm, the same node the latent projection
+                // reads (before its BF16 rounding), not a rounded copy
+                if (k.x->op != "MUL" || std::find(k.x->srcs.begin(), k.x->srcs.end(), "l:blk." + L + ".ffn_pre_exp_norm.weight") == k.x->srcs.end())
+                    throw std::runtime_error("row " + std::to_string(row) + ": block " + L + ": the router input is not the ffn_pre_exp_norm product");
+                bool latent_reads_it = false;
+                for (const Node& n : nodes)
+                    if (n.op == "MUL_MAT" && n.srcs.size() == 2 && n.srcs[0] == "l:blk." + L + ".ffn_latent_down.weight")
+                        latent_reads_it = n.srcs[1] == "n" + std::to_string(k.x->index);
+                if (!latent_reads_it)
+                    throw std::runtime_error("row " + std::to_string(row) + ": block " + L + ": the router and the latent projection read different inputs");
                 k.sl = &node("ffn_moe_probs_biased-" + L);
                 k.tk = &node("ffn_moe_topk-" + L);
                 k.w = &node("ffn_moe_weights_scaled-" + L);

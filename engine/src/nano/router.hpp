@@ -67,7 +67,10 @@ inline int replay_ties(int rows, const float* probs, const float* sel, int32_t* 
     return n;
 }
 
-// The whole router for one row. W: 512 x 3072 (row e at W + e * 3072), bias: 512, x: 3072.
+// The whole router for one row. W: 512 x 3072 (row e at W + e * 3072), bias: 512.
+// x: 3072 F32, the routed input exactly as the oracle holds it: the F32 product of the RMS norm and
+// ffn_pre_exp_norm (the node both ffn_gate_inp and ffn_latent_down read), NOT the BF16-rounded copy the latent
+// projection makes of it. Rounding x to BF16 first changes the logits (nano-router-t1 checks the node identity).
 inline void route(const float* W, const float* bias, const float* x, float* logits, float* probs, float* sel,
                   int32_t* picks, float* weights) {
     for (int e = 0; e < kExperts; ++e) {
