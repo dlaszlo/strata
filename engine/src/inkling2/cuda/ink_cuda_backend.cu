@@ -918,6 +918,12 @@ public:
                 std::fprintf(stderr, "[InkCUDA] STRATA_INK_LS_TC=1: tensor-core attention rule on the layer split %s (%d key slices on every stage)\n",
                              ok ? "allowed" : "off: a stage card is below sm_80", strata::ink::tcattn::splits_pin());
             }
+            if (const char* pf = std::getenv("STRATA_INK_PF_FA"); pf && pf[0] == '1') {
+                // opt-in, off by default: the fused tensor-core flash attention for prompt chunks on every sm_80+ stage card (ink_runner.cuh, pf_fa); a card below
+                // sm_80 keeps the cuBLAS path (the kernel's condition checks each stage's own card)
+                runner_->pf_fa = true;
+                std::fprintf(stderr, "[InkCUDA] STRATA_INK_PF_FA=1: prompt attention as fused tensor-core flash attention on sm_80+ cards (answers differ slightly from the default)\n");
+            }
             try {
                 runner_->init(max_slots_, std::max(256, opts.max_ctx), chunk_try, cuda_kvd, kv_offload_mode);
                 break;

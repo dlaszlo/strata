@@ -3278,6 +3278,11 @@ struct InkCudaRunner {
     // STRATA_INK_LS_TC=1 (read by the backend, off by default): the rule also on a layer split, every stage's card sm_80+, all stages on the first card's slice count
     // (tcattn::splits_pin). Each stage launches it on its own stream, K/V and partial buffers (bind_stage), as one card does.
     bool ls_tc = false;
+    // STRATA_INK_PF_FA=1 (read by the backend, off by default): prompt chunks (M >= 64) of every visit run the fused tensor-core flash attention k_ink_flash_pf_mma
+    // (FP16 Q/K/V/P, FP32 sums, no score matrix in memory) on any sm_80+ card, not only on the RTX 50 cards whose table row asks for it. Without it an sm_80/89 card
+    // computes the prompt attention with cuBLAS BF16 GEMMs over 2048-key tiles and writes the FP32 scores of every tile to memory. The arithmetic differs
+    // (FP16 against BF16 rounding, another summation order), so the answers differ slightly: opt-in until task runs show no quality change.
+    bool pf_fa = false;
     int tc_rule_cc8 = -1;   // -1 unknown, 0 no, 1 yes: the primary card is sm_80 or newer (asked once)
     bool tc_rule_possible() {
         if (tc_rule_block || !tcattn::rule_env_on() || kv_dtype != InkKvDtype::FP8 || max_slots != 1 || (m.ls_active && !ls_tc) || m.ep2_active) return false;
@@ -6627,8 +6632,8 @@ struct InkCudaRunner {
                     if (is_swa) rtx5090::k_ink_flash_gqa_pf_sm120<32, false><<<gpf, 128, 0, st>>>(d_q, d_r, d_rtx_rel_proj_T[ip], d_sinks, d_gate_attn, kv_desc[visit], slot0, p0_val, M, d_attn_out, am_ptr);
                     else        rtx5090::k_ink_flash_gqa_pf_sm120<64, false><<<gpf, 128, 0, st>>>(d_q, d_r, d_rtx_rel_proj_T[ip], d_sinks, d_gate_attn, kv_desc[visit], slot0, p0_val, M, d_attn_out, am_ptr);
                 }
-            } else if (mode == 0 && M >= 64 && cur_cc >= 80 && m.all_sf4_vram && ink_rtx5060ti_cfg(m.primary_gpu).prefill_lm && !t2_attn) {
-                // 5060 Ti family: fused hardware-FP8->FP16x2 register-Q Flash-Attention-2 (64x32 tile, no d_pf_s/d_pf_p DRAM traffic, no pack_kv)
+            } else if (mode == 0 && M >= 64 && cur_cc >= 80 && ((m.all_sf4_vram && ink_rtx5060ti_cfg(m.primary_gpu).prefill_lm) || pf_fa) && !t2_attn) {
+                // 5060 Ti family, or any sm_80+ card with STRATA_INK_PF_FA=1: fused hardware-FP8->FP16x2 register-Q Flash-Attention-2 (64x32 tile, no d_pf_s/d_pf_p DRAM traffic, no pack_kv)
                 k_ink_flash_pf_mma<<<dim3((M + 63) / 64, kInkHeads), 128, 0, st>>>(
                     d_q, kv_desc[visit], d_rel_table, d_sinks, d_gate_attn,
                     slot0, p0_val, M, is_swa, d_attn_out);
