@@ -33,7 +33,7 @@ struct Arena {
 
 struct Options {
     static constexpr int max_replay_depth=8;
-    bool mtp_replay=false;
+    bool mtp_replay=false, expert_batch=false;
     bool server=false, time_decode=false, hold=false, auto_depth=false;
     std::string model, trace, routes, profile;
     PromptOptions prompt;
@@ -72,6 +72,7 @@ struct Options {
             else if (key=="--reuse") reuse=number(val);
             else if (key=="--kv-lend") kv_lend=number(val);
             else if (key=="--mtp") mtp=number(val);
+            else if (key=="--expert-batch") expert_batch=toggle();
             else if (key=="--mtp-replay") mtp_replay=toggle();
             else if (key=="--mtp-auto") auto_depth=toggle();
             else if (key=="--batch-verify") batch_verify=number(val);
@@ -237,7 +238,7 @@ struct Engine {
             planes.push_back({static_cast<unsigned char*>(cache[i])+bytes,bytes});
         }
         if (o.prefill) wide=std::make_unique<PromptBatch>(arena,o.prefill,o.prompt);
-        placement=std::make_unique<Placement>(model,o.cache_mib,o.peer_mib,o.profile,planes,o.prefill,o.prompt.moe,o.prompt.timing);
+        placement=std::make_unique<Placement>(model,o.cache_mib,o.peer_mib,o.profile,planes,o.prefill,o.prompt.moe,o.prompt.timing,o.expert_batch);
         reset();
         if (reader.joinable()) reader.join();
     }

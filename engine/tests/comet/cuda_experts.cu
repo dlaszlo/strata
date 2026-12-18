@@ -132,6 +132,33 @@ bool compare(int type) {
         }
         std::printf("type %d count %d matches CPU bitwise\n", type, count);
     }
+    // Also cover empty rows on one card, a sparse last row, repeated
+    // weights at different token offsets and the largest full tile.
+    for (int tokens : {2, 6, 9, 16}) {
+        std::vector<float> rows(tokens*1024), expected(tokens*n*1024), actual(expected.size());
+        for (auto& f : rows) f = (int(random()%2048)-1024)/512.f;
+        std::vector<int> packed;
+        for (int t = 0; t < tokens; ++t) {
+            const int count = tokens == 16 || t == 0 ? n : (t == 1 ? 0 : (t*3)%n);
+            if (!count) continue;
+            strata::comet::cpu_experts(up.data(), down.data(), type, rows.data()+t*1024, ids, count,
+                                        expected.data()+packed.size()*1024);
+            for (int i = 0; i < count; ++i) packed.push_back(((t*n+i) << 8) | gpu_ids[i]);
+        }
+        Device<float> x(rows.size(), rows.data()), out(actual.size());
+        Device<int> list(packed.size(), packed.data());
+        Device<strata::comet::expert_detail::Scratch> work(tokens);
+        strata::comet::expert_detail::packed_launch(u_table.p, d_table.p, type, x.p, list.p, tokens,
+                                                   int(packed.size()), out.p, work.p, nullptr);
+        check(cudaGetLastError());
+        const size_t bytes = packed.size()*1024*sizeof(float);
+        check(cudaMemcpy(actual.data(), out.p, bytes, cudaMemcpyDeviceToHost));
+        if (std::memcmp(expected.data(), actual.data(), bytes)) {
+            std::fprintf(stderr, "type %d packed tile %d mismatch\n", type, tokens);
+            return false;
+        }
+    }
+    std::printf("type %d packed tiles match CPU bitwise\n", type);
     return tensor_groups(type,up,down,u.p,d.p,random);
 }
 
