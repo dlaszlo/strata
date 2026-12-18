@@ -13,6 +13,15 @@ namespace er = strata::expert_record;
 
 constexpr uint8_t tail_lane = 255;
 
+// Each changes the ownership or executor of a route outside the trace hooks.
+// Check the resolved modes, since a requested accelerator can fall back.
+inline const char* trace_unsupported_mode(int span_max, bool decode_cold_gpu, bool elastic) {
+    if (span_max >= 2) return "HY4_LAYER_SPAN";
+    if (decode_cold_gpu) return "STRATA_HY4_DEC_COLD_GPU";
+    if (elastic) return "STRATA_CPUEXP_COLD_FLOOR_MB";
+    return nullptr;
+}
+
 struct TraceLane {
     uint8_t lane;
     bool bad;

@@ -3734,6 +3734,7 @@ void CpuExperts::record_cold(ColdTrace* trace) {
 }
 size_t CpuExperts::cold_slot_bytes() const { return p_->cs ? p_->cs->slot_bytes : 0; }
 int CpuExperts::cold_slots() const { return p_->cs ? p_->cs->nslots : 0; }
+bool CpuExperts::cold_elastic() const { return p_->cs && p_->cs->elastic; }
 
 
 void CpuExperts::prefetch_cold(int layer, const int32_t* experts, int n) {

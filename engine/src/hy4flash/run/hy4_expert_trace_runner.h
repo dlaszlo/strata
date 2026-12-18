@@ -21,8 +21,10 @@ bool trace_init(const std::string& model, std::string& err) {
 #ifdef STRATA_HY4_DISTRIBUTED
     if (remote_experts) { err = "expert recording requires local Hy4 expert executors"; return false; }
 #endif
-    // HY4_LAYER_SPAN prompt spans (forward_span) move and run experts outside the recorded per-chunk path
-    if (span_max >= 2) { err = "expert recording does not cover HY4_LAYER_SPAN prompt spans; unset HY4_LAYER_SPAN"; return false; }
+    if (const char* mode_name = trace_unsupported_mode(span_max, dc_on, cpu.cold_elastic())) {
+        err = std::string("expert recording does not cover ") + mode_name + "; unset " + mode_name;
+        return false;
+    }
     std::vector<uint32_t> size_by_rank;
     std::vector<uint16_t> by_rank, codes;
     if (!CpuExperts::read_body_bytes(model, size_by_rank, err) ||

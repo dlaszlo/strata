@@ -158,6 +158,7 @@ public:
     void record_cold(ColdTrace* trace);  // between jobs
     size_t cold_slot_bytes() const;
     int cold_slots() const;
+    bool cold_elastic() const;
 
 private:
     struct Impl;

@@ -9,6 +9,11 @@ using namespace hy4;
 constexpr int L = ExpertTrace::layers, E = ExpertTrace::experts, K = ExpertTrace::picks;
 
 void check_lanes() {
+    assert(!trace_unsupported_mode(0, false, false));
+    assert(trace_unsupported_mode(2, false, false));
+    assert(trace_unsupported_mode(0, true, false));
+    assert(trace_unsupported_mode(0, false, true));
+    assert(trace_unsupported_mode(0, true, true));
     struct Case { int tier; bool pad, staged, cpu, tail; uint8_t want; bool bad = false; };
     const Case cases[] = {
         {0, false, false, true, true, er::card},
