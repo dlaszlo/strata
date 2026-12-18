@@ -5389,7 +5389,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #endif
                                 cudaMemcpyHostToDevice, P.s_cp);
                 trace_copies.submitted(int(en.l * m.g->n_expert + en.e), en.l,
-                                       lay0.blob_bytes(en.l), submitted, "peer");
+                                       lay0.blob_bytes(en.l, en.e), submitted, "peer");
                 cudaEventRecord(P.pcopied[sl], P.s_cp);
                 P.plive[sl] = 1;
                 ++P.p_issued;
@@ -8632,7 +8632,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #endif
                                 m.stager->issued_one(job_of[j], m.copy);
                             }
-                            trace_copies.submitted(int(l * m.g->n_expert + e), int(l), lay.blob_bytes(l), submitted);
+                            trace_copies.submitted(int(l * m.g->n_expert + e), int(l), lay.blob_bytes(l, e), submitted);
                             cudaEventRecord(m.copied[sl], m.copy);
                             m.stage_live[sl] = true;
                             stage_of[j] = sl;

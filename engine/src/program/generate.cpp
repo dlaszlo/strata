@@ -956,7 +956,7 @@ void trace_refills(const strata::core::ExpertCache& cache, const std::vector<std
         er::Movement capacity{"ram", "card", "prompt-refill", 0, -1, pool, slot, -1, 1};
         capacity.observed_ns = landed;
         refills.push_back(capacity);
-        er::Movement copy{"ram", "card", "prompt-refill", strata::kernels::cpu::expert_layout().blob_bytes(key / experts),
+        er::Movement copy{"ram", "card", "prompt-refill", strata::kernels::cpu::expert_layout().blob_bytes(key / experts, key % experts),
                           key, pool, slot};
         copy.observed_ns = copy.ready_ns = copy.completed_ns = landed;
         copy.readiness_upper_bound = copy.completion_upper_bound = true;
@@ -1017,7 +1017,7 @@ bool resident_stage_swaps(strata::core::FileExpertSource& src, const std::vector
         for (const Staged& x : staged) {
             if (x.submitted) {
                 er::Movement copy{"card", "ram", "adaptive-copyback",
-                    strata::kernels::cpu::expert_layout().blob_bytes(x.layer), int(x.layer * n_expert + x.out)};
+                    strata::kernels::cpu::expert_layout().blob_bytes(x.layer, x.out), int(x.layer * n_expert + x.out)};
                 copy.submitted_ns = x.submitted;
                 copy.ready_ns = copy.completed_ns = er::now_ns();
                 copy.readiness_upper_bound = copy.completion_upper_bound = true;
@@ -14845,7 +14845,8 @@ int main(int argc, char** argv) {
         const auto& layout = strata::kernels::cpu::expert_layout();
         std::vector<size_t> bytes(size_t(ne) * nl);
         for (int l = 0; l < nl; ++l)
-            std::fill_n(bytes.begin() + size_t(l) * ne, ne, layout.blob_bytes(l));
+            for (int e = 0; e < ne; ++e)
+                bytes[size_t(l) * ne + e] = layout.blob_bytes(l, e);
 
         std::vector<er::Pool> pools;
         auto gpu_pool = [&](strata::core::ExpertCache& cache, int device, std::string id, const char* role,
@@ -14889,7 +14890,7 @@ int main(int argc, char** argv) {
         std::sort(ram_bodies.begin(), ram_bodies.end());
         for (const auto& entry : ram_bodies) {
             backing.owners.push_back(entry.second);
-            backing.sizes.push_back(layout.blob_bytes(entry.second / ne));
+            backing.sizes.push_back(bytes[entry.second]);
         }
         if (!backing.owners.empty()) {
             src.set_trace_backing(int(pools.size()), backing.owners);
@@ -18811,7 +18812,7 @@ int main(int argc, char** argv) {
                     }
                     if (submitted && !a_err.load()) {
                         er::Movement copy{"card", "ram", "adaptive-copyback",
-                            strata::kernels::cpu::expert_layout().blob_bytes(w.layer), int(w.layer * g.n_expert + w.out)};
+                            strata::kernels::cpu::expert_layout().blob_bytes(w.layer, w.out), int(w.layer * g.n_expert + w.out)};
                         copy.submitted_ns = submitted;
                         trace::movement(copy);
                     }
@@ -31698,6 +31699,7 @@ int main(int argc, char** argv) {
             std::vector<size_t> cp_bytes;
             std::vector<std::tuple<int, int, int>> trace_batch;
             for (const Swap& s : swaps) {
+                const uint64_t submitted = trace::get_recorder() ? er::now_ns() : 0;
 #if defined(STRATA_HAVE_Q4S)
                 const size_t in = (size_t) s.layer * g.n_expert + s.in, out = (size_t) s.out_layer * g.n_expert + s.out;
                 const int32_t slot = host_res[out];
@@ -31741,9 +31743,7 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata generate: an adaptive refill failed\n");
                     return false;
                 }
-                const uint64_t submitted = trace::get_recorder() ? er::now_ns() : 0;
                 if (dma_mode != 0) {
-                    if (submitted) trace_batch.emplace_back(slot, int(in), int(out));
                     cp_dst.push_back(xcache.device_slot(slot));
                     cp_src.push_back(b);
                     cp_bytes.push_back(blob_n);
@@ -31751,11 +31751,14 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata generate: an adaptive refill failed\n");
                     return false;
                 }
-                if (submitted && dma_mode == 0)
-                    trace_slot_move(xcache, slot, int(in), int(out), blob_n, "adaptive-swap", submitted, true);
                 host_res[out] = strata::core::kNotResident;   // evicted now: the CPU computes it meanwhile
                 srcp->prefetch(s.layer, s.out);   // a file-backed arena released its pages: read them back ahead
 #endif
+                if (submitted) {
+                    // Both builds can batch ordinary blobs. Q4S pieces are submitted directly.
+                    if (dma_mode != 0) trace_batch.emplace_back(slot, int(in), int(out));
+                    else trace_slot_move(xcache, slot, int(in), int(out), blob_n, "adaptive-swap", submitted, true);
+                }
                 pending.emplace_back((int32_t) in, slot);      // resident once the copy has landed
                 if (!drive.d.in_flight.empty()) drive.d.in_flight[in] = 1;   // STRATA_ADAPT_FETCH leaves it alone
             }

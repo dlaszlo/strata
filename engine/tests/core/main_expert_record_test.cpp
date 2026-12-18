@@ -1,4 +1,5 @@
 #include "strata/core/main_expert_record.hpp"
+#include "strata/kernels/cpu/expert_layout.hpp"
 
 namespace trace = strata::core::expert_trace;
 namespace er = strata::expert_record;
@@ -6,6 +7,23 @@ using Work = er::EngineWork;
 
 int main(int argc, char** argv) {
     if (argc != 5) return 2;
+    // A gate can terminate after the first row even with a zero per-token threshold.
+    if (trace::draft_route_rows(true, false, 4, 1) != 1 ||
+        trace::draft_route_rows(false, false, 4, 2) != 2 ||
+        trace::draft_route_rows(false, true, 4, 2) != 4 ||
+        trace::draft_route_rows(true, true, 4, 2) != 2 ||
+        trace::draft_route_rows(false, false, 0, 0) != 0) return 2;
+    strata::kernels::cpu::ExpertLayout layout;
+    layout.native = true;
+    layout.n_layers = 2;
+    layout.n_expert = 2;
+    layout.bytes = {512, 1024};
+    if (layout.blob_bytes(1, 0) != 1024) return 2;
+#if defined(STRATA_HAVE_Q4S)
+    layout.sk = true;
+    layout.ebytes = {512, 512, 768, 1024};
+    if (layout.blob_bytes(1, 0) != 768 || layout.blob_bytes(1, 1) != 1024) return 2;
+#endif
     const bool q4 = std::string_view(argv[3]) == "q4";
     const int layers = q4 ? 40 : 48, k = q4 ? 8 : 10, ne = q4 ? 256 : 512;
     const std::string_view scenario = argv[4];
