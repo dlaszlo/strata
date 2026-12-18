@@ -295,6 +295,24 @@ static void compatibility(const fs::path& dir) {
     changed = geometry();
     changed.ring += 16;
     CHECK(!cc_valid_header(snapshot(64), changed, 256));
+    {
+        auto current = geometry(), parked = snapshot(64);
+        current.arithmetic.chunk = 512;
+        CHECK(!cc_valid_header(parked, current, 256));  // old zero padding
+        parked.arithmetic = current.arithmetic;
+        CHECK(cc_valid_header(parked, current, 256));
+        for (auto field : {&CcArithmetic::pf_cold_gpu, &CcArithmetic::pf_min_T, &CcArithmetic::pf_gather_max_T,
+                           &CcArithmetic::span_max, &CcArithmetic::hi_activations, &CcArithmetic::gather_buffer}) {
+            auto other = current;
+            other.arithmetic.*field = 1;
+            CHECK(!cc_valid_header(parked, other, 256));
+            auto reverse = parked;
+            reverse.arithmetic = other.arithmetic;
+            CHECK(!cc_valid_header(reverse, current, 256));
+        }
+        current.arithmetic.pf_cpu_frac = 0.2;
+        CHECK(!cc_valid_header(parked, current, 256));
+    }
     {  // STRATA_HY4_DEC_COLD_GPU changes decode arithmetic: a prefix parked with it off is refused with it on, and the other way round
         auto on = geometry();
         on.dec_cold_gpu = 1;

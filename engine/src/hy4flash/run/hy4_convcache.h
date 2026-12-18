@@ -58,6 +58,30 @@ public:
         geom_.placement_hash = cc_placement_hash(r.g.place_order, r.g.expert_tier, r.vcache_nslots,
                                                  r.vcache_frozen, !r.g.expert_profile.empty());
         geom_.dec_cold_gpu = r.dc_on ? 1 : 0;  // 0 in files written before the field (pad): those were all off
+        auto& a = geom_.arithmetic;
+        a.chunk = r.Tc;
+        a.tune = r.tune;
+        a.pf_stream = r.pf_stream;
+        a.pf_bounce = r.pf_bounce;
+        a.pf_cold_gpu = r.pf_cold_gpu;
+        a.pf_min_T = r.pf_min_T;
+        a.pf_gather_max_T = r.pf_gather_max_T;
+        a.pf_cpu_frac = r.pf_cpu_frac;
+        a.pf_cap = r.pf_cap;
+        a.pf_nbuf = r.pf_nbuf;
+        a.gather_buffer = r.h_bounce[0] != nullptr;  // required by pf_use_gather even on a pinned arena
+        a.dec_pcie_share = r.dec_pcie_share;
+        a.dec_pcie_min_cnt = r.dec_pcie_min_cnt;
+        a.vcache_decay = r.vcache_decay;
+        a.vcache_max_swaps = r.vcache_max_swaps;
+        a.span_max = r.span_max;
+        a.span_min_area = r.span_min_area;
+        if (r.hyb) {
+            a.hi_activations = r.cpu.hi_activations();
+            const char* kernel = r.cpu.kernel_name();
+            if (std::strlen(kernel) >= sizeof a.cpu_kernel) return false;
+            std::strcpy(a.cpu_kernel, kernel);
+        }
         if (!store_.init(dir, (uint64_t)bytes, geom_, r.max_ctx)) return false;
 
         HCK(hipHostMalloc((void**)&stg_, STG, hipHostMallocDefault));

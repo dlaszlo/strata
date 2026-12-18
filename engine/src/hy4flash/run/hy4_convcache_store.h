@@ -34,6 +34,17 @@ namespace hy4 {
 constexpr char CC_MAGIC[] = "H4CC0003";  // 0002 stored the row size; 0003 binds the model and settings.
 // Bump when Hy4 changes the stored representation or numerics of KV or IndexPool rows.
 constexpr int32_t CC_KV_FORMAT_VERSION = 1;
+// Bind to the resolved arithmetic and routing policy. The chunk is always
+// positive, so older headers (zero padding) count as foreign, not corrupt.
+struct CcArithmetic {
+    uint64_t pf_cap, span_min_area;
+    double pf_cpu_frac, dec_pcie_share, vcache_decay;
+    int32_t chunk, tune, pf_stream, pf_bounce, pf_cold_gpu, pf_min_T, pf_gather_max_T;
+    int32_t dec_pcie_min_cnt, vcache_max_swaps, span_max, hi_activations, pf_nbuf;
+    int32_t gather_buffer;
+    char cpu_kernel[28];
+};
+static_assert(sizeof(CcArithmetic) == 120, "no padding in disk fingerprint");
 struct CcHeader {
     char magic[8];
     uint32_t hdr_bytes;
@@ -48,7 +59,8 @@ struct CcHeader {
     uint64_t token_hash;
     int32_t dec_cold_gpu, dec_cold_reserved;  // STRATA_HY4_DEC_COLD_GPU as resolved (Runner::dc_on): decode cold experts on the card round differently
     uint64_t placement_hash;  // zero in older snapshots with unknown expert placement
-    uint8_t pad[184];
+    CcArithmetic arithmetic;
+    uint8_t pad[184 - sizeof(CcArithmetic)];
 };
 static_assert(sizeof(CcHeader) == 512, "CcHeader is 512 bytes");
 
