@@ -62,23 +62,37 @@ def sampling_keys(sampling: dict) -> str:
 
 
 class AssistantHistory:
-    """Keep noncanonical assistant token splits for one Comet service.
+    """Keep noncanonical assistant token splits for one service (Comet; Qwen4 with trim=True).
 
     The API can resend the same bytes with different token boundaries. Match
     the entire preceding token history, then the whole segment and its closing
     marker. No substring searches or replacement of template control tokens.
+
+    trim=True is for a template that writes each segment trimmed (Qwen4:
+    '<think>' + reasoning|trim + '</think>' + content|trim): the segment the
+    next request carries is the encoding of the generated text without its
+    leading and trailing whitespace, and it is replaced by the generated IDs,
+    whitespace included, so the engine's held prefix matches again.  An engine
+    with recurrent layers (Qwen4) resumes only from a saved state, so the whole
+    turn has to match, the calls included: hence `markup`.
     """
 
-    def __init__(self, tok, capacity):
+    def __init__(self, tok, capacity, *, thinking="<|im_start|>assistant\n<think>\n",
+                 direct="<|im_start|>assistant\n<think></think>", trim=False, markup=()):
         self.tok = tok
         self.capacity = capacity
+        self.trim = trim
         self.entries = OrderedDict()
         self.lock = threading.Lock()
-        self.controls = frozenset(tok.special_tokens.values())
+        # markup: special tokens the template writes inside a segment from the message's own fields (Qwen4's
+        # <tool_call> / </tool_call> around the calls after the answer).  A segment may hold them; the recorded
+        # encoding then has to match the template's rendering of the calls token for token.
+        self.controls = frozenset(tok.special_tokens.values()) - frozenset(tok.special_tokens[m] for m in markup)
+        self.markup = bool(markup)
         self.end = tok.special_tokens["</think>"]
         self.eos = tok.special_tokens["<|im_end|>"]
-        self.thinking = tok.encode("<|im_start|>assistant\n<think>\n", parse_special=True)
-        self.direct = tok.encode("<|im_start|>assistant\n<think></think>", parse_special=True)
+        self.thinking = tok.encode(thinking, parse_special=True)
+        self.direct = tok.encode(direct, parse_special=True)
 
     def clear(self):
         with self.lock:
@@ -93,7 +107,11 @@ class AssistantHistory:
             return
         try:
             text = self.tok.decode(segment, errors="strict")
-            canonical = self.tok.encode(text)
+            if self.trim:
+                text = text.strip()   # what the template writes (jinja's trim is str.strip)
+            # with markup the text is encoded as the template's is (special tokens parsed); a special token
+            # other than the markup in the result means the segment is not recorded (the check below)
+            canonical = self.tok.encode(text, parse_special=True) if self.markup else self.tok.encode(text)
             if self.tok.decode(canonical, errors="strict") != text or not self.controls.isdisjoint(canonical):
                 return
         except (UnicodeError, KeyError):
