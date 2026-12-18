@@ -717,6 +717,8 @@ inline int hy4_serve_main(const ServeOpts& o) {
         const uint64_t st_steps0 = r.small_steps, st_rows0 = r.small_rows, st_prom0 = r.vc_promotes;
         const uint64_t st_p0[5] = {r.pairs_vram, r.pairs_peer, r.pairs_pcie, r.pairs_cpu, r.pairs_cold};
         const CpuExpertStats st_cpu0 = r.cpu.stats();
+        const uint64_t st_dc0[5] = {r.dc_experts, r.dc_hits, r.dc_reads, r.dc_read_bytes, r.dc_pairs};
+        const double st_dcw0 = r.dc_wait_s;
         const int room = max_ctx - T0 - 1;
         const int limit = std::min(q.max_new, std::max(0, room));
         if (cc_test && limit > 0) convcache_test_logits(r, hl);
@@ -834,6 +836,11 @@ inline int hy4_serve_main(const ServeOpts& o) {
                 fprintf(stderr, "[serve] decode cold: %.2f SSD reads per row (%.2f MB), %.2f cache hits per row, pool waited %.3f ms per step for reads\n",
                         (c1.cold_reads - st_cpu0.cold_reads) / rows, (c1.cold_bytes - st_cpu0.cold_bytes) / 1e6 / rows, (c1.cold_hits - st_cpu0.cold_hits) / rows,
                         (c1.cold_wait_s - st_cpu0.cold_wait_s) * 1000.0 / (double)st_steps);
+                if (r.dc_on)
+                    fprintf(stderr, "[serve] decode cold on the card (STRATA_HY4_DEC_COLD_GPU): %.2f experts per row (%.1f routed pairs), %.2f SSD reads per row (%.2f MB), "
+                                    "%.2f ring hits per row, host waited %.3f ms per step for the reads\n",
+                            (r.dc_experts - st_dc0[0]) / rows, (r.dc_pairs - st_dc0[4]) / rows, (r.dc_reads - st_dc0[2]) / rows, (r.dc_read_bytes - st_dc0[3]) / 1e6 / rows,
+                            (r.dc_hits - st_dc0[1]) / rows, (r.dc_wait_s - st_dcw0) * 1000.0 / (double)st_steps);
                 if (c1.cold_slots_cap > 0)
                     fprintf(stderr, "[serve] cold cache elastic: %d of %d slots (%.0f MiB) now, fewest %d; %llu shrinks, %llu grows since the start\n", c1.cold_slots, c1.cold_slots_cap,
                             c1.cold_slots * (double)c1.cold_slot_bytes / 1048576.0, c1.cold_slots_lowest, (unsigned long long)c1.cold_shrinks, (unsigned long long)c1.cold_grows);

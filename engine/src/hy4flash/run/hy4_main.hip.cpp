@@ -1157,6 +1157,9 @@ int main(int argc, char** argv) {
             fprintf(stderr, "[cold] decode: %.1f SSD reads per token (%.1f MB), %.1f cache hits per token, SSD %.2f GB/s while reading, pool waited %.2f ms per token for reads, %llu read errors\n", (c1.cold_reads - cold0.cold_reads) / nt,
                     (c1.cold_bytes - cold0.cold_bytes) / 1e6 / nt, (c1.cold_hits - cold0.cold_hits) / nt, (c1.cold_io_s - cold0.cold_io_s) > 0 ? (c1.cold_bytes - cold0.cold_bytes) / 1e9 / (c1.cold_io_s - cold0.cold_io_s) : 0.0,
                     (c1.cold_wait_s - cold0.cold_wait_s) * 1000 / nt, (unsigned long long)c1.cold_errors);
+            if (r.dc_on)  // since the start: the counters move only in steps of at most 8 tokens
+                fprintf(stderr, "[cold] decode on the card (STRATA_HY4_DEC_COLD_GPU): %.1f experts per token, %.1f SSD reads per token (%.1f MB), %.1f ring hits per token, host waited %.2f ms per token for the reads, %llu batches\n",
+                        r.dc_experts / nt, r.dc_reads / nt, r.dc_read_bytes / 1e6 / nt, r.dc_hits / nt, r.dc_wait_s * 1000 / nt, (unsigned long long)r.dc_batches);
         }
         fprintf(stderr, "[decode] %zu tokens in %.2f s = %.2f tok/s (median step %.1f ms)\n", times.size(), td, times.size() / td, times.empty() ? 0.0 : times[times.size() / 2] * 1000);
         std::ofstream f(out_dir + "/gen_ids.txt");
