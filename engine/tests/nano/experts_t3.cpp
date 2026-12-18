@@ -3,7 +3,10 @@
 // which rows share experts, picks that include expert numbers 0, 255, 256 and 511 (and 1 and 257, which an 8-bit
 // table would alias with 257 and 1).
 //
-//   nano-experts-t3 [--card0 DEVICE] [--card1 DEVICE] [--lock-fd FD]   (defaults 0 and 1; one card: both on it)
+//   nano-experts-t3 [--card0 DEVICE] [--card1 DEVICE] [--lock-fd FD]   (defaults 0 and 1)
+//
+// A full T3 needs two distinct devices; with one (or --card1 equal to --card0) both places run on it and the run
+// ends with "ONE CARD" and exit status 3, never PASS.
 //
 // Takes the shared GPU lock (run_guard.hpp) before any card memory and holds it to the end; checks the owner's 8 GiB
 // floor first. Placements, each compared at every stage with the specification (expert_ref, router.hpp):
@@ -13,9 +16,11 @@
 //              slots on both cards and host experts; slot 0, the last slots and a slot reused by another expert
 //   cards      every picked expert on a card (full or half)
 // Stages: the latent's codes (card coding = host coding, a -128 block included), each pair's hidden codes, each
-// pair's result row, the combined output (k_combine on Card0 = router::combine). Router (k_router, twice per card so
-// its row counters are seen to reset): against router::route, an all-equal row (flagged) and a fixture with ties only
-// below the eleventh best. The number of checks is verified at the end, so an empty run cannot pass.
+// pair's result row, the combined output (k_combine on Card0 = router::combine). Router (k_router on each card):
+// logits, probabilities, scores and tie flags against router::route; then the host fallback for flagged rows
+// (router::replay_ties) and the combination with the resulting picks and weights, against the specification.
+// Fixtures: random (twice, so k_router's row counters are seen to reset), all equal (flagged), ten distinct leaders
+// above 502 equal scores (not flagged), the tenth equal to the eleventh (flagged), two equal leaders (flagged). The number of checks is verified at the end, so an empty run cannot pass.
 #include "experts.hpp"
 #include "experts_card.hpp"
 #include "experts_cpu.hpp"
@@ -123,6 +128,46 @@ int run_case(const char* name, const Placement& pl, const Experts& ex, card::Car
     return counted[1] + counted[2] + counted[3];
 }
 
+// One router call on a card, then the host fallback for flagged rows (router::replay_ties), compared in full with
+// router::route; then the replayed picks and weights consumed by the card's combination (k_combine) against
+// router::combine. Returns the number of flagged rows.
+int route_case(card::Card& c, const char* which, const char* name, const std::vector<float>& W, const std::vector<float>& bias,
+               const std::vector<float>& x, const int want_tie[kRows]) {
+    std::vector<float> lg(size_t(kRows) * kExperts), pr(lg.size()), sl(lg.size()), wt(size_t(kRows) * kUsed);
+    std::vector<int32_t> pk(size_t(kRows) * kUsed), tie(kRows);
+    c.route(W.data(), bias.data(), x.data(), kRows, lg.data(), pr.data(), sl.data(), pk.data(), wt.data(), tie.data());
+    std::vector<float> ref_w(size_t(kRows) * kUsed);
+    std::vector<int32_t> ref_k(size_t(kRows) * kUsed);
+    int flagged = 0;
+    for (int r = 0; r < kRows; ++r) {
+        float l[512], p[512], s[512];
+        router::route(W.data(), bias.data(), x.data() + size_t(r) * 3072, l, p, s, ref_k.data() + size_t(r) * kUsed, ref_w.data() + size_t(r) * kUsed);
+        CHECK(same(l, lg.data() + size_t(r) * 512, 2048) && same(p, pr.data() + size_t(r) * 512, 2048) &&
+              same(s, sl.data() + size_t(r) * 512, 2048), "%s %s row %d: logits/probs/scores", which, name, r);
+        const bool tied = select::router_tie(s, 512, 10);
+        CHECK(tie[size_t(r)] == int(tied), "%s %s row %d: tie flag %d, host says %d", which, name, r, tie[size_t(r)], int(tied));
+        if (want_tie[r] >= 0) CHECK(tie[size_t(r)] == want_tie[r], "%s %s row %d: tie flag %d, fixture wants %d", which, name, r, tie[size_t(r)], want_tie[r]);
+        if (!tie[size_t(r)])
+            CHECK(same(ref_k.data() + size_t(r) * 10, pk.data() + size_t(r) * 10, 40) && same(ref_w.data() + size_t(r) * 10, wt.data() + size_t(r) * 10, 40),
+                  "%s %s row %d: card picks/weights", which, name, r);
+        flagged += tie[size_t(r)] != 0;
+    }
+    const int replayed = router::replay_ties(kRows, pr.data(), sl.data(), pk.data(), wt.data(), tie.data());
+    CHECK(replayed == flagged, "%s %s: %d rows replayed, %d flagged", which, name, replayed, flagged);
+    CHECK(same(ref_k.data(), pk.data(), ref_k.size() * 4) && same(ref_w.data(), wt.data(), ref_w.size() * 4),
+          "%s %s: picks/weights after the host fallback", which, name);
+    // consumption: the combination reads the (replayed) picks for the executor and the weights for the sum
+    std::mt19937_64 g(31);
+    std::uniform_real_distribution<float> ud(-4.f, 4.f);
+    std::vector<float> res(size_t(kRows) * kUsed * kIn), comb(size_t(kRows) * kIn), ref(comb.size());
+    for (auto& v : res) v = ud(g);
+    c.combine(pk.data(), kRows, wt.data(), res.data(), res.data(), res.data(), comb.data());
+    for (int r = 0; r < kRows; ++r)
+        router::combine(res.data() + size_t(r) * kUsed * kIn, ref_w.data() + size_t(r) * kUsed, ref.data() + size_t(r) * kIn);
+    CHECK(same(comb.data(), ref.data(), comb.size() * 4), "%s %s: combination with the router's picks", which, name);
+    return flagged;
+}
+
 void test_router(card::Card& c, const char* which) {
     std::mt19937_64 g(77);
     std::normal_distribution<float> nd(0.f, 0.05f);
@@ -130,40 +175,36 @@ void test_router(card::Card& c, const char* which) {
     for (auto& v : W) v = nd(g);
     for (auto& v : bias) v = nd(g) * 0.1f;
     for (auto& v : x) v = nd(g) * 20.f;
-    for (int i = 0; i < 3072; ++i) x[3072 + size_t(i)] = 0.f;  // row 1: logits 0, probs 0.5
-    const std::vector<float> bias_zero(kExperts, 0.f);          // passes 1 and 3: then every score of row 1 ties
-    int untied = 0;
-    for (int pass = 0; pass < 4; ++pass) {
-        const std::vector<float>& bb = pass % 2 ? bias_zero : bias;
-        std::vector<float> lg(size_t(kRows) * kExperts), pr(lg.size()), sl(lg.size()), wt(size_t(kRows) * kUsed);
-        std::vector<int32_t> pk(size_t(kRows) * kUsed), tie(kRows);
-        c.route(W.data(), bb.data(), x.data(), kRows, lg.data(), pr.data(), sl.data(), pk.data(), wt.data(), tie.data());
-        for (int r = 0; r < kRows; ++r) {
-            float l[512], p[512], s[512], w[10];
-            int32_t k[10];
-            router::route(W.data(), bb.data(), x.data() + size_t(r) * 3072, l, p, s, k, w);
-            CHECK(same(l, lg.data() + size_t(r) * 512, 2048) && same(p, pr.data() + size_t(r) * 512, 2048) &&
-                  same(s, sl.data() + size_t(r) * 512, 2048), "%s router pass %d row %d: logits/probs/scores", which, pass, r);
-            const bool tied = select::router_tie(s, 512, 10);
-            CHECK(tie[size_t(r)] == int(tied), "%s router pass %d row %d: tie flag %d, host says %d", which, pass, r, tie[size_t(r)], int(tied));
-            if (!tie[size_t(r)]) {
-                ++untied;
-                CHECK(same(k, pk.data() + size_t(r) * 10, 40) && same(w, wt.data() + size_t(r) * 10, 40), "%s router pass %d row %d: picks/weights", which, pass, r);
-            }
-        }
-        if (pass % 2) CHECK(tie[1] == 1, "%s: all-equal scores not flagged", which);
-    }
-    CHECK(untied >= 8, "%s: only %d untied router rows compared", which, untied);
-    float sel[512];
-    for (int i = 0; i < 512; ++i) sel[i] = 0.25f;
-    for (int i = 0; i < 11; ++i) sel[i * 40] = 0.5f + float(i) * 0.01f;
-    CHECK(!select::router_tie(sel, 512, 10), "fixture: ties below the eleventh best are not a tie");
+    for (int i = 0; i < 3072; ++i) x[3072 + size_t(i)] = 0.f;  // row 1: logits 0, probs 0.5 for every expert
+    const int any[kRows] = {-1, -1, -1};
+    // random bias: no ties (twice: the row counters of k_router must reset between launches)
+    route_case(c, which, "random", W, bias, x, any);
+    route_case(c, which, "random again", W, bias, x, any);
+    // zero bias: row 1's 512 scores are all equal: flagged, the host's sort decides
+    const std::vector<float> zero(kExperts, 0.f);
+    const int all_equal[kRows] = {-1, 1, -1};
+    CHECK(route_case(c, which, "all equal", W, zero, x, all_equal) >= 1, "%s: no flagged row", which);
+    // ten distinct leaders above 502 equal scores (row 1): no tie (the eleventh is below the tenth)
+    std::vector<float> leaders(kExperts, 0.f);
+    for (int i = 0; i < kUsed; ++i) leaders[size_t(37 * i + 5)] = 0.01f * float(i + 1);
+    const int no_tie[kRows] = {-1, 0, -1};
+    route_case(c, which, "leaders", W, leaders, x, no_tie);
+    // the tenth equal to the eleventh (row 1): flagged
+    std::vector<float> cut = leaders;
+    cut[300] = 0.01f;
+    const int flag1[kRows] = {-1, 1, -1};
+    route_case(c, which, "tie at the cut", W, cut, x, flag1);
+    // two equal leaders (row 1): flagged
+    std::vector<float> top = leaders;
+    top[size_t(37 * 8 + 5)] = 0.1f;
+    route_case(c, which, "tie at the top", W, top, x, flag1);
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
     int d0 = 0, d1 = 1;
+    bool one_card = false;
     const char* lock_fd = nullptr;
     for (int i = 1; i + 1 < argc; i += 2) {
         const std::string k = argv[i];
@@ -177,8 +218,12 @@ int main(int argc, char** argv) {
         testing::RuntimeLock gpu_lock("gpu.lock", lock_fd);                // held until the cards' memory is freed
         const int nd = card::device_count();
         if (nd < 1) throw std::runtime_error("no CUDA device");
-        if (d1 >= nd) d1 = d0;
-        std::printf("card0 on device %d, card1 on device %d\n", d0, d1);
+        if (d0 < 0 || d0 >= nd) throw std::runtime_error("no device " + std::to_string(d0));
+        if (d1 < 0 || d1 >= nd || d1 == d0) {
+            one_card = true;   // both places on one device: not the full T3
+            d1 = d0;
+        }
+        std::printf("card0 on device %d, card1 on device %d%s\n", d0, d1, one_card ? " (ONE-CARD RUN)" : "");
         Experts ex;
         for (int32_t e : kPicks)
             if (!ex.up.count(e)) {
@@ -261,7 +306,12 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "nano-experts-t3: %s\n", e.what());
         return 1;
     }
-    const bool ok = failures == 0 && checks >= 250;
-    std::printf("T3 experts and router: %s (%d checks, %d failures)\n", ok ? "PASS" : "FAIL", checks, failures);
-    return ok ? 0 : 1;
+    const bool ok = failures == 0 && checks >= 300;
+    if (!ok) { std::printf("T3 experts and router: FAIL (%d checks, %d failures)\n", checks, failures); return 1; }
+    if (one_card) {
+        std::printf("T3 experts and router: ONE CARD (%d checks, no differences; both places on one device, not a T3 pass)\n", checks);
+        return 3;
+    }
+    std::printf("T3 experts and router: PASS (%d checks, 0 failures)\n", checks);
+    return 0;
 }
