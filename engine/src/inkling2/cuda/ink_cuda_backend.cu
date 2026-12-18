@@ -923,7 +923,7 @@ public:
                 // opt-in, off by default: the fused tensor-core flash attention for prompt chunks on every sm_80+ stage card (ink_runner.cuh, pf_fa); a card below
                 // sm_80 keeps the cuBLAS path (the kernel's condition checks each stage's own card)
                 runner_->pf_fa = true;
-                std::fprintf(stderr, "[InkCUDA] STRATA_INK_PF_FA=1: prompt attention as fused tensor-core flash attention on sm_80+ cards (answers differ slightly from the default)\n");
+                std::fprintf(stderr, "[InkCUDA] STRATA_INK_PF_FA=1 requested for eligible prompt chunks on sm_80+ cards (answers differ slightly from the default)\n");
             }
             try {
                 runner_->init(max_slots_, std::max(256, opts.max_ctx), chunk_try, cuda_kvd, kv_offload_mode);
@@ -3286,6 +3286,13 @@ private:
     }
 
     void cleanup() {
+        if (runner_ && runner_->pf_fa) {
+            for (int s = 0; s < model_.n_stages; ++s) {
+                const auto& stats = runner_->pf_fa_stats[s];
+                std::fprintf(stderr, "[InkCUDA] PF_FA total stage=%d gpu=%d launches=%llu swa=%llu global=%llu visit_rows=%llu\n",
+                             s, model_.stage_gpu[s], stats.launches, stats.swa, stats.launches - stats.swa, stats.visit_rows);
+            }
+        }
         if (bspec_)  { bspec_->free_all(); bspec_.reset(); }
         if (vit_) { vit_->release(); vit_.reset(); }
         if (dspark_) { dspark_->free_all(); dspark_.reset(); }

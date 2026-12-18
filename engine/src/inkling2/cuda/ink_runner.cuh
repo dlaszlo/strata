@@ -3284,6 +3284,10 @@ struct InkCudaRunner {
     // computes the prompt attention with cuBLAS BF16 GEMMs over 2048-key tiles and writes the FP32 scores of every tile to memory. The arithmetic differs
     // (FP16 against BF16 rounding, another summation order), so the answers differ slightly: opt-in until task runs show no quality change.
     bool pf_fa = false;
+    // Host dispatch counts, including every micro-chunk. No stream synchronization.
+    struct PfFaStats {
+        unsigned long long launches = 0, swa = 0, visit_rows = 0;
+    } pf_fa_stats[InkCudaModel::kMaxStages]{};
     int tc_rule_cc8 = -1;   // -1 unknown, 0 no, 1 yes: the primary card is sm_80 or newer (asked once)
     bool tc_rule_possible() {
         if (tc_rule_block || !tcattn::rule_env_on() || kv_dtype != InkKvDtype::FP8 || max_slots != 1 || (m.ls_active && !ls_tc) || m.ep2_active) return false;
@@ -6637,6 +6641,14 @@ struct InkCudaRunner {
                 // 5060 Ti family, or any sm_80+ card with STRATA_INK_PF_FA=1: fused hardware-FP8->FP16x2 register-Q Flash-Attention-2 (64x32 tile, no d_pf_s/d_pf_p DRAM traffic, no pack_kv)
                 if (pf_fa) {   // one block per KV head: each K/V tile read once for its 3 query heads (ink_attn_pf_gqa.cuh)
                     launch_ink_flash_pf_gqa(st, d_q, kv_desc[visit], d_rel_table, d_sinks, d_gate_attn, slot0, p0_val, M, is_swa, d_attn_out);
+                    INK_CK(cudaPeekAtLastError());
+                    auto& stats = pf_fa_stats[cur_stage];
+                    stats.swa += is_swa;
+                    stats.visit_rows += M;
+                    if (++stats.launches == 1) {
+                        std::fprintf(stderr, "[InkCUDA] PF_FA first launch stage=%d gpu=%d visit=%d rows=%d\n",
+                                     cur_stage, m.stage_gpu[cur_stage], visit, M);
+                    }
                 } else {
                 k_ink_flash_pf_mma<<<dim3((M + 63) / 64, kInkHeads), 128, 0, st>>>(
                     d_q, kv_desc[visit], d_rel_table, d_sinks, d_gate_attn,
