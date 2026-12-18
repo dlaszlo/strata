@@ -196,6 +196,7 @@ STRATA_PROGRAMS = {
                                           # Inkling planner, #6662: read-only, nothing of ours)
 }
 OTHER_PROGRAMS = {
+    "serve/server_parts/buildcheck.py": 1,  # readelf inspects the ELF headers without running the engine
     "serve/oomd_pacer.py": 1,            # systemctl (read-only: is systemd-oomd active, its limit)
     "serve/mcp.py": 2,                 # the person's MCP servers and taskkill
     "serve/telemetry.py": 3,           # sysctl, a Metal tool, PowerShell's Get-PnpDevice (the Windows AMD PCIe link, #4884)

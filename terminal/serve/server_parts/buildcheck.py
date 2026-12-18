@@ -2,10 +2,11 @@
 import hashlib
 import os
 from pathlib import Path
-import platform
 import re
 import stat
 import subprocess
+
+from strata_control import sysinfo
 
 
 class Refused(ValueError):
@@ -96,7 +97,7 @@ def check_linkage(executable, policy=None, *, toolkit_root=None, env=None, reade
         elf = report["elf"] = reader(path)
         if list(stamp(path.stat())) != binary["stamp"]:
             raise ValueError("executable changed during ELF inspection")
-        machine = {"x86_64": "Advanced Micro Devices X86-64", "aarch64": "AArch64"}.get(platform.machine())
+        machine = {"x86_64": "Advanced Micro Devices X86-64", "aarch64": "AArch64"}.get(sysinfo.machine())
         expected_machine = (policy or {}).get("elf_machine", machine)
         if (elf["readelf_exit"] or not elf["machine"] or not elf["elf_type"]
                 or elf["elf_type"].split()[0] not in ("DYN", "EXEC")

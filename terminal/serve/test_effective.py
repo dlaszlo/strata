@@ -31,6 +31,19 @@ def observe(*lines, native=None, info=None, protocol=(), ready=None):
     return values
 
 
+class LaunchEnvironment(unittest.TestCase):
+    def test_preflight_sees_the_actual_child_environment(self):
+        from unittest.mock import Mock, patch
+        from serve import server
+
+        measurement = Mock()
+        env = {"HF_HUB_OFFLINE": "1", "CUDA_VISIBLE_DEVICES": "1"}
+        with patch.object(server, "engine_args", return_value=["--serve"]), \
+                patch.object(server, "child_env", side_effect=AssertionError("environment rebuilt")):
+            server.measured_engine_args({"cwd": "."}, "engine", measurement, "replica-1", env)
+        measurement.preflight.assert_called_once_with("engine", ".", env, role="replica-1")
+
+
 class ExpertPlacementTests(unittest.TestCase):
     def assert_counts(self, values, counts, *evidence):
         feature = values["placement.expert_counts"]
