@@ -16,21 +16,17 @@
 // All functions take a hipStream_t first, device pointers, and are asynchronous on that stream (no allocation inside, no sync).
 #pragma once
 #include "hy4_gpu.h"
+#include "mla_cache_layout.h"
 
 #include <cstddef>
 #include <cstdint>
 
 namespace hy4 {
 
-constexpr int MLA_KV_LORA = 512;
-constexpr int MLA_ROPE = 64;
-constexpr int MLA_ROW = 576;     // halves per FP16 cache row (1152 B/slot)
 // Compressed Q8 MLA cache row (656 B/slot = 328 halves, 43.1% smaller than FP16, 16-byte aligned):
 //   [0..511]   int8_t kv_cmpr[512] (8 groups of 64, symmetric INT8)
 //   [512..527] __half sc[8]        (per-64-element scale = amax / 127.0f)
 //   [528..655] __half k_pe[64]     (lossless FP16 RoPE key!)
-constexpr int MLA_ROW_Q8_BYTES = 656;
-constexpr int MLA_ROW_Q8_HALVES = 328;
 constexpr int MLA_NOPE = 192;
 constexpr int MLA_QHEAD = 256;   // q_b output per head: [192 nope | 64 pe]
 constexpr int MLA_VHEAD = 256;
@@ -80,8 +76,6 @@ struct MlaAttnArgs {
 size_t mla_workspace_bytes(int M, int NH, int max_keys);
 size_t mla_workspace_bytes(const struct MlaAttnArgs& a);   // exact for this call (derives max_keys from the mode; use this one)
 int mla_choose_splits(const struct MlaAttnArgs& a);        // exact split count S that mla_attend will use for these args
-// bytes of one layer's KV cache buffer with `slots` slots (FP16: 1152 B/slot, Q8: 656 B/slot)
-size_t mla_cache_bytes(int slots, bool kv_q8 = false);
 
 // ---- kernels -------------------------------------------------------------------------------------------------------------------------------------
 // 1. q absorb + rope.   q_b: fp32 [M][NH][256] (output of the q_b_proj GEMM; first 192 = nope, last 64 = pe).

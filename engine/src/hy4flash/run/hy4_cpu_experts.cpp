@@ -1330,6 +1330,15 @@ struct ColdStore {
         return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
     }
 
+    // Called with slot_mu held. A demand can take over the key while a prefetch still owns this slot.
+    void forget_slot(int slot) {
+        auto& key = slots[slot].key;
+        if (key < 0) return;
+        const auto it = where.find(key);
+        if (it != where.end() && it->second == slot) where.erase(it);
+        key = -1;
+    }
+
     // STRATA_HY4_COLD_FAIL_AT=<n>[,<n>...] (debug): the cold reads (counted from 1 over the process) that report a failure
     // without reading, to test what the engine does after a failed read. STRATA_HY4_COLD_FAIL_JOB_AT counts only the reads of the
     // CPU expert jobs (decode and verify steps, prefill chunks that do not stream their cold experts to the GPU), so that a failure
@@ -1506,7 +1515,7 @@ struct ColdStore {
                     if (slots[s].tick < bt) { bt = slots[s].tick; best = s; }
                 }
                 if (best < 0) return false;
-                if (slots[best].key >= 0) where.erase(slots[best].key);
+                forget_slot(best);
                 slots[best].key = req.key;
                 slots[best].tick = ++tick;
                 slots[best].pin = 0;
@@ -1522,8 +1531,7 @@ struct ColdStore {
                     std::lock_guard<std::mutex> lk(slot_mu);
                     if (slots[req.slot].io_active > 0) slots[req.slot].io_active--;
                     if (!ok && slots[req.slot].key == req.key) {
-                        where.erase(slots[req.slot].key);
-                        slots[req.slot].key = -1;
+                        forget_slot(req.slot);
                     }
                 }
             });
@@ -1684,6 +1692,7 @@ struct CpuExperts::Impl {
     void cold_issue();
     void cold_read_failed(int slot);
     void cold_wait();
+    void cold_wait_projections(int a0, int a1, bool down);
     void cold_advance(int w);
     bool set_cold(const std::vector<std::vector<bool>>& cold, std::string& err);
     int nact = 0;
@@ -2378,9 +2387,10 @@ void CpuExperts::Impl::plan(const Job& J, int t0, int Tc) {
             if (Tc > 1) {
                 w_pe = strata::core::compute_pe128_scores(J.idx + (size_t)t0 * TOPK, Tc, TOPK, E);
             }
+            // Dropping a bound prefetch calls completion, which takes slot_mu.
+            cs->sched.drop_stale(J.layer, cs->gen);
             {
                 std::lock_guard<std::mutex> lk(cs->slot_mu);
-                cs->sched.drop_stale(J.layer, cs->gen);
                 for (int a = 0; a < nact; ++a) {
                     const int e = act_e[a];
                     const Rec& r = lr[e];
@@ -2657,7 +2667,7 @@ void CpuExperts::Impl::cold_issue() {
             if (best < 0) break;  // everything pinned by the wave being computed
             const int a = next_miss;
             ColdStore::Slot& sl = cs->slots[best];
-            if (sl.key >= 0) cs->where.erase(sl.key);
+            cs->forget_slot(best);
             sl.key = (int64_t)cold_layer * E + act_e[a];
             sl.tick = ++cs->tick;
             sl.pin = 1;
@@ -2684,17 +2694,22 @@ void CpuExperts::Impl::cold_issue() {
     st.cold_bytes += bytes;
 }
 
-void CpuExperts::Impl::cold_wait() {
+void CpuExperts::Impl::cold_wait_projections(int a0, int a1, bool down) {
     const double t0 = now_s();
-    // Wait only for gate+up readiness on the wave being promoted so gu_unit can overlap with down NVMe reads!
-    for (int a = nxt_a0; a < nxt_a1; ++a) {
+    for (int a = a0; a < a1; ++a) {
         const int sl = act_slot[a];
-        if (sl >= 0) {
-            if (auto* stp = cs->sched.slot_state(sl))
-                if (!stp->wait_gate_up()) cold_read_failed(sl);
-        }
+        const auto* state = cs->sched.slot_state(sl);
+        if (!state || (down ? state->wait_down() : state->wait_gate_up()) || !act_body[a]) continue;
+        // Keep the slot pinned through the wave and skip arithmetic on the failed weights.
+        act_body[a] = nullptr;
+        cold_read_failed(sl);
     }
-    st.cold_wait_s += now_s() - t0;
+    if (!down) st.cold_wait_s += now_s() - t0;
+}
+
+void CpuExperts::Impl::cold_wait() {
+    // Let gu_unit overlap with the down reads for this wave.
+    cold_wait_projections(nxt_a0, nxt_a1, false);
     if (batch_open) {
         const int64_t end = cs->last_done_ns.load();
         if (end > batch_start_ns) st.cold_io_s += (end - batch_start_ns) * 1e-9;
@@ -2707,11 +2722,7 @@ void CpuExperts::Impl::cold_wait() {
 void CpuExperts::Impl::cold_read_failed(int slot) {
     cold_job_failed = true;
     std::lock_guard<std::mutex> lk(cs->slot_mu);
-    ColdStore::Slot& s = cs->slots[slot];
-    if (s.key >= 0) {
-        cs->where.erase(s.key);
-        s.key = -1;
-    }
+    cs->forget_slot(slot);
 }
 
 // Prepare wave w: wave 0 = resident + cache hits; wave w > 0 = the cold experts read meanwhile (wait for gate+up, then start reading the next wave)
@@ -2722,6 +2733,7 @@ void CpuExperts::Impl::cold_advance(int w) {
         cur_a0 = 0;
         cur_a1 = nA;
         wave_finished = false;
+        cold_wait_projections(cur_a0, cur_a1, false);
         return;
     }
     {
@@ -2797,24 +2809,24 @@ void CpuExperts::Impl::run_job(int tid) {
                 for (;;) {
                     const int u = guctr.v.fetch_add(1, std::memory_order_relaxed);
                     if (u >= na * NUNIT) break;
-                    gu_unit(tid, J, a0 + u / NUNIT, u % NUNIT);
+                    const int a = a0 + u / NUNIT;
+                    if (act_body[a]) gu_unit(tid, J, a, u % NUNIT);
                 }
                 bar.wait(sense);
                 // Ensure each cold expert's down projection finished landing (overlapped with gu_unit above via proj_ready[3]!)
-                if (tid == 0) {
-                    for (int a = cur_a0; a < cur_a1; ++a) {
-                        const int sl = act_slot[a];
-                        if (sl >= 0) {
-                            if (auto* stp = cs->sched.slot_state(sl))
-                                if (!stp->wait_down()) cold_read_failed(sl);
-                        }
-                    }
-                }
+                if (tid == 0) cold_wait_projections(cur_a0, cur_a1, true);
                 bar.wait(sense);
                 for (;;) {
                     const int u = dnctr.v.fetch_add(1, std::memory_order_relaxed);
                     if (u >= na * NUNIT) break;
-                    dn_unit(tid, J, a0 + u / NUNIT, u % NUNIT);
+                    const int a = a0 + u / NUNIT, c = u % NUNIT;
+                    if (act_body[a]) {
+                        dn_unit(tid, J, a, c);
+                    } else {
+                        for (int p = act_o[a]; p < act_o[a] + act_n[a]; ++p) {
+                            std::fill_n(Y.p + (size_t)p * D + c * RB, RB, 0.0f);
+                        }
+                    }
                 }
                 bar.wait(sense);
             }

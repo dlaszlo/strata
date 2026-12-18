@@ -101,6 +101,7 @@ public:
     bool seed_active() const { return seed_n_ > 0; }
     uint64_t total_pages() const { return total_pages_; }
     uint64_t sec4_offset() const { return sec4_off_; }
+    const uint8_t (&section_digest() const)[32] { return section_digest_; }
     PageFile& file() { return pf_; }
     void set_io(int io_threads, int qd) { io_threads_ = io_threads; qd_ = qd; }
 
@@ -109,6 +110,7 @@ private:
     bool open_ = false;
     PageFile pf_;
     uint64_t sec4_off_ = 0, total_pages_ = 0;
+    uint8_t section_digest_[32]{};
     int io_threads_ = 8, qd_ = 8, cls_threads_ = 0;
     // seed
     size_t seed_n_ = 0;
