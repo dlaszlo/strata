@@ -408,6 +408,20 @@ class PreTokenizerType(unittest.TestCase):
         for p in ("deepseek3", "deepseek-v3", "deepseek-llm", "deepseek41"):
             self.assertEqual(ST.pre_tokenizer_kind(p), "deepseek3", p)
 
+    def test_tekken_num3_groups_digits_from_the_right(self):
+        # Mistral 5 Nano (`tekken-num3`): digits in groups of three aligned to the right, letters and the rest as tekken.
+        self.assertEqual(ST.pre_tokenizer_kind("tekken-num3"), "tekken-num3")
+        t = ST.Tokenizer([chr(i) for i in range(32, 127)], [], None, "tekken-num3")
+        self.assertEqual(t._split("12345"), ["12", "345"])
+        self.assertEqual(t._split("1234567"), ["1", "234", "567"])
+        self.assertEqual(t._split("123"), ["123"])
+        self.assertEqual(t._split("x=1000000;"), ["x", "=", "1", "000", "000", ";"])
+        self.assertEqual(t._split("v2.10"), ["v", "2", ".", "10"])
+        self.assertTrue(t.ignore_merges)
+        # plain tekken keeps one digit per piece
+        self.assertEqual(ST.Tokenizer([chr(i) for i in range(32, 127)], [], None, "tekken")._split("12345"),
+                         ["1", "2", "3", "4", "5"])
+
     def test_qwen2_and_qwen35_differ_on_combining_marks(self):
         # The two rules are identical except `p{M}`: a combining mark groups with the letters under qwen35
         # and falls into the punctuation run under qwen2.  Pinning the difference is what keeps a future

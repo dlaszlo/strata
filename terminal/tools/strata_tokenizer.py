@@ -100,7 +100,7 @@ O200K_PATTERN = (
 )
 O200K_PRES = ("o200k", "o200k_base", "gpt-4o", "inkling", "inkling2")
 # Qwen4 (`tokenizer.ggml.pre = "qwen4"`) uses the qwen35 splitting rule with ignore_merges=true (llama.cpp src/llama-vocab.cpp).
-TEKKEN_PRES = ("tekken", "pixtral")
+TEKKEN_PRES = ("tekken", "pixtral", "tekken-num3")
 IGNORE_MERGES_PRES = O200K_PRES + TEKKEN_PRES + ("qwen4",)
 
 # Ported from llama.cpp's LLAMA_VOCAB_PRE_TYPE_TEKKEN. See UPSTREAM-COMET.md.
@@ -108,6 +108,16 @@ TEKKEN_PATTERN = (
     r"[^\r\n\p{L}\p{N}]?(?:(?=[\p{L}\p{M}])[^a-z])*(?:(?=[\p{L}\p{M}])[^A-Z])+"
     r"|[^\r\n\p{L}\p{N}]?(?:(?=[\p{L}\p{M}])[^a-z])+(?:(?=[\p{L}\p{M}])[^A-Z])*"
     r"|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+)
+
+# Mistral 5 Nano (`tekken-num3`, llama.cpp LLAMA_VOCAB_PRE_TYPE_TEKKEN_NUM3): the TEKKEN rule with numbers split into
+# groups of three digits aligned to the right ("12345" -> "12", "345"), transcribed from the reference's single
+# regex for that type with its capturing groups made non-capturing. Same flags as TEKKEN: ignore_merges, BOS added.
+TEKKEN_NUM3_PATTERN = (
+    r"[^\r\n\p{L}\p{N}]?(?:(?=[\p{L}\p{M}])[^a-z])*(?:(?=[\p{L}\p{M}])[^A-Z])+"
+    r"|[^\r\n\p{L}\p{N}]?(?:(?=[\p{L}\p{M}])[^a-z])+(?:(?=[\p{L}\p{M}])[^A-Z])*"
+    r"|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}"
+    r"| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
 )
 
 
@@ -172,6 +182,8 @@ def pre_tokenizer_kind(pre) -> str | None:
         return "qwen2"
     if p == "ling32":
         return "ling32"
+    if p == "tekken-num3":
+        return "tekken-num3"
     if p in TEKKEN_PRES:
         return "tekken"
     if p.startswith("deepseek") or p in DEEPSEEK3_PRES:
@@ -236,6 +248,9 @@ class Tokenizer:
             self._split = self._re.findall
         elif pre_tokenizer_kind(pre) == "qwen2":
             self._re = regex.compile(QWEN2_PATTERN)
+            self._split = self._re.findall
+        elif pre_tokenizer_kind(pre) == "tekken-num3":
+            self._re = regex.compile(TEKKEN_NUM3_PATTERN)
             self._split = self._re.findall
         elif pre_tokenizer_kind(pre) == "tekken":
             self._re = regex.compile(TEKKEN_PATTERN)
