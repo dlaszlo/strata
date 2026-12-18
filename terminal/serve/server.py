@@ -343,6 +343,8 @@ from serve import appendlog  # noqa: E402
 from serve.hy4_flash_pictures import Hy4FlashPictures
 from serve import runconfig  # noqa: E402
 from serve import comet_kind  # noqa: E402
+from serve import nano_kind  # noqa: E402
+from serve import nano_dialect  # noqa: E402
 from serve import expert_heat  # noqa: E402
 from serve import commit_limit  # noqa: E402
 from serve import oomd_pacer  # noqa: E402
@@ -1127,6 +1129,19 @@ class StrataEngine:
                                        exit_code=proc.returncode, detail=why)
             raise EngineDied(why + (f" (see {log})" if log else "") + note +
                              start_failure_hint(log, log_start) + tail)
+        ready_check = self.__dict__.get("ready_check")   # a kind's check of every fresh READY (Nano: its conversation key, serve/nano_kind.py), before
+        problem = ready_check(self) if ready_check is not None else None   # the engine is published and before restart() merges the old INFO
+        if problem:
+            try:
+                proc.kill()
+                proc.wait(timeout=5)
+                proc.stdin.close()
+                proc.stdout.close()
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            refused = EngineDied(problem)
+            refused.no_retry = True                     # the same program would say the same again: restart() does not try again
+            raise refused
         self.known_ctx = self.max_context   # survives a failed restart: requests keep their limit and restart it
         # (from PR #41, midhatn) a locally built engine can sit next to another release's BUILD.json: engines that
         # report their own version (INFO engine=, 0.1.8+) win, the manifest stays the fallback for older ones
@@ -1496,7 +1511,9 @@ class StrataEngine:
                 try:
                     self.__init__(*self.spawn)
                     break
-                except RuntimeError:
+                except RuntimeError as e:
+                    if getattr(e, "no_retry", False):
+                        raise
                     try:
                         self.proc.wait(timeout=60)
                     except (subprocess.TimeoutExpired, OSError):
@@ -4256,6 +4273,9 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True, dec
     if comet_kind.is_comet(cfg):
         selected("comet")
         return comet_kind.engine_args(cfg)
+    if nano_kind.is_nano(cfg):                   # Mistral 5 Nano on strata-nano (serve/nano_kind.py); the conversation key is added at start
+        selected("nano")
+        return nano_kind.engine_args(cfg)
     if qwen4_kind.is_strata_build(cfg) and not cfg.get(qwen4_kind.SPLIT_MARK):        # a .strata build runs on the standalone strata-q4-lite: its own, short flag list (an unknown flag is exit 2)
         selected("qwen4_strata")
         return qwen4_kind.strata_engine_args(cfg, exe, announce=announce)
@@ -4557,7 +4577,7 @@ def ordered_gpus(cfg: dict, scores=None, vrams=None, archs=None, *, report=None)
 
     if len(gl) < 2:
         return result(gl, "fewer_than_two_cards")
-    if comet_kind.is_comet(cfg):
+    if comet_kind.is_comet(cfg) or nano_kind.is_nano(cfg):
         return result(gl, "configured_order")
     if cfg.get("gpu_order") == "as_given" or gpu_roles_active(cfg):
         return result(gl, "configured_order")
@@ -4837,12 +4857,25 @@ def vision_env(cfg: dict, env: dict, archs: dict[int, str] | None = None) -> dic
 # ------------------------------------------------------------------------------------------------ core
 
 
+def format_for(svc, response_format, messages, kw: dict, with_tools: bool = False):
+    """structured.prepare_format, except for Nano: its schema goes to the template's [MODEL_SETTINGS] (kw["json_schema"]), as the
+    maker's library encodes it, in place of the instruction text the other models get (serve/nano_kind.py prepare_format)."""
+    if getattr(svc, "family", None) == "nano":
+        messages, validator, schema = nano_kind.prepare_format(response_format, messages, with_tools=with_tools)
+        if schema is not None:
+            kw["json_schema"] = schema
+        return messages, validator
+    return prepare_format(response_format, messages, with_tools=with_tools)
+
+
 def refuse_for_split(engine, req: dict) -> None:
     hy4_kind.refuse(engine, req)
     inkling_kind.refuse(engine, req)
     ling32_kind.refuse(engine, req)
     qwen4_kind.refuse(engine, req)
-    if getattr(engine, "comet_engine", False) is True:
+    if getattr(engine, "nano_engine", False) is True:
+        nano_kind.refuse(req)
+    elif getattr(engine, "comet_engine", False) is True:
         comet_kind.refuse(req)
     if not getattr(engine, "split_engine", False):
         return
@@ -5048,6 +5081,11 @@ class Service:
                 self.stop_ids = {int(eos)}
         if family == "qwen4":                                 # <|im_end|> 248046 and <|endoftext|> 248044 end a turn (serve/qwen4_dialect.py)
             self.stop_ids = set(self.stop_ids) | set(qwen4_dialect.EOS_IDS)
+        if family == "nano":                                  # Mistral 5 Nano (serve/nano_kind.py, nano_dialect.py): </s> alone ends a reply, its own reply parser and close token
+            self.stop_ids = nano_kind.stop_ids(self.tok)
+            self.think_end = nano_dialect.THINK_END
+            self.parser_cls = nano_dialect.NanoOutputParser
+            self._force_text = nano_dialect.force_text
         import serve.frontend as _frontend
         _frontend.use_family(family)
 
@@ -5904,7 +5942,7 @@ class Service:
 
     def set_shared(self, defaults) -> dict:
         """The Chat settings every client gets for what it leaves out; {} / None = clients use their own again."""
-        self.shared = clean_shared_defaults(defaults, hy4=self.hy4)
+        self.shared = clean_shared_defaults(defaults, hy4=self.hy4, nano=self.family == "nano")
         if self.shared_path:
             try:
                 if self.shared:
@@ -6225,6 +6263,9 @@ class Service:
             return self.template.render(messages, tools=tools, **ling32_dialect.template_kwargs(kwargs))
         if getattr(self, "family", None) == "qwen4":   # Qwen4-35B-A3B: its own levels (serve/qwen4_dialect.py); the history is at the request's level, no effort-end rewrite
             return self.template.render(messages, tools=tools, **qwen4_dialect.template_kwargs(kwargs))
+        if getattr(self, "family", None) == "nano":    # Mistral 5 Nano: low / high / max, the schema in [MODEL_SETTINGS], the template's own BOS (serve/nano_dialect.py)
+            return self.template.render(messages, tools=nano_dialect.template_tools(tools),
+                                        **nano_dialect.template_kwargs(kwargs, self.template.nano_specials))
         if self.inkling:                               # Inkling-2-Mini: the request's thinking level reaches the template; level 0 skips the thinking turn at the prompt boundary (#6612, #6620, #6627)
             tk = inkling_dialect.template_kwargs(kwargs)
             on = bool(tk["enable_thinking"])
@@ -6257,6 +6298,9 @@ class Service:
         the control tokens the template writes are control tokens.  `store=False` (a token count) reuses the kept
         prompts without adding or replacing one."""
         marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals)
+        if self.family == "nano":               # the schema in [MODEL_SETTINGS] is text too (keys and values)
+            kwargs, schema_marked = nano_dialect.mark_settings(kwargs, self.literals)
+            changed = changed or schema_marked
         observed = ACTIVE_REQUEST.get() if store else None
         if observed is None:
             prompt = self.render_prompt(marked, marked_tools, kwargs)
@@ -6639,6 +6683,11 @@ class Service:
                 kw = inkling_dialect.template_kwargs(kw)
             elif self.family == "qwen4":                      # (the template itself raises on medium / max and on a conflicting pair: render_prompt's rule)
                 kw = qwen4_dialect.template_kwargs(kw)
+            elif self.family == "nano":
+                kw, schema_marked = nano_dialect.mark_settings(kw, self.literals)
+                changed = changed or schema_marked
+                kw = nano_dialect.template_kwargs(kw, self.template.nano_specials)
+                marked_tools = nano_dialect.template_tools(marked_tools)
             text = self.template.render(marked, tools=marked_tools, **kw)
             cut = text.find(self.PREFIX_END)
             if cut >= 0:
@@ -6853,6 +6902,9 @@ class Service:
                     i for i, ty in enumerate(types)
                     if ty == 3 and i < len(toks) and toks[i] in inkling_dialect.ALL_CHANNEL_TAGS
                 }
+        elif self.family == "nano" and hasattr(parser, "feed_token"):   # Nano: only its control tokens are the reply's structure (serve/nano_dialect.py)
+            special = getattr(self.tok, "special_tokens", None) or {}
+            inkling_special_ids = {special[t] for t in parser.special_tags if t in special}
         detok, n, finish = Detokenizer(self.tok), 0, "length"
         run_tok, run_len, repeated = None, 0, False     # #606: the current run of one repeated token
         thinking_n = 0                                  # tokens written while thinking (Responses' reasoning_tokens)
@@ -7146,8 +7198,9 @@ class Service:
                                 if force:
                                     if any(ev.kind in ("tool_start", "tool_call") for ev in evs):
                                         force = None    # the model is writing a call of its own
-                                    elif parser.state == "content" and parser.clean and not detok.pending():
-                                        opens = True
+                                    elif parser.state == "content" and not getattr(parser, "reasoning_now", False) \
+                                            and parser.clean and not detok.pending():
+                                        opens = True    # (a dialect's reasoning, as Nano's [THINK], is no place for the call)
                                         break
                         except EngineNonFinite:
                             nonfinite = True
@@ -7368,6 +7421,8 @@ class Service:
                                 # Comet renders the answer immediately after </think>.
                                 closing = closing.rstrip("\n")
                             text = closing + opener + (force or "")
+                        elif self.family == "nano":
+                            text = force        # Nano's template writes [TOOL_CALLS] right after the answer, no blank line
                         else:
                             text = "\n" * (2 - (len(tail) - len(tail.rstrip("\n")))) + force
                         force = None
@@ -9260,7 +9315,7 @@ def make_handler(svc: Service):
             if tool_choice_of(req.get("tool_choice"))[0] == "none":   # as the Responses route: no tools are offered
                 tools = None
             force = svc.force_text(forced_call(req.get("tool_choice"), tools))      # a bad value is a 400 before anything is sent
-            messages, validator = prepare_format(req.get("response_format"), messages, with_tools=bool(tools))
+            messages, validator = format_for(svc, req.get("response_format"), messages, kw, with_tools=bool(tools))
             if validator is not None and req.get("strata_mcp"):
                 raise ValueError("structured response_format with MCP is not supported")
             svc.load()
@@ -9532,7 +9587,7 @@ def make_handler(svc: Service):
             except ValueError as e:
                 raise ResponsesError(str(e), "input") from None
             try:
-                messages, validator = prepare_format(responses_api.text_format(req), messages, with_tools=bool(tools))
+                messages, validator = format_for(svc, responses_api.text_format(req), messages, kw, with_tools=bool(tools))
             except ValueError as e:
                 raise ResponsesError(str(e).replace("response_format", "text.format"), "text.format") from None
             noted = svc.__dict__.setdefault("hosted_tools_noted", set())   # said once per tool, not per request
@@ -9884,6 +9939,13 @@ def start_engine_or_fallback(cfg: dict, exe: str, effort_end: list[str] | None, 
     if comet_kind.is_comet(cfg):
         return StrataEngine(exe, measured_engine_args(cfg, exe, measurement, "main", env), cwd=cfg.get("cwd"),
                             log=cfg.get("log"), env=env, lazy=lazy, comet=True, **observed)
+    if nano_kind.is_nano(cfg):                   # Comet's native pipe (READY / GEN / T / DONE), with the conversation key of serve/nano_kind.py
+        args = nano_kind.with_conversation_key(measured_engine_args(cfg, exe, measurement, "main", env), cfg, exe, env)
+        engine = StrataEngine(exe, args, cwd=cfg.get("cwd"), log=cfg.get("log"), env=env, lazy=lazy, comet=True, **observed)
+        engine.nano_engine = True
+        nano_kind.check_engine_key(engine)      # this start; every later one (a restart, a load after unload) in StrataEngine.__init__:
+        engine.ready_check = nano_kind.key_problem
+        return engine
     fb = cfg.get("split_fallback")
     extra = [*(effort_end or []), *loop_think_id_args(cfg, exe, tok)]
     try:
@@ -10428,7 +10490,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     if _ds:                                             # DeepSeek: this Strata no longer runs it; stop before the engine starts (retired.py)
         print(retired.server_line(_ds), flush=True)
         return 2
-    native_comet = a.engine == "strata" and comet_kind.is_comet(cfg)
+    native_nano = a.engine == "strata" and nano_kind.is_nano(cfg)
+    native_comet = (a.engine == "strata" and comet_kind.is_comet(cfg)) or native_nano   # a native pipe engine (Comet, Nano): tokenizer and template from its GGUF
     if a.config and a.engine == "strata" and not native_comet and not hy4_kind.is_hy4(cfg) and not inkling_kind.is_inkling(cfg) and not ling32_kind.is_ling32(cfg):     # (custom shape engines have no Flash-Next tuning knobs)
         cfg = apply_saved_tuning(cfg)
     if measurement is not None:
@@ -10514,12 +10577,13 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     tpath = Path(a.tokenizer)
     template = None
     if native_comet:
+        native_kind = nano_kind if native_nano else comet_kind
         try:
-            args = comet_kind.engine_args(cfg)
+            args = native_kind.engine_args(cfg)
             tpath = Path(cfg.get("cwd") or ".") / args[args.index("--model") + 1]
             if measurement is not None:
                 measurement.verify_inputs(["--model", str(tpath)], ".")
-            tok, template = comet_kind.load_assets(tpath)
+            tok, template = native_kind.load_assets(tpath)
             tcfg = {"pre": tok.pre, "special_ids": tok.special_ids}
         except (OSError, ValueError) as e:
             ap.error(str(e))
@@ -10582,6 +10646,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         if sampling_defaults:
             pretty = ", ".join(f"{k}={v}" for k, v in sampling_defaults.items())
             print(f"[strata] sampling defaults from the config: {pretty}", flush=True)
+        if a.lazy and nano_kind.is_nano(cfg):
+            sys.exit("[strata] Nano starts its engine at once (--lazy is not supported): the engine's conversation key is checked at start")
         lazy = a.lazy or cfg.get("lazy_load") is True
         if measurement is not None:
             measurement.normalized_config("vision_policy", cfg, lazy=lazy, sampling_defaults=sampling_defaults)
@@ -10638,7 +10704,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         if igpu_line:
             print(igpu_line, flush=True)
         if native_comet:
-            print(f"[strata] Comet CUDA devices (engine order): {env.get('CUDA_VISIBLE_DEVICES', 'driver default')}", flush=True)
+            print(f"[strata] {'Nano' if native_nano else 'Comet'} CUDA devices (engine order): {env.get('CUDA_VISIBLE_DEVICES', 'driver default')}", flush=True)
         elif not groups and layer_split_of(cfg):
             try:
                 split = layer_split_value(cfg)          # #644: before the (minutes-long) start
@@ -10709,7 +10775,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                   fit_max_tokens=a.fit_max_tokens or (not a.no_fit_max_tokens and cfg.get("fit_max_tokens") is not False),
                   **observed_launch)
     svc.launch_attestation = launch_attestation
-    if native_comet and cfg.get("comet_history") is True:
+    if native_nano and nano_kind.history_on(cfg):     # the reply's own token splits for prompts that send it back (serve/nano_kind.py NanoHistory)
+        svc.comet_history = nano_kind.NanoHistory(tok, engine.max_context)
+    elif native_comet and not native_nano and cfg.get("comet_history") is True:
         svc.comet_history = comet_kind.AssistantHistory(tok, engine.max_context)
     if cfg.get("arch") == "hy4-flash" and "--vision-shard" in cfg.get("args", []) and a.engine == "strata":
         svc.vision = Hy4FlashPictures(tmp_dir=Path(cfg["log"]).parent / "hy4-flash-pictures" if cfg.get("log") else None)
@@ -10718,7 +10786,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     svc.queue_timeout_s = float(queue_timeout) if queue_timeout is not None else None
     if a.engine == "strata":                            # the model card's sampling when nothing else is said (see MODEL_CARD_SAMPLING)
         svc.model_arch = cfg.get("arch") or "qwen4exp"
-        svc.set_family("comet" if native_comet else "hy4" if svc.hy4 else "inkling2" if svc.inkling else "ling32" if svc.ling32 else "hy4-flash" if svc.model_arch == "hy4-flash"
+        svc.set_family("nano" if native_nano else "comet" if native_comet else "hy4" if svc.hy4 else "inkling2" if svc.inkling else "ling32" if svc.ling32 else "hy4-flash" if svc.model_arch == "hy4-flash"
                        else "qwen4" if (qwen4_kind.is_qwen4(cfg) or getattr(svc.template, "_is_qwen4", False)) else None)
         if svc.hy4:
             svc._force_text = hy4_dialect.force_text
@@ -10791,7 +10859,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         cfg["reasoning_effort"] = qwen4_kind.effort_default(cfg)
     if cfg.get("reasoning_effort") is not None:         # #1641: the thinking level of requests that name none
         try:
-            svc.config_effort = clean_shared_defaults({"reasoning_effort": cfg["reasoning_effort"]}, hy4=hy4_kind.is_hy4(cfg), qwen4=qwen4_kind.is_qwen4(cfg), ling32=ling32_kind.is_ling32(cfg)).get("reasoning_effort")
+            svc.config_effort = clean_shared_defaults({"reasoning_effort": cfg["reasoning_effort"]}, hy4=hy4_kind.is_hy4(cfg), qwen4=qwen4_kind.is_qwen4(cfg), ling32=ling32_kind.is_ling32(cfg), nano=nano_kind.is_nano(cfg)).get("reasoning_effort")   # (ling32: max is a level; Nano: its own three)
         except ValueError as e:
             raise SystemExit(f"[strata] config {e}")
     line = thinking_level_line(svc.config_effort, svc.inkling, level_source)
@@ -10952,7 +11020,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         svc.config_path = a.config                      # #564: the web page's Settings view
     if a.config:                                        # the Chat settings shared with other apps, from last time
         svc.shared_path = str(Path(a.config).with_suffix("")) + ".shared-settings.json"
-        svc.shared = load_shared_settings(svc.shared_path, hy4=svc.hy4)   # #4933: one unknown key no longer clears the rest
+        svc.shared = load_shared_settings(svc.shared_path, hy4=svc.hy4, nano=svc.family == "nano")   # #4933: one unknown key no longer clears the rest
         if svc.shared:
             print("[strata] other apps use the Chat settings: " +
                   ", ".join(f"{k}={v}" for k, v in svc.shared.items()), flush=True)

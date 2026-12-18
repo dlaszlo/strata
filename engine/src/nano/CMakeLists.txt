@@ -25,6 +25,10 @@ if(STRATA_BUILD_TESTS)
   add_executable(nano-unit ../../tests/nano/unit.cpp)
   target_link_libraries(nano-unit PRIVATE nano-host)
   add_test(NAME nano-unit COMMAND nano-unit)
+  # step 10: the serve pipe (serve.hpp) against a fake session, before the forward pass exists
+  add_executable(nano-serve-proto ../../tests/nano/serve_proto.cpp)
+  target_link_libraries(nano-serve-proto PRIVATE nano-host)
+  add_test(NAME nano-serve-proto COMMAND nano-serve-proto)
 endif()
 
 # Step 4: the attention mixer's card kernels (attn.cu, -fmad=false: every fused multiply-add is written out) and its

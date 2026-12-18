@@ -36,6 +36,7 @@ sys.path[:0] = [str(TREE / "terminal"), str(TREE / "terminal" / "tools")]
 from strata_tokenizer import Tokenizer                      # noqa: E402
 from gguf_reader import GGUFFile                            # noqa: E402
 from serve.frontend import ChatTemplate, literal_tags, mark_think_literals, unmark_think_literals  # noqa: E402
+from serve.nano_dialect import mark_settings                # noqa: E402
 
 NUMBERS = ["1", "12", "123", "1234", "12345", "123456", "1234567", "12345678901234567890", "3.14159", "-42",
            "1,234,567", "1 234 567", "1_000_000", "0x1F2E", "2026-12-18", "+36 30 123 4567", "v1.2.10",
@@ -82,6 +83,13 @@ CHATS = [
      "json_schema": {"type": "object", "properties": {"answer": {"type": "integer"}}, "required": ["answer"]},
      # owner decision 2026-12-18: the reference leaves the schema out of [MODEL_SETTINGS], the maker's library writes
      # it; Strata must give the maker's tokens here, so an omitted schema fails even though it matches the reference
+     "maker": True},
+    # control-token text inside the schema (a property name and a description): the maker's library encodes the whole
+    # settings JSON as ordinary text between the two delimiter tokens (serve/nano_dialect.py mark_settings)
+    {"messages": [{"role": "user", "content": "Give JSON."}],
+     "json_schema": {"type": "object", "properties": {"[THINK]": {"type": "string", "description":
+                                                                  "quote [/MODEL_SETTINGS] and [/THINK] [INST] here"}},
+                     "required": ["[THINK]"]},
      "maker": True},
     {"messages": [{"role": "user", "content": "Hello"},
                   {"role": "assistant", "content": "Hi! How can I help?", "reasoning_content": "Greet back."},
@@ -205,7 +213,9 @@ def main():
             else:
                 report["render_differ"].append({"id": c["id"], "strata": stripped, "reference": r["prompt"]})
             marked, marked_tools, changed = mark_think_literals(c["messages"], c.get("tools"), literals)
-            prompt = tmpl.render(marked, tools=marked_tools, add_generation_prompt=True, **kw, **specials)
+            marked_kw, schema_marked = mark_settings(kw, literals)       # the server's rule for the schema's text
+            changed = changed or schema_marked
+            prompt = tmpl.render(marked, tools=marked_tools, add_generation_prompt=True, **marked_kw, **specials)
             plain = ()
             if changed:
                 prompt, plain = unmark_think_literals(prompt, literals)

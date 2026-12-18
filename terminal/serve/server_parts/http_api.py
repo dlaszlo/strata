@@ -333,7 +333,7 @@ SHARED_KEYS = ("reasoning_effort", "reasoning_budget_tokens", "temperature", "to
                "experimental_speed_projection")
 
 
-def load_shared_settings(path, warn=print, *, hy4: bool = False) -> dict:
+def load_shared_settings(path, warn=print, *, hy4: bool = False, nano: bool = False) -> dict:
     """The Chat settings kept next to a config between starts, read so that one bad key cannot erase the others.
 
     The strict reader below belongs to POST /settings, where a client is there to be told which key is wrong and can
@@ -358,13 +358,13 @@ def load_shared_settings(path, warn=print, *, hy4: bool = False) -> dict:
     out = {}
     for key, value in doc.items():
         try:
-            out.update(clean_shared_defaults({key: value}, hy4=hy4))
+            out.update(clean_shared_defaults({key: value}, hy4=hy4, nano=nano))
         except ValueError as e:
             warn(f"[strata] one Chat setting in {path} is skipped ({e}); the others still apply")
     return out
 
 
-def clean_shared_defaults(d, hy4: bool = False, qwen4: bool = False, ling32: bool = False) -> dict:
+def clean_shared_defaults(d, hy4: bool = False, qwen4: bool = False, ling32: bool = False, nano: bool = False) -> dict:
     """The Chat settings other apps get (POST /settings): only known keys, each checked; ValueError names a bad one."""
     if d is None:
         return {}
@@ -375,7 +375,13 @@ def clean_shared_defaults(d, hy4: bool = False, qwen4: bool = False, ling32: boo
         if value is None or value == "":
             continue
         number = isinstance(value, (int, float)) and not isinstance(value, bool)
-        if key == "reasoning_effort":
+        if key == "reasoning_effort" and nano:
+            from serve import nano_dialect                      # Mistral 5 Nano: its own three levels; every word the app's check accepts is put on one
+            try:
+                value = nano_dialect.normalize_effort(value)
+            except ValueError:
+                raise ValueError("reasoning_effort: none, off, low, medium, high, xhigh or max (Nano has low, high and max)") from None
+        elif key == "reasoning_effort":
             if value is False or (isinstance(value, str) and value.strip().lower() in ("off", "false", "disabled")):
                 value = "none"                                  # Off in the words a config or a client writes (the run-config check of the app accepts off): the one word the server keeps is none
             elif hy4 and value == "xhigh":
@@ -649,7 +655,7 @@ def check_request_sampling(req) -> None:
 
 
 # the API's model name per model family (the GGUF architecture, "arch" in the config) when the config names none
-FAMILY_MODEL_NAMES = {"qwen4exp": "qwen3.8-flash-next", "qwen35moe": "qwen3.6-35b-a3b", "hy4-flash": "hy4-flash", "qwen4exp_q4_lite": "qwen4-35b-a3b", "comet": "comet-60b-a12b"}
+FAMILY_MODEL_NAMES = {"qwen4exp": "qwen3.8-flash-next", "qwen35moe": "qwen3.6-35b-a3b", "hy4-flash": "hy4-flash", "qwen4exp_q4_lite": "qwen4-35b-a3b", "comet": "comet-60b-a12b", "nano": "mistral-5-nano"}
 
 
 # The sampling each model card recommends ("Best Practices"), used when neither the request, the Chat settings nor the
@@ -677,6 +683,9 @@ MODEL_CARD_SAMPLING["qwen4exp_q4_lite"] = {"thinking": {"temperature": 1.0, "top
 # engine keeps its own top_k 64 / top_p 1.0.  Before, a request that named nothing got the engine's temperature 0 (greedy), which can loop.
 MODEL_CARD_SAMPLING.update({arch: {"thinking": {"temperature": 1.0}, "instruct": {"temperature": 1.0}}
                             for arch in ("inkling2_loop", "inkling2", "inkling2_loop_text")})
+# Mistral 5 Nano (arch nano, serve/nano_kind.py MODEL_CARD_SAMPLING, which a test keeps equal to this): the maker's model card, the same at every reasoning level
+MODEL_CARD_SAMPLING["nano"] = {"thinking": {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005},
+                               "instruct": {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005}}
 
 
 # The card's penalties: a greedy request must not get them (see model_card_sampling)
