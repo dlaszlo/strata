@@ -46,7 +46,8 @@ struct CcHeader {
     uint8_t engram_sha[32];         // section 4 of the loaded Engram shard, or zero when off
     int32_t index_topk, tail_skip, det_mix, engram_on;
     uint64_t token_hash;
-    uint8_t pad[200];
+    int32_t dec_cold_gpu, dec_cold_reserved;  // STRATA_HY4_DEC_COLD_GPU as resolved (Runner::dc_on): decode cold experts on the card round differently
+    uint8_t pad[192];
 };
 static_assert(sizeof(CcHeader) == 512, "CcHeader is 512 bytes");
 

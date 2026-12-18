@@ -55,6 +55,7 @@ public:
         geom_.index_topk = r.index_on ? r.index_topk : 0;
         geom_.tail_skip = r.tail_skip;
         geom_.det_mix = r.det_mix;
+        geom_.dec_cold_gpu = r.dc_on ? 1 : 0;  // 0 in files written before the field (pad): those were all off
         if (!store_.init(dir, (uint64_t)bytes, geom_, r.max_ctx)) return false;
 
         HCK(hipHostMalloc((void**)&stg_, STG, hipHostMallocDefault));
