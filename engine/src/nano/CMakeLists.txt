@@ -27,6 +27,13 @@ if(STRATA_BUILD_TESTS)
   add_test(NAME nano-unit COMMAND nano-unit)
 endif()
 
+# Step 4: the attention mixer's card kernels (attn.cu, -fmad=false: every fused multiply-add is written out).
+if(STRATA_ENABLE_CUDA)
+  add_library(nano-attn STATIC attn.cu)
+  target_link_libraries(nano-attn PUBLIC nano-host CUDA::cudart)
+  set_source_files_properties(attn.cu PROPERTIES COMPILE_OPTIONS "-fmad=false")
+endif()
+
 # Tests against the reference ("oracle"): they link the reference's own CPU library. Both locations are parameters
 # (the reference source and its build folder); the binaries keep RUNPATH $ORIGIN and are run with LD_LIBRARY_PATH
 # naming the reference's library folder.
