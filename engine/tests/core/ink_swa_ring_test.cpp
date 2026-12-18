@@ -13,6 +13,14 @@ static void expect(bool ok, const char* what) {
 }
 
 int main() {
+    using strata::core::ink_ls_peer_rows;
+    expect(ink_ls_peer_rows(2048, 512, 1, 2, 32) == 512, "one pass on the coda card");
+    expect(ink_ls_peer_rows(2048, 513, 1, 2, 32) == 544, "room for padded kernels");
+    expect(ink_ls_peer_rows(2048, 16, 1, 2, 32) == 32, "tree verification still fits");
+    expect(ink_ls_peer_rows(2048, 0, 1, 2, 32) == 2048, "default unchanged");
+    expect(ink_ls_peer_rows(512, 2048, 1, 2, 32) == 512, "short chunk");
+    expect(ink_ls_peer_rows(2048, 512, 2, 2, 32) == 2048, "multi-slot unchanged");
+    expect(ink_ls_peer_rows(2048, 512, 1, 3, 32) == 2048, "multi-peer unchanged");
     constexpr int kWin = 1024;
     // the reference check finds the reported case: ring of 16+ slots (window + 32), a 64-token pass at 1024
     expect(!ink_swa_pass_keeps_window(kWin + 32, kWin, 1024, 64), "window + 32 ring, 64-token pass at 1024 must lose keys");
