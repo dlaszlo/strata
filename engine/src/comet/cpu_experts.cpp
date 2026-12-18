@@ -119,9 +119,12 @@ inline __m256i add_scaled(__m256i sum, __m256i pairs, __m256i scales, int idx) {
 #endif
 }
 
-inline float up_dot(const Byte* row, const LatentBlock* y) {
-    __m256 acc = _mm256_setzero_ps();
-    __m128 mins = _mm_setzero_ps();
+// Decode each Q4_K block once for one or two tokens assigned to the
+// same expert. Keep separate FMA chains and the scalar reduction tree.
+template<int N>
+inline void up_dots(const Byte* row, const LatentBlock* const (&y)[N], float (&out)[N]) {
+    __m256 acc[N]{};
+    __m128 mins[N]{};
     const auto mask = _mm256_set1_epi8(15);
     for (int b = 0; b < width / 256; ++b, row += 144) {
         // Q4_K stores eight 6-bit scales and eight 6-bit minima in 12 bytes.
@@ -132,21 +135,34 @@ inline float up_dot(const Byte* row, const LatentBlock* y) {
         };
         const auto scales = _mm256_broadcastsi128_si256(_mm_cvtepu8_epi16(unpack(u[0], u[2])));
         const auto m = _mm_cvtepu8_epi16(unpack(u[1], u[2] >> 4));
-        const auto sums = _mm_loadu_si128(reinterpret_cast<const __m128i*>(y[b].sums));
-        mins = _mm_fmadd_ps(_mm_set1_ps(-y[b].scale * half(row + 2)),
-                            _mm_cvtepi32_ps(_mm_madd_epi16(m, sums)), mins);
-
-        __m256i sum = _mm256_setzero_si256();
+        const float minimum = half(row + 2);
+        for (int k = 0; k < N; ++k) {
+            const auto sums = _mm_loadu_si128(reinterpret_cast<const __m128i*>(y[k][b].sums));
+            mins[k] = _mm_fmadd_ps(_mm_set1_ps(-y[k][b].scale * minimum),
+                                   _mm_cvtepi32_ps(_mm_madd_epi16(m, sums)), mins[k]);
+        }
+        __m256i sum[N]{};
         for (int j = 0; j < 4; ++j) {
             const auto v = load(row + 16 + 32*j);
             const auto lo = _mm256_and_si256(v, mask);
             const auto hi = _mm256_and_si256(_mm256_srli_epi16(v, 4), mask);
-            sum = add_scaled(sum, _mm256_maddubs_epi16(lo, y[b].q[2*j]), scales, 2*j);
-            sum = add_scaled(sum, _mm256_maddubs_epi16(hi, y[b].q[2*j+1]), scales, 2*j+1);
+            for (int k = 0; k < N; ++k) {
+                sum[k] = add_scaled(sum[k], _mm256_maddubs_epi16(lo, y[k][b].q[2*j]), scales, 2*j);
+                sum[k] = add_scaled(sum[k], _mm256_maddubs_epi16(hi, y[k][b].q[2*j+1]), scales, 2*j+1);
+            }
         }
-        acc = _mm256_fmadd_ps(_mm256_set1_ps(y[b].scale * half(row)), _mm256_cvtepi32_ps(sum), acc);
+        const float factor = half(row);
+        for (int k = 0; k < N; ++k)
+            acc[k] = _mm256_fmadd_ps(_mm256_set1_ps(y[k][b].scale * factor), _mm256_cvtepi32_ps(sum[k]), acc[k]);
     }
-    return sum8(acc) + sum4(mins);
+    for (int k = 0; k < N; ++k) out[k] = sum8(acc[k]) + sum4(mins[k]);
+}
+
+inline float up_dot(const Byte* row, const LatentBlock* y) {
+    const LatentBlock* input[] = {y};
+    float out[1];
+    up_dots(row, input, out);
+    return out[0];
 }
 
 inline __m256i unpack_q5(const Byte* p) {
@@ -550,7 +566,7 @@ void cpu_experts(const void* up, const void* down, int down_type, const float* l
 }
 
 void cpu_experts_batch(const void* up, const void* down, int down_type, const float* latent,
-                       const int* ids, int tokens, float* outputs, SparseDown* cache) {
+                       const int* ids, int tokens, float* outputs, SparseDown* cache, bool paired_up) {
     if (tokens < 1 || tokens > max_expert_tokens || (down_type != q5_0 && down_type != q8_0) ||
         !up || !down || !latent || !ids || !outputs)
         throw std::invalid_argument("invalid Comet CPU expert tile");
@@ -608,7 +624,17 @@ void cpu_experts_batch(const void* up, const void* down, int down_type, const fl
             // Reuse each 576-byte Q4_K row in L1 before advancing through
             // the matrix. Each token keeps its own exact reduction order.
             for (int i = 0; i < 32; ++i, p += up_stride) {
-                for (int k = 0; k < g.count; ++k) {
+                int k = 0;
+                if (paired_up) for (; k+1 < g.count; k += 2) {
+                    const LatentBlock* input[] = {inputs[g.slot[k] / selected], inputs[g.slot[k+1] / selected]};
+                    float out[2];
+                    up_dots(p, input, out);
+                    for (int j = 0; j < 2; ++j) {
+                        const float a = std::max(0.f, out[j]);
+                        values[k+j][i] = a*a;
+                    }
+                }
+                for (; k < g.count; ++k) {
                     const float a = std::max(0.f, up_dot(p, inputs[g.slot[k] / selected]));
                     values[k][i] = a*a;
                 }

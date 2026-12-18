@@ -33,7 +33,7 @@ struct Arena {
 
 struct Options {
     static constexpr int max_replay_depth=8;
-    bool mtp_replay=false, expert_batch=false;
+    bool mtp_replay=false, expert_batch=false, paired_up=false;
     bool server=false, time_decode=false, hold=false, auto_depth=false;
     std::string model, trace, routes, profile;
     PromptOptions prompt;
@@ -73,6 +73,7 @@ struct Options {
             else if (key=="--kv-lend") kv_lend=number(val);
             else if (key=="--mtp") mtp=number(val);
             else if (key=="--share-expert-work") prompt.share_expert_work=toggle();
+            else if (key=="--paired-up") paired_up=toggle();
             else if (key=="--expert-batch") expert_batch=toggle();
             else if (key=="--mtp-replay") mtp_replay=toggle();
             else if (key=="--mtp-auto") auto_depth=toggle();
@@ -320,7 +321,7 @@ struct Engine {
             relu_squared<<<21,256>>>(tmp);
             project(b.shared_down,tmp,shared+4096*t);
         }
-        placement->run_batch(i,n,latent.data(),ids.data(),rows.data());
+        placement->run_batch(i,n,latent.data(),ids.data(),rows.data(),opts.paired_up);
         check(cudaMemcpy(raw,rows.data(),size_t(n)*22*1024*4,cudaMemcpyHostToDevice));
         for (int t=0;t<n;t++) {
             load_row(t);

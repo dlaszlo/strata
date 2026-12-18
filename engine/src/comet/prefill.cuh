@@ -121,7 +121,7 @@ struct PromptBatch {
         project(b.shared_down,n,tmp,mixed);
         timing.boundary(PromptTiming::Experts);
         if (compact) {
-            e.placement->run_batch(i,n,e.latent.data(),ids.data(),e.rows.data());
+            e.placement->run_batch(i,n,e.latent.data(),ids.data(),e.rows.data(),e.opts.paired_up);
             ensure(cudaMemcpy(raw,e.rows.data(),size_t(n)*22*1024*sizeof(float),cudaMemcpyHostToDevice));
         } else {
             e.placement->run_prompt(i,n,routing->latent,stride,ids.data(),raw);

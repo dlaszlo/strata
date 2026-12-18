@@ -36,9 +36,10 @@ private:
     struct Impl;
     std::unique_ptr<Impl> impl;
     friend void cpu_experts_batch(const void*, const void*, int, const float*,
-                                  const int*, int, float*, SparseDown*);
+                                  const int*, int, float*, SparseDown*, bool);
 };
 void cpu_experts_batch(const void* up, const void* down, int down_type, const float* latent,
-                       const int* ids, int tokens, float* outputs, SparseDown* cache = nullptr);
+                       const int* ids, int tokens, float* outputs, SparseDown* cache = nullptr,
+                       bool paired_up = false);
 
 } // namespace strata::comet

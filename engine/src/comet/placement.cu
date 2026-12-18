@@ -711,7 +711,7 @@ struct Placement::Impl {
         stats.adapt_ms+=std::chrono::duration<double,std::milli>(Clock::now()-start).count();
     }
 
-    void run(int block, int tokens, const float* latent, const int* ids, float* outputs) {
+    void run(int block, int tokens, const float* latent, const int* ids, float* outputs, bool paired_up=false) {
         Restore restore;
         if (block < 0 || block >= layers || !model.blocks[block].up.host || !latent || !ids || !outputs ||
             tokens < 1 || tokens > max_expert_tokens)
@@ -756,7 +756,7 @@ struct Placement::Impl {
                             cpu.count == selected ? outputs : cpu_rows);
                 if (cpu.count != selected) cpu.scatter(cpu_rows, outputs);
             } else if (picks[host]) {
-                cpu_experts_batch(b.up.host, b.down.host, b.down.type, latent, tile_ids, tokens, outputs, &sparse);
+                cpu_experts_batch(b.up.host, b.down.host, b.down.type, latent, tile_ids, tokens, outputs, &sparse, paired_up);
             }
             for (int d = 0; d < host; ++d)
                 if (picks[d]) cards[d].finish(batches[d], tokens, outputs);
@@ -840,9 +840,9 @@ void Placement::run(int block, const float* latent, const int* ids, float* outpu
     require_restored();
     impl_->run(block, 1, latent, ids, outputs);
 }
-void Placement::run_batch(int block, int count, const float* latent, const int* ids, float* outputs) {
+void Placement::run_batch(int block, int count, const float* latent, const int* ids, float* outputs, bool paired_up) {
     require_restored();
-    impl_->run(block, count, latent, ids, outputs);
+    impl_->run(block, count, latent, ids, outputs, paired_up);
 }
 
 } // namespace strata::comet

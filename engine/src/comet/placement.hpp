@@ -55,7 +55,7 @@ public:
     void run(int block, const float* latent, const int* ids, float* outputs);
     // 1..16 tokens. Per token the layout matches run(). Each token counts
     // as one call in stats, including when several use the same expert.
-    void run_batch(int block, int count, const float* latent, const int* ids, float* outputs);
+    void run_batch(int block, int count, const float* latent, const int* ids, float* outputs, bool paired_up = false);
     // Contiguous host IDs in token order. Latent inputs and unweighted
     // output rows stay on device 0, ordered on its default stream.
     void run_prompt(int block, int tokens, const float* latent, int stride,
