@@ -906,6 +906,13 @@ public:
                 runner_->ls_pack = true;
                 std::fprintf(stderr, "[InkCUDA] STRATA_INK_LS_PACK=1: layer-split hand-off sends only what the receiving card lacks, packed into one transfer each way\n");
             }
+            if (const char* lpp = std::getenv("STRATA_INK_LS_PF_PIPE"); model_.ls_active && lpp && std::atoi(lpp) > 0) {
+                // opt-in, off by default: a prompt chunk longer than N tokens on a two-stage split runs as micro-chunks of N tokens, the last card's part of one
+                // overlapping the first card's part of the next (ink_runner.cuh, forward_ls_pipe). Every micro-chunk is computed as a chunk of N tokens is, so the
+                // output equals that of --chunk N; it pays off with a --chunk of several N.
+                runner_->ls_pf_pipe = std::max(16, std::atoi(lpp));
+                std::fprintf(stderr, "[InkCUDA] STRATA_INK_LS_PF_PIPE=%d: prompt chunks on the layer split run as pipelined micro-chunks of %d tokens\n", runner_->ls_pf_pipe, runner_->ls_pf_pipe);
+            }
             if (const char* lt = std::getenv("STRATA_INK_LS_TC"); model_.ls_active && lt && lt[0] == '1') {
                 // opt-in, off by default: the tensor-core attention's default rule (FP8 K/V of 65,536+ positions, one-token step, one slot, no drafter) also on a
                 // layer split. Every stage's card must be sm_80+ (the rule checks the first card only). All stages use the first card's key-slice count, so a
