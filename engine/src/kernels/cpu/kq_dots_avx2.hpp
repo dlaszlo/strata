@@ -5,11 +5,13 @@
 //   Q4_K x Q8_K   dot_kernel(Type::Q4_K, Arith::Avx2, Isa::Avx2)->fn
 //   Q5_1 x Q8_1   dot_kernel(Type::Q5_1, Arith::Avx2, Isa::Avx2)->fn
 //   Q8_0 x Q8_0   dot_kernel(Type::Q8_0, Arith::Avx2, Isa::Avx2)->fn
+//   Q5_K x Q8_K   dot_kernel(Type::Q5_K, Arith::Avx2, Isa::Avx2)->fn   (kq_dots_k56_avx2.cpp)
+//   Q6_K x Q8_K   dot_kernel(Type::Q6_K, Arith::Avx2, Isa::Avx2)->fn   (kq_dots_k56_avx2.cpp)
 // whatever nt and however the tokens are grouped inside.  Compiled with AVX2 + FMA + F16C (MSVC /arch:AVX2).
 #pragma once
 
 #define GGML_COMMON_DECL_CPP
-#include "ggml-common.h"   // the forwarder to strata-quant-common.h: block_q4_K, block_q5_1, block_q8_0, block_q8_K, block_q8_1
+#include "ggml-common.h"   // the forwarder to strata-quant-common.h: block_q4_K, block_q5_K, block_q6_K, block_q5_1, block_q8_0, block_q8_K, block_q8_1
 
 namespace strata::kernels::cpu::kqd {
 
@@ -21,5 +23,11 @@ void q5_1_dot_nt(const block_q5_1* x, int nb, const void* const* act, int nt, fl
 
 /// x = one row of nb Q8_0 blocks; act[t] = a row of nb Q8_0 blocks; nt >= 1; res[0..nt).
 void q8_0_dot_nt(const block_q8_0* x, int nb, const void* const* act, int nt, float* res);
+
+/// x = one row of nb Q5_K blocks; act[t] (t < nt, 1 <= nt <= 8) = a row of nb Q8_K blocks; res[0..nt).  The bits of
+/// dot_kernel(Type::Q5_K, Arith::Avx2, Isa::Avx2)->fn per token (kq_dots_k56_avx2.cpp, compiled with that kernel's options).
+void q5k_dot(const block_q5_K* x, int nb, const void* const* act, int nt, float* res);
+/// The same for Q6_K rows: the bits of dot_kernel(Type::Q6_K, Arith::Avx2, Isa::Avx2)->fn per token.
+void q6k_dot(const block_q6_K* x, int nb, const void* const* act, int nt, float* res);
 
 }  // namespace strata::kernels::cpu::kqd
