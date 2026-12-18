@@ -4,6 +4,7 @@
 #include "../../src/comet/cuda_experts.cuh"
 
 #include "../../src/comet/prompt_experts.cuh"
+#include "../../src/comet/draft_top.cuh"
 #include <cmath>
 #include <algorithm>
 #include <cstdio>
@@ -91,6 +92,40 @@ bool tensor_groups(int type,const std::vector<Byte>& up,const std::vector<Byte>&
     return worst<0.02; // kernel smoke threshold only, never a quality verdict
 }
 
+bool draft_maxima() {
+    namespace top = strata::comet::draft_top;
+    std::vector<unsigned> scores(top::vocab, 0xbf800000u);
+    Device<unsigned> gpu(scores.size());
+    Device<top::Key> scratch(top::blocks+1);
+    auto test = [&](int expected) {
+        check(cudaMemcpy(gpu.p, scores.data(), scores.size()*sizeof(unsigned), cudaMemcpyHostToDevice));
+        top::Key result;
+        auto* p = top::launch(reinterpret_cast<const float*>(gpu.p), scratch.p);
+        check(cudaGetLastError());
+        check(cudaMemcpy(&result, p, sizeof(result), cudaMemcpyDeviceToHost));
+        return top::token(result) == expected;
+    };
+    if (!test(0)) return false;
+    scores.back() = 0x80000001u;
+    if (!test(top::vocab-1)) return false;
+    scores[255] = 0x80000000u;
+    scores[256] = 0;
+    if (!test(255)) return false;
+    scores[29] = 0x7fc00000u;
+    scores[319] = 1;
+    scores.back() = 1;
+    if (!test(319)) return false;
+    scores[0] = 0x7fc00000u;
+    if (!test(-1)) return false;
+    scores[0] = 0;
+    scores.back() = 0x7f800000u;
+    if (!test(-1)) return false;
+    std::fill(scores.begin(), scores.end(), 0xff800000u);
+    if (!test(-1)) return false;
+    std::puts("draft argmax ties, subnormals and nonfinite scores passed");
+    return true;
+}
+
 bool compare(int type) {
     std::mt19937 random(123);
     const auto up = weights(144, random);
@@ -165,5 +200,5 @@ bool compare(int type) {
 } // namespace
 
 int main() {
-    return compare(6) && compare(8) ? 0 : 1;
+    return draft_maxima() && compare(6) && compare(8) ? 0 : 1;
 }

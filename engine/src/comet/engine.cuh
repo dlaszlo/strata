@@ -5,6 +5,7 @@
 #include "placement.hpp"
 #include "moe.cuh"
 #include "mtp.cuh"
+#include "draft_top.cuh"
 #include "prefill.cuh"
 #include "readahead.hpp"
 #include <fstream>
@@ -33,7 +34,7 @@ struct Arena {
 
 struct Options {
     static constexpr int max_replay_depth=8;
-    bool mtp_replay=false, expert_batch=false, paired_up=false;
+    bool mtp_replay=false, expert_batch=false, paired_up=false, draft_argmax=false;
     bool server=false, time_decode=false, hold=false, auto_depth=false;
     std::string model, trace, routes, profile;
     PromptOptions prompt;
@@ -73,6 +74,7 @@ struct Options {
             else if (key=="--kv-lend") kv_lend=number(val);
             else if (key=="--mtp") mtp=number(val);
             else if (key=="--share-expert-work") prompt.share_expert_work=toggle();
+            else if (key=="--draft-argmax") draft_argmax=toggle();
             else if (key=="--paired-up") paired_up=toggle();
             else if (key=="--expert-batch") expert_batch=toggle();
             else if (key=="--mtp-replay") mtp_replay=toggle();
@@ -406,6 +408,15 @@ struct Engine {
         moe(88,1);
         head_norm<<<1,1024>>>(x,b.final_norm.device,chain);
         project(model.head,chain,scores);
+        if (opts.draft_argmax) {
+            draft_top::Key top;
+            const auto* result=draft_top::launch(scores,scratch);
+            check(cudaGetLastError());
+            check(cudaMemcpy(&top,result,sizeof(top),cudaMemcpyDeviceToHost));
+            const int id=draft_top::token(top);
+            if (id<0) throw std::runtime_error("nonfinite MTP logits");
+            return id;
+        }
         check(cudaMemcpy(logits.data(),scores,131072*4,cudaMemcpyDeviceToHost));
         auto top=std::max_element(logits.begin(),logits.begin()+131072);
         if (!std::isfinite(*top)) throw std::runtime_error("nonfinite MTP logits");
@@ -580,7 +591,7 @@ struct Engine {
         const int requested=opts.auto_depth ? draft_window.choose(opts.mtp,accepted,proposed) : opts.mtp;
         const int depth=std::min({requested,remaining-1,opts.ctx-pos-1});
         if (opts.mtp && depth<=0) draft(token,pos,previous,false);
-        // Both proposal and target evaluation already read logits back.
+        // Proposal and target evaluation both return results to the host.
         // Measure wall time at those boundaries without adding GPU fences.
         auto start=Clock::time_point{};
         uint64_t host=0;
