@@ -658,6 +658,19 @@ class ExpertUseTest(unittest.TestCase):
             dict(executor="gpu", source="vram", assignments=1),
         ])
 
+    def test_inkling_split_residency_follows_stage_not_device(self):
+        for stage in (0, 1):
+            header, events, trailer = self.capture()
+            header["tiers"].append(dict(id="gpu1", kind="card"))
+            route_event = next(e for _, e in events if e["type"] == "route")
+            route_event.update(stage=stage, device=1 - stage)
+            replay = Replay(Trace(header, events, trailer), "engine", 1, capture=True, verify=False)
+            if stage == 0:
+                replay.run()
+            else:
+                with self.assertRaisesRegex(ValueError, "wrong Inkling stage"):
+                    replay.run()
+
     def test_counter_only_completeness_without_replay(self):
         bundle = self.capture("counters")
         self.assertEqual(check_expert_use(*bundle)["full_rows"], 2)
