@@ -746,7 +746,119 @@ __global__ void __launch_bounds__(kChunkCells) k_attn_part8g(const float* q, con
         }
     }
 }
-/// The launch of k_attn_part8g for the model's G (false: no instance for it, the caller runs k_attn_part8).
+/// k_attn_part8g for up to R consecutive query rows of one session as well (a verify window's tokens): each thread's
+/// K row is read once for the R rows and their G heads, the V columns once for all of them.  A row sees the cells below
+/// its own position, so each row keeps its own bounds: its scores past them are -inf as there, its V sum runs over its
+/// own n cells, and a row whose chunk starts past its position writes nothing - so every (row, head, chunk) value is
+/// still k_attn_part8's, bit for bit (each product sum over i = 0..255 in order, the same reduction trees, the V sum
+/// over k in order).  Grid: chunks x ceil(nt / R) * HKV.  One session only: the rows of a batch of sessions read
+/// different caches and take k_attn_part8g.  Shared memory: the queries and the probabilities, 48 KiB at G 8, R 3;
+/// the reductions' scratch reuses the queries' room once every product is done.
+template <int G, int R>
+__global__ void __launch_bounds__(kChunkCells) k_attn_part8gr(const float* q, const int8_t* kc, const int8_t* vc,
+                                                              const float* ksc, const float* vsc, const int32_t* pos0,
+                                                              int t0, int nt, int H, int HKV, int ctx, float scale,
+                                                              int n_chunk, float* pacc, float* pm, float* pl) {
+    constexpr int HD = 256;
+    static_assert(R * G * HD >= kThreads, "the reductions' scratch lives in the queries' room");
+    __shared__ float qs[R][G][HD], sc[R][G][kChunkCells];
+    const int c = blockIdx.x, rg = blockIdx.y / HKV, kvh = blockIdx.y % HKV, h0 = kvh * G;
+    const int r0 = rg * R, nr = min(R, nt - r0);   // rows t0 + r0 .. t0 + r0 + nr - 1
+    const int p0 = c * kChunkCells;
+    const int pos_first = *pos0 + t0 + r0;          // row r sees npos = pos_first + r + 1 cells
+    if (p0 >= pos_first + nr) return;               // past every row's cells (the last row sees the most)
+    const int j = threadIdx.x;
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+        if (r < nr)
+#pragma unroll
+            for (int g = 0; g < G; ++g) qs[r][g][j] = q[((size_t) (t0 + r0 + r) * H + h0 + g) * HD + j];
+    __syncthreads();
+    const int p = p0 + j;
+    float a[R][G];
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int g = 0; g < G; ++g) a[r][g] = 0.f;
+    float ks = 0.f;
+    if (p < pos_first + nr) {
+        const int8_t* kp = kc + ((size_t) kvh * ctx + p) * HD;
+        const bool al = (reinterpret_cast<uintptr_t>(kp) & 15) == 0;
+        for (int u = 0; u < HD / 16; ++u) {
+            int w[4];
+            if (al) {
+                const int4 v4 = reinterpret_cast<const int4*>(kp)[u];
+                w[0] = v4.x;
+                w[1] = v4.y;
+                w[2] = v4.z;
+                w[3] = v4.w;
+            } else {
+#pragma unroll
+                for (int z = 0; z < 4; ++z) {
+                    const int8_t* b = kp + 16 * u + 4 * z;
+                    w[z] = (int) (uint8_t) b[0] | ((int) (uint8_t) b[1] << 8) | ((int) (uint8_t) b[2] << 16) |
+                           ((int) (uint8_t) b[3] << 24);
+                }
+            }
+#pragma unroll
+            for (int e = 0; e < 16; ++e) {
+                const float kf = (float) (int8_t) (w[e >> 2] >> (8 * (e & 3)));   // byte 16u + e as stored
+                const int i = 16 * u + e;
+#pragma unroll
+                for (int r = 0; r < R; ++r)
+#pragma unroll
+                    for (int g = 0; g < G; ++g) a[r][g] += qs[r][g][i] * kf;
+            }
+        }
+        ks = ksc[(size_t) kvh * ctx + p];
+    }
+    __syncthreads();                                // every product done: the queries' room is the scratch now
+    float* sh = &qs[0][0][0];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const int npos = pos_first + r + 1;
+        if (r >= nr || p0 >= npos) continue;        // as k_attn_part8's early return for this row (block-uniform)
+#pragma unroll
+        for (int g = 0; g < G; ++g) {
+            const float sv = p < npos ? a[r][g] * ks * scale : -INFINITY;
+            const float m = block_max(sv, sh);
+            const float e = p < npos ? expf(sv - m) : 0.f;
+            sc[r][g][j] = e;
+            const float l = block_sum(e, sh);
+            if (j == 0) {
+                const size_t o = ((size_t) (r0 + r) * H + h0 + g) * n_chunk + c;
+                pm[o] = m;
+                pl[o] = l;
+            }
+        }
+    }
+    __syncthreads();
+    float acc[R][G];
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int g = 0; g < G; ++g) acc[r][g] = 0.f;
+    const int n_last = min(kChunkCells, pos_first + nr - p0);
+    const int8_t* vp = vc + ((size_t) kvh * ctx + p0) * HD + j;
+    const float* vs = vsc + (size_t) kvh * ctx + p0;
+    for (int k = 0; k < n_last; ++k) {
+        const float vv = (float) vp[(size_t) k * HD];
+        const float sk = vs[k];
+#pragma unroll
+        for (int r = 0; r < R; ++r)
+            if (r < nr && k < pos_first + r + 1 - p0)   // row r's own n cells, in the same order
+#pragma unroll
+                for (int g = 0; g < G; ++g) acc[r][g] += sc[r][g][k] * sk * vv;
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        if (r >= nr || p0 >= pos_first + r + 1) continue;
+#pragma unroll
+        for (int g = 0; g < G; ++g) pacc[(((size_t) (r0 + r) * H + h0 + g) * n_chunk + c) * HD + j] = acc[r][g];
+    }
+}
+/// The launch of k_attn_part8g for the model's G (false: no instance for it, the caller runs k_attn_part8); several rows
+/// of one session go to k_attn_part8gr (STRATA_Q36_ATTN_ROWS=0 keeps one row per block).
 inline bool attn_part8_grouped(int nc, int nt, const float* q, const int8_t* kc, const int8_t* vc, const float* ksc,
                                const float* vsc, const int32_t* pos0, int t0, int H, int HKV, int ctx, float scale,
                                int n_chunk, float* pacc, float* pm, float* pl, RowSel rs, cudaStream_t st) {
@@ -754,7 +866,18 @@ inline bool attn_part8_grouped(int nc, int nt, const float* q, const int8_t* kc,
         const char* v = std::getenv("STRATA_Q36_ATTN_PER_HEAD");
         return v != nullptr && std::atoi(v) != 0;
     }();
+    static const bool rows_on = [] {
+        const char* v = std::getenv("STRATA_Q36_ATTN_ROWS");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
     if (per_head || HKV <= 0 || H % HKV != 0) return false;
+    if (rows_on && nt > 1 && rs.kc == nullptr && rs.cell == nullptr && H / HKV == 8) {
+        constexpr int R = 3;   // a verify window of MTP 2 in one block
+        const dim3 grid((unsigned) nc, (unsigned) (((nt + R - 1) / R) * HKV));
+        k_attn_part8gr<8, R><<<grid, kChunkCells, 0, st>>>(q, kc, vc, ksc, vsc, pos0, t0, nt, H, HKV, ctx, scale,
+                                                           n_chunk, pacc, pm, pl);
+        return true;
+    }
     const dim3 grid((unsigned) nc, (unsigned) (nt * HKV));
     switch (H / HKV) {
     case 4:
