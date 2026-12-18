@@ -13,6 +13,14 @@
 
 namespace strata::core {
 
+// A two-stage, one-slot prompt visits the peer one pass at a time. Leave
+// room for tree verification and the kernels that round rows up to a warp.
+inline int ink_ls_peer_rows(int batch, int pass, int slots, int stages, int tree) {
+    if (slots != 1 || stages != 2 || pass <= 0 || pass >= batch) return batch;
+    const int rows = std::max(pass, tree);
+    return std::min<long long>(batch, (rows + 31LL) & ~31LL);
+}
+
 // the most tokens one prompt pass may write into a window ring of cap slots (window win), never more than max_batch and at least 1
 inline int ink_swa_pass_rows(int cap, int win, int max_batch) {
     return std::max(1, std::min(max_batch, cap - win));

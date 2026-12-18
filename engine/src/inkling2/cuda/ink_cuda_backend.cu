@@ -917,10 +917,9 @@ public:
             }
             if (const char* lpp = std::getenv("STRATA_INK_LS_PF_PIPE"); model_.ls_active && lpp && std::atoi(lpp) > 0) {
                 // opt-in, off by default: a prompt chunk longer than N tokens on a two-stage split runs as micro-chunks of N tokens, the last card's part of one
-                // overlapping the first card's part of the next (ink_runner.cuh, forward_ls_pipe). Every micro-chunk is computed as a chunk of N tokens is, so the
-                // output equals that of --chunk N; it pays off with a --chunk of several N.
+                // overlapping the first card's part of the next (ink_runner.cuh, forward_ls_pipe). Diagnostics such as PROF force serial passes.
                 runner_->ls_pf_pipe = std::max(16, std::atoi(lpp));
-                std::fprintf(stderr, "[InkCUDA] STRATA_INK_LS_PF_PIPE=%d: prompt chunks on the layer split run as pipelined micro-chunks of %d tokens\n", runner_->ls_pf_pipe, runner_->ls_pf_pipe);
+                std::fprintf(stderr, "[InkCUDA] STRATA_INK_LS_PF_PIPE=%d requested on the layer split (serial passes when ineligible)\n", runner_->ls_pf_pipe);
             }
             if (const char* xv = std::getenv("STRATA_INK_HYB_PF_XVISIT"); model_.hybrid.active && xv && std::atoi(xv) > 0) {
                 // opt-in, off by default (read in ink_hybrid.cuh, launch_ink_moe_hybrid): a prompt chunk's MoE sends the next visit's first chunk of host experts
@@ -988,6 +987,10 @@ public:
             eff_chunk_run_ = 8704;
             std::fprintf(stderr, "[Ink5060Ti] Layer-Major Single-Sweep Coda Prefill active (effective_chunk=%d, micro_batch=%d, first_host_coda=L%d)\n",
                          eff_chunk_run_, runner_->max_batch, runner_->first_host_coda_layer());
+        }
+        if (!opts.chunk_auto && opts.chunk > eff_chunk_run_) {
+            std::fprintf(stderr, "[InkCUDA] prefill chunk reduced: requested=%d effective=%d (max_batch=%d)\n",
+                         opts.chunk, eff_chunk_run_, runner_->max_batch);
         }
         const double led_runner = free_mib();
 

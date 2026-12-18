@@ -3561,6 +3561,7 @@ struct InkCudaRunner {
     // micro-chunks of N tokens, and the last stage's part of micro-chunk j (with the trip back and the output mix) overlaps stage 0's part of micro-chunk j + 1
     // (forward_ls_pipe). Each micro-chunk is computed exactly as a forward_seq call of N tokens at that position computes it.
     int ls_pf_pipe = 0;                  // micro-chunk tokens (0 = off)
+    bool ls_pipe_reported = false;
     bool ls_defer_ret = false;           // emit_48_visits: stop on the last stage instead of returning to stage 0 (set by forward_ls_pipe only)
     bool ls_deferred = false;            // ... and it did
     int ls_nblk_enter = 0;               // blocks that existed when the step last entered a later stage (they are on stage 0 too)
@@ -4082,6 +4083,10 @@ struct InkCudaRunner {
                 if (vfree < (1200ull << 20) && max_batch > 256) {
                     max_batch = 256;
                     swa_ring = (max_slots >= 16) ? (kInkSwaWin + 32) : (kInkSwaWin + ring_batch());
+                }
+                if (max_batch < chunk) {
+                    std::fprintf(stderr, "[InkCUDA] prefill chunk reduced from %d to %d on GPU%d: %zu MiB free after loading experts, below %d MiB\n",
+                                 chunk, max_batch, m.primary_gpu, vfree >> 20, max_batch == 256 ? 1200 : 2200);
                 }
             }
             const size_t per_visit_pos = kv_bytes_per_visit_pos(kv_dtype);
@@ -4775,7 +4780,12 @@ struct InkCudaRunner {
                 se.d_v_dyn = dalloc<float>(MB * kInkKVHeads * 4);
                 se.d_sinks = dalloc<float>(MB * kInkHeads);
                 se.d_gate_attn = dalloc<float>(MB * kInkQDim);
-                se.d_rel_table = dalloc<float>(MB * kInkHeads * (kInkRelExtent + 1));
+                // Only stage 0 addresses rows across passes (ls_pipe_shift). The peer reuses
+                // the same rows for each pass, also when forward_seq serializes the passes.
+                // At 2048/512 these two buffers otherwise strand ~380 MiB on the coda
+                // card and can displace the BF16 prefill attention workspace.
+                const int peer_rows = strata::core::ink_ls_peer_rows(max_batch, ls_pf_pipe, max_slots, m.n_stages, tree_cap);
+                se.d_rel_table = dalloc<float>((size_t)peer_rows * kInkHeads * (kInkRelExtent + 1));
                 se.d_attn_out  = dalloc<float>(MB * kInkQDim);
                 se.d_wo_raw    = dalloc<float>(MB * kInkHidden);
                 se.d_wo_conv   = dalloc<float>(MB * kInkHidden);
@@ -4806,7 +4816,10 @@ struct InkCudaRunner {
                     se.d_acc_path     = dalloc<int32_t>(kInkMaxTree);
                     se.d_sconv_snap   = dalloc<float>((size_t)kInkVisits * 3 * kInkSconvCh);
                 }
-                se.ws.alloc(max_batch);
+                se.ws.alloc(peer_rows);
+                if (peer_rows < max_batch)
+                    std::fprintf(stderr, "[InkCUDA] layer split: GPU%d peer MoE and relative logits use %d rows per pass (chunk %d)\n",
+                                 m.stage_gpu[s], peer_rows, max_batch);
             }
             ls_upload_desc();
             INK_CK(cudaSetDevice(m.primary_gpu));
@@ -7413,6 +7426,10 @@ struct InkCudaRunner {
     };
 
     void emit_48_visits(int M, int mode, int slot0, int tree_p0, bool want_taps) {
+        if (m.ls_active && ls_pf_pipe > 0 && m.n_stages == 2 && M > ls_stages[1].ws.cap_M) {
+            std::fprintf(stderr, "[InkCUDA] refused %d rows for peer workspace of %d rows\n", M, ls_stages[1].ws.cap_M);
+            std::exit(2);
+        }
         if (m.ls_active && cur_stage != 0) bind_stage(0);
         if (ls_pack) ls_hold_reset();
         const size_t n_hid = (size_t)M * kInkHidden;
@@ -8523,6 +8540,10 @@ struct InkCudaRunner {
     void forward_ls_pipe(int p0, int M, int slot0, bool want_taps) {
         const int mc = ls_pf_pipe;
         ls_pipe_ensure(mc);
+        if (!ls_pipe_reported) {
+            std::fprintf(stderr, "[InkCUDA] layer split: prompt pipeline active, chunk=%d pass=%d\n", M, mc);
+            ls_pipe_reported = true;
+        }
         const bool pack_saved = ls_pack;
         ls_pack = false;   // the packed hand-off keeps per-step holder bits; the plain hand-off copies every array
         INK_CK(cudaEventRecord(ls_stages[0].ev_done, st));
