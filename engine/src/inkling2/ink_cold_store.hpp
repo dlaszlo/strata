@@ -242,10 +242,7 @@ public:
                     std::lock_guard<std::mutex> lk(mu_);
                     auto& sl = slots_[static_cast<size_t>(req.slot)];
                     if (sl.io_active > 0) sl.io_active--;
-                    if (!ok && sl.key == req.key) {
-                        where_.erase(sl.key);
-                        sl.key = -1;
-                    }
+                    if (!ok && sl.key == req.key) forget_mapping(where_, sl.key, req.slot);
                 }
             });
         open_ = true;
@@ -340,7 +337,7 @@ public:
                 slot = evict_lru_locked();
                 if (slot >= 0) {
                     auto& sl = slots_[static_cast<size_t>(slot)];
-                    if (sl.key >= 0) where_.erase(sl.key);
+                    forget_mapping(where_, sl.key, slot);
                     sl.key = key;
                     sl.tick = ++tick_;
                     sl.pin = 1;
@@ -431,7 +428,7 @@ public:
         const int slot = evict_lru_locked();
         if (slot < 0) return false;
         auto& sl = slots_[static_cast<size_t>(slot)];
-        if (sl.key >= 0) where_.erase(sl.key);
+        forget_mapping(where_, sl.key, slot);
         sl.key = key;
         sl.tick = ++tick_;
         sl.pin = 0;
@@ -440,6 +437,15 @@ public:
         std::memcpy(pool_ + static_cast<size_t>(slot) * slot_stride_, src, std::min(bytes, slot_stride_));
         if (auto* st = sched_.slot_state(slot)) st->mark_all_ready(key);
         return true;
+    }
+
+    /// Unmap a slot (caller holds the store's mutex): its key leaves `where` only while `where` still points at this slot, so a
+    /// newer mapping of the same key to another slot survives (the same rule as Hy4's ColdStore::forget_slot).
+    static void forget_mapping(std::unordered_map<int, int>& where, int& slot_key, int slot) {
+        if (slot_key < 0) return;
+        const auto it = where.find(slot_key);
+        if (it != where.end() && it->second == slot) where.erase(it);
+        slot_key = -1;
     }
 
     void drop_stale(int layer, uint64_t gen) {
@@ -528,7 +534,7 @@ private:
         const int slot = evict_lru_locked();
         if (slot < 0) return false;
         auto& sl = slots_[static_cast<size_t>(slot)];
-        if (sl.key >= 0) where_.erase(sl.key);
+        forget_mapping(where_, sl.key, slot);
         sl.key = key;
         sl.tick = ++tick_;
         sl.pin = 0;  // speculative prefetches stay unpinned; io_active prevents eviction while reading!
