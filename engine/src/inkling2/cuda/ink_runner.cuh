@@ -3590,7 +3590,9 @@ struct InkCudaRunner {
     cudaEvent_t ev_p0 = nullptr, ev_p1 = nullptr;
     // The marks only record events (no sync per phase), so the GPU stays fed and the phase times are the stream's own;
     // prof_flush() adds them up once the step is done.
-    struct ProfPair { cudaEvent_t a, b; int idx; };
+    struct ProfPair { cudaEvent_t a, b; int idx; int stage; };
+    double prof_stage_ms[InkCudaModel::kMaxStages] = {};   // the same phases summed per layer-split stage (card); one stage without a split
+    std::chrono::steady_clock::time_point prof_t0{};       // STRATA_INK_PROF=2: host time at the start of the prefill chunk (wall time incl. hand-offs and gaps)
     std::vector<cudaEvent_t> prof_pool;
     std::vector<ProfPair> prof_pairs;
     size_t prof_used = 0;
@@ -3609,7 +3611,7 @@ struct InkCudaRunner {
         if (!prof_enabled) return;
         cudaEvent_t e = prof_next_ev();
         INK_CK(cudaEventRecord(e, st));
-        if (prof_prev) prof_pairs.push_back({prof_prev, e, idx});
+        if (prof_prev) prof_pairs.push_back({prof_prev, e, idx, cur_stage});
         prof_prev = e;
     }
     void prof_flush() {
@@ -3619,12 +3621,13 @@ struct InkCudaRunner {
             float ms = 0.0f;
             INK_CK(cudaEventElapsedTime(&ms, p.a, p.b));
             prof_ms[p.idx] += ms;
+            prof_stage_ms[p.stage] += ms;
         }
         prof_pairs.clear();
         prof_used = 0;
         prof_prev = nullptr;
     }
-    void prof_reset() { for (double& x : prof_ms) x = 0.0; }
+    void prof_reset() { for (double& x : prof_ms) x = 0.0; for (double& x : prof_stage_ms) x = 0.0; }
     void prof_print(const char* tag, int iters) const {
         double tot = 0; for (double x : prof_ms) tot += x;
         std::fprintf(stderr, "[PROF %s / %d iters] total=%.2f ms/step | res_ctrl=%.2f dense_qkv=%.2f sconv_kv=%.2f attn=%.2f dense_wo=%.2f moe=%.2f unembed=%.2f\n",
@@ -8050,6 +8053,7 @@ struct InkCudaRunner {
     // ---- Launch Full 48-Visit Forward (with Safe CUDA Graph Capture -> Eager Fallback, NEVER exit(3)!) ----
     void forward_seq(const int32_t* tok_ids, int p0, int M, int slot0, bool want_taps) {
         if (m.ls_active && cur_stage != 0) bind_stage(0);
+        if (prof_prefill && M >= 64) prof_t0 = std::chrono::steady_clock::now();
         cur_max_pos = p0 + M - 1;
         int32_t* slot_buf = h_meta_pin + (meta_ring_idx++ & 63ull) * meta_ring_stride;
         std::memcpy(slot_buf, tok_ids, (size_t)M * 4);
@@ -8148,6 +8152,11 @@ struct InkCudaRunner {
                     char tag[32];
                     std::snprintf(tag, sizeof(tag), "PREFILL-M%d", M);
                     prof_print(tag, 1);
+                    // per card (the phases above summed on each stage's stream) against the chunk's wall time: the difference is hand-offs, host work and idle cards
+                    const double wall = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - prof_t0).count();
+                    std::fprintf(stderr, "[PROF prefill per card] wall=%.2f ms", wall);
+                    for (int s = 0; s < (m.ls_active ? m.n_stages : 1); ++s) std::fprintf(stderr, " | stage %d (GPU %d)=%.2f ms", s, m.ls_active ? m.stage_gpu[s] : m.primary_gpu, prof_stage_ms[s]);
+                    std::fprintf(stderr, "\n");
                 }
                 prof_reset();
             }
