@@ -1,6 +1,11 @@
 // nano-expert-oracle: the expert oracle of plan 4.2 for Mistral 5 Nano.
 //
-//   nano-expert-oracle --model GGUF --records DIR/experts.bin --out FILE [--limit N]
+//   nano-expert-oracle --model GGUF --recording DIR --out FILE [--limit N]
+//
+// DIR is a finished nano-oracle-rec folder: meta.txt must say complete, name the same model file and size, and give
+// the record count and bytes that experts.bin holds; experts.tsv must list 56 products for every decode. An empty or
+// truncated file, a missing marker or another count is refused. --limit N replays only the first N records (a smoke
+// test; the counts are then not checked and the summary says so).
 //
 // For every expert record of the whole-model oracle (nano-oracle-rec, format expert_rec.hpp) it loads the picked
 // experts of that bank from the GGUF into a small bank and runs the reference's own MUL_MAT_ID twice on the recorded
@@ -21,7 +26,11 @@
 #include <ggml-cpu.h>
 #include <ggml.h>
 
+#include <cinttypes>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
 #include <cstdlib>
 #include <cstring>
 #include <map>
@@ -40,7 +49,12 @@ struct Record {
 };
 
 bool read_record(FILE* f, Record& r) {
-    if (std::fread(&r.h, sizeof r.h, 1, f) != 1) return false;
+    const size_t got = std::fread(&r.h, 1, sizeof r.h, f);
+    if (got == 0 && std::feof(f)) return false;
+    if (got != sizeof r.h) throw std::runtime_error("truncated expert record header");
+    for (int i = 0; i < 4; ++i)
+        if (r.h.in_ne[i] < 1 || r.h.ids_ne[i] < 1 || r.h.out_ne[i] < 1 || r.h.in_ne[i] > (1 << 20) || r.h.out_ne[i] > (1 << 20))
+            throw std::runtime_error("expert record header with an impossible shape");
     r.in.resize(size_t(ne_count(r.h.in_ne)));
     r.ids.resize(size_t(ne_count(r.h.ids_ne)));
     r.out.resize(size_t(ne_count(r.h.out_ne)));
@@ -51,6 +65,19 @@ bool read_record(FILE* f, Record& r) {
 }
 
 // Runs MUL_MAT_ID with the bank in `buft`; returns the output and, for the repack arm, asserts the kernel.
+std::map<std::string, std::string> read_meta(const std::string& path) {
+    std::ifstream in(path);
+    if (!in) throw std::runtime_error("no " + path + ": the recording is not complete");
+    std::map<std::string, std::string> m;
+    std::string line;
+    while (std::getline(in, line)) {
+        const auto tab = line.find('\t');
+        if (tab != std::string::npos) m[line.substr(0, tab)] = line.substr(tab + 1);
+    }
+    if (m["complete"] != "1") throw std::runtime_error(path + " does not mark the recording complete");
+    return m;
+}
+
 std::vector<float> run(ggml_backend_t cpu, ggml_backend_buffer_type_t buft, bool repack, const Record& r,
                        const std::vector<uint8_t>& bank_bytes, int64_t k, int64_t m, int64_t n_sel,
                        const std::vector<int32_t>& ids) {
@@ -95,21 +122,45 @@ std::vector<float> run(ggml_backend_t cpu, ggml_backend_buffer_type_t buft, bool
 }  // namespace
 
 int main(int argc, char** argv) {
-    std::string model_path, records, out_path;
+    std::string model_path, dir, out_path;
     long limit = -1;
     for (int i = 1; i + 1 < argc; i += 2) {
         const std::string k = argv[i], v = argv[i + 1];
         if (k == "--model") model_path = v;
-        else if (k == "--records") records = v;
+        else if (k == "--recording") dir = v;
         else if (k == "--out") out_path = v;
         else if (k == "--limit") limit = std::atol(v.c_str());
         else { std::fprintf(stderr, "unknown option %s\n", k.c_str()); return 2; }
     }
-    if (model_path.empty() || records.empty() || out_path.empty()) {
-        std::fprintf(stderr, "usage: nano-expert-oracle --model GGUF --records experts.bin --out FILE [--limit N]\n");
+    if (model_path.empty() || dir.empty() || out_path.empty()) {
+        std::fprintf(stderr, "usage: nano-expert-oracle --model GGUF --recording DIR --out FILE [--limit N]\n");
         return 2;
     }
     try {
+        auto meta = read_meta(dir + "/meta.txt");
+        const std::string records = dir + "/experts.bin";
+        if (meta["model_file"] != std::filesystem::path(model_path).filename().string() ||
+            meta["model_bytes"] != std::to_string(std::filesystem::file_size(model_path)))
+            throw std::runtime_error("the recording was made with another model file (" + meta["model_file"] + ")");
+        const long want_records = std::atol(meta["expert_records"].c_str());
+        if (want_records <= 0) throw std::runtime_error("the recording holds no expert records");
+        if (std::to_string(std::filesystem::file_size(records)) != meta["expert_bytes"])
+            throw std::runtime_error("experts.bin has another size than meta.txt records");
+        {
+            std::ifstream idx(dir + "/experts.tsv");
+            std::string line;
+            long rows = 0, sum = 0;
+            while (std::getline(idx, line)) {
+                int row = 0, n = 0, count = 0;
+                if (std::sscanf(line.c_str(), "%d\t%d\t%d", &row, &n, &count) != 3 || count != 56)
+                    throw std::runtime_error("experts.tsv: a decode without 56 expert products: " + line);
+                ++rows;
+                sum += count;
+            }
+            if (sum != want_records || rows == 0) throw std::runtime_error("experts.tsv does not add up to meta.txt");
+        }
+        std::printf("recording %s: recorder %s, %ld expert records, untouched low %s MiB, floor breaches %s\n", dir.c_str(),
+                    meta["recorder_commit"].c_str(), want_records, meta["untouched_low_mib"].c_str(), meta["floor_breaches"].c_str());
         Model model(model_path);
         ggml_backend_t cpu = ggml_backend_cpu_init();
         ggml_backend_cpu_set_n_threads(cpu, 1);
@@ -163,8 +214,10 @@ int main(int argc, char** argv) {
         std::fclose(f);
         std::fclose(o);
         ggml_backend_free(cpu);
-        std::printf("records %ld: plain replay equals the recording in %ld; block-sum equals plain in %ld records, "
-                    "%llu of %llu outputs differ (block-sum is another arithmetic; for information)\n", n, plain_equal,
+        if (limit < 0 && n != want_records) throw std::runtime_error("read another number of records than meta.txt gives");
+        std::printf("%srecords %ld: plain replay equals the recording in %ld; block-sum equals plain in %ld records, "
+                    "%llu of %llu outputs differ (block-sum is another arithmetic; for information)\n",
+                    limit < 0 ? "" : "SMOKE TEST (--limit, counts not checked): ", n, plain_equal,
                     blocksum_equal_plain, (unsigned long long) differ, (unsigned long long) elements);
         return plain_equal == n ? 0 : 1;
     } catch (const std::exception& e) {

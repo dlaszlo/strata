@@ -8,10 +8,13 @@
 // The per-node callback sees every graph node of every position and writes one line per node to DIR/nodes.tsv:
 //   row  index  name  op  type  ne0,ne1,ne2,ne3  hash
 // where hash is a 64-bit hash of the node's bytes (row-major, as the reference holds them; a non-contiguous view is
-// hashed through its strides). Rows in --full-rows also get the nodes' bytes in DIR/full/ROW.bin with an index
-// DIR/full/ROW.tsv (name, op, type, shape, hash, offset, bytes): each distinct content once per row (a node whose
-// hash and size equal an earlier node's points at the earlier bytes), and nothing for the layout-only nodes VIEW,
-// RESHAPE, TRANSPOSE and PERMUTE (their bytes are their source's, listed with offset -1). DIR/logits.tsv holds the hash of each position's logits and its top token.
+// hashed through its strides). Rows in --full-rows also get every node's logical bytes in DIR/full/ROW.bin with an
+// index DIR/full/ROW.tsv, one line per node in graph order:
+//   index name op type ne hash offset bytes nb0,nb1,nb2,nb3 op_params(16 x i32) srcs view
+// Each distinct content is stored once per row (a node whose hash and size equal an earlier node's points at the
+// earlier bytes, so a RESHAPE costs nothing). srcs lists every source as nINDEX (a node of this decode) or l:NAME (a
+// leaf: weight, input, cache); view is SOURCE@OFFSET for a view (VIEW, RESHAPE, TRANSPOSE, PERMUTE, in-place ops),
+// else "-". Strides, op parameters, sources and view offsets are what a replay needs to rebuild a layout node. DIR/logits.tsv holds the hash of each position's logits and its top token.
 // Two runs with the same input must write byte-identical nodes.tsv and logits.tsv (step 1's check).
 //
 // Full rows also write an expert record for every MUL_MAT_ID node to DIR/experts.bin (format: expert_rec.hpp): the
@@ -43,6 +46,7 @@
 #include <iterator>
 #include <fstream>
 #include <map>
+#include <unordered_map>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -101,6 +105,24 @@ struct Rec {
     std::string dir;
     std::vector<uint8_t> buf;
     bool bad_backend = false;
+    std::unordered_map<const ggml_tensor*, int> seen;    // nodes of the current decode -> index
+    int expert_records = 0;                              // in the current decode
+    long expert_total = 0;
+    uint64_t expert_off = 0;
+    FILE* experts_idx = nullptr;
+
+    static void put(FILE* f, const void* p, size_t n, const char* what) {
+        if (n && std::fwrite(p, 1, n, f) != n) {
+            std::fprintf(stderr, "writing %s failed\n", what);
+            std::_Exit(1);
+        }
+    }
+
+    std::string ref(const ggml_tensor* t) const {
+        if (!t) return "-";
+        auto it = seen.find(t);
+        return it != seen.end() ? "n" + std::to_string(it->second) : std::string("l:") + t->name;
+    }
 
     static bool eval(ggml_tensor* t, bool ask, void* ud) {
         auto* r = static_cast<Rec*>(ud);
@@ -121,16 +143,20 @@ struct Rec {
         h.row = row;
         h.rows = rows;
         for (int i = 0; i < 4; ++i) { h.in_ne[i] = t->src[1]->ne[i]; h.ids_ne[i] = t->src[2]->ne[i]; h.out_ne[i] = t->ne[i]; }
-        std::fwrite(&h, sizeof h, 1, experts);
+        put(experts, &h, sizeof h, "experts.bin");
         std::vector<uint8_t> b;
         gather(t->src[1], b);
-        std::fwrite(b.data(), 1, b.size(), experts);
+        put(experts, b.data(), b.size(), "experts.bin");
+        expert_off += sizeof h + b.size();
         gather(t->src[2], b);
-        std::fwrite(b.data(), 1, b.size(), experts);
-        std::fwrite(buf.data(), 1, buf.size(), experts);
+        put(experts, b.data(), b.size(), "experts.bin");
+        put(experts, buf.data(), buf.size(), "experts.bin");
+        expert_off += b.size() + buf.size();
+        ++expert_records;
     }
 
     void gather_and_write(const ggml_tensor* t) {
+        const int my_index = index;
         gather(t, buf);
         const uint64_t h = hash_bytes(buf.data(), buf.size(), 0x6e616e6f ^ uint64_t(t->type));
         std::fprintf(nodes, "%d\t%d\t%s\t%s\t%s\t%" PRId64 ",%" PRId64 ",%" PRId64 ",%" PRId64 "\t%016" PRIx64 "\n", row,
@@ -143,27 +169,34 @@ struct Rec {
             write_expert(t);
         }
         if (full_bin) {
-            const bool layout = t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_TRANSPOSE ||
-                                t->op == GGML_OP_PERMUTE;
-            long long off = -1;
-            if (!layout) {
-                auto [it, fresh] = written.try_emplace({h, buf.size()}, full_off);
-                if (fresh) {
-                    std::fwrite(buf.data(), 1, buf.size(), full_bin);
-                    full_off += buf.size();
-                }
-                off = (long long)it->second;
+            auto [it, fresh] = written.try_emplace({h, buf.size()}, full_off);
+            if (fresh) {
+                put(full_bin, buf.data(), buf.size(), "a full row");
+                full_off += buf.size();
             }
-            std::fprintf(full_idx, "%s\t%s\t%s\t%" PRId64 ",%" PRId64 ",%" PRId64 ",%" PRId64 "\t%016" PRIx64 "\t%lld\t%zu\n",
-                         t->name, ggml_op_desc(t), ggml_type_name(t->type), t->ne[0], t->ne[1], t->ne[2], t->ne[3], h, off,
-                         buf.size());
+            std::string params, srcs;
+            for (int i = 0; i < GGML_MAX_OP_PARAMS / 4; ++i) params += (i ? "," : "") + std::to_string(t->op_params[i]);
+            for (int i = 0; i < GGML_MAX_SRC; ++i)
+                if (t->src[i]) srcs += (srcs.empty() ? "" : ",") + ref(t->src[i]);
+            const std::string view = t->view_src ? ref(t->view_src) + "@" + std::to_string(t->view_offs) : "-";
+            if (std::fprintf(full_idx, "%d\t%s\t%s\t%s\t%" PRId64 ",%" PRId64 ",%" PRId64 ",%" PRId64 "\t%016" PRIx64
+                             "\t%" PRIu64 "\t%zu\t%zu,%zu,%zu,%zu\t%s\t%s\t%s\n",
+                             my_index, t->name, ggml_op_desc(t), ggml_type_name(t->type), t->ne[0], t->ne[1], t->ne[2], t->ne[3],
+                             h, it->second, buf.size(), t->nb[0], t->nb[1], t->nb[2], t->nb[3], params.c_str(),
+                             srcs.empty() ? "-" : srcs.c_str(), view.c_str()) < 0) {
+                std::fprintf(stderr, "writing a full-row index failed\n");
+                std::_Exit(1);
+            }
         }
+        seen[t] = my_index;
     }
 
     void begin(int r, int n) {
         row = r;
         rows = n;
         index = 0;
+        seen.clear();
+        expert_records = 0;
         if (is_full(r)) {
             const std::string stem = dir + "/full/" + std::to_string(r);
             full_bin = zstd ? popen(("zstd -q -T1 -3 -f -o '" + stem + ".bin.zst'").c_str(), "w")
@@ -181,9 +214,20 @@ struct Rec {
                 std::fprintf(stderr, "writing the full row %d failed\n", row);
                 std::_Exit(1);
             }
-            std::fclose(full_idx);
+            if (std::fclose(full_idx) != 0) { std::fprintf(stderr, "writing the full-row index %d failed\n", row); std::_Exit(1); }
             full_bin = full_idx = nullptr;
-            std::fflush(experts);
+            // every decode of this model has 28 routed blocks, each with an up and a down product
+            if (expert_records != 56) {
+                std::fprintf(stderr, "row %d: %d expert products recorded, 56 expected\n", row, expert_records);
+                std::_Exit(1);
+            }
+            expert_total += expert_records;
+            if (std::fflush(experts) != 0 ||
+                std::fprintf(experts_idx, "%d\t%d\t%d\t%" PRIu64 "\n", row, rows, expert_records, expert_off) < 0 ||
+                std::fflush(experts_idx) != 0) {
+                std::fprintf(stderr, "writing the expert records failed\n");
+                std::_Exit(1);
+            }
         }
     }
 };
@@ -256,7 +300,7 @@ int main(int argc, char** argv) {
 
     std::atomic<bool> stop{false};
     std::atomic<long> low_mib{1L << 40};
-    std::atomic<long> sheds{0};
+    std::atomic<long> sheds{0}, breaches{0};
     const std::string model_abs = std::filesystem::canonical(model_path).string();
     auto untouched_mib = [] {
         return (read_kib("/proc/meminfo", "MemAvailable:") - read_kib("/proc/self/status", "RssFile:")) / 1024;
@@ -264,12 +308,14 @@ int main(int argc, char** argv) {
     std::thread guard([&] {
         while (!stop) {
             long untouched = untouched_mib();
+            if (untouched < low_mib) low_mib = untouched;           // the low point before any page-out
+            if (untouched < long(floor_gib * 1024)) ++breaches;
             if (untouched < long(floor_gib * 1024) + 1024) {
                 shed_mappings(model_abs);
                 ++sheds;
                 untouched = untouched_mib();
+                if (untouched < low_mib) low_mib = untouched;
             }
-            if (untouched < low_mib) low_mib = untouched;
             if (untouched < long(floor_gib * 1024)) {
                 std::fprintf(stderr, "memory guard: %ld MiB untouched, below the %.1f GiB floor; stopping\n", untouched, floor_gib);
                 std::_Exit(3);
@@ -313,12 +359,15 @@ int main(int argc, char** argv) {
     rec.dir = out_dir;
     rec.full_ranges = full_ranges;
     rec.zstd = zstd;
+    std::filesystem::remove(out_dir + "/meta.txt");     // the completion marker of an earlier run in this folder
     rec.experts = std::fopen((out_dir + "/experts.bin").c_str(), "wb");
+    rec.experts_idx = std::fopen((out_dir + "/experts.tsv").c_str(), "w");
     rec.nodes = std::fopen((out_dir + "/nodes.tsv").c_str(), "w");
     FILE* logits_f = std::fopen((out_dir + "/logits.tsv").c_str(), "w");
     FILE* tok_f = std::fopen((out_dir + "/tokens.txt").c_str(), "w");
+    if (!rec.experts || !rec.experts_idx || !rec.nodes || !logits_f || !tok_f) { std::fprintf(stderr, "cannot write in %s\n", out_dir.c_str()); return 1; }
     for (auto t : toks) std::fprintf(tok_f, "%d\n", t);
-    std::fclose(tok_f);
+    if (std::fclose(tok_f) != 0) return 1;
 
     auto cp = llama_context_default_params();
     cp.cb_eval = Rec::eval;
@@ -360,14 +409,33 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "row %d/%zu, %.0f s, untouched low %ld MiB, page-outs %ld\n", p, toks.size(),
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), low_mib.load(), sheds.load());
     }
-    std::fclose(rec.nodes);
-    std::fclose(logits_f);
-    std::fclose(rec.experts);
-    std::FILE* meta = std::fopen((out_dir + "/meta.txt").c_str(), "w");
+    if (std::fclose(rec.nodes) != 0 || std::fclose(logits_f) != 0 || std::fclose(rec.experts) != 0 ||
+        std::fclose(rec.experts_idx) != 0) {
+        std::fprintf(stderr, "closing the recording files failed\n");
+        return 1;
+    }
+    // provenance: the recorder's commit (NAME.commit next to the binary, written by the build), the model, the tokens
+    std::string commit = "unknown";
+    {
+        std::ifstream c(std::filesystem::read_symlink("/proc/self/exe").string() + ".commit");
+        if (c) std::getline(c, commit);
+    }
+    const uint64_t tok_hash = hash_bytes(reinterpret_cast<const uint8_t*>(toks.data()), toks.size() * sizeof(llama_token), 0x746f6b);
+    std::string args;
+    for (int i = 1; i < argc; ++i) args += (i > 1 ? " " : "") + std::string(argv[i]);
+    const std::string tmp = out_dir + "/meta.txt.tmp";
+    std::FILE* meta = std::fopen(tmp.c_str(), "w");
+    if (!meta) return 1;
     std::fprintf(meta, "system_info\t%s\nrows\t%zu\nctx\t%d\nthreads\t1\nubatch\t%u\nflash_attn\ton\nkv\tf16\nextra_bufts\toff\n"
-                       "load\tmmap\nspan\t%d-%d\nuntouched_low_mib\t%ld\n", llama_print_system_info(), toks.size(), ctx, cp.n_ubatch, span_a, span_b,
-                 low_mib.load());
-    std::fclose(meta);
+                       "load\tmmap\nspan\t%d-%d\nuntouched_low_mib\t%ld\nfloor_gib\t%.1f\nfloor_breaches\t%ld\npage_outs\t%ld\n"
+                       "expert_records\t%ld\nexpert_bytes\t%" PRIu64 "\nrecorder_commit\t%s\nmodel_file\t%s\nmodel_bytes\t%ju\n"
+                       "tokens_hash\t%016" PRIx64 "\nargs\t%s\ncomplete\t1\n",
+                 llama_print_system_info(), toks.size(), ctx, cp.n_ubatch, span_a, span_b, low_mib.load(), floor_gib,
+                 breaches.load(), sheds.load(), rec.expert_total, rec.expert_off, commit.c_str(),
+                 std::filesystem::path(model_abs).filename().c_str(), uintmax_t(std::filesystem::file_size(model_abs)), tok_hash,
+                 args.c_str());
+    if (std::fclose(meta) != 0) return 1;
+    std::filesystem::rename(tmp, out_dir + "/meta.txt");
     stop = true;
     guard.join();
     llama_free(lctx);
