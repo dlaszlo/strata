@@ -2,6 +2,7 @@
 // of a nano-oracle-rec recording (DIR/full/ROW.tsv and ROW.bin.zst, recorded with --zstd).
 //
 //   nano-router-t1 --model GGUF --recording DIR [--card DEVICE] [--rows A-B] [--model-lock-fd FD] [--lock-fd FD]
+//   nano-router-t1 --self-test      (the zstd reader at buffer edges; no model, no lock)
 //
 // For every routed block of every full row the recording lists (meta.txt "--full-rows"; --rows narrows them and
 // makes the run LIMITED), from the oracle's own router input (the source of ffn_gate_inp's product):
@@ -108,8 +109,12 @@ public:
     void read(const std::string& path) {
         FILE* f = std::fopen(path.c_str(), "rb");
         if (!f) throw std::runtime_error("cannot open " + path);
+        read(f, path, ZSTD_DStreamOutSize());
+    }
+    // Decodes the stream f (closed here); out_size is the output buffer's size (a parameter for the self-test).
+    void read(FILE* f, const std::string& path, size_t out_size) {
         std::unique_ptr<ZSTD_DCtx, size_t (*)(ZSTD_DCtx*)> d(ZSTD_createDCtx(), ZSTD_freeDCtx);
-        std::vector<uint8_t> in(ZSTD_DStreamInSize()), out(ZSTD_DStreamOutSize());
+        std::vector<uint8_t> in(ZSTD_DStreamInSize()), out(out_size);
         uint64_t pos = 0;
         size_t last = 0, got;
         while ((got = std::fread(in.data(), 1, in.size(), f)) > 0) {
@@ -121,7 +126,7 @@ public:
                 if (ZSTD_isError(last)) { std::fclose(f); throw std::runtime_error(path + ": " + ZSTD_getErrorName(last)); }
                 copy(pos, out.data(), ob.pos);
                 pos += ob.pos;
-            } while (ib.pos < ib.size || ob.pos == ob.size);
+            } while (ib.pos < ib.size || (last != 0 && ob.pos == ob.size));   // a full buffer may hide more, unless the frame ended
         }
         const bool err = std::ferror(f) != 0;
         std::fclose(f);
@@ -156,6 +161,35 @@ std::vector<int> parse_rows(const std::string& spec) {
     return rows;
 }
 
+// The reader on streams whose length ends exactly at, just before and just after the output buffer's edge, and on a
+// truncated stream (which must fail).
+int self_test() {
+    int bad = 0;
+    const size_t buf = 4096;
+    for (size_t n : {buf, 2 * buf, 3 * buf, buf - 1, buf + 1, size_t(1), 5 * buf + 7}) {
+        std::vector<uint8_t> raw(n);
+        for (size_t i = 0; i < n; ++i) raw[i] = uint8_t((i * 2654435761u) >> 13);
+        std::vector<uint8_t> z(ZSTD_compressBound(n));
+        const size_t zn = ZSTD_compress(z.data(), z.size(), raw.data(), n, 3);
+        if (ZSTD_isError(zn)) { std::printf("compress failed\n"); return 1; }
+        for (int cut = 0; cut < 2; ++cut) {
+            Ranges r;
+            r.want(0, n);
+            FILE* f = fmemopen(z.data(), cut ? zn - 1 : zn, "rb");
+            bool ok = true;
+            try { r.read(f, "self-test", buf); } catch (const std::exception&) { ok = false; }
+            const bool want = !cut;
+            const bool equal = ok && r.size() == n && std::memcmp(r.at(0).data(), raw.data(), n) == 0;
+            if (ok != want || (want && !equal)) {
+                ++bad;
+                std::printf("FAIL: %zu bytes%s: %s\n", n, cut ? " (truncated)" : "", ok ? "accepted" : "refused");
+            }
+        }
+    }
+    std::printf("nano-router-t1 self-test: %s\n", bad ? "FAIL" : "PASS");
+    return bad ? 1 : 0;
+}
+
 struct Counts {
     long compared = 0, differ = 0;
     void add(bool equal) { ++compared; differ += !equal; }
@@ -167,6 +201,7 @@ int main(int argc, char** argv) {
     std::string model_path, dir, only;
     int card_dev = -1;
     const char *model_lock_fd = nullptr, *gpu_lock_fd = nullptr;
+    if (argc == 2 && !std::strcmp(argv[1], "--self-test")) return self_test();
     for (int i = 1; i + 1 < argc; i += 2) {
         const std::string k = argv[i], v = argv[i + 1];
         if (k == "--model") model_path = v;
@@ -183,6 +218,7 @@ int main(int argc, char** argv) {
     }
 #if !defined(NANO_CARD)
     if (card_dev >= 0) { std::fprintf(stderr, "nano-router-t1: built without CUDA\n"); return 2; }
+    (void) gpu_lock_fd;
 #endif
     try {
         // the recording: complete, this model, the full rows it lists
