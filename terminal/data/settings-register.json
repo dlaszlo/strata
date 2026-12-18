@@ -5288,6 +5288,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_CPUEXP_COLD_FLOOR_MB",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash/run/hy4_cpu_experts.cpp",
+     "line": 3078,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "H5",
+   "note": "Hy4 H5: the cold-expert cache follows the free memory (MemAvailable less the engine's RssFile): shrinks below F MiB, grows above F + 1 GiB up to STRATA_CPUEXP_COLD_CACHE_MB (unset: every cold expert). Exact; off by default; Linux only.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_CPUEXP_COLD_IO",
    "backends": [
     "cuda-hip",
@@ -20877,6 +20905,34 @@
    "status": "opt-in",
    "owner": "program",
    "note": "[auto] documented for users (docs/DETAILS.md:1097), 1 more",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_COUNT_COLUMNS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash/run/hy4_cpu_experts.cpp",
+     "line": 3458,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "H5",
+   "note": "Hy4 H5: =1 counts down-projection hidden groups of four that are zero in every row using an expert (ceiling of sparse host packing); counting only. Measured 0.00% on A/E 2026-12-18.",
    "retire_after": "",
    "retired_in": ""
   },

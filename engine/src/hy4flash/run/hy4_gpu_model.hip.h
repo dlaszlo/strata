@@ -15,6 +15,7 @@
 
 #include "hy4_io.h"
 #include "hy4_manifest.h"
+#include "hy4_placement.h"
 #include "hy4_plan_math.h"
 #include "hy4_uma_pool.h"
 #include "strata/artifact/strata_reader.hpp"
@@ -165,6 +166,11 @@ struct GpuModel {
     uint64_t vram_expert_bytes = 0, host_expert_bytes = 0, n_vram_experts = 0, n_host_experts = 0;
     std::vector<uint8_t> expert_tier;
     std::vector<int> expert_rank;              // [41*512] indexed by moe_layer*512 + expert_id -> hotness rank 0..511
+    // hy4_placement.h: the order in which experts claim the tiers, as directory indices (moe_layer*512 + directory rank); place_pos[moe_layer*512 + expert_id] is
+    // the place in it. Default rank-major; --expert-profile (expert_profile) puts the profile's pairs first.
+    std::string expert_profile;
+    std::vector<uint32_t> place_order;
+    std::vector<int> place_pos;
     std::vector<std::vector<bool>> cpu_mask;   // [41][512] by expert id: tier-2 experts (resident in host RAM, computed by hy4_cpu_experts); empty when none
     std::vector<std::vector<bool>> cold_mask;  // [41][512] by expert id: tier-3 experts (do not fit the RAM budget: read from the .strata on demand by hy4_cpu_experts); empty when none
     // host-mapped embed_tokens (discrete cards < 48 GB): frees 0.38 GB of d_trunk VRAM
@@ -1074,10 +1080,15 @@ inline bool load_experts_tiered(GpuModel& g, const std::string& path, size_t vra
     }
     uint64_t hb = 0;
     const bool use_layer_owner = (g.layer_owner.size() == 42);
+    // the placement order (hy4_placement.h) in rounds of one entry per layer: the default order's rounds are the directory ranks, and a round that
+    // places nothing on any card ends the fill
+    const size_t NLr = N / 512;
+    const bool have_order = g.place_order.size() == N;
+    auto order_at = [&](size_t k) -> size_t { return have_order ? (size_t)g.place_order[k] : (k % NLr) * 512 + k / NLr; };
     for (size_t r = 0; r < 512; ++r) {
         bool any_placed = false;
         for (size_t L = 0; L < N / 512; ++L) {
-            size_t i = L * 512 + r;
+            size_t i = order_at(r * NLr + L);
             uint64_t sz = al(dir[i].body_bytes);
             int best_g = -1;
             if (use_layer_owner) {
@@ -1111,7 +1122,7 @@ inline bool load_experts_tiered(GpuModel& g, const std::string& path, size_t vra
         for (size_t r = 0; r < 512; ++r) {
             bool any_placed = false;
             for (size_t L = 0; L < N / 512; ++L) {
-                size_t i = L * 512 + r;
+                size_t i = order_at(r * NLr + L);
                 if (owner[i] >= 0) continue;
                 uint64_t sz = al(dir[i].body_bytes);
                 int best_g = -1;
@@ -1177,14 +1188,14 @@ inline bool load_experts_tiered(GpuModel& g, const std::string& path, size_t vra
             bool cold = false;
             for (size_t r = 0; r < 512; ++r)
                 for (size_t L = 0; L < N / 512; ++L) {
-                    const size_t i = L * 512 + r;
+                    const size_t i = order_at(r * NLr + L);
                     if (tier[i] != 2) continue;
                     const uint64_t sz = al(dir[i].body_bytes);
                     if (!cold && used2 + sz > budget) cold = true;
                     if (cold) { tier[i] = 3; ++n_cold; cold_bytes += sz; --n_h; }
                     else used2 += sz;
                 }
-            fprintf(stderr, "[load] RAM budget %.1f GB for the host experts (%.1f GB wanted): %llu experts (%.2f GB, the coldest ranks) stay on the SSD\n", budget_gb, host_total / 1e9, (unsigned long long)n_cold,
+            fprintf(stderr, "[load] RAM budget %.1f GB for the host experts (%.1f GB wanted): %llu experts (%.2f GB, the last in the placement order) stay on the SSD\n", budget_gb, host_total / 1e9, (unsigned long long)n_cold,
                     cold_bytes / 1e9);
         }
     }
@@ -1508,6 +1519,32 @@ inline bool load_gpu_model(GpuModel& g, const std::string& path, bool with_exper
         const size_t idx = (i / 512) * 512 + e.expert_id;
         g.experts[idx] = ExpertRef{e.body_offset, e.dn_offset, e.gu_code_id, e.dn_code_id};
         g.expert_rank[idx] = (int)(i % 512);
+    }
+    {
+        const int nl = (int)(dir.size() / 512);
+        std::vector<std::pair<int, int>> prof;
+        if (!g.expert_profile.empty()) {
+            std::string perr;
+            if (!read_strp_profile(g.expert_profile, nl, 512, prof, perr)) {
+                fprintf(stderr, "experts: %s\n", perr.c_str());
+                return false;
+            }
+        }
+        g.place_order = placement_order(nl, 512, g.expert_rank, g.expert_profile.empty() ? nullptr : &prof);
+        g.place_pos.assign((size_t)nl * 512, 0);
+        for (size_t k = 0; k < g.place_order.size(); ++k) {
+            const uint32_t di = g.place_order[k];
+            g.place_pos[(size_t)(di / 512) * 512 + dir[di].expert_id] = (int)k;
+        }
+        if (!g.expert_profile.empty()) {
+            // the rank within a layer follows the profile too (it orders the prefill expert groups and the adaptive slots' first scores)
+            std::vector<int> seen(nl, 0);
+            for (uint32_t di : g.place_order) {
+                const int l = (int)(di / 512);
+                g.expert_rank[(size_t)l * 512 + dir[di].expert_id] = seen[l]++;
+            }
+            fprintf(stderr, "[load] expert placement from profile %s: %zu ranked pairs first, the rest in the pack's order\n", g.expert_profile.c_str(), prof.size());
+        }
     }
     if (with_experts) {
         size_t fr = 0, tot = 0;

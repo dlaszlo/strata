@@ -1335,6 +1335,10 @@ struct ColdStore {
     size_t slot_bytes = 0;
     size_t sector_align = 4096;
     int nslots = 0;
+    // slots in use: [0, active). nslots unless the cache is elastic (STRATA_CPUEXP_COLD_FLOOR_MB): then nslots is the cap and a monitor thread
+    // moves `active` with the free memory (shrink_to / grow_to, both under slot_mu)
+    int active = 0;
+    bool elastic = false;
     uint8_t* mem = nullptr;
     std::mutex slot_mu;
     std::vector<Slot> slots;
@@ -1516,9 +1520,17 @@ struct ColdStore {
             if (sz < 0) { e = "cannot get the size of " + path; return false; }
             file_size = (uint64_t)sz;
         }
-        if (posix_memalign((void**)&mem, 4096, slot_bytes * (size_t)nslots) != 0) { mem = nullptr; e = "cannot allocate the cold-expert cache"; return false; }
-        std::memset(mem, 0, slot_bytes * (size_t)nslots);
+        if (elastic) {
+            // address space only: a page takes memory when a read fills it, and shrink_to gives it back (MADV_DONTNEED)
+            void* m = ::mmap(nullptr, slot_bytes * (size_t)nslots, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+            if (m == MAP_FAILED) { e = "cannot reserve the elastic cold-expert cache"; return false; }
+            mem = (uint8_t*)m;
+        } else {
+            if (posix_memalign((void**)&mem, 4096, slot_bytes * (size_t)nslots) != 0) { mem = nullptr; e = "cannot allocate the cold-expert cache"; return false; }
+            std::memset(mem, 0, slot_bytes * (size_t)nslots);
+        }
 #endif
+        active = elastic ? std::min(2, nslots) : nslots;  // a wave needs a slot to read into while the previous one is held
         slots.assign(nslots, Slot());
         sched.start(
             std::max(1, nreaders), nslots,
@@ -1538,7 +1550,7 @@ struct ColdStore {
                 if (where.find(req.key) != where.end()) return false;
                 int best = -1;
                 uint64_t bt = ~0ull;
-                for (int s = 0; s < nslots; ++s) {
+                for (int s = 0; s < active; ++s) {
                     if (slots[s].pin > 0 || slots[s].io_active > 0) continue;
                     if (slots[s].key < 0) { best = s; break; }
                     if (slots[s].tick < bt) { bt = slots[s].tick; best = s; }
@@ -1588,6 +1600,33 @@ struct ColdStore {
         sched.enqueue_prefetch(std::move(req));
     }
 
+#ifndef _WIN32
+    // elastic cache: drop the slots [n, active) that no job holds and no read fills, from the top down (a busy slot ends the shrink for now),
+    // and give their pages back. Returns the slots dropped.
+    int shrink_to(int n) {
+        n = std::max(2, n);
+        int from = 0, to = 0;
+        {
+            std::lock_guard<std::mutex> lk(slot_mu);
+            to = active;
+            while (active > n && slots[active - 1].pin == 0 && slots[active - 1].io_active == 0) {
+                forget_slot(active - 1);
+                --active;
+            }
+            from = active;
+        }
+        if (to > from) ::madvise(mem + (size_t)from * slot_bytes, (size_t)(to - from) * slot_bytes, MADV_DONTNEED);  // no reader writes there: not below `active`
+        return to - from;
+    }
+    int grow_to(int n) {
+        std::lock_guard<std::mutex> lk(slot_mu);
+        n = std::min(n, nslots);
+        const int was = active;
+        if (n > active) active = n;
+        return active - was;
+    }
+#endif
+
     ~ColdStore() {
         sched.stop();
 #ifdef _WIN32
@@ -1595,10 +1634,97 @@ struct ColdStore {
         if (mem) VirtualFree(mem, 0, MEM_RELEASE);
 #else
         if (fd >= 0) ::close(fd);
-        free(mem);
+        if (elastic) {
+            if (mem) ::munmap(mem, slot_bytes * (size_t)nslots);
+        } else {
+            free(mem);
+        }
 #endif
     }
 };
+
+#ifndef _WIN32
+// STRATA_CPUEXP_COLD_FLOOR_MB=F (off by default): the cold-expert cache follows the free memory instead of keeping a fixed size. Free memory is
+// MemAvailable less this process's file-backed resident pages (they count as used: the owner's floor is memory the engine never touches). Every
+// 200 ms: below F the cache drops its least-recently placed top slots and gives their pages back; above F + 1 GiB it may use more slots, up to its
+// cap (STRATA_CPUEXP_COLD_CACHE_MB, or every cold expert when that is not set). Which reads hit the cache changes, the arithmetic does not.
+struct ColdPressure {
+    ColdStore* cs = nullptr;
+    uint64_t floor_b = 0;
+    std::thread th;
+    std::mutex mu;
+    std::condition_variable cv;
+    bool stop = false;
+    std::atomic<int> lowest{0};
+    std::atomic<uint64_t> shrinks{0}, grows{0};
+
+    static uint64_t meminfo_kb(const char* file, const char* key) {
+        std::FILE* f = std::fopen(file, "r");
+        if (!f) return 0;
+        char line[256];
+        const size_t kl = std::strlen(key);
+        uint64_t v = 0;
+        while (std::fgets(line, sizeof line, f))
+            if (!std::strncmp(line, key, kl)) { v = std::strtoull(line + kl, nullptr, 10); break; }
+        std::fclose(f);
+        return v;
+    }
+    static uint64_t free_bytes() {
+        const uint64_t avail = meminfo_kb("/proc/meminfo", "MemAvailable:") << 10, file = meminfo_kb("/proc/self/status", "RssFile:") << 10;
+        return avail > file ? avail - file : 0;
+    }
+    void tick() {
+        const uint64_t fr = free_bytes(), sb = cs->slot_bytes;
+        int now = 0;
+        {
+            std::lock_guard<std::mutex> lk(cs->slot_mu);
+            now = cs->active;
+        }
+        if (fr < floor_b) {
+            const int drop = (int)((floor_b - fr + (64ull << 20) + sb - 1) / sb);
+            const int d = cs->shrink_to(now - drop);
+            if (d > 0) {
+                shrinks.fetch_add(1);
+                std::fprintf(stderr, "[cpuexp] cold cache: %.0f MiB free < floor %.0f MiB -> %d slots (%.0f MiB)\n", fr / 1048576.0, floor_b / 1048576.0, now - d, (now - d) * (double)sb / 1048576.0);
+            }
+        } else if (fr > floor_b + (1ull << 30) && now < cs->nslots) {
+            const int add = (int)((fr - floor_b - (1ull << 30)) / sb);
+            if (add > 0 && cs->grow_to(now + add) > 0) grows.fetch_add(1);
+        }
+        int lo = lowest.load();
+        {
+            std::lock_guard<std::mutex> lk(cs->slot_mu);
+            now = cs->active;
+        }
+        while (now < lo && !lowest.compare_exchange_weak(lo, now)) {}
+    }
+    void start(ColdStore* c, uint64_t floor_bytes) {
+        cs = c;
+        floor_b = floor_bytes;
+        tick();
+        {
+            std::lock_guard<std::mutex> lk(cs->slot_mu);
+            lowest = cs->active;
+        }
+        th = std::thread([this] {
+            std::unique_lock<std::mutex> lk(mu);
+            while (!cv.wait_for(lk, std::chrono::milliseconds(200), [this] { return stop; })) {
+                lk.unlock();
+                tick();
+                lk.lock();
+            }
+        });
+    }
+    ~ColdPressure() {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            stop = true;
+        }
+        cv.notify_all();
+        if (th.joinable()) th.join();
+    }
+};
+#endif
 
 // Reader threads for CpuExperts::read_ranges_async: whole ranges of the .strata file into caller memory, split into pieces of at most
 // 1 MiB so the readers share a large range. A ticket counts its unfinished pieces; tickets are served in the order they were posted.
@@ -1695,6 +1821,11 @@ struct CpuExperts::Impl {
     bool fast = false;              // kern != 0
     int kern = 0;                   // 0 = library gemm_sk_q8_1, 1 = AVX2 kernel (k2), 2 = AVX-512 kernel (k512); chosen at init
     bool hi = false;                // high-precision activations (STRATA_CPUEXP_ACT=hi / set_hi_activations)
+    // STRATA_HY4_COUNT_COLUMNS=1 (off by default; counting only): groups of four adjacent quantized hidden inputs of the down projection that are
+    // zero in every row that uses the expert in the job (both terms in the high-precision mode), [0] experts used by one row, [1] by several.
+    // A down-matrix layout that skips such groups (Comet's sparse host packing) can save at most this share of the down reads.
+    bool count_cols = false;
+    std::atomic<uint64_t> col_groups[2] = {}, col_zero[2] = {};
     ABuf<float> Y;                  // [P][1536]
     size_t cap_tok = 0;
     std::vector<int> cnt, aoff, act_e, act_o, act_n, pair_tok, posof;
@@ -1708,6 +1839,9 @@ struct CpuExperts::Impl {
     uint64_t s4_off = 0;
     std::unique_ptr<ColdStore> cs;
     std::unique_ptr<RangeReader> rr;       // read_ranges_async readers (destroyed before cs: declared after it)
+#ifndef _WIN32
+    std::unique_ptr<ColdPressure> cp;      // STRATA_CPUEXP_COLD_FLOOR_MB: moves the cache size with the free memory (destroyed before cs)
+#endif
     int cold_readers = 8;
     std::vector<const uint8_t*> act_body;    // body pointer per active expert (arena, or cold slot)
     std::vector<int> act_slot;               // cold slot per active expert (-1 = resident)
@@ -2513,6 +2647,11 @@ void CpuExperts::Impl::gu_unit(int tid, const Job& J, int a, int b) {
         const uint16_t* h16 = (const uint16_t*)body + b * RB;
         for (int i = 0; i < RB; ++i) sq[i] = fp16_to_fp32(h16[i]);
     }
+    uint32_t col_nz = 0;  // count_cols: bit k = group k (inputs 4k..4k+3 of this block) is nonzero in some row
+    auto note_cols = [&](const BlockQ8_1_G64& q) {
+        for (int k = 0; k < 16; ++k)
+            if (q.qs[4 * k] | q.qs[4 * k + 1] | q.qs[4 * k + 2] | q.qs[4 * k + 3]) col_nz |= 1u << k;
+    };
     const int mgmax = fast ? MGF : MG;
     for (int g0 = 0; g0 < m; g0 += mgmax) {
         const int mg = std::min(mgmax, m - g0);
@@ -2571,9 +2710,11 @@ void CpuExperts::Impl::gu_unit(int tid, const Job& J, int a, int b) {
             if (fast) {
                 BlockQ8_1_G64 blk;
                 quantize_q8_1_g64(h, &blk, 64);
+                if (count_cols) note_cols(blk);
                 if (J.hi) {
                     BlockQ8_1_G64 blk2;
                     residual_blocks(h, &blk, &blk2, 1);
+                    if (count_cols) note_cols(blk2);
                     kern_store_hi(kern, h2A.p + (size_t)(p0 + g0 + i), b, blk, blk2);
                 } else {
                     kern_store(kern, h2A.p + (size_t)(p0 + g0 + i), b, blk);
@@ -2583,9 +2724,20 @@ void CpuExperts::Impl::gu_unit(int tid, const Job& J, int a, int b) {
             {
                 BlockQ8_1_G64* hb = h2q.p + (size_t)(p0 + g0 + i) * NB + b;
                 quantize_q8_1_g64(h, hb, 64);
-                if (J.hi) residual_blocks(h, hb, h2q2.p + (size_t)(p0 + g0 + i) * NB + b, 1);
+                if (count_cols) note_cols(*hb);
+                if (J.hi) {
+                    residual_blocks(h, hb, h2q2.p + (size_t)(p0 + g0 + i) * NB + b, 1);
+                    if (count_cols) note_cols(h2q2.p[(size_t)(p0 + g0 + i) * NB + b]);
+                }
             }
         }
+    }
+    if (count_cols) {
+        const int k = m > 1 ? 1 : 0;
+        col_groups[k].fetch_add(16, std::memory_order_relaxed);
+        int z = 0;
+        for (int g = 0; g < 16; ++g) z += (col_nz >> g & 1u) ? 0 : 1;
+        col_zero[k].fetch_add((uint64_t)z, std::memory_order_relaxed);
     }
 }
 
@@ -2684,11 +2836,15 @@ void CpuExperts::Impl::flow_phase(int tid, const Job& J, int t0, int Tc) {
 }
 
 // ---- cold waves (thread 0 only) -------------------------------------------------------------------------------------------
-// Start reading the next wave of cold misses (at most nslots/2, only into unpinned slots, LRU first). Never called while reads are pending.
+// Start reading the next wave of cold misses (at most half the slots in use, only into unpinned slots, LRU first). Never called while reads are pending.
 void CpuExperts::Impl::cold_issue() {
     nxt_a0 = nxt_a1 = next_miss;
     if (next_miss >= nact) return;
-    const int B = std::max(1, cs->nslots / 2);
+    int B = 1;
+    {
+        std::lock_guard<std::mutex> lk(cs->slot_mu);
+        B = std::max(1, cs->active / 2);
+    }
     int issued = 0;
     uint64_t bytes = 0;
     while (next_miss < nact && issued < B) {
@@ -2696,7 +2852,7 @@ void CpuExperts::Impl::cold_issue() {
         {
             std::lock_guard<std::mutex> lk(cs->slot_mu);
             uint64_t bt = ~0ull;
-            for (int s = 0; s < cs->nslots; ++s)
+            for (int s = 0; s < cs->active; ++s)
                 if (cs->slots[s].pin == 0 && cs->slots[s].io_active == 0 && cs->slots[s].tick < bt) { bt = cs->slots[s].tick; best = s; }
             if (best < 0) break;  // everything pinned by the wave being computed
             const int a = next_miss;
@@ -2999,7 +3155,15 @@ bool CpuExperts::Impl::set_cold(const std::vector<std::vector<bool>>& cold, std:
     }
     if (n == 0) return true;
     size_t cache_mb = 256;
-    if (const char* e = std::getenv("STRATA_CPUEXP_COLD_CACHE_MB")) cache_mb = (size_t)std::max(1, std::atoi(e));
+    const char* cache_env = std::getenv("STRATA_CPUEXP_COLD_CACHE_MB");
+    if (cache_env) cache_mb = (size_t)std::max(1, std::atoi(cache_env));
+    uint64_t floor_mb = 0;
+#ifndef _WIN32
+    if (const char* e = std::getenv("STRATA_CPUEXP_COLD_FLOOR_MB")) floor_mb = (uint64_t)std::max(0, std::atoi(e));
+    // elastic: the cap is the configured size, or every cold expert
+    if (floor_mb > 0 && !cache_env) cache_mb = (size_t)(((uint64_t)n * maxsz + (1u << 20) - 1) >> 20);
+    cp.reset();  // it watches the old store
+#endif
     int readers = 8, mode = 0;
     if (const char* e = std::getenv("STRATA_CPUEXP_COLD_READERS")) readers = std::max(1, std::atoi(e));
     if (const char* e = std::getenv("STRATA_CPUEXP_COLD_IO")) {
@@ -3010,6 +3174,7 @@ bool CpuExperts::Impl::set_cold(const std::vector<std::vector<bool>>& cold, std:
     rr.reset();  // its readers use the old store
     cold_readers = readers;
     cs.reset(new ColdStore);
+    cs->elastic = floor_mb > 0;
     if (!cs->open(path, maxsz, nslots, readers, mode, err)) {
         cs.reset();
         for (Rec& r : recs)
@@ -3034,6 +3199,13 @@ bool CpuExperts::Impl::set_cold(const std::vector<std::vector<bool>>& cold, std:
 #endif
     std::fprintf(stderr, "[cpuexp] cold experts: %llu (slot %.2f MB, %d slots = %.0f MB cache, %d readers, io=%s)\n", (unsigned long long)n, maxsz / 1048576.0, nslots,
                  nslots * (double)maxsz / 1048576.0, readers, iostr);
+#ifndef _WIN32
+    if (cs->elastic) {
+        cp.reset(new ColdPressure);
+        cp->start(cs.get(), floor_mb << 20);
+        std::fprintf(stderr, "[cpuexp] cold cache elastic: floor %llu MiB free, starts with %d of %d slots\n", (unsigned long long)floor_mb, cp->lowest.load(), nslots);
+    }
+#endif
     return true;
 }
 
@@ -3367,6 +3539,7 @@ CpuExperts::~CpuExperts() = default;
 
 bool CpuExperts::init(const std::string& path, int n_threads, const std::vector<std::vector<bool>>* mask, std::string& err) {
     if (n_threads <= 0) n_threads = default_threads();
+    if (const char* e = std::getenv("STRATA_HY4_COUNT_COLUMNS")) p_->count_cols = std::atoi(e) != 0;
     return p_->load(path, n_threads, mask, err);
 }
 bool CpuExperts::resident(int layer, int e) const {
@@ -3479,7 +3652,27 @@ void CpuExperts::set_hi_activations(bool on) {
 }
 bool CpuExperts::hi_activations() const { return p_->hi; }
 
-CpuExpertStats CpuExperts::stats() const { return p_->st; }
+CpuExpertStats CpuExperts::stats() const {
+    CpuExpertStats s = p_->st;
+    for (int k = 0; k < 2; ++k) {
+        s.col_groups[k] = p_->col_groups[k].load(std::memory_order_relaxed);
+        s.col_zero[k] = p_->col_zero[k].load(std::memory_order_relaxed);
+    }
+#ifndef _WIN32
+    if (p_->cp && p_->cs) {
+        {
+            std::lock_guard<std::mutex> lk(p_->cs->slot_mu);
+            s.cold_slots = p_->cs->active;
+        }
+        s.cold_slots_cap = p_->cs->nslots;
+        s.cold_slots_lowest = p_->cp->lowest.load();
+        s.cold_shrinks = p_->cp->shrinks.load();
+        s.cold_grows = p_->cp->grows.load();
+        s.cold_slot_bytes = p_->cs->slot_bytes;
+    }
+#endif
+    return s;
+}
 void CpuExperts::reset_stats() { p_->st = CpuExpertStats(); }
 void CpuExperts::record_cold(ColdTrace* trace) {
     if (!p_->cs) return;

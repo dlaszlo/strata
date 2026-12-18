@@ -870,8 +870,10 @@ public:
         vslot_of.assign(41 * 512, -1);
         vscore.assign(41 * 512, 0.0);
         v_use_buf.assign((size_t)Tc * 16, 0);
+        const bool have_pos = g.place_pos.size() == (size_t)41 * 512;
         for (int i = 0; i < 41 * 512; ++i) {
-            const int r = i < (int)g.expert_rank.size() ? g.expert_rank[i] : 511;
+            // the placement round (hy4_placement.h; the directory rank without a profile)
+            const int r = have_pos ? g.place_pos[i] / 41 : (i < (int)g.expert_rank.size() ? g.expert_rank[i] : 511);
             vscore[i] = 2.0 / (1.0 + 0.12 * (double)r);  // sharper Zipfian rank prior so initial slots hold real hot set
         }
         if (!st2) HCK(hipStreamCreate(&st2));
@@ -889,9 +891,9 @@ public:
         for (int l = 0; l < 41; ++l)
             for (int e = 0; e < 512; ++e) {
                 const int idx = l * 512 + e;
-                if (g.experts[idx].tier == 2 && cpu.resident(l, e)) cands.push_back({g.expert_rank[idx], idx});
+                if (g.experts[idx].tier == 2 && cpu.resident(l, e)) cands.push_back({have_pos ? g.place_pos[idx] : g.expert_rank[idx], idx});
             }
-        std::stable_sort(cands.begin(), cands.end());
+        std::stable_sort(cands.begin(), cands.end());  // in the placement order (place_pos = rank * 41 + layer without a profile: the same order as by rank, then layer)
         for (const auto& pr : cands) {
             if (filled >= vcache_nslots) break;
             const int idx = pr.second, l = idx / 512, e = idx % 512;
@@ -1219,6 +1221,10 @@ public:
     // routed (row, expert) pairs of the layers that went through run_hybrid_miss_layer, by where the expert was computed; serve prints the decode part per request
     uint64_t pairs_vram = 0, pairs_peer = 0, pairs_pcie = 0, pairs_cpu = 0, pairs_cold = 0;
     uint64_t small_steps = 0, small_rows = 0;  // forward_chunk calls with T <= 8 (decode and verify steps) and their rows
+    // --expert-profile-save (hy4_placement.h): per (layer, expert) the decode and verify steps (T <= 8) that routed a row to it, and the steps counted per layer.
+    // Empty (the default): nothing is counted.
+    std::vector<uint64_t> route_heat;
+    uint64_t route_steps[41] = {};
     double t_pf_gather = 0;  // host time in the active-expert gather of prefill chunks (packing, DMA issue and the waits between batches; layer sum)
     double t_pf_cpu_block = 0;  // host time blocked in cpu.wait() for the CPU experts of prefill chunks (layer sum)
 
@@ -2400,6 +2406,11 @@ public:
                     if (do_tail && s < minr[e]) minr[e] = s;
                 }
             }
+        }
+        if (!route_heat.empty() && T <= 8) {
+            for (int e = 0; e < 512; ++e)
+                if (ecnt[e] > 0) ++route_heat[(size_t)ml * 512 + e];
+            ++route_steps[ml];
         }
         for (int e = 0; e < 512; ++e) {  // where each routed pair is computed (the PCIe lane's share moves from CPU to PCIe below)
             if (ecnt[e] <= 0) continue;

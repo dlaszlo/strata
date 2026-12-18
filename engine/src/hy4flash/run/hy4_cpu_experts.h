@@ -31,6 +31,13 @@ struct CpuExpertStats {
     uint64_t cold_errors = 0;         // jobs with a failed read (such a job's result is invalid)
     double cold_wait_s = 0;           // seconds the pool waited for reads (not hidden behind the compute of earlier waves)
     double cold_io_s = 0;             // seconds with reads in flight (issue of a wave -> its last read completed)
+    // elastic cold cache (STRATA_CPUEXP_COLD_FLOOR_MB) only, else 0: slots in use now, the cap, the fewest since the start, how often it shrank / grew
+    int cold_slots = 0, cold_slots_cap = 0, cold_slots_lowest = 0;
+    uint64_t cold_shrinks = 0, cold_grows = 0;
+    size_t cold_slot_bytes = 0;
+    // STRATA_HY4_COUNT_COLUMNS=1 only, else 0: groups of four hidden inputs of the down projection, and those zero in every row using the
+    // expert in the job; [0] experts used by one row of the job, [1] by several
+    uint64_t col_groups[2] = {0, 0}, col_zero[2] = {0, 0};
     double gbps() const { return wall_s > 0 ? (double)bytes / wall_s / 1e9 : 0.0; }
     double cold_gbps() const { return cold_io_s > 0 ? (double)cold_bytes / cold_io_s / 1e9 : 0.0; }  // SSD read rate while reading
 };

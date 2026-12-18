@@ -376,6 +376,8 @@ int main(int argc, char** argv) {
     SampleOpts cli_samp;
     int tail_skip_arg = 0;  // opt-in only (0 = OFF by default)
     double vram_experts_gb = -1.0, ram_experts_gb = -1.0;
+    std::string expert_profile, expert_profile_save;  // hy4_placement.h
+    double expert_profile_save_min = 10.0;
     std::string dump_dfly_batch, dump_dfly_out;
     int dump_dfly_gen = 384;
     float dump_dfly_temp = -0.6f;  // <0: mixed 2/3 greedy + 1/3 sampled at |temp|; 0: pure greedy; >0: sampled
@@ -463,6 +465,9 @@ int main(int argc, char** argv) {
             const std::string v = nxt();
             vram_experts_gb = atof(v.c_str());
         }
+        else if (a == "--expert-profile") expert_profile = nxt();
+        else if (a == "--expert-profile-save") expert_profile_save = nxt();
+        else if (a == "--expert-profile-save-every") expert_profile_save_min = atof(nxt().c_str());
         else if (a == "--ram-experts-gb") {
             const std::string v = nxt();
             ram_experts_gb = atof(v.c_str());
@@ -611,6 +616,9 @@ int main(int argc, char** argv) {
         so.vram_experts_gb = vram_experts_gb;
         so.ram_experts_gb = ram_experts_gb;
         so.layer_split = layer_split;
+        so.expert_profile = expert_profile;
+        so.expert_profile_save = expert_profile_save;
+        so.expert_profile_save_min = expert_profile_save_min;
 #ifdef STRATA_HY4_DISTRIBUTED
         if (mpi_experts) {
             try {
@@ -691,6 +699,7 @@ int main(int argc, char** argv) {
     g.ram_experts_gb_cap = ram_experts_gb;
     g.layer_split_spec = layer_split;
     g.peer_devs = peer_devs;
+    g.expert_profile = expert_profile;
     double t_load0 = now_s();
     if (!load_gpu_model(g, model, true)) return 1;
     if (!dfly_override.empty()) {
