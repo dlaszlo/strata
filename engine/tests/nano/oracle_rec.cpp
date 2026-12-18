@@ -31,7 +31,8 @@
 // --resume added truncates the recording files to the saved lengths, loads the state and goes on from the next row,
 // so a long recording can run in short slots and give the model's memory to others in between. A resumed run must
 // write the same bytes as an unbroken one (checked against an unbroken recording of the same tokens). The checkpoint
-// is removed when the recording completes; meta.txt then gives the number of segments.
+// is removed when the recording completes; meta.txt then gives the number of segments. meta.txt's full_rows lists the
+// rows (zero-based positions) that have full bytes, a span as batch:A-B; full rows outside the recorded rows are refused.
 //
 // Run it inside a memory-limited scope (systemd-run --user --scope -p MemoryMax=...): mapped expert pages beyond the
 // limit are dropped instead of filling RAM. A guard thread watches MemAvailable minus this process's resident file
@@ -390,6 +391,8 @@ int main(int argc, char** argv) {
     if (max_rows > 0 && int(toks.size()) > max_rows) toks.resize(max_rows);
     if (toks.empty() || int(toks.size()) > ctx) { std::fprintf(stderr, "need 1..ctx tokens\n"); return 2; }
     if (span_a >= 0 && span_b >= int(toks.size())) { std::fprintf(stderr, "the span ends after the last row\n"); return 2; }
+    for (auto [a, b] : full_ranges)            // a full row that is never decoded would be a silent coverage gap
+        if (a < 0 || b >= int(toks.size())) { std::fprintf(stderr, "full rows %d-%d lie outside the recorded rows\n", a, b); return 2; }
 
     // arguments without locations or prompt text: paths become their file names, a --text becomes its hash; the
     // segment options are left out, so that every segment of one recording has the same arguments
@@ -564,17 +567,27 @@ int main(int argc, char** argv) {
         f.read(head.data(), std::streamsize(head.size()));
         header_hash = hash_bytes(reinterpret_cast<const uint8_t*>(head.data()), size_t(f.gcount()), 0);
     }
+    // the rows that have full bytes (oracle bytes for every node), as decoded: a span's rows come as one batch
+    std::string full_rows;
+    for (int p = 0; p < int(toks.size());) {
+        const int n = p == span_a ? span_b - span_a + 1 : 1;
+        if (rec.is_full(p)) {
+            if (!full_rows.empty()) full_rows += ",";
+            full_rows += n == 1 ? std::to_string(p) : "batch:" + std::to_string(p) + "-" + std::to_string(p + n - 1);
+        }
+        p += n;
+    }
     const std::string tmp = out_dir + "/meta.txt.tmp";
     std::FILE* meta = std::fopen(tmp.c_str(), "w");
     if (!meta) return 1;
     std::fprintf(meta, "system_info\t%s\nrows\t%zu\nctx\t%d\nthreads\t1\nubatch\t%u\nflash_attn\ton\nkv\tf16\nextra_bufts\toff\n"
                        "load\tmmap\nspan\t%d-%d\nuntouched_low_mib\t%ld\nfloor_gib\t%.1f\nfloor_breaches\t%ld\npage_outs\t%ld\n"
                        "expert_records\t%ld\nexpert_bytes\t%" PRIu64 "\nrecorder_commit\t%s\nmodel_file\t%s\nmodel_bytes\t%ju\n"
-                       "tokens_hash\t%016" PRIx64 "\nmodel_header_hash\t%016" PRIx64 "\nargs\t%s\nsegments\t%d\n%scomplete\t1\n",
+                       "tokens_hash\t%016" PRIx64 "\nmodel_header_hash\t%016" PRIx64 "\nargs\t%s\nsegments\t%d\nfull_rows\t%s\n%scomplete\t1\n",
                  llama_print_system_info(), toks.size(), ctx, cp.n_ubatch, span_a, span_b, low_mib.load(), floor_gib,
                  breaches.load(), sheds.load(), rec.expert_total, rec.expert_off, commit.c_str(),
                  std::filesystem::path(model_abs).filename().c_str(), uintmax_t(std::filesystem::file_size(model_abs)), tok_hash,
-                 header_hash, args.c_str(), segments, libs.c_str());
+                 header_hash, args.c_str(), segments, full_rows.c_str(), libs.c_str());
     if (std::fclose(meta) != 0) return 1;
     std::filesystem::rename(tmp, out_dir + "/meta.txt");
     std::filesystem::remove(ck_tsv);
