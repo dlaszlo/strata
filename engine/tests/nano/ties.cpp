@@ -102,10 +102,10 @@ int main() {
         }
         std::printf("router  %-15s rows %d, order equal to the oracle %d, tie flag set %d\n", g.name, rows, order_equal, flagged);
     }
-    // Indexer: rows of 2,049 / 4,096 / 10,000 scores, 2,048 picks.
-    for (int n : {2049, 4096, 10000}) {
+    // Indexer: rows of 2,049 / 4,096 / 10,000 / 262,144 (the full context) scores, 2,048 picks.
+    for (int n : {2049, 4096, 10000, 262144}) {
         for (const Named& g : gens) {
-            const int k = 2048, rows = 8;
+            const int k = 2048, rows = n > 10000 ? 2 : 8;
             std::vector<float> s(size_t(n) * rows);
             for (int r = 0; r < rows; ++r) g.gen(rng, &s[size_t(r) * n], n);
             const auto want = oracle(s, n, rows, k, false);
@@ -118,15 +118,21 @@ int main() {
                 replay_equal += same;
                 CHECK(same, (std::string("indexer replay, ") + g.name).c_str());
                 std::vector<uint8_t> member;
-                const int tied = select::indexer_topk_lower_index(row, n, k, member);
+                select::indexer_topk_lower_index(row, n, k, member);
+                // the membership is ambiguous only when the group of scores equal to the 2,048th straddles the cut
+                std::vector<float> sorted(row, row + n);
+                std::nth_element(sorted.begin(), sorted.begin() + k, sorted.end(), std::greater<float>());
+                const float after = sorted[size_t(k)];
+                const float kth = *std::min_element(sorted.begin(), sorted.begin() + k);
+                const bool straddles = kth == after;
                 std::set<int32_t> a(&want[size_t(r) * k], &want[size_t(r) * k] + k), b;
                 for (int i = 0; i < n; ++i) if (member[i]) b.insert(i);
                 const bool set_equal = a == b;
                 lower_equal += set_equal;
-                if (tied > 1) ++tied_cuts;
+                if (straddles) ++tied_cuts;
                 else { ++untied; untied_lower_equal += set_equal; CHECK(set_equal, "indexer set at an untied cut"); }
             }
-            std::printf("indexer n=%-5d %-15s rows %d, replay equal %d, tied cuts %d, lower-index set equal %d "
+            std::printf("indexer n=%-6d %-15s rows %d, replay equal %d, tied cuts %d, lower-index set equal %d "
                         "(untied cuts %d, equal %d)\n", n, g.name, rows, replay_equal, tied_cuts, lower_equal, untied,
                         untied_lower_equal);
         }
