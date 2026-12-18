@@ -11192,6 +11192,123 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_EXPERT_RECORD",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash/run/hy4_expert_trace_runner.h",
+     "line": 14,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 4103,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/inkling2/cuda/ink_expert_record.cuh",
+     "line": 41,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/qwen35/q36_engine.cu",
+     "line": 5853,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/CACHE_REPLAY.md:21",
+    "docs/CACHE_REPLAY.md:23",
+    "docs/CACHE_REPLAY.md:121",
+    "docs/CACHE_REPLAY.md:127",
+    "docs/CACHE_REPLAY.md:147",
+    "docs/CACHE_REPLAY.md:166",
+    "docs/CACHE_REPLAY.md:188",
+    "docs/CACHE_REPLAY.md:208",
+    "docs/CACHE_REPLAY.md:327",
+    "docs/CACHE_REPLAY.md:362",
+    "docs/CACHE_REPLAY.md:418",
+    "docs/CACHE_REPLAY.md:559"
+   ],
+   "status": "research",
+   "owner": "core/expert-record",
+   "note": "Path of a JSONL expert-use recording (strata-expert-use v1-v3) in strata (Qwen4 and Ornith/q36), strata-inkling and strata-hy4: routed picks, verification verdicts, placement and copies. Unset (the default): no recorder, no buffers, the same kernels and graphs, output byte-identical. Owner decision D7 2026-12-18: in main behind this switch, off by default. Checked and replayed by terminal/tools/cache_replay_trace.py; docs/CACHE_REPLAY.md.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_EXPERT_RECORD_MODE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash/run/hy4_expert_trace_runner.h",
+     "line": 16,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 14834,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/inkling2/cuda/ink_runner.cuh",
+     "line": 7154,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/qwen35/q36_engine.cu",
+     "line": 5854,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/CACHE_REPLAY.md:22",
+    "docs/CACHE_REPLAY.md:121",
+    "docs/CACHE_REPLAY.md:127",
+    "docs/CACHE_REPLAY.md:147",
+    "docs/CACHE_REPLAY.md:166",
+    "docs/CACHE_REPLAY.md:188",
+    "docs/CACHE_REPLAY.md:208",
+    "docs/CACHE_REPLAY.md:327",
+    "docs/CACHE_REPLAY.md:362",
+    "docs/CACHE_REPLAY.md:419",
+    "docs/CACHE_REPLAY.md:559"
+   ],
+   "status": "research",
+   "owner": "core/expert-record",
+   "note": "With STRATA_EXPERT_RECORD: counters (default) or detailed (ordered picks and copy events for replay). Read only when STRATA_EXPERT_RECORD is set; anything else stops the start.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_EXPERT_SPLIT",
    "backends": [
     "sycl"
@@ -63925,6 +64042,34 @@
    "status": "research",
    "owner": "qwen35",
    "note": "[auto] off unless set, not documented for users",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q36_STREAM_MIXED",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/qwen35/q36_engine.cu",
+     "line": 3233,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "qwen35",
+   "note": "Ornith (q36) prompt streaming: stage from both primary card slots and RAM even with a smaller resident set (the mixed-stage case of engine/tests/core/qualify_ornith_expert_record.py). Off by default.",
    "retire_after": "",
    "retired_in": ""
   },
