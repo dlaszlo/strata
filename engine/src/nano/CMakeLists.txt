@@ -151,3 +151,6 @@ if(STRATA_BUILD_TESTS)
     endif()
   endif()
 endif()
+
+# Step 3: the trunk (recurrent mixer, stream reads/writes, dense FFN, head).
+include(trunk.cmake)
