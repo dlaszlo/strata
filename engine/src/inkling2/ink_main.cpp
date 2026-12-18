@@ -651,6 +651,8 @@ static int cmd_ring_check(const std::string& model_path, const BackendOpts& bopt
         double kl = 0;
         for (int i = 0; i < V; ++i) kl += std::exp(la[i]) * (la[i] - lb[i]);
         const bool same_top = argmax_f32(a, V) == argmax_f32(b, V);
+        if (std::getenv("INK_RING_CHECK_ROWS"))   // one line per compared row: where the two paths part
+            printf("[ring-check] row %d: KL %.3g, top-1 batch %d one-token %d\n", rows[k], kl, argmax_f32(a, V), argmax_f32(b, V));
         kl_all.push_back(kl);
         top_all += same_top;
         if (rows[k] >= win) { kl_late.push_back(kl); top_late += same_top; ++n_late; }
