@@ -93,6 +93,9 @@ public:
 
     void get(void* host, const void* dev, uint64_t bytes);   // device to host (synchronous)
     unsigned long long launches() const;                       // card-0 kernel launches of the last step
+    // memory nothing touches: MemAvailable minus the model file's resident pages (memory.hpp Guard::quantity);
+    // step() refuses to start below the owner's 8 GiB floor
+    int64_t untouched();
 
     struct Stats {
         uint64_t expert_hits = 0, expert_misses = 0, expert_bytes_read = 0, expert_cached_bytes = 0;

@@ -26,7 +26,8 @@
 // footprint plus 12 GiB available at the start; the 8 GiB floor is enforced while running (expert cache, row reads).
 // Exit 0: rows from..to-1 all evaluated and equal; 1: a difference or a launch count off the ledger; 2: usage or run
 // error; 75: a resumable partial run (some rows, all equal, checkpoint written); 76: no row evaluated (locks not
-// obtained in time, or the bound ran out before the first row).
+// obtained in time, or the bound ran out before the first row); 77: the watchdog ended a segment that overran
+// --minutes (nothing saved). --state is required, so every partial run can be resumed.
 #include "join.hpp"
 #include "trunk_common.hpp"
 
@@ -36,6 +37,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cinttypes>
 #include <cstdio>
 #include <cstring>
@@ -222,8 +224,10 @@ int main(int argc, char** argv) {
         else usage("unknown argument " + a);
     }
     if (model_path.empty() || dir.empty() || from < 0 || to <= from) usage("needs --model, --rows, --from and --to > --from");
-    if (minutes < 1.0 || minutes > 10.0) usage("--minutes must be in 1..10 (segments of at most ten minutes)");
-    if (from > 0 && state.empty()) usage("--from > 0 needs --state (the previous segment's checkpoint)");
+    if (!std::isfinite(minutes) || minutes < 1.0 || minutes > 10.0) usage("--minutes must be in 1..10 (segments of at most ten minutes)");
+    if (!std::isfinite(wait_minutes) || wait_minutes < 0.0 || wait_minutes > 24 * 60) usage("--wait-minutes must be in 0..1440");
+    if (!std::isfinite(cache_gib) || cache_gib < 1.0 || cache_gib > 64.0) usage("--cache-gib must be in 1..64");
+    if (state.empty()) usage("needs --state (the checkpoint a later segment resumes from)");
     try {
         const std::vector<int> tokens = read_tokens(dir + "/tokens.txt");
         const std::vector<LogitRow> lg = read_logits(dir + "/logits.tsv");
@@ -250,11 +254,24 @@ int main(int argc, char** argv) {
         // the segment's clock starts at the acquisition: model binding, upload and the closing checkpoint are inside
         const auto t0 = std::chrono::steady_clock::now();
         const auto deadline = t0 + std::chrono::duration<double>(minutes * 60.0 - 30.0);
+        // the hard bound, independent of the row loop: a hang anywhere (load, a kernel, a read) ends the process
+        std::thread([minutes] {
+            std::this_thread::sleep_for(std::chrono::duration<double>(minutes * 60.0));
+            std::fprintf(stderr, "nano-join-t2: watchdog: the %.1f-minute bound since the locks ran out\n", minutes);
+            std::fflush(stderr);
+            std::_Exit(77);
+        }).detach();
         Model m(model_path);
         // admission: untouched memory (MemAvailable minus the model file's resident pages, which the mapping can
         // reach) must hold the planned footprint (expert cache, one weight tensor, one full row) and 12 GiB beside it.
         // The expert cache shrinks to fit when it must (at least one routed block's worth).
+        const int fd = ::open(model_path.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) usage("cannot open " + model_path);
+        struct Fd { int fd; ~Fd() { ::close(fd); } } fd_guard{fd};
         {
+            // the model's clean page cache is dropped first (this process holds the model lock: no other Nano job
+            // reads it now), so pages earlier runs left behind do not count against this one
+            ::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
             uint64_t mapped = 0;
             for (const Tensor& t : m.tensors()) mapped += resident_bytes(m.data(t), t.bytes);
             const int64_t q = Guard::quantity(read_meminfo(), mapped);
@@ -268,9 +285,6 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "admission: expert cache %.2f GiB (asked %.2f)\n", cache_gib, double(want) / double(1ull << 30));
             }
         }
-        const int fd = ::open(model_path.c_str(), O_RDONLY | O_CLOEXEC);
-        if (fd < 0) usage("cannot open " + model_path);
-        struct Fd { int fd; ~Fd() { ::close(fd); } } fd_guard{fd};
         std::vector<uint8_t> wbuf;
         auto fetch = [&](const std::string& name, uint64_t bytes) -> const uint8_t* {
             const Tensor* t = m.find(name);
@@ -308,7 +322,10 @@ int main(int argc, char** argv) {
             if (std::chrono::steady_clock::now() > deadline) break;
             std::unique_ptr<rows::Row> full;
             if (std::find(fulls.begin(), fulls.end(), p) != fulls.end())
-                full = std::make_unique<rows::Row>(dir, p, [](uint64_t n) { t3::require_floor(n, "before a full row"); });
+                full = std::make_unique<rows::Row>(dir, p, [&](uint64_t n) {
+                    if (s.untouched() - int64_t(n) < int64_t(8 * kGiB))
+                        throw std::runtime_error("memory floor: a full row would leave less than 8 GiB untouched");
+                });
             const auto& want = nodes[size_t(p - from)];
             // compares host bytes with the recorded hash (and the full row's bytes)
             auto cmp = [&](int stage, int b, const void* got, size_t n, uint64_t type) {
@@ -440,7 +457,11 @@ int main(int argc, char** argv) {
         const int evaluated = p - from;
         const bool clean = !first_reported && !launch_bad && !count_bad;
         // the checkpoint only ever advances over rows that were all equal
-        if (!state.empty() && clean && evaluated > 0) s.save(state, tokens.data());
+        if (clean && evaluated > 0) {
+            if (s.untouched() - int64_t(64ull << 20) < int64_t(8 * kGiB))   // the checkpoint's buffer (56 MiB at 2,401 rows)
+                throw std::runtime_error("memory floor: no room for the checkpoint");
+            s.save(state, tokens.data());
+        }
         const join::Session::Stats st = s.stats();
         std::printf("nano-join-t2 rows %d..%d of %s (stopped at %d)\n", from, p - 1, dir.c_str(), p);
         for (int k = 0; k < kStages + 2; ++k) {

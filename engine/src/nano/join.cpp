@@ -11,6 +11,7 @@
 #include "trunk_card.hpp"
 
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <array>
@@ -104,6 +105,7 @@ public:
             tier.down_rm[tier.at(r, picks[k])] = nullptr;
         }
     }
+    int64_t untouched() { return mem_.now(); }
     uint64_t hits() const { return hits_; }
     uint64_t misses() const { return misses_; }
     uint64_t bytes_read() const { return read_; }
@@ -226,9 +228,21 @@ struct Session::Impl {
     Impl& operator=(const Impl&) = delete;
 
     // what a checkpoint is valid for: the model file's tensor table, and every option that could change arithmetic
+    // the file (device, inode, size, modification time), 16 samples of 64 KiB of its content, and its tensor table
     static uint64_t identity_of(const Model& model) {
         uint64_t h = 0x6a6f696e;
         auto mixs = [&](const void* p, size_t n) { h = fnv(h, p, n); };
+        struct stat st{};
+        if (::stat(model.file().path().c_str(), &st) != 0) throw std::runtime_error("cannot stat the model file");
+        const uint64_t f[5] = {uint64_t(st.st_dev), uint64_t(st.st_ino), uint64_t(st.st_size),
+                               uint64_t(st.st_mtim.tv_sec), uint64_t(st.st_mtim.tv_nsec)};
+        mixs(f, sizeof f);
+        std::vector<uint8_t> sample(64 << 10);
+        for (int k = 0; k < 16; ++k) {
+            const uint64_t off = (uint64_t(st.st_size) - sample.size()) / 15 * uint64_t(k);
+            if (!model.file().pread_at(off, sample.data(), sample.size())) throw std::runtime_error("cannot sample the model file");
+            mixs(sample.data(), sample.size());
+        }
         for (const Tensor& t : model.tensors()) {
             mixs(t.name.data(), t.name.size());
             mixs(&t.type, sizeof t.type);
@@ -364,6 +378,7 @@ Session::~Session() = default;
 int Session::position() const { return impl_->pos; }
 int Session::capacity() const { return impl_->opt.capacity; }
 unsigned long long Session::launches() const { return impl_->launches; }
+int64_t Session::untouched() { return impl_->cache.untouched(); }
 void Session::get(void* host, const void* dev, uint64_t bytes) { impl_->card.sync(); impl_->card.get(host, dev, bytes); }
 
 void Session::reset() {
@@ -387,6 +402,7 @@ void Session::step(int token, float* logits, const Probe& probe) {
     if (token < 0 || token >= Dims::vocab) throw std::out_of_range("join: token outside the vocabulary");
     const int p = s.pos;
     if (p >= s.opt.capacity) throw std::runtime_error("join: the history is full");
+    if (s.cache.untouched() < int64_t(8 * kGiB)) throw std::runtime_error("join: below the owner's 8 GiB memory floor");
     s.card.reset_launches();
     unsigned long long own = 0;
     // token entry: the embedding row (BF16) widened and repeated into the three streams
