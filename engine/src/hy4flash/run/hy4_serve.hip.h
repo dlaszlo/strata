@@ -396,6 +396,11 @@ inline int hy4_serve_main(const ServeOpts& o) {
         r.vcache_frozen = true;
         proto("CC_TEST_READY");
     }
+    // HY4_LAYER_SPAN=N (off by default): read long prompts N full chunks at a time, one layer at a time (Runner::forward_span)
+    {
+        const char* ls = std::getenv("HY4_LAYER_SPAN");
+        if (ls && atoi(ls) >= 2) r.span_init(atoi(ls));
+    }
 #ifdef STRATA_HY4_DISTRIBUTED
     if (o.remote_experts) o.remote_experts->start(r.Tc);
 #endif
@@ -592,11 +597,34 @@ inline int hy4_serve_main(const ServeOpts& o) {
         skd::measured_cublas_prefill_calls = 0;
         skd::measured_cublas_captures = 0;
 #endif
-        r.prefetch_engram(tok.data(), done, std::min(r.Tc, T0 - done));
+        // HY4_LAYER_SPAN=N: two or more full chunks ahead are read as one span, one layer at a time (Runner::forward_span); it fetches their Engram rows itself
+        auto span_next = [&](int at) { return r.span_max >= 2 && (T0 - at) / r.Tc >= 2 && r.span_ok(r.Tc); };
+        const uint64_t span_n0 = r.span_n, span_c0 = r.span_chunks, span_a0 = r.span_area_bytes, span_ae0 = r.span_area_experts;
+        const uint64_t span_x0 = r.span_extra_bytes, span_xe0 = r.span_extra_experts, span_r0 = r.span_restore_bytes;
+        if (!span_next(done)) r.prefetch_engram(tok.data(), done, std::min(r.Tc, T0 - done));
         bool cold_retried = false;  // a failed cold expert read is retried once: the reads are idempotent and the chunk rewrites its K/V positions
         while (done < T0) {
             int T = std::min(r.Tc, T0 - done);
-            if (!r.forward_chunk(tok.data(), done, T, err)) {
+            int step = T;  // tokens read by this pass of the loop
+            if (span_next(done)) {
+                bool stopped = false;
+                const int got = r.forward_span(tok.data(), done, std::min((T0 - done) / r.Tc, r.span_max), err, &in.stop, stopped);
+                if (got <= 0) {
+                    if (stopped) {
+                        cancelled = true;
+                        break;
+                    }
+                    if (!cold_retried && Runner::cold_read_error(err)) {
+                        cold_retried = true;
+                        fprintf(stderr, "[serve] %s; reading the span at %d again\n", err.c_str(), done);
+                        continue;
+                    }
+                    failed = true;
+                    break;
+                }
+                T = r.Tc;
+                step = got * r.Tc;
+            } else if (!r.forward_chunk(tok.data(), done, T, err)) {
                 if (!cold_retried && Runner::cold_read_error(err)) {
                     cold_retried = true;
                     fprintf(stderr, "[serve] %s; reading the chunk at %d again\n", err.c_str(), done);
@@ -605,8 +633,8 @@ inline int hy4_serve_main(const ServeOpts& o) {
                 failed = true;
                 break;
             }
-            done += T;
-            if (done < T0) r.prefetch_engram(tok.data(), done, std::min(r.Tc, T0 - done));
+            done += step;
+            if (done < T0 && !span_next(done)) r.prefetch_engram(tok.data(), done, std::min(r.Tc, T0 - done));
             const bool last = done == T0;
             if (done > start) dirty = true;
             if (last) {
@@ -627,6 +655,11 @@ inline int hy4_serve_main(const ServeOpts& o) {
 #if HY4_CUDA
         skd::measure_cublas_prefill = false;
 #endif
+        if (r.span_n > span_n0)
+            fprintf(stderr, "[span] prompt: %llu span(s) of %llu chunks; layer area %.2f GB (%llu experts), copied per chunk %.2f GB (%llu experts), slot experts put back %.2f GB\n",
+                    (unsigned long long)(r.span_n - span_n0), (unsigned long long)(r.span_chunks - span_c0), (r.span_area_bytes - span_a0) / 1e9,
+                    (unsigned long long)(r.span_area_experts - span_ae0), (r.span_extra_bytes - span_x0) / 1e9, (unsigned long long)(r.span_extra_experts - span_xe0),
+                    (r.span_restore_bytes - span_r0) / 1e9);
         // a cold expert read that failed twice ends this request, not the engine: nothing this request computed is trusted any more,
         // so the next request reads its prompt from the beginning and no checkpoint of this conversation is used
         auto drop_conversation = [&]() {
