@@ -7,8 +7,10 @@
 // The per-node callback sees every graph node of every position and writes one line per node to DIR/nodes.tsv:
 //   row  index  name  op  type  ne0,ne1,ne2,ne3  hash
 // where hash is a 64-bit hash of the node's bytes (row-major, as the reference holds them; a non-contiguous view is
-// hashed through its strides). Rows in --full-rows also get every node's bytes in DIR/full/ROW.bin with an index
-// DIR/full/ROW.tsv (name, offset, bytes). DIR/logits.tsv holds the hash of each position's logits and its top token.
+// hashed through its strides). Rows in --full-rows also get the nodes' bytes in DIR/full/ROW.bin with an index
+// DIR/full/ROW.tsv (name, op, type, shape, hash, offset, bytes): each distinct content once per row (a node whose
+// hash and size equal an earlier node's points at the earlier bytes), and nothing for the layout-only nodes VIEW,
+// RESHAPE, TRANSPOSE and PERMUTE (their bytes are their source's, listed with offset -1). DIR/logits.tsv holds the hash of each position's logits and its top token.
 // Two runs with the same input must write byte-identical nodes.tsv and logits.tsv (step 1's check).
 //
 // Run it inside a memory-limited scope (systemd-run --user --scope -p MemoryMax=...): mapped expert pages beyond the
@@ -28,6 +30,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -76,6 +79,7 @@ struct Rec {
     FILE* full_bin = nullptr;
     FILE* full_idx = nullptr;
     uint64_t full_off = 0;
+    std::map<std::pair<uint64_t, size_t>, uint64_t> written;     // (hash, bytes) -> offset in this row's file
     std::string dir;
     std::vector<uint8_t> buf;
     bool bad_backend = false;
@@ -94,10 +98,20 @@ struct Rec {
         std::fprintf(nodes, "%d\t%d\t%s\t%s\t%s\t%" PRId64 ",%" PRId64 ",%" PRId64 ",%" PRId64 "\t%016" PRIx64 "\n", row,
                      index++, t->name, ggml_op_desc(t), ggml_type_name(t->type), t->ne[0], t->ne[1], t->ne[2], t->ne[3], h);
         if (full_bin) {
-            std::fwrite(buf.data(), 1, buf.size(), full_bin);
-            std::fprintf(full_idx, "%s\t%s\t%s\t%" PRId64 ",%" PRId64 ",%" PRId64 ",%" PRId64 "\t%" PRIu64 "\t%zu\n", t->name,
-                         ggml_op_desc(t), ggml_type_name(t->type), t->ne[0], t->ne[1], t->ne[2], t->ne[3], full_off, buf.size());
-            full_off += buf.size();
+            const bool layout = t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_TRANSPOSE ||
+                                t->op == GGML_OP_PERMUTE;
+            long long off = -1;
+            if (!layout) {
+                auto [it, fresh] = written.try_emplace({h, buf.size()}, full_off);
+                if (fresh) {
+                    std::fwrite(buf.data(), 1, buf.size(), full_bin);
+                    full_off += buf.size();
+                }
+                off = (long long)it->second;
+            }
+            std::fprintf(full_idx, "%s\t%s\t%s\t%" PRId64 ",%" PRId64 ",%" PRId64 ",%" PRId64 "\t%016" PRIx64 "\t%lld\t%zu\n",
+                         t->name, ggml_op_desc(t), ggml_type_name(t->type), t->ne[0], t->ne[1], t->ne[2], t->ne[3], h, off,
+                         buf.size());
         }
     }
 
@@ -109,6 +123,7 @@ struct Rec {
             full_bin = std::fopen((stem + ".bin").c_str(), "wb");
             full_idx = std::fopen((stem + ".tsv").c_str(), "w");
             full_off = 0;
+            written.clear();
         }
     }
 
