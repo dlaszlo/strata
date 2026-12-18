@@ -10,6 +10,9 @@ engine/include/strata/quant/strata-quant-common.h
 engine/metal/kernels/quant.metal
 engine/metal/src/ref_quant.cpp
 engine/metal/src/ref_quant.h
+engine/src/comet/attention.cuh
+engine/src/comet/cpu_experts.cpp
+engine/src/comet/dense.cuh
 engine/src/kernels/bf16_bits_test.cpp
 engine/src/kernels/cuda/dequant_bf16.cu
 engine/src/kernels/cuda/iq_kernels.cu
