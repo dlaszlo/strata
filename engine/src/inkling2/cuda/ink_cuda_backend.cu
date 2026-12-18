@@ -20,6 +20,7 @@
 #include "strata/core/ink_chunk.hpp"
 #include "strata/core/ink_draft_rule.hpp"
 #include "strata/core/ink_kv_rule.hpp"
+#include "strata/core/ink_swa_ring.hpp"
 #include "strata/core/volta_forever.hpp"
 
 #include <algorithm>
@@ -913,6 +914,13 @@ public:
                 // into one transfer each way (ink_runner.cuh, ls_pack_handoff). It only moves data, so the output is the same with and without it.
                 runner_->ls_pack = true;
                 std::fprintf(stderr, "[InkCUDA] STRATA_INK_LS_PACK=1: layer-split hand-off sends only what the receiving card lacks, packed into one transfer each way\n");
+            }
+            if (const char* lpp = std::getenv("STRATA_INK_LS_PF_PIPE"); model_.ls_active && lpp && std::atoi(lpp) > 0) {
+                // opt-in, off by default: a prompt chunk longer than N tokens on a two-stage split runs as micro-chunks of N tokens, the last card's part of one
+                // overlapping the first card's part of the next (ink_runner.cuh, forward_ls_pipe). Every micro-chunk is computed as a chunk of N tokens is, so the
+                // output equals that of --chunk N; it pays off with a --chunk of several N.
+                runner_->ls_pf_pipe = std::max(16, std::atoi(lpp));
+                std::fprintf(stderr, "[InkCUDA] STRATA_INK_LS_PF_PIPE=%d: prompt chunks on the layer split run as pipelined micro-chunks of %d tokens\n", runner_->ls_pf_pipe, runner_->ls_pf_pipe);
             }
             if (const char* lt = std::getenv("STRATA_INK_LS_TC"); model_.ls_active && lt && lt[0] == '1') {
                 // opt-in, off by default: the tensor-core attention's default rule (FP8 K/V of 65,536+ positions, one-token step, one slot, no drafter) also on a
@@ -1909,6 +1917,7 @@ public:
             const int total_m = (int)idxs.size();
             // Opt-in RTX 5060 Ti Visit-Major Macro-Prefill (All-VRAM W=4096 or Layer-Major Coda) for long prompts (M >= 1024)!
             if (total_m >= 1024 && !snap_active_[slot] && taps_out == nullptr &&
+                runner_->swa_ring - strata::ink::kInkSwaWin >= runner_->max_batch &&   // their micro-chunks are up to max_batch tokens (strata/core/ink_swa_ring.hpp)
                 (runner_->can_allvram_macro_prefill() || runner_->can_layer_major_prefill())) {
                 bool any_img_all = false;
                 int first_want = total_m;
@@ -1955,8 +1964,11 @@ public:
                 }
             }
             int off = 0;
+            // a pass writes all its K/V before its attention: no more tokens than the window ring takes without overwriting a key the pass still reads
+            // (16+ slots have a window + 32 ring; one slot's ring holds max_batch, so its chunking is unchanged; strata/core/ink_swa_ring.hpp)
+            const int pass_rows = runner_->prompt_pass_rows();
             while (off < total_m) {
-                const int M = std::min(total_m - off, runner_->max_batch);
+                const int M = std::min(total_m - off, pass_rows);
                 const int p0 = batch.pos[idxs[off]];
                 std::vector<int32_t> toks(M);
                 std::vector<uint8_t> is_img(M, 0);

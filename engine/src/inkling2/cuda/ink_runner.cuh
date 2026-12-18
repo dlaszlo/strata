@@ -14,6 +14,7 @@
 #include "ink_hybrid.cuh"
 #include "../ink_elastic_sec4.hpp"
 #include "../ink_expert_profile.h"
+#include "strata/core/ink_swa_ring.hpp"
 #include "ink_elastic_kv_ssd.cuh"
 #include "ink_rtx5060ti_opt.cuh"
 #include "ink_5060ti_fp8.cuh"
@@ -3556,6 +3557,21 @@ struct InkCudaRunner {
     static constexpr int kLsPackMaxM = 4;
     static_assert(InkCudaModel::kMaxStages <= 8, "ls_hold_* are 8-bit stage masks");
     bool ls_pack = false;
+    // Layer split, opt-in STRATA_INK_LS_PF_PIPE=N (read by the backend; off by default): a prompt chunk of more than N tokens on a two-stage split runs as
+    // micro-chunks of N tokens, and the last stage's part of micro-chunk j (with the trip back and the output mix) overlaps stage 0's part of micro-chunk j + 1
+    // (forward_ls_pipe). Each micro-chunk is computed exactly as a forward_seq call of N tokens at that position computes it.
+    int ls_pf_pipe = 0;                  // micro-chunk tokens (0 = off)
+    bool ls_defer_ret = false;           // emit_48_visits: stop on the last stage instead of returning to stage 0 (set by forward_ls_pipe only)
+    bool ls_deferred = false;            // ... and it did
+    int ls_nblk_enter = 0;               // blocks that existed when the step last entered a later stage (they are on stage 0 too)
+    int ls_def_nblocks = 0;              // blocks at the deferred end
+    cudaStream_t ls_pipe_st = nullptr;   // stage 0's second stream: the trip back and the output mix of each micro-chunk
+    cudaEvent_t ls_pipe_ev_b = nullptr;  // on the last stage's card: its part of the micro-chunk is done and copied out
+    cudaEvent_t ls_pipe_ev_r = nullptr;  // on stage 0's card: the trip back has landed (the last stage may reuse its arrays and the bounce buffer)
+    cudaEvent_t ls_pipe_ev_j = nullptr;  // on stage 0's card: the last output mix is done (the main stream waits for it)
+    float* h_ls_ret = nullptr;           // pinned bounce buffer of the trip back (d_cur + up to 8 blocks of one micro-chunk)
+    float* d_ls_pipe_mix = nullptr;      // [micro-chunk, 2304] the output mix's own scratch on stage 0 (d_moe_in belongs to the main stream)
+    int ls_pipe_cap = 0;                 // rows the two buffers above hold
     size_t ls_pack_cap = 0;              // bytes one packed trip may carry (each stage's d_ls_pack, and no more than h_ls_bounce)
     uint8_t ls_hold_blk[8] = {}, ls_hold_bank[4] = {};
     uint8_t ls_hold_bank_out = 0, ls_hold_pos = 0, ls_hold_slots = 0;
@@ -3689,7 +3705,9 @@ struct InkCudaRunner {
     cudaEvent_t ev_p0 = nullptr, ev_p1 = nullptr;
     // The marks only record events (no sync per phase), so the GPU stays fed and the phase times are the stream's own;
     // prof_flush() adds them up once the step is done.
-    struct ProfPair { cudaEvent_t a, b; int idx; };
+    struct ProfPair { cudaEvent_t a, b; int idx; int stage; };
+    double prof_stage_ms[InkCudaModel::kMaxStages] = {};   // the same phases summed per layer-split stage (card); one stage without a split
+    std::chrono::steady_clock::time_point prof_t0{};       // STRATA_INK_PROF=2: host time at the start of the prefill chunk (wall time incl. hand-offs and gaps)
     std::vector<cudaEvent_t> prof_pool;
     std::vector<ProfPair> prof_pairs;
     size_t prof_used = 0;
@@ -3708,7 +3726,7 @@ struct InkCudaRunner {
         if (!prof_enabled) return;
         cudaEvent_t e = prof_next_ev();
         INK_CK(cudaEventRecord(e, st));
-        if (prof_prev) prof_pairs.push_back({prof_prev, e, idx});
+        if (prof_prev) prof_pairs.push_back({prof_prev, e, idx, cur_stage});
         prof_prev = e;
     }
     void prof_flush() {
@@ -3718,20 +3736,21 @@ struct InkCudaRunner {
             float ms = 0.0f;
             INK_CK(cudaEventElapsedTime(&ms, p.a, p.b));
             prof_ms[p.idx] += ms;
+            prof_stage_ms[p.stage] += ms;
         }
         prof_pairs.clear();
         prof_used = 0;
         prof_prev = nullptr;
     }
-    void prof_reset() { for (double& x : prof_ms) x = 0.0; }
+    void prof_reset() { for (double& x : prof_ms) x = 0.0; for (double& x : prof_stage_ms) x = 0.0; }
     void prof_print(const char* tag, int iters) const {
         double tot = 0; for (double x : prof_ms) tot += x;
         std::fprintf(stderr, "[PROF %s / %d iters] total=%.2f ms/step | res_ctrl=%.2f dense_qkv=%.2f sconv_kv=%.2f attn=%.2f dense_wo=%.2f moe=%.2f unembed=%.2f\n",
                     tag, iters, tot / iters,
                     prof_ms[0] / iters, prof_ms[1] / iters, prof_ms[2] / iters, prof_ms[3] / iters,
                     prof_ms[4] / iters, prof_ms[5] / iters, prof_ms[7] / iters);
-        std::fprintf(stderr, "[PROF moe parts / %d iters] (the moe= above is what is left after these) router+topk=%.2f bin=%.2f gu(sf4/mx8/sk)=%.2f dn(sf4/mx8/sk)=%.2f gu(gguf)=%.2f dn(gguf)=%.2f ms/step\n",
-                    iters, prof_ms[8] / iters, prof_ms[9] / iters, prof_ms[10] / iters, prof_ms[11] / iters, prof_ms[12] / iters, prof_ms[13] / iters);
+        std::fprintf(stderr, "[PROF moe parts / %d iters] (the moe= above is what is left after these) router+topk=%.2f bin=%.2f gu(sf4/mx8/sk)=%.2f dn(sf4/mx8/sk)=%.2f gu(gguf)=%.2f dn(gguf)=%.2f host-stream-wait=%.2f ms/step\n",
+                    iters, prof_ms[8] / iters, prof_ms[9] / iters, prof_ms[10] / iters, prof_ms[11] / iters, prof_ms[12] / iters, prof_ms[13] / iters, prof_ms[14] / iters);
     }
 
     static size_t kv_bytes_per_visit_pos(InkKvDtype dt) noexcept {
@@ -3805,6 +3824,7 @@ struct InkCudaRunner {
     void switch_stage_handoff(int to_s, int M, int mode, int n_blocks, const float* (&block_ptrs)[8],
                               DepthStatePtrs* bank_stp, int n_bank) {
         if (!m.ls_active || to_s == cur_stage) return;
+        if (to_s != 0) ls_nblk_enter = n_blocks;
         if (ls_pack) { ls_pack_handoff(to_s, M, mode, n_blocks, block_ptrs, bank_stp, n_bank); return; }
         const int from_s = cur_stage;
         const size_t hbytes = (size_t)M * kInkHidden * sizeof(float);
@@ -4018,7 +4038,8 @@ struct InkCudaRunner {
         kv_req_ctx = max_ctx;
         kv_offload_mode = kv_offload;
         max_batch = std::max(chunk, std::max(16, max_slots));
-        swa_ring = (max_slots >= 16) ? (kInkSwaWin + 32) : (kInkSwaWin + std::max(max_batch, 64));
+        if (max_slots >= 16) ls_pf_pipe = 0;   // STRATA_INK_LS_PF_PIPE: its passes need the one-slot ring (16+ slots have a window + 32 ring)
+        swa_ring = (max_slots >= 16) ? (kInkSwaWin + 32) : (kInkSwaWin + std::max(ring_batch(), 64));
         kv_dtype = kvd;
         cur_stage = 0;
         cur_moe_ws = &moe_ws;
@@ -4056,11 +4077,11 @@ struct InkCudaRunner {
             if (!m.all_sf4_vram) {
                 if (vfree < (2200ull << 20) && max_batch > 512) {
                     max_batch = 512;
-                    swa_ring = (max_slots >= 16) ? (kInkSwaWin + 32) : (kInkSwaWin + max_batch);
+                    swa_ring = (max_slots >= 16) ? (kInkSwaWin + 32) : (kInkSwaWin + ring_batch());
                 }
                 if (vfree < (1200ull << 20) && max_batch > 256) {
                     max_batch = 256;
-                    swa_ring = (max_slots >= 16) ? (kInkSwaWin + 32) : (kInkSwaWin + max_batch);
+                    swa_ring = (max_slots >= 16) ? (kInkSwaWin + 32) : (kInkSwaWin + ring_batch());
                 }
             }
             const size_t per_visit_pos = kv_bytes_per_visit_pos(kv_dtype);
@@ -7486,6 +7507,11 @@ struct InkCudaRunner {
         }
 
         // Return to Stage 0 for Output Depth Mix + Output RMSNorm -> d_h_norm (and tap 48!)
+        if (ls_defer_ret && m.ls_active && cur_stage != 0) {   // forward_ls_pipe does the trip back and the mix on stage 0's second stream
+            ls_deferred = true;
+            ls_def_nblocks = n_blocks;
+            return;
+        }
         if (m.ls_active && cur_stage != 0) {
             switch_stage_handoff(0, M, mode, n_blocks, block_ptrs, nullptr, 0);
         }
@@ -8364,10 +8390,167 @@ struct InkCudaRunner {
     }
 
     // ---- Launch Full 48-Visit Forward (with Safe CUDA Graph Capture -> Eager Fallback, NEVER exit(3)!) ----
+    // ---- STRATA_INK_LS_PF_PIPE: a prompt chunk on a two-stage split as pipelined micro-chunks ----
+    // The step's per-token arrays on stage 0 hold all M rows; micro-chunk j works on rows [r0, r0 + n) of them (the pointers are moved by r0 rows), and the
+    // later stage's arrays hold one micro-chunk at a time (its stream runs them in order). Stage 0's stream: A(j) = embed + visits up to the hand-off, then
+    // the hand-off; the last stage's stream: B(j) = the rest of the visits, then its rows of the trip back into the bounce buffer; stage 0's second stream:
+    // the trip back into rows r0.. of stage 0's arrays, the output mix and norm into d_h_norm (and tap 48). The streams are ordered with events only, so
+    // B(j) runs while stage 0 computes A(j + 1). The data and kernels of each micro-chunk are the ones a forward_seq call of n tokens at p0 + r0 uses.
+    // The window visits' K/V ring holds the window plus the most tokens one pass writes: with STRATA_INK_LS_PF_PIPE=N every prompt chunk runs as
+    // passes of at most N tokens (forward_seq), so the ring is the one of --chunk N and the window keys sit where they sit there.
+    // the most tokens the backend may hand forward_seq for one slot: what the window ring takes per pass (strata/core/ink_swa_ring.hpp), or max_batch
+    // when forward_seq splits a longer chunk into passes the ring takes itself (STRATA_INK_LS_PF_PIPE)
+    int prompt_pass_rows() const {
+        if (ls_pf_pipe > 0 && m.ls_active) return max_batch;
+        return strata::core::ink_swa_pass_rows(swa_ring, kInkSwaWin, max_batch);
+    }
+    int ring_batch() const { return (ls_pf_pipe > 0 && m.ls_active) ? std::min(max_batch, ls_pf_pipe) : max_batch; }
+    bool ls_pipe_ok(int M) const {
+        if (ls_pf_pipe <= 0 || !m.ls_active || m.n_stages != 2 || M <= ls_pf_pipe) return false;
+        if (has_img_step || max_passes_override != 0 || dbg_hash_on || prof_enabled || m.n_host_experts != 0 || ls_rec || expert_record) return false;   // expert recording: one record per pass (the serial split in forward_seq)
+        // the visit order must leave stage 0 once: every layer of stage 1 comes after every layer of stage 0 (the usual split: stage 1 holds the end of the coda)
+        int first1 = -1;
+        for (int ip = 0; ip < m.man.c.n_phys; ++ip) {
+            if (m.layer_owner[ip] == 1 && first1 < 0) first1 = ip;
+            if (first1 >= 0 && m.layer_owner[ip] != 1) return false;
+        }
+        return first1 >= m.man.c.core_end;
+    }
+    void ls_pipe_shift(long rows) {   // move stage 0's per-token arrays by rows (the runner's own pointers and stage 0's mirror)
+        const long h = rows * kInkHidden;
+        StageExec& s0 = ls_stages[0];
+        s0.d_cur += h; s0.d_bank_out += h;
+        for (auto& b : s0.d_blocks) if (b) b += h;
+        for (auto& b : s0.d_bank) if (b) b += h;
+        s0.d_pos += rows; s0.d_slots += rows;
+        d_cur = s0.d_cur; d_bank_out = s0.d_bank_out;
+        for (int i = 0; i < 8; ++i) d_blocks[i] = s0.d_blocks[i];
+        for (int i = 0; i < 4; ++i) d_bank[i] = s0.d_bank[i];
+        d_pos = s0.d_pos; d_slots = s0.d_slots;
+        d_prelude += h;
+        for (auto& b : d_prelude_blocks) if (b) b += h;
+        for (auto& t : d_taps) if (t) t += h;
+        d_h_norm += h;
+        d_tok_ids += rows;
+        if (d_is_img) d_is_img += rows;
+        if (d_img_emb) d_img_emb += h;
+    }
+    void ls_pipe_ensure(int rows) {
+        if (ls_pipe_cap >= rows) return;
+        const int g0 = m.stage_gpu[0], g1 = m.stage_gpu[1];
+        INK_CK(cudaSetDevice(g0));
+        INK_CK(cudaStreamSynchronize(st));
+        if (h_ls_ret) { cudaFreeHost(h_ls_ret); h_ls_ret = nullptr; }
+        if (d_ls_pipe_mix) { cudaFree(d_ls_pipe_mix); d_ls_pipe_mix = nullptr; }
+        INK_CK(cudaHostAlloc(&h_ls_ret, (size_t)9 * rows * kInkHidden * sizeof(float), cudaHostAllocPortable));
+        d_ls_pipe_mix = dalloc<float>((size_t)rows * kInkHidden);
+        if (!ls_pipe_st) {
+            INK_CK(cudaStreamCreateWithFlags(&ls_pipe_st, cudaStreamNonBlocking));
+            INK_CK(cudaEventCreateWithFlags(&ls_pipe_ev_r, cudaEventDisableTiming));
+            INK_CK(cudaEventCreateWithFlags(&ls_pipe_ev_j, cudaEventDisableTiming));
+            INK_CK(cudaSetDevice(g1));
+            INK_CK(cudaEventCreateWithFlags(&ls_pipe_ev_b, cudaEventDisableTiming));
+            INK_CK(cudaSetDevice(g0));
+        }
+        ls_pipe_cap = rows;
+    }
+    void ls_pipe_free() {
+        if (ls_pipe_st) { cudaSetDevice(m.stage_gpu[0]); cudaStreamSynchronize(ls_pipe_st); cudaStreamDestroy(ls_pipe_st); ls_pipe_st = nullptr; }
+        if (ls_pipe_ev_r) { cudaEventDestroy(ls_pipe_ev_r); ls_pipe_ev_r = nullptr; }
+        if (ls_pipe_ev_j) { cudaEventDestroy(ls_pipe_ev_j); ls_pipe_ev_j = nullptr; }
+        if (d_ls_pipe_mix) { cudaFree(d_ls_pipe_mix); d_ls_pipe_mix = nullptr; }
+        if (ls_pipe_ev_b) { cudaSetDevice(m.stage_gpu[1]); cudaEventDestroy(ls_pipe_ev_b); ls_pipe_ev_b = nullptr; cudaSetDevice(m.stage_gpu[0]); }
+        if (h_ls_ret) { cudaFreeHost(h_ls_ret); h_ls_ret = nullptr; }
+        ls_pipe_cap = 0;
+    }
+    // after a deferred emit (cur_stage == 1): the trip back of micro-chunk rows [0, n) and the output mix, on stage 0's second stream
+    void ls_pipe_return(int n, bool want_taps) {
+        const int g0 = m.stage_gpu[0], g1 = m.stage_gpu[1];
+        StageExec& s1 = ls_stages[1];
+        StageExec& s0 = ls_stages[0];
+        const size_t hb = (size_t)n * kInkHidden * sizeof(float);
+        const size_t hrow = (size_t)n * kInkHidden;
+        const float* src[9] = {};
+        float* dst[9] = {};
+        int na = 0;
+        src[na] = s1.d_cur; dst[na] = s0.d_cur; ++na;
+        for (int b = ls_nblk_enter; b < ls_def_nblocks; ++b) { src[na] = s1.d_blocks[b]; dst[na] = s0.d_blocks[b]; ++na; }   // blocks begun on the last stage
+        if (m.stage_p2p[1][0]) {
+            INK_CK(cudaSetDevice(g1));
+            INK_CK(cudaEventRecord(ls_pipe_ev_b, s1.st));
+            INK_CK(cudaSetDevice(g0));
+            INK_CK(cudaStreamWaitEvent(ls_pipe_st, ls_pipe_ev_b, 0));
+            for (int i = 0; i < na; ++i) INK_CK(cudaMemcpyPeerAsync(dst[i], g0, src[i], g1, hb, ls_pipe_st));
+        } else {
+            INK_CK(cudaSetDevice(g1));
+            for (int i = 0; i < na; ++i) INK_CK(cudaMemcpyAsync(h_ls_ret + i * hrow, src[i], hb, cudaMemcpyDeviceToHost, s1.st));
+            INK_CK(cudaEventRecord(ls_pipe_ev_b, s1.st));
+            INK_CK(cudaSetDevice(g0));
+            INK_CK(cudaStreamWaitEvent(ls_pipe_st, ls_pipe_ev_b, 0));
+            for (int i = 0; i < na; ++i) INK_CK(cudaMemcpyAsync(dst[i], h_ls_ret + i * hrow, hb, cudaMemcpyHostToDevice, ls_pipe_st));
+        }
+        INK_CK(cudaEventRecord(ls_pipe_ev_r, ls_pipe_st));
+        INK_CK(cudaSetDevice(g1));
+        INK_CK(cudaStreamWaitEvent(s1.st, ls_pipe_ev_r, 0));   // the next micro-chunk's hand-off may overwrite the last stage's arrays (and h_ls_ret) only after this
+        INK_CK(cudaSetDevice(g0));
+        DepthStatePtrs stp{};
+        for (int b = 0; b < ls_def_nblocks; ++b) stp.p[b] = s0.d_blocks[b];
+        stp.p[ls_def_nblocks] = s0.d_cur;
+        stp.count = ls_def_nblocks + 1;
+        k_ink_attn_res_mix<<<n, 256, 0, ls_pipe_st>>>(stp, (const float*)m.trunk_ptr("model.llm.attn_res.output_query"), d_ls_pipe_mix, 1, n, kInkHidden);
+        k_ink_rms_norm<<<n, 256, 0, ls_pipe_st>>>(d_ls_pipe_mix, (const float*)m.trunk_ptr("model.llm.norm.weight"), d_h_norm, nullptr, n, kInkHidden);
+        if (want_taps) INK_CK(cudaMemcpyAsync(d_taps[3], d_h_norm, hb, cudaMemcpyDeviceToDevice, ls_pipe_st));
+    }
+    // d_tok_ids / d_pos of all M rows are on stage 0 already (forward_seq)
+    void forward_ls_pipe(int p0, int M, int slot0, bool want_taps) {
+        const int mc = ls_pf_pipe;
+        ls_pipe_ensure(mc);
+        const bool pack_saved = ls_pack;
+        ls_pack = false;   // the packed hand-off keeps per-step holder bits; the plain hand-off copies every array
+        INK_CK(cudaEventRecord(ls_stages[0].ev_done, st));
+        INK_CK(cudaStreamWaitEvent(ls_pipe_st, ls_stages[0].ev_done, 0));   // the second stream starts after what stage 0 has queued so far
+        for (int r0 = 0; r0 < M; r0 += mc) {
+            const int n = std::min(mc, M - r0);
+            if (cur_stage != 0) bind_stage(0);
+            ls_pipe_shift(r0);
+            cur_max_pos = p0 + r0 + n - 1;
+            ls_defer_ret = true;
+            ls_deferred = false;
+            emit_48_visits(n, 0, slot0, p0 + r0, want_taps);
+            ls_defer_ret = false;
+            if (ls_deferred) {
+                ls_pipe_return(n, want_taps);
+                bind_stage(0);
+            } else if (cur_stage != 0) {
+                bind_stage(0);
+            }
+            ls_pipe_shift(-(long)r0);
+        }
+        INK_CK(cudaEventRecord(ls_pipe_ev_j, ls_pipe_st));
+        INK_CK(cudaStreamWaitEvent(st, ls_pipe_ev_j, 0));
+        ls_pack = pack_saved;
+        cur_max_pos = p0 + M - 1;
+    }
+
     void forward_seq(const int32_t* tok_ids, int p0, int M, int slot0, bool want_taps, bool compatibility_verify = false) {
         if (m.ls_active && cur_stage != 0) bind_stage(0);
+        if (ls_pf_pipe > 0 && m.ls_active && M > ls_pf_pipe && !ls_pipe_ok(M)) {
+            // STRATA_INK_LS_PF_PIPE=N where the overlap does not apply (pictures, host experts, diagnostics): one call per N tokens, in order, on rows r0.. of
+            // the per-token arrays (the ring holds N tokens' passes only)
+            for (int r0 = 0; r0 < M; r0 += ls_pf_pipe) {
+                const int n = std::min(ls_pf_pipe, M - r0);
+                if (cur_stage != 0) bind_stage(0);
+                ls_pipe_shift(r0);
+                forward_seq(tok_ids + r0, p0 + r0, n, slot0, want_taps, compatibility_verify);
+                if (cur_stage != 0) bind_stage(0);
+                ls_pipe_shift(-(long)r0);
+            }
+            cur_max_pos = p0 + M - 1;
+            return;
+        }
         if (expert_record) expert_record->begin(M, slot0, p0, compatibility_verify ? er::verify : er::decode);
         RecordForward record{expert_record ? this : nullptr};
+        if (prof_prefill && M >= 64) prof_t0 = std::chrono::steady_clock::now();
         cur_max_pos = p0 + M - 1;
         int32_t* slot_buf = h_meta_pin + (meta_ring_idx++ & 63ull) * meta_ring_stride;
         std::memcpy(slot_buf, tok_ids, (size_t)M * 4);
@@ -8456,7 +8639,8 @@ struct InkCudaRunner {
                 std::fprintf(stderr, "[InkCUDA] layer split: decode graph launch refused: eager launches as before\n");
             }
         }
-        emit_48_visits(M, 0, slot0, p0, want_taps);
+        if (ls_pipe_ok(M)) forward_ls_pipe(p0, M, slot0, want_taps);
+        else emit_48_visits(M, 0, slot0, p0, want_taps);
         if (m.hybrid.active && m.n_host_experts > 0) m.hybrid.step_after(M <= 16 ? M : 0, m.d_sec4, m.d_experts, st);
         if (dbg_hash_on) dbg_hash_print("fwd", M, h_pos, nullptr, tok_ids, nullptr, -1);
         if (prof_enabled) {   // STRATA_INK_PROF=1: where one decode step goes (eager, events only), every 100 steps
@@ -8466,6 +8650,11 @@ struct InkCudaRunner {
                     char tag[32];
                     std::snprintf(tag, sizeof(tag), "PREFILL-M%d", M);
                     prof_print(tag, 1);
+                    // per card (the phases above summed on each stage's stream) against the chunk's wall time: the difference is hand-offs, host work and idle cards
+                    const double wall = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - prof_t0).count();
+                    std::fprintf(stderr, "[PROF prefill per card] wall=%.2f ms", wall);
+                    for (int s = 0; s < (m.ls_active ? m.n_stages : 1); ++s) std::fprintf(stderr, " | stage %d (GPU %d)=%.2f ms", s, m.ls_active ? m.stage_gpu[s] : m.primary_gpu, prof_stage_ms[s]);
+                    std::fprintf(stderr, "\n");
                 }
                 prof_reset();
             }
@@ -9191,6 +9380,7 @@ struct InkCudaRunner {
             fr(ls_stages[0].d_ls_pack);
             fr(ls_stages[0].d_sconv_snap);
             if (h_ls_bounce) { cudaFreeHost(h_ls_bounce); h_ls_bounce = nullptr; }
+            ls_pipe_free();
             if (h_ls_meta_bounce) { cudaFreeHost(h_ls_meta_bounce); h_ls_meta_bounce = nullptr; }
         }
         if (m.ep2_active && m.peer_gpu >= 0) {

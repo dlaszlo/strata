@@ -222,12 +222,14 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_INK_LS_GRAPH` | on / off | NVIDIA and AMD | - |
 | `STRATA_INK_LS_KV_GROW` | on / off | NVIDIA and AMD | - |
 | `STRATA_INK_LS_PACK` | on / off | NVIDIA and AMD | - |
+| `STRATA_INK_LS_PF_PIPE` | number | NVIDIA and AMD | - |
 | `STRATA_INK_LS_TC` | on / off | NVIDIA and AMD | - |
 | `STRATA_INK_M1_DNPF` | on / off | NVIDIA and AMD | - |
 | `STRATA_INK_M5MAX` | on / off | Mac | - |
 | `STRATA_INK_M5MAX_EXACT` | on / off | Mac | - |
 | `STRATA_INK_MAX_PREFILL_CHUNK` | number | AMD | - |
 | `STRATA_INK_NUMA` | on / off | NVIDIA and AMD | - |
+| `STRATA_INK_PF_FA` | on / off | NVIDIA and AMD | - |
 | `STRATA_INK_PREFILL_CAP` | number | NVIDIA and AMD | - |
 | `STRATA_INK_R9700` | text | AMD | [AMD_HIP.md](AMD_HIP.md) |
 | `STRATA_INK_R9700_ASYNC_CKPT` | text | AMD | - |
