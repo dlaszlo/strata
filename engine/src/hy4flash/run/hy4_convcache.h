@@ -57,6 +57,7 @@ public:
         geom_.det_mix = r.det_mix;
         geom_.placement_hash = cc_placement_hash(r.g.place_order, r.g.expert_tier, r.vcache_nslots,
                                                  r.vcache_frozen, !r.g.expert_profile.empty());
+        geom_.dec_cold_gpu = r.dc_on ? 1 : 0;  // 0 in files written before the field (pad): those were all off
         if (!store_.init(dir, (uint64_t)bytes, geom_, r.max_ctx)) return false;
 
         HCK(hipHostMalloc((void**)&stg_, STG, hipHostMallocDefault));

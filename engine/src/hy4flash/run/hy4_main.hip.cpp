@@ -359,7 +359,7 @@ int main(int argc, char** argv) {
     std::vector<std::string> image_files;
     std::string info_file;
     int64_t image_max_pixels = 4194304;
-    bool load_only = false, dump = false, save_logits = false, all_logits = false, no_engram = false, no_index = false, prof = false, prof2 = false;
+    bool load_only = false, dump = false, save_logits = false, chunk_logits = false, all_logits = false, no_engram = false, no_index = false, prof = false, prof2 = false;
     int gen = 0, max_ctx = 0, chunk = 0 /* 0: auto from the card */, index_topk = 2048;
     bool serve = false, session_reuse = false;
 #ifdef STRATA_HY4_DISTRIBUTED
@@ -506,6 +506,7 @@ int main(int argc, char** argv) {
         else if (a == "--dump") dump = true;
         else if (a == "--all-logits") all_logits = true;
         else if (a == "--save-logits") save_logits = true;
+        else if (a == "--chunk-logits") chunk_logits = true;  // every row of every prompt chunk into chunk_logits.npy (with --chunk 8: teacher-forced decode-sized steps)
         else if (a == "--no-engram") no_engram = true;
         else if (a == "--index-topk") index_topk = atoi(nxt().c_str());
         else if (a == "--no-index") no_index = true;
@@ -813,13 +814,21 @@ int main(int argc, char** argv) {
     r.pf_eng_tok = tok.data();
     r.pf_eng_total = T0;
     r.prefetch_engram(tok.data(), 0, std::min(r.Tc, T0));
-    std::vector<float> hl;
+    std::vector<float> hl, cl;
     int last_p0 = 0, last_T = 0;
     while (done < T0) {
         int T = std::min(r.Tc, T0 - done);
         if (!r.forward_chunk(tok.data(), done, T, err)) {
             fprintf(stderr, "forward: %s\n", err.c_str());
             return 1;
+        }
+        if (chunk_logits) {
+            r.head(T, 0);
+            HCK(hipStreamSynchronize(r.st));
+            const size_t at = cl.size();
+            cl.resize(at + (size_t)T * V);
+            HCK(hipMemcpy(cl.data() + at, r.logits, (size_t)T * V * 4, hipMemcpyDeviceToHost));
+            if (done + T == T0) save_npy_f32(out_dir + "/chunk_logits.npy", cl.data(), {(int)(cl.size() / V), V});
         }
         done += T;
         bool last = done == T0;
@@ -1183,6 +1192,9 @@ int main(int argc, char** argv) {
             fprintf(stderr, "[cold] decode: %.1f SSD reads per token (%.1f MB), %.1f cache hits per token, SSD %.2f GB/s while reading, pool waited %.2f ms per token for reads, %llu read errors\n", (c1.cold_reads - cold0.cold_reads) / nt,
                     (c1.cold_bytes - cold0.cold_bytes) / 1e6 / nt, (c1.cold_hits - cold0.cold_hits) / nt, (c1.cold_io_s - cold0.cold_io_s) > 0 ? (c1.cold_bytes - cold0.cold_bytes) / 1e9 / (c1.cold_io_s - cold0.cold_io_s) : 0.0,
                     (c1.cold_wait_s - cold0.cold_wait_s) * 1000 / nt, (unsigned long long)c1.cold_errors);
+            if (r.dc_on)  // since the start: the counters move only in steps of at most 8 tokens
+                fprintf(stderr, "[cold] decode on the card (STRATA_HY4_DEC_COLD_GPU): %.1f experts per token, %.1f SSD reads per token (%.1f MB), %.1f ring hits per token, host waited %.2f ms per token for the reads, %llu batches\n",
+                        r.dc_experts / nt, r.dc_reads / nt, r.dc_read_bytes / 1e6 / nt, r.dc_hits / nt, r.dc_wait_s * 1000 / nt, (unsigned long long)r.dc_batches);
         }
         fprintf(stderr, "[decode] %zu tokens in %.2f s = %.2f tok/s (median step %.1f ms)\n", times.size(), td, times.size() / td, times.empty() ? 0.0 : times[times.size() / 2] * 1000);
         std::ofstream f(out_dir + "/gen_ids.txt");

@@ -295,6 +295,26 @@ static void compatibility(const fs::path& dir) {
     changed = geometry();
     changed.ring += 16;
     CHECK(!cc_valid_header(snapshot(64), changed, 256));
+    {  // STRATA_HY4_DEC_COLD_GPU changes decode arithmetic: a prefix parked with it off is refused with it on, and the other way round
+        auto on = geometry();
+        on.dec_cold_gpu = 1;
+        CHECK(!cc_valid_header(snapshot(64), on, 256));
+        auto parked_on = snapshot(64);
+        parked_on.dec_cold_gpu = 1;
+        CHECK(cc_valid_header(parked_on, on, 256) && !cc_valid_header(parked_on, geometry(), 256));
+        const fs::path sub = dir / "dec-cold";
+        CcStore off_store;
+        CHECK(off_store.init(sub.string(), 1000000, geometry(), 256));
+        CHECK(off_store.park(q, 64, 44, payload));
+        CcStore on_store;
+        CHECK(on_store.init(sub.string(), 1000000, on, 256) && !on_store.parked() && !on_store.best(q));
+        CHECK(on_store.park(q, 64, 44, payload));
+        CcStore off_again;
+        CHECK(off_again.init(sub.string(), 1000000, geometry(), 256) && off_again.parked() == 1);
+        CcStore on_again;
+        CHECK(on_again.init(sub.string(), 1000000, on, 256) && on_again.parked() == 1);
+        fs::remove_all(sub);
+    }
 
     const auto current = store.best(q);
     {

@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <fstream>
 #include <future>
+#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -380,6 +381,28 @@ public:
     hipEvent_t ev_cold_copy[2] = {nullptr, nullptr};  // the DMA out of h_bounce[i] finished (the buffer may be refilled)
     bool ev_cold_copy_set[2] = {false, false};
     uint64_t pf_cold_gpu_experts = 0, pf_cold_gpu_bytes = 0;
+    // STRATA_HY4_DEC_COLD_GPU=1 (off by default): in a decode or verify step (T <= 8) every routed cold expert (on the SSD) is computed on the
+    // primary card instead of by the CPU pool. Its body comes from a pinned ring of slots with an LRU cache of its own (STRATA_HY4_DEC_COLD_GPU_MB,
+    // default STRATA_CPUEXP_COLD_CACHE_MB or 256, at least one step's 8 x 16 experts); a miss is read from the SSD straight into its slot. The
+    // step's cold bodies are DMA'd into the d_scratch buffer the PCIe lane does not use and run as accumulating batches after it. Every cold
+    // expert of the step takes this path, hit or miss, so the result does not depend on what the ring holds; it differs from the CPU's in
+    // rounding (the card's kernels), so the switch changes output.
+    bool dc_on = false;
+    size_t dc_slot_bytes = 0;
+    int dc_nslots = 0;
+    uint8_t* dc_ring = nullptr;
+    std::vector<int> dc_slot_of;                  // [41*512]: ring slot holding the expert's body, -1 = none
+    std::vector<int> dc_key;                      // [slot]: layer*512 + expert, -1 = empty
+    std::list<int> dc_lru;                        // slots, most recently used first
+    std::vector<std::list<int>::iterator> dc_pos; // [slot]: its place in dc_lru
+    hipEvent_t ev_dc_dma = nullptr;               // the last DMA out of the ring finished (its slots may be read into again)
+    bool ev_dc_dma_set = false;
+    uint64_t dc_experts = 0, dc_hits = 0, dc_reads = 0, dc_read_bytes = 0, dc_pairs = 0, dc_batches = 0;
+    double dc_wait_s = 0;  // host time blocked on the ring's SSD reads
+    struct DcStep {
+        int n = 0, ticket = -1;
+        int e[128], slot[128], miss[128];
+    };
     // gathered chunk (pinned arena): the first full-layer group of a MoE layer is DMA'd into d_scratch[0] while the layer's attention runs (the link
     // is idle then); the gather takes the experts of its first batch from there and DMAs only the others. HY4_PF_PREFETCH=0 turns it off.
     bool pf_prefetch_on = true;
@@ -694,6 +717,151 @@ public:
         if (has_cold && !pf_bounce && pf_cold_gpu)
             fprintf(stderr, "[hybrid] prefill: the cold experts of a chunk of %d..%d tokens are read from the SSD into the pinned ring and computed on the GPU (HY4_PF_COLD_GPU=0: on the CPU)\n",
                     pf_min_T, pf_gather_max_T - 1);
+        const char* dc_env = getenv("STRATA_HY4_DEC_COLD_GPU");
+        if (has_cold && dc_env && atoi(dc_env) != 0) dc_init();
+    }
+    // STRATA_HY4_DEC_COLD_GPU: the pinned ring (see dc_on). Needs the two scratch buffers (the PCIe lane uses one per layer, the ring the other).
+    void dc_init() {
+        auto al = [](size_t x) { return (x + 4095) & ~(size_t)4095; };
+        if (pf_nbuf != 2 || !d_scratch[0] || !d_scratch[1] || !d_pf_dyn_table[1] || !h_pf_dyn_table[1]) {
+            fprintf(stderr, "[hybrid] STRATA_HY4_DEC_COLD_GPU: needs two scratch buffers on the card (this run has %d); decode cold experts stay on the CPU\n", pf_nbuf);
+            return;
+        }
+        size_t slot = 0;
+        for (int l = 0; l < 41; ++l)
+            for (int e = 0; e < 512; ++e) {
+                uint64_t fo = 0;
+                uint32_t bb = 0;
+                if (cold_flag[(size_t)l * 512 + e] && cpu.cold_span(l, e, fo, bb)) slot = std::max(slot, al(bb));
+            }
+        if (!slot || slot > pf_cap) {
+            fprintf(stderr, "[hybrid] STRATA_HY4_DEC_COLD_GPU: no cold expert fits a scratch buffer; decode cold experts stay on the CPU\n");
+            return;
+        }
+        const char* mb_env = getenv("STRATA_HY4_DEC_COLD_GPU_MB");
+        if (!mb_env) mb_env = getenv("STRATA_CPUEXP_COLD_CACHE_MB");
+        const long long mb = mb_env ? std::max(0LL, atoll(mb_env)) : 256;
+        const int min_slots = 8 * 16;  // one step: 8 rows x 16 routed experts, all of them cold at worst
+        const int nslots = std::max(min_slots, (int)std::min<long long>(1 << 20, ((long long)mb << 20) / (long long)slot));
+        if (hipHostMalloc((void**)&dc_ring, (size_t)nslots * slot, hipHostMallocDefault) != hipSuccess) {
+            (void)hipGetLastError();
+            dc_ring = nullptr;
+            fprintf(stderr, "[hybrid] STRATA_HY4_DEC_COLD_GPU: cannot pin %.0f MiB for the ring; decode cold experts stay on the CPU\n", (double)nslots * slot / 1048576.0);
+            return;
+        }
+        dc_slot_bytes = slot;
+        dc_nslots = nslots;
+        dc_slot_of.assign((size_t)41 * 512, -1);
+        dc_key.assign((size_t)nslots, -1);
+        dc_lru.clear();
+        dc_pos.resize((size_t)nslots);
+        for (int s = 0; s < nslots; ++s) dc_pos[s] = dc_lru.insert(dc_lru.end(), s);
+        HCK(hipEventCreateWithFlags(&ev_dc_dma, hipEventDisableTiming));
+        dc_on = true;
+        fprintf(stderr, "[hybrid] decode: the cold experts of a step (T <= 8) are computed on the card from a pinned ring of %d slots of %.2f MB (%.0f MiB; "
+                        "misses read from the SSD into it) (STRATA_HY4_DEC_COLD_GPU=1, output changes)\n",
+                nslots, slot / 1e6, (double)nslots * slot / 1048576.0);
+    }
+    void dc_touch(int s) { dc_lru.splice(dc_lru.begin(), dc_lru, dc_pos[s]); }
+    // Start a step's cold experts at MoE layer ml: the routed cold experts (ecnt[e] > 0, cold, not skipped by the tail rule) in expert order, each
+    // with its ring slot. Hits are marked used first, then each miss takes the least recently used slot (never one of this step: a step has at
+    // most 128 experts, the ring at least 128 slots) and its SSD read starts now, so it overlaps the CPU pool and the PCIe lane.
+    void dc_start(int ml, const int* ecnt, const int* minr, bool do_tail, DcStep& ds) {
+        ds.n = 0;
+        ds.ticket = -1;
+        for (int e = 0; e < 512 && ds.n < 128; ++e) {
+            if (ecnt[e] <= 0 || !cold_flag[(size_t)ml * 512 + e] || g.experts[(size_t)ml * 512 + e].tier != 3) continue;
+            if (vcache_nslots > 0 && vram_flag[(size_t)ml * 512 + e]) continue;
+            if (do_tail && minr[e] >= tail_skip) continue;
+            ds.e[ds.n] = e;
+            ds.slot[ds.n] = dc_slot_of[(size_t)ml * 512 + e];
+            ds.miss[ds.n] = ds.slot[ds.n] < 0;
+            if (!ds.miss[ds.n]) dc_touch(ds.slot[ds.n]);
+            ++ds.n;
+        }
+        std::vector<CpuExperts::FileRange> rd;
+        for (int i = 0; i < ds.n; ++i) {
+            if (!ds.miss[i]) continue;
+            uint64_t fo = 0;
+            uint32_t bb = 0;
+            if (!cpu.cold_span(ml, ds.e[i], fo, bb)) {  // cold_flag says cold: cannot happen; leave the expert out rather than read garbage
+                ds.slot[i] = -1;
+                continue;
+            }
+            if (rd.empty() && ev_dc_dma_set) HCK(hipEventSynchronize(ev_dc_dma));  // the slots taken below may still be read by the last DMA
+            const int s = dc_lru.back();
+            if (dc_key[s] >= 0) dc_slot_of[(size_t)dc_key[s]] = -1;
+            dc_key[s] = ml * 512 + ds.e[i];
+            dc_slot_of[(size_t)dc_key[s]] = s;
+            dc_touch(s);
+            ds.slot[i] = s;
+            rd.push_back({fo, dc_ring + (size_t)s * dc_slot_bytes, (size_t)((bb + 4095) & ~4095u)});
+            dc_read_bytes += bb;
+            ++dc_reads;
+        }
+        if (!rd.empty()) ds.ticket = cpu.read_ranges_async(rd);
+        dc_hits += (uint64_t)(ds.n - (int)rd.size());
+        dc_experts += (uint64_t)ds.n;
+        for (int i = 0; i < ds.n; ++i) dc_pairs += (uint64_t)ecnt[ds.e[i]];
+    }
+    // Finish them: wait for the reads, DMA the bodies into d_scratch[bc] (bc = the buffer the PCIe lane does not use at this layer) in batches of at
+    // most pf_cap bytes, and add each batch's experts into zout_f on st, after everything queued there so far. A failed read empties its slots
+    // and marks the step invalid (forward_step computes it again).
+    void dc_finish(int ml, int T, DcStep& ds) {
+        if (ds.n == 0) return;
+        if (ds.ticket >= 0) {
+            const double t0 = now_s();
+            const bool ok = cpu.read_ranges_wait(ds.ticket);
+            dc_wait_s += now_s() - t0;
+            if (!ok) {
+                fprintf(stderr, "[hybrid] decode: a cold expert read from the .strata file failed (layer %d); this step's result is invalid\n", ml);
+                pf_cold_read_failed = true;
+                for (int i = 0; i < ds.n; ++i) {
+                    if (!ds.miss[i] || ds.slot[i] < 0) continue;
+                    dc_slot_of[(size_t)dc_key[ds.slot[i]]] = -1;
+                    dc_key[ds.slot[i]] = -1;
+                }
+            }
+        }
+        const int bc = (ml + 1) % 2;
+        void* mws = T <= 8 ? moe_ws_dec : moe_ws;
+        int i = 0;
+        while (i < ds.n) {
+            if (ev_pf_done_set[bc]) HCK(hipEventSynchronize(ev_pf_done[bc]));  // the last batch that read scratch[bc] and its table is done
+            ExpertDev* ht = h_pf_dyn_table[bc];
+            for (int e = 0; e < 512; ++e) {
+                ht[e] = h_experts[ml * 512 + e];
+                ht[e].pad = 1;
+            }
+            size_t off = 0;
+            for (; i < ds.n; ++i) {
+                if (ds.slot[i] < 0) continue;
+                const ExpertRef& er = g.experts[(size_t)ml * 512 + ds.e[i]];
+                uint64_t fo = 0;
+                uint32_t bb = 0;
+                (void)cpu.cold_span(ml, ds.e[i], fo, bb);
+                const size_t sz = (bb + 4095) & ~(size_t)4095;
+                if (off + sz > pf_cap) break;
+                HCK(hipMemcpyAsync(d_scratch[bc] + off, dc_ring + (size_t)ds.slot[i] * dc_slot_bytes, sz, hipMemcpyHostToDevice, st2));
+                ht[ds.e[i]].body_off = (uint64_t)(uintptr_t)(d_scratch[bc] + off) - (uint64_t)(uintptr_t)g.d_sec4;
+                ht[ds.e[i]].dn_off = er.dn_off;
+                ht[ds.e[i]].gu_code = er.gu_code;
+                ht[ds.e[i]].dn_code = er.dn_code;
+                ht[ds.e[i]].pad = 0;
+                off += sz;
+            }
+            if (off == 0) break;
+            HCK(hipEventRecord(ev_dc_dma, st2));
+            ev_dc_dma_set = true;
+            HCK(hipMemcpyAsync(d_pf_dyn_table[bc], ht, 512 * sizeof(ExpertDev), hipMemcpyHostToDevice, st2));
+            HCK(hipEventRecord(ev_pf_copy[bc], st2));
+            ev_pf_copy_set[bc] = true;
+            HCK(hipStreamWaitEvent(st, ev_pf_copy[bc], 0));
+            { PS _q(this, "moe_experts(dec_cold)"); moe_experts(st, g.d_sec4, d_pf_dyn_table[bc], z_h, moe_idx, moe_w, zout_f, T, mws, nullptr, nullptr, nullptr, /*accum=*/1); }
+            HCK(hipEventRecord(ev_pf_done[bc], st));
+            ev_pf_done_set[bc] = true;
+            ++dc_batches;
+        }
     }
     void pf_begin_chunk() {
         if (pf_vcache_ver != vcache_ver) pf_build_groups(false);
@@ -2446,6 +2614,19 @@ public:
                 has_cold_miss = true;
             }
         }
+        // STRATA_HY4_DEC_COLD_GPU: the step's cold experts go to the card (their reads start now); the CPU pool skips them (dc_mask)
+        DcStep dcs;
+        uint8_t dc_mask[512] = {};
+        if (dc_on && T <= 8 && has_cold_miss) {
+            dc_start(ml, ecnt, minr, do_tail, dcs);
+            for (int i = 0; i < dcs.n; ++i)
+                if (dcs.slot[i] >= 0) dc_mask[dcs.e[i]] = 1;
+            has_cold_miss = false;
+            for (int e = 0; e < 512; ++e) {
+                const int gi = ml * 512 + e;
+                if (ecnt[e] > 0 && g.experts[gi].tier == 3 && !dc_mask[e] && !(vcache_nslots > 1 && vram_flag[gi]) && !(do_tail && minr[e] >= tail_skip)) has_cold_miss = true;
+            }
+        }
         // Poll any completed non-blocking PCIe+GPU calibration timing sample from a prior layer
         if (cal_ev_inflight && ev_cal_b && ev_cal_d &&
             hipEventQuery(ev_cal_b) == hipSuccess && hipEventQuery(ev_cal_d) == hipSuccess) {
@@ -2481,6 +2662,7 @@ public:
             if (expert_trace)
                 trace_miss_routes(ml, T, hidx_p, nullptr, do_tail ? minr : nullptr);
             if (vcache_nslots > 0) vcache_note_decode(ml, T, hidx_p, nullptr, nullptr, hw_p);
+            dc_finish(ml, T, dcs);
             if (d_zcpu_dirty_n) {  // clear the widest extent written since the last clear, not only this call's T rows
                 HCK(hipMemsetAsync(d_zcpu, 0, std::min(d_zcpu_dirty_n, d_zcpu_cap) * 4, st));
                 d_zcpu_dirty_n = 0;
@@ -2533,7 +2715,7 @@ public:
             for (int s = 0; s < 16; ++s) {
                 const size_t i = (size_t)t * 16 + s;
                 const int e = hidx_p[i];
-                uint8_t u = (e >= 0 && e < 512 && !gpu_shared[e] && !(vcache_nslots > 0 && vram_flag[ml * 512 + e]) && (g.experts[(size_t)ml * 512 + e].tier == 2 || g.experts[(size_t)ml * 512 + e].tier == 3)) ? 1 : 0;  // CPU (2) or cold SSD (3) only: a peer-GPU expert (4) is
+                uint8_t u = (e >= 0 && e < 512 && !gpu_shared[e] && !dc_mask[e] && !(vcache_nslots > 0 && vram_flag[ml * 512 + e]) && (g.experts[(size_t)ml * 512 + e].tier == 2 || g.experts[(size_t)ml * 512 + e].tier == 3)) ? 1 : 0;  // CPU (2) or cold SSD (3) only: a peer-GPU expert (4) is
                 // computed on its peer card; the CPU pool skipped it anyway (hy4_cpu_experts.cpp), so counting it only woke the pool and scanned pairs for nothing
                 if (u && do_tail && minr[e] >= tail_skip) {
                     u = 0;
@@ -2664,6 +2846,7 @@ public:
                 cal_ev_split = used_split;
             }
         }
+        dc_finish(ml, T, dcs);  // the cold experts on the card, after the PCIe lane (the CPU pool runs meanwhile)
         // Promote hottest misses into vcache: GPU-streamed misses copy D2D from d_scratch[buf_used] on `st` (~1.4 us, FREE!);
         // record ev_pf_done[buf_used] AFTER any D2D copies so d_scratch[buf_used] stays valid until they complete.
         if (vcache_nslots > 0) vcache_note_decode(ml, T, hidx_p, buf_used >= 0 ? d_scratch[buf_used] : nullptr, buf_used >= 0 ? gpu_e_off : nullptr, hw_p);
