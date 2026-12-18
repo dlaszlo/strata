@@ -3561,6 +3561,7 @@ struct InkCudaRunner {
     // micro-chunks of N tokens, and the last stage's part of micro-chunk j (with the trip back and the output mix) overlaps stage 0's part of micro-chunk j + 1
     // (forward_ls_pipe). Each micro-chunk is computed exactly as a forward_seq call of N tokens at that position computes it.
     int ls_pf_pipe = 0;                  // micro-chunk tokens (0 = off)
+    bool ls_pipe_reported = false;
     bool ls_defer_ret = false;           // emit_48_visits: stop on the last stage instead of returning to stage 0 (set by forward_ls_pipe only)
     bool ls_deferred = false;            // ... and it did
     int ls_nblk_enter = 0;               // blocks that existed when the step last entered a later stage (they are on stage 0 too)
@@ -4082,6 +4083,10 @@ struct InkCudaRunner {
                 if (vfree < (1200ull << 20) && max_batch > 256) {
                     max_batch = 256;
                     swa_ring = (max_slots >= 16) ? (kInkSwaWin + 32) : (kInkSwaWin + ring_batch());
+                }
+                if (max_batch < chunk) {
+                    std::fprintf(stderr, "[InkCUDA] prefill chunk reduced from %d to %d on GPU%d: %zu MiB free after loading experts, below %d MiB\n",
+                                 chunk, max_batch, m.primary_gpu, vfree >> 20, max_batch == 256 ? 1200 : 2200);
                 }
             }
             const size_t per_visit_pos = kv_bytes_per_visit_pos(kv_dtype);
@@ -8505,6 +8510,10 @@ struct InkCudaRunner {
     void forward_ls_pipe(int p0, int M, int slot0, bool want_taps) {
         const int mc = ls_pf_pipe;
         ls_pipe_ensure(mc);
+        if (!ls_pipe_reported) {
+            std::fprintf(stderr, "[InkCUDA] layer split: prompt pipeline active, chunk=%d pass=%d\n", M, mc);
+            ls_pipe_reported = true;
+        }
         const bool pack_saved = ls_pack;
         ls_pack = false;   // the packed hand-off keeps per-step holder bits; the plain hand-off copies every array
         INK_CK(cudaEventRecord(ls_stages[0].ev_done, st));
