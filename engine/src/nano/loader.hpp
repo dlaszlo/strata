@@ -39,6 +39,7 @@
 
 #include <cerrno>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace strata::nano {
@@ -47,15 +48,20 @@ using Clock = std::chrono::steady_clock;
 
 struct Milestones {
     Clock::time_point start = Clock::now();
-    double bound_s = -1, first_safe_s = -1, warm_s = -1, steady_s = -1;
+    double bound_s = -1, trunk_on_card_s = -1, first_safe_s = -1, warm_s = -1, steady_s = -1;
     static double since(Clock::time_point t0) { return std::chrono::duration<double>(Clock::now() - t0).count(); }
     void mark_bound() { bound_s = since(start); }
+    // Part of milestone 2 only: the trunk is on the card and its hash matches. The first safe request also needs the
+    // placement, validated resident experts and a working cold-miss path (plan 2.5).
+    void mark_trunk_on_card() { trunk_on_card_s = since(start); }
     void mark_first_safe() { first_safe_s = since(start); }
+    // time spent waiting for something outside the loader (the GPU lock) is taken out of every later mark
+    void exclude(double seconds) { start += std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(seconds)); }
     void mark_warm() { warm_s = since(start); }
     void mark_steady() { steady_s = since(start); }
     std::string report() const {
         auto f = [](double s) { return s < 0 ? std::string("not reached") : std::to_string(s) + " s"; };
-        return "process started (header checked): " + f(bound_s) + "\nfirst safe request: " + f(first_safe_s) +
+        return "process started (header checked): " + f(bound_s) + "\ntrunk on card: " + f(trunk_on_card_s) + "\nfirst safe request: " + f(first_safe_s) +
                "\nwarm: " + f(warm_s) + "\nsteady: " + f(steady_s) + "\n";
     }
 };
@@ -151,7 +157,11 @@ class QueuedReader {
 public:
     QueuedReader(std::string path, int threads = 4, uint64_t chunk = 8ull << 20, bool direct = true)
         : path_(std::move(path)), threads_(threads), chunk_(chunk), direct_(direct) {
-        if (threads_ < 1 || chunk_ % 4096) throw std::runtime_error("reader: bad thread count or chunk size");
+        if (threads_ < 1 || chunk_ == 0 || chunk_ % 4096) throw std::runtime_error("reader: bad thread count or chunk size");
+        struct stat st {};
+        if (::stat(path_.c_str(), &st) != 0) throw std::runtime_error("reader: cannot stat " + path_);
+        dev_ = st.st_dev;
+        ino_ = st.st_ino;
     }
 
     ReadStats run(const std::vector<ReadItem>& items, const Sink& sink, std::vector<TensorCheck>& checks) {
@@ -172,6 +182,13 @@ public:
         auto worker = [&] {
             const int fd = ::open(path_.c_str(), O_RDONLY | (direct_ ? O_DIRECT : 0));
             if (fd < 0) { std::lock_guard g(error_lock); error = "cannot open " + path_; return; }
+            struct stat st {};
+            if (::fstat(fd, &st) != 0 || st.st_dev != dev_ || st.st_ino != ino_) {   // the file named at construction
+                ::close(fd);
+                std::lock_guard g(error_lock);
+                error = path_ + " is no longer the file the reader was made for";
+                return;
+            }
             const uint64_t cap = std::max<uint64_t>(chunk_, Dims::expert_matrix_bytes) + 2 * 4096;
             void* raw = nullptr;
             if (posix_memalign(&raw, 4096, cap)) { ::close(fd); std::lock_guard g(error_lock); error = "no memory"; return; }
@@ -199,6 +216,7 @@ public:
                 if (lo + got < want + t.len) ok = false;   // a short read is an error, never zeros
                 if (!ok) { std::lock_guard g(error_lock); error = "short read at " + std::to_string(want); break; }
                 const uint8_t* data = buf + (want - lo);
+                bool clean = true;
                 if (it.tensor) {
                     TensorCheck local;
                     check_chunk(it.tensor->type, data, t.len, local);
@@ -207,7 +225,9 @@ public:
                     c.bad += local.bad;
                     c.bytes += local.bytes;
                     c.min_nonzero = std::min(c.min_nonzero, local.min_nonzero);
+                    clean = local.bad == 0;
                 }
+                if (!clean) continue;     // a chunk that failed its content check is counted, never handed on
                 try {
                     sink(it, t.at, data, t.len);
                 } catch (const std::exception& e) {
@@ -233,6 +253,8 @@ public:
 
 private:
     std::string path_;
+    dev_t dev_ = 0;
+    ino_t ino_ = 0;
     int threads_;
     uint64_t chunk_;
     bool direct_;
