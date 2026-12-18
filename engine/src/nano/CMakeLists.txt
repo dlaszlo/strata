@@ -78,3 +78,18 @@ if(STRATA_BUILD_TESTS AND STRATA_NANO_REFERENCE AND STRATA_NANO_REFERENCE_CPU_BU
   target_link_libraries(nano-expert-oracle PRIVATE nano-host nano-refcpu-ggml nano-refcpu-ggml-cpu nano-refcpu-ggml-base)
   target_link_options(nano-expert-oracle PRIVATE "-Wl,-rpath-link,${STRATA_NANO_REFERENCE_CPU_BUILD}/bin")
 endif()
+
+# Step 5: router and routed experts (experts.hpp, experts_cpu.hpp, router.hpp; card kernels experts_cuda.cuh with
+# the host driver experts_card.cu). AVX-VNNI integer sums when the compiler targets them (STRATA_NANO_VNNI; the
+# kernels fall back to the reference's signed form, with identical results, when it is off).
+option(STRATA_NANO_VNNI "Nano expert kernels: AVX-VNNI integer sums" ON)
+add_library(nano-experts INTERFACE)
+target_link_libraries(nano-experts INTERFACE nano-host)
+if(STRATA_NANO_VNNI)
+  target_compile_options(nano-experts INTERFACE $<$<COMPILE_LANGUAGE:CXX>:-mavxvnni>)
+endif()
+if(STRATA_BUILD_TESTS)
+  add_executable(nano-experts-unit ../../tests/nano/experts_unit.cpp)
+  target_link_libraries(nano-experts-unit PRIVATE nano-experts)
+  add_test(NAME nano-experts-unit COMMAND nano-experts-unit)
+endif()
