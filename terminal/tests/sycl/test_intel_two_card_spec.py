@@ -150,7 +150,7 @@ def _server_intel():
     return mod
 
 
-def _base_engine_args(cfg, exe=None, *, announce=True):
+def _base_engine_args(cfg, exe=None, *, announce=True, decisions=None):
     """The base server's signature (serve/server.py engine_args); test_wrapper_keeps_the_base_signature checks that it is still that."""
     return list(cfg["args"])
 
@@ -164,8 +164,8 @@ def test_wrapper_keeps_the_base_signature_and_forwards_exe_and_announce(monkeypa
     base = shape(S.engine_args)
     seen = []
 
-    def spy(cfg, exe=None, *, announce=True):
-        seen.append((exe, announce))
+    def spy(cfg, exe=None, *, announce=True, decisions=None):
+        seen.append((exe, announce, decisions))
         return list(cfg["args"])
     monkeypatch.setattr(S, "engine_args", spy)
     monkeypatch.setattr(intel_spec, "sysfs_cards", lambda *a, **k: [dict(B65, index=0), dict(B65, index=1)])
@@ -176,8 +176,10 @@ def test_wrapper_keeps_the_base_signature_and_forwards_exe_and_announce(monkeypa
     capsys.readouterr()
     quiet = S.engine_args(cfg, "/x/strata-engine", announce=False)           # the budget check
     assert spec_of(quiet) == "2" and capsys.readouterr().out == "", "a quiet build prints no line"
-    assert spec_of(S.engine_args(cfg, exe="/y/e")) == "2"
-    assert seen == [("/x/strata-engine", True), ("/x/strata-engine", False), ("/y/e", True)]
+    decisions = []
+    assert spec_of(S.engine_args(cfg, exe="/y/e", decisions=decisions)) == "2"
+    assert seen == [("/x/strata-engine", True, None), ("/x/strata-engine", False, None), ("/y/e", True, decisions)]
+    assert seen[-1][2] is decisions
 
 
 def test_the_real_base_function_runs_under_the_wrapper_without_a_model(monkeypatch, capsys):

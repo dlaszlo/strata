@@ -343,8 +343,9 @@ def install_two_card_spec():
     S.layer_split_of = layer_split_of
     original = S.engine_args
 
-    def engine_args(cfg, exe=None, *, announce=True):      # the base signature (serve/server.py engine_args): start calls it with exe, the budget check with announce=False
-        args = original(cfg, exe, announce=announce)
+    # Match serve.server.engine_args for ordinary, quiet and measured launches.
+    def engine_args(cfg, exe=None, *, announce=True, decisions=None):
+        args = original(cfg, exe, announce=announce, decisions=decisions)
         try:
             if cfg.get("backend") == "sycl":
                 sysfs = intel_spec.sysfs_cards()
