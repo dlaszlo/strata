@@ -1174,3 +1174,8 @@ option(STRATA_BUILD_COMET "Native Comet-60B-A12B Q4_K_M engine" OFF)
 if(STRATA_BUILD_COMET)
   add_subdirectory(src/comet)
 endif()
+
+option(STRATA_BUILD_NANO "Native Mistral 5 Nano (nemochonk, BF16 trunk + MXFP4 experts) engine, in development" OFF)
+if(STRATA_BUILD_NANO)
+  add_subdirectory(src/nano)
+endif()
