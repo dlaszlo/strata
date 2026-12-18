@@ -16,9 +16,13 @@ import { isLing32 } from './ling32.mjs';
 import { isQwen4 } from './qwen4.mjs';
 import { isInkling } from './inkling.mjs';
 
+// Read by the server, independent of the editable native fields. Disk limits accept fractional GiB.
+const HISTORY_FLAGS = new Set(['comet_history', 'qwen4_history']);
+const DISK_LIMITS = new Set(['conversation_cache_gb', 'conversation_disk_total_gb']);
+
 /** Every top-level key a run config may carry: what setup writes, what serve/server.py reads, the app's own fields. */
 export const KNOWN_KEYS = new Set([
-  ...NATIVE_FIELDS.map(f => f.id),
+  ...NATIVE_FIELDS.map(f => f.id), ...HISTORY_FLAGS, ...DISK_LIMITS,
   'exe', 'args', 'args_written', 'user_args', 'gpus_by', 'cwd', 'tokenizer', 'model_name', 'model', 'arch', 'log', 'lib_dirs', 'port', 'host', 'api_key', 'cuda', 'backend', 'gpu', 'gpus_asked',
   'gpu_roles', 'gpu_cards', 'gpu_none', 'gpu_policy', 'hip_ordinal', 'env', 'env_to_user', 'sampling', 'mcp_servers', 'mcpServers', 'before_load', 'before_load_ignore_failure',
   'before_load_strict', 'before_load_timeout_s', 'cors_origins', 'trusted_origins', 'allowed_hosts', 'open_browser', 'prevent_sleep',
@@ -128,10 +132,10 @@ export function checkRunConfig(text, { known = KNOWN_KEYS } = {}) {
         const points = value.split(',').map(Number);
         if (!points.length || points.some((n, i) => !Number.isInteger(n) || n < 1 || n >= 48 || (i > 0 && n <= points[i - 1]))) add('error', 'layer-split', key, {}, '"layer_split" points must increase from 1 to 47, for example "16,32", or be "auto".');
       }
-    } else if (BOOLS.has(key)) {
+    } else if (BOOLS.has(key) || HISTORY_FLAGS.has(key)) {
       if (typeof value !== 'boolean') add('error', 'bool', key, { key, value: show(value) }, `"${key}" must be true or false, not ${show(value)}.`);
-    } else if (key in NUMBERS) {
-      const [lo, hi] = NUMBERS[key];
+    } else if (key in NUMBERS || DISK_LIMITS.has(key)) {
+      const [lo, hi] = NUMBERS[key] ?? [0, Number.MAX_VALUE];
       if (typeof value !== 'number' || !Number.isFinite(value) || value < lo || value > hi) add('error', 'number-range', key, { key, min: lo, max: hi, value: show(value) }, `"${key}" must be a number from ${lo} to ${hi}, not ${show(value)}.`);
     } else if (key === 'reasoning_effort') {
       const allowed = isInkling(config) ? INKLING_REASONING : isHy4(config) ? HY4_REASONING : isLing32(config) ? LING32_REASONING : isQwen4(config) ? QWEN4_REASONING : REASONING;
