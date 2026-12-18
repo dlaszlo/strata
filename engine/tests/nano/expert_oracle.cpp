@@ -17,7 +17,15 @@
 //              traits, the CPU has AVX2 and the bank's rows are a multiple of 8, which selects mxfp4_8x8_q8_0
 //              (ggml-cpu/repack.cpp, ggml_repack_get_optimal_repack_type).
 // FILE receives, per record, the ExpertHeader and the block-sum output (f32, the recorded output's shape): T1's
-// expected values for Strata's block-sum kernels. Links the reference's CPU-only build only.
+// expected values for Strata's block-sum kernels. It is written as FILE.tmp and renamed only after every record
+// passed and every write and the close succeeded. Links the reference's CPU-only build only.
+//
+// Evidence that the block-sum kernel ran, not only that it would be chosen: the CPU library logs "repack tensor ...
+// with mxfp4_8x8" when it repacks a bank for that kernel; every repack arm must produce exactly one such line, and
+// over the run the block-sum outputs must differ from the plain ones (a silent fallback to plain would give none).
+// The records are checked against experts.tsv: each decode's 56 products in the graph's order (for every routed
+// block, its up bank, then its down bank), with the decode's row and width, ending at the listed byte offset.
+// Expert bytes are read with pread (no growing mapping), and the owner's 8 GiB floor is checked between records.
 #include "expert_rec.hpp"
 #include "model.hpp"
 
@@ -26,8 +34,11 @@
 #include <ggml-cpu.h>
 #include <ggml.h>
 
+#include <atomic>
 #include <cinttypes>
 #include <cstdio>
+#include <fcntl.h>
+#include <unistd.h>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -65,6 +76,31 @@ bool read_record(FILE* f, Record& r) {
 }
 
 // Runs MUL_MAT_ID with the bank in `buft`; returns the output and, for the repack arm, asserts the kernel.
+std::atomic<long> g_kernel_lines{0};
+void log_cb(ggml_log_level, const char* text, void*) {
+    if (std::strstr(text, "repack tensor") && std::strstr(text, "with mxfp4_8x8")) ++g_kernel_lines;
+}
+
+long untouched_mib() {
+    std::ifstream in("/proc/meminfo");
+    std::string k;
+    long v = -1;
+    while (in >> k) {
+        if (k == "MemAvailable:") { in >> v; break; }
+        std::getline(in, k);
+    }
+    std::ifstream st("/proc/self/status");
+    long file = -1;
+    while (st >> k) {
+        if (k == "RssFile:") { st >> file; break; }
+        std::getline(st, k);
+    }
+    if (v < 0 || file < 0) throw std::runtime_error("no memory sample");
+    return (v - file) / 1024;
+}
+
+struct Group { int row, rows, count; uint64_t end; };
+
 std::map<std::string, std::string> read_meta(const std::string& path) {
     std::ifstream in(path);
     if (!in) throw std::runtime_error("no " + path + ": the recording is not complete");
@@ -146,22 +182,35 @@ int main(int argc, char** argv) {
         if (want_records <= 0) throw std::runtime_error("the recording holds no expert records");
         if (std::to_string(std::filesystem::file_size(records)) != meta["expert_bytes"])
             throw std::runtime_error("experts.bin has another size than meta.txt records");
+        std::vector<Group> groups;
         {
             std::ifstream idx(dir + "/experts.tsv");
             std::string line;
-            long rows = 0, sum = 0;
+            long sum = 0;
             while (std::getline(idx, line)) {
-                int row = 0, n = 0, count = 0;
-                if (std::sscanf(line.c_str(), "%d\t%d\t%d", &row, &n, &count) != 3 || count != 56)
+                Group g{};
+                unsigned long long end = 0;
+                if (std::sscanf(line.c_str(), "%d\t%d\t%d\t%llu", &g.row, &g.rows, &g.count, &end) != 4 || g.count != 56 || g.rows < 1)
                     throw std::runtime_error("experts.tsv: a decode without 56 expert products: " + line);
-                ++rows;
-                sum += count;
+                g.end = end;
+                if (!groups.empty() && (g.row < groups.back().row + groups.back().rows || g.end <= groups.back().end))
+                    throw std::runtime_error("experts.tsv: decodes out of order: " + line);
+                groups.push_back(g);
+                sum += g.count;
             }
-            if (sum != want_records || rows == 0) throw std::runtime_error("experts.tsv does not add up to meta.txt");
+            if (sum != want_records || groups.empty() || std::to_string(groups.back().end) != meta["expert_bytes"])
+                throw std::runtime_error("experts.tsv does not add up to meta.txt");
         }
         std::printf("recording %s: recorder %s, %ld expert records, untouched low %s MiB, floor breaches %s\n", dir.c_str(),
                     meta["recorder_commit"].c_str(), want_records, meta["untouched_low_mib"].c_str(), meta["floor_breaches"].c_str());
         Model model(model_path);
+        std::vector<std::string> order;                     // bank names of one decode, in the graph's order
+        for (const Block& b : model.blocks())
+            if (b.ffn == Ffn::Routed) { order.push_back(b.up_exps->name); order.push_back(b.down_exps->name); }
+        if (order.size() != 56) throw std::runtime_error("the model does not have 28 routed blocks");
+        const int fd = ::open(model_path.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) throw std::runtime_error("cannot open the model");
+        ggml_log_set(log_cb, nullptr);
         ggml_backend_t cpu = ggml_backend_cpu_init();
         ggml_backend_cpu_set_n_threads(cpu, 1);
         ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
@@ -172,13 +221,23 @@ int main(int argc, char** argv) {
             if (!std::strcmp(ggml_backend_buft_name(*p), "CPU_REPACK")) repack = *p;
         if (!repack) throw std::runtime_error("the CPU library offers no CPU_REPACK buffer type");
 
+        const std::string tmp = out_path + ".tmp";
         FILE* f = std::fopen(records.c_str(), "rb");
-        FILE* o = std::fopen(out_path.c_str(), "wb");
+        FILE* o = std::fopen(tmp.c_str(), "wb");
         if (!f || !o) throw std::runtime_error("cannot open the record or output file");
         Record r;
         long n = 0, plain_equal = 0, blocksum_equal_plain = 0;
         uint64_t elements = 0, differ = 0;
+        long repack_arms = 0;
         while ((limit < 0 || n < limit) && read_record(f, r)) {
+            if (size_t(n / 56) >= groups.size()) throw std::runtime_error("more records than experts.tsv lists");
+            const Group& g = groups[size_t(n / 56)];
+            if (r.h.row != g.row || r.h.rows != g.rows || order[size_t(n % 56)] != r.h.weight)
+                throw std::runtime_error("record " + std::to_string(n) + " (" + r.h.weight + ", row " + std::to_string(r.h.row) +
+                                         ") is not the product experts.tsv and the graph order put there");
+            if (n % 56 == 55 && uint64_t(std::ftell(f)) != g.end)
+                throw std::runtime_error("the records of row " + std::to_string(g.row) + " do not end at the listed offset");
+            if (n % 64 == 0 && untouched_mib() < 8 * 1024) throw std::runtime_error("memory floor: under 8 GiB untouched");
             const Tensor* bank = model.find(r.h.weight);
             if (!bank || bank->type != GGML_TYPE_MXFP4) throw std::runtime_error(std::string("not an MXFP4 bank: ") + r.h.weight);
             const int64_t k = int64_t(bank->shape[0]), m = int64_t(bank->shape[1]);
@@ -192,13 +251,22 @@ int main(int argc, char** argv) {
             std::vector<uint8_t> bytes(slot.size() * matrix);
             for (auto& [e, idx] : slot) {
                 idx = s;
-                std::memcpy(bytes.data() + size_t(s) * matrix, model.data(*bank) + uint64_t(e) * matrix, matrix);
+                const uint64_t off = Model::expert_offset(*bank, e);
+                for (uint64_t got = 0; got < matrix;) {
+                    const ssize_t k2 = ::pread(fd, bytes.data() + size_t(s) * matrix + got, matrix - got, off_t(off + got));
+                    if (k2 <= 0) throw std::runtime_error("short read of an expert");
+                    got += uint64_t(k2);
+                }
                 ++s;
             }
             std::vector<int32_t> ids(r.ids.size());
             for (size_t i = 0; i < ids.size(); ++i) ids[i] = slot[r.ids[i]];
             const auto plain = run(cpu, ggml_backend_cpu_buffer_type(), false, r, bytes, k, m, s, ids);
+            const long lines_before = g_kernel_lines.load();
             const auto bsum = run(cpu, repack, true, r, bytes, k, m, s, ids);
+            ++repack_arms;
+            if (g_kernel_lines.load() != lines_before + 1)
+                throw std::runtime_error("the CPU library did not report repacking this bank for mxfp4_8x8");
             const bool pe = std::memcmp(plain.data(), r.out.data(), plain.size() * 4) == 0;
             plain_equal += pe;
             if (!pe) std::fprintf(stderr, "record %ld (%s row %d): the plain replay differs from the recording\n", n, r.h.weight, r.h.row);
@@ -207,19 +275,25 @@ int main(int argc, char** argv) {
             blocksum_equal_plain += d == 0;
             differ += d;
             elements += bsum.size();
-            std::fwrite(&r.h, sizeof r.h, 1, o);
-            std::fwrite(bsum.data(), 4, bsum.size(), o);
+            if (std::fwrite(&r.h, sizeof r.h, 1, o) != 1 || std::fwrite(bsum.data(), 4, bsum.size(), o) != bsum.size())
+                throw std::runtime_error("writing the block-sum output failed");
             ++n;
         }
         std::fclose(f);
-        std::fclose(o);
+        ::close(fd);
         ggml_backend_free(cpu);
+        if (std::fflush(o) != 0 || std::ferror(o) || std::fclose(o) != 0) throw std::runtime_error("closing the output failed");
         if (limit < 0 && n != want_records) throw std::runtime_error("read another number of records than meta.txt gives");
+        if (n == 0 || repack_arms != n || g_kernel_lines.load() != n || differ == 0)
+            throw std::runtime_error("no evidence that the block-sum kernel ran (repack lines " + std::to_string(g_kernel_lines.load()) +
+                                     ", differing outputs " + std::to_string(differ) + ")");
+        if (plain_equal != n) throw std::runtime_error("a plain replay differs from the recording; no output published");
         std::printf("%srecords %ld: plain replay equals the recording in %ld; block-sum equals plain in %ld records, "
                     "%llu of %llu outputs differ (block-sum is another arithmetic; for information)\n",
                     limit < 0 ? "" : "SMOKE TEST (--limit, counts not checked): ", n, plain_equal,
                     blocksum_equal_plain, (unsigned long long) differ, (unsigned long long) elements);
-        return plain_equal == n ? 0 : 1;
+        std::filesystem::rename(tmp, limit < 0 ? out_path : out_path + ".smoke");   // a smoke test never takes the real name
+        return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "nano-expert-oracle: %s\n", e.what());
         return 1;
