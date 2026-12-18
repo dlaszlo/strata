@@ -1,6 +1,7 @@
 // nano-oracle-rec: step-1 recordings of the whole-model oracle (plan 4.2 and 4.8) for Mistral 5 Nano.
 //
-//   nano-oracle-rec --model GGUF --out DIR (--tokens FILE | --text TEXT) [--full-rows A-B] [--ctx N] [--floor-gib G]
+//   nano-oracle-rec --model GGUF --out DIR (--tokens FILE | --text TEXT | --text-file FILE) [--max-rows N]
+//                   [--full-rows A-B[,C-D...]] [--span A-B] [--zstd] [--ctx N] [--floor-gib G]
 //
 // The reference runs as the plan fixes it: a CPU-only build (refused if any other backend registers), one position
 // per decode, one thread, no extra buffer types, mapped load, 16-bit history, flash attention on, a small context.
@@ -13,6 +14,13 @@
 // RESHAPE, TRANSPOSE and PERMUTE (their bytes are their source's, listed with offset -1). DIR/logits.tsv holds the hash of each position's logits and its top token.
 // Two runs with the same input must write byte-identical nodes.tsv and logits.tsv (step 1's check).
 //
+// Full rows also write an expert record for every MUL_MAT_ID node to DIR/experts.bin (format: expert_rec.hpp): the
+// input, the picks and the oracle's plain output, which nano-expert-oracle replays through the reference's block-sum
+// kernel. --zstd pipes each full row's bytes through the zstd program (ROW.bin.zst; the index offsets are those of
+// the uncompressed stream). --span A-B decodes positions A..B as one batch (T1's multi-row span): its nodes are
+// listed under row A, its logits under each row; every other position is one decode as before. A span needs
+// n_ubatch = its length, so nodes.tsv of the rows before it is the check that this setting changes nothing there.
+//
 // Run it inside a memory-limited scope (systemd-run --user --scope -p MemoryMax=...): mapped expert pages beyond the
 // limit are dropped instead of filling RAM. A guard thread stops the run when MemAvailable minus this process's
 // resident file pages falls below --floor-gib (memory nobody touches; default 8).
@@ -20,6 +28,8 @@
 #include <ggml.h>
 #include <ggml-backend.h>
 #include <ggml-cpu.h>
+
+#include "expert_rec.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -29,6 +39,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <iterator>
 #include <fstream>
 #include <map>
 #include <sstream>
@@ -37,6 +48,7 @@
 #include <vector>
 
 namespace {
+using strata::nano::ExpertHeader;
 
 uint64_t mix(uint64_t h, uint64_t v) {
     h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
@@ -75,7 +87,10 @@ void gather(const ggml_tensor* t, std::vector<uint8_t>& out) {
 
 struct Rec {
     FILE* nodes = nullptr;
-    int row = 0, index = 0, full_a = -1, full_b = -2;
+    int row = 0, rows = 1, index = 0;
+    std::vector<std::pair<int, int>> full_ranges;
+    bool zstd = false;
+    FILE* experts = nullptr;
     FILE* full_bin = nullptr;
     FILE* full_idx = nullptr;
     uint64_t full_off = 0;
@@ -92,11 +107,38 @@ struct Rec {
         return true;
     }
 
+    bool is_full(int r) const {
+        for (auto [a, b] : full_ranges) if (r >= a && r <= b) return true;
+        return false;
+    }
+
+    void write_expert(const ggml_tensor* t) {
+        ExpertHeader h{};
+        std::snprintf(h.weight, sizeof h.weight, "%s", t->src[0]->name);
+        h.row = row;
+        h.rows = rows;
+        for (int i = 0; i < 4; ++i) { h.in_ne[i] = t->src[1]->ne[i]; h.ids_ne[i] = t->src[2]->ne[i]; h.out_ne[i] = t->ne[i]; }
+        std::fwrite(&h, sizeof h, 1, experts);
+        std::vector<uint8_t> b;
+        gather(t->src[1], b);
+        std::fwrite(b.data(), 1, b.size(), experts);
+        gather(t->src[2], b);
+        std::fwrite(b.data(), 1, b.size(), experts);
+        std::fwrite(buf.data(), 1, buf.size(), experts);
+    }
+
     void gather_and_write(const ggml_tensor* t) {
         gather(t, buf);
         const uint64_t h = hash_bytes(buf.data(), buf.size(), 0x6e616e6f ^ uint64_t(t->type));
         std::fprintf(nodes, "%d\t%d\t%s\t%s\t%s\t%" PRId64 ",%" PRId64 ",%" PRId64 ",%" PRId64 "\t%016" PRIx64 "\n", row,
                      index++, t->name, ggml_op_desc(t), ggml_type_name(t->type), t->ne[0], t->ne[1], t->ne[2], t->ne[3], h);
+        if (full_bin && t->op == GGML_OP_MUL_MAT_ID) {
+            if (t->src[1]->type != GGML_TYPE_F32 || t->src[2]->type != GGML_TYPE_I32 || t->type != GGML_TYPE_F32) {
+                std::fprintf(stderr, "unexpected MUL_MAT_ID types at %s\n", t->name);
+                std::_Exit(1);
+            }
+            write_expert(t);
+        }
         if (full_bin) {
             const bool layout = t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_TRANSPOSE ||
                                 t->op == GGML_OP_PERMUTE;
@@ -115,12 +157,15 @@ struct Rec {
         }
     }
 
-    void begin(int r) {
+    void begin(int r, int n) {
         row = r;
+        rows = n;
         index = 0;
-        if (r >= full_a && r <= full_b) {
+        if (is_full(r)) {
             const std::string stem = dir + "/full/" + std::to_string(r);
-            full_bin = std::fopen((stem + ".bin").c_str(), "wb");
+            full_bin = zstd ? popen(("zstd -q -T1 -3 -f -o '" + stem + ".bin.zst'").c_str(), "w")
+                            : std::fopen((stem + ".bin").c_str(), "wb");
+            if (!full_bin) { std::fprintf(stderr, "cannot write %s\n", stem.c_str()); std::_Exit(1); }
             full_idx = std::fopen((stem + ".tsv").c_str(), "w");
             full_off = 0;
             written.clear();
@@ -128,7 +173,15 @@ struct Rec {
     }
 
     void end() {
-        if (full_bin) { std::fclose(full_bin); std::fclose(full_idx); full_bin = full_idx = nullptr; }
+        if (full_bin) {
+            if (zstd ? pclose(full_bin) != 0 : std::fclose(full_bin) != 0) {
+                std::fprintf(stderr, "writing the full row %d failed\n", row);
+                std::_Exit(1);
+            }
+            std::fclose(full_idx);
+            full_bin = full_idx = nullptr;
+            std::fflush(experts);
+        }
     }
 };
 
@@ -143,11 +196,15 @@ long read_kib(const char* file, const char* key) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    std::string model_path, out_dir, tokens_file, text;
+    std::string model_path, out_dir, tokens_file, text, text_file;
+    std::vector<std::pair<int, int>> full_ranges;
+    int span_a = -1, span_b = -2, max_rows = 0;
+    bool zstd = false;
     int ctx = 4096;
     double floor_gib = 8.0;
-    int full_a = -1, full_b = -2;
-    for (int i = 1; i + 1 < argc; i += 2) {
+    for (int i = 1; i < argc; i += 2) {
+        if (!std::strcmp(argv[i], "--zstd")) { zstd = true; --i; continue; }
+        if (i + 1 >= argc) { std::fprintf(stderr, "option %s needs a value\n", argv[i]); return 2; }
         const std::string k = argv[i], v = argv[i + 1];
         if (k == "--model") model_path = v;
         else if (k == "--out") out_dir = v;
@@ -155,14 +212,32 @@ int main(int argc, char** argv) {
         else if (k == "--text") text = v;
         else if (k == "--ctx") ctx = std::atoi(v.c_str());
         else if (k == "--floor-gib") floor_gib = std::atof(v.c_str());
-        else if (k == "--full-rows") { if (std::sscanf(v.c_str(), "%d-%d", &full_a, &full_b) != 2) return 2; }
+        else if (k == "--text-file") text_file = v;
+        else if (k == "--max-rows") max_rows = std::atoi(v.c_str());
+        else if (k == "--span") { if (std::sscanf(v.c_str(), "%d-%d", &span_a, &span_b) != 2 || span_b < span_a) return 2; }
+        else if (k == "--full-rows") {
+            std::stringstream ss(v);
+            std::string part;
+            while (std::getline(ss, part, ',')) {
+                int a, b;
+                if (std::sscanf(part.c_str(), "%d-%d", &a, &b) == 2) full_ranges.push_back({a, b});
+                else if (std::sscanf(part.c_str(), "%d", &a) == 1) full_ranges.push_back({a, a});
+                else return 2;
+            }
+        }
         else { std::fprintf(stderr, "unknown option %s\n", k.c_str()); return 2; }
     }
+    if (!text_file.empty()) {
+        std::ifstream in(text_file, std::ios::binary);
+        text.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        if (text.empty()) { std::fprintf(stderr, "empty text file\n"); return 2; }
+    }
     if (model_path.empty() || out_dir.empty() || (tokens_file.empty() == text.empty())) {
-        std::fprintf(stderr, "usage: nano-oracle-rec --model GGUF --out DIR (--tokens FILE | --text TEXT) [--full-rows A-B] "
-                             "[--ctx N] [--floor-gib G]\n");
+        std::fprintf(stderr, "usage: nano-oracle-rec --model GGUF --out DIR (--tokens FILE | --text TEXT | --text-file FILE) "
+                             "[--max-rows N] [--full-rows A-B,...] [--span A-B] [--zstd] [--ctx N] [--floor-gib G]\n");
         return 2;
     }
+    if (zstd && out_dir.find('\'') != std::string::npos) { std::fprintf(stderr, "--zstd: no quote in DIR\n"); return 2; }
     std::filesystem::create_directories(out_dir + "/full");
 
     std::atomic<bool> stop{false};
@@ -208,12 +283,15 @@ int main(int argc, char** argv) {
         if (n < 0) return 1;
         toks.resize(n);
     }
+    if (max_rows > 0 && int(toks.size()) > max_rows) toks.resize(max_rows);
     if (toks.empty() || int(toks.size()) > ctx) { std::fprintf(stderr, "need 1..ctx tokens\n"); return 2; }
+    if (span_a >= 0 && span_b >= int(toks.size())) { std::fprintf(stderr, "the span ends after the last row\n"); return 2; }
 
     Rec rec;
     rec.dir = out_dir;
-    rec.full_a = full_a;
-    rec.full_b = full_b;
+    rec.full_ranges = full_ranges;
+    rec.zstd = zstd;
+    rec.experts = std::fopen((out_dir + "/experts.bin").c_str(), "wb");
     rec.nodes = std::fopen((out_dir + "/nodes.tsv").c_str(), "w");
     FILE* logits_f = std::fopen((out_dir + "/logits.tsv").c_str(), "w");
     FILE* tok_f = std::fopen((out_dir + "/tokens.txt").c_str(), "w");
@@ -224,7 +302,7 @@ int main(int argc, char** argv) {
     cp.cb_eval = Rec::eval;
     cp.cb_eval_user_data = &rec;
     cp.n_ctx = ctx;
-    cp.n_batch = cp.n_ubatch = 1;
+    cp.n_batch = cp.n_ubatch = span_a >= 0 ? span_b - span_a + 1 : 1;
     cp.n_seq_max = 1;
     cp.n_threads = cp.n_threads_batch = 1;
     cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
@@ -235,30 +313,38 @@ int main(int argc, char** argv) {
     const int n_vocab = llama_vocab_n_tokens(vocab);
 
     const auto t0 = std::chrono::steady_clock::now();
-    for (int p = 0; p < int(toks.size()); ++p) {
-        llama_batch b = llama_batch_init(1, 0, 1);
-        b.token[0] = toks[p]; b.pos[0] = p; b.n_seq_id[0] = 1; b.seq_id[0][0] = 0; b.logits[0] = 1;
-        b.n_tokens = 1;
-        rec.begin(p);
+    for (int p = 0; p < int(toks.size());) {
+        const int n = p == span_a ? span_b - span_a + 1 : 1;
+        llama_batch b = llama_batch_init(n, 0, 1);
+        for (int j = 0; j < n; ++j) {
+            b.token[j] = toks[p + j]; b.pos[j] = p + j; b.n_seq_id[j] = 1; b.seq_id[j][0] = 0; b.logits[j] = 1;
+        }
+        b.n_tokens = n;
+        rec.begin(p, n);
         const int rc = llama_decode(lctx, b);
         llama_batch_free(b);
         rec.end();
         if (rc || rec.bad_backend) { std::fprintf(stderr, "decode failed at row %d (%d)\n", p, rc); return 1; }
-        const float* lg = llama_get_logits_ith(lctx, 0);
-        int best = 0;
-        for (int i = 1; i < n_vocab; ++i) if (lg[i] > lg[best]) best = i;
-        std::fprintf(logits_f, "%d\t%016" PRIx64 "\t%d\n", p,
-                     hash_bytes(reinterpret_cast<const uint8_t*>(lg), size_t(n_vocab) * 4, 0x6c6f67), best);
+        for (int j = 0; j < n; ++j) {
+            const float* lg = llama_get_logits_ith(lctx, j);
+            int best = 0;
+            for (int i = 1; i < n_vocab; ++i) if (lg[i] > lg[best]) best = i;
+            std::fprintf(logits_f, "%d\t%016" PRIx64 "\t%d\n", p + j,
+                         hash_bytes(reinterpret_cast<const uint8_t*>(lg), size_t(n_vocab) * 4, 0x6c6f67), best);
+        }
+        p += n;
         std::fflush(logits_f);
         std::fflush(rec.nodes);
-        std::fprintf(stderr, "row %d/%zu, %.0f s, untouched low %ld MiB\n", p + 1, toks.size(),
+        std::fprintf(stderr, "row %d/%zu, %.0f s, untouched low %ld MiB\n", p, toks.size(),
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), low_mib.load());
     }
     std::fclose(rec.nodes);
     std::fclose(logits_f);
+    std::fclose(rec.experts);
     std::FILE* meta = std::fopen((out_dir + "/meta.txt").c_str(), "w");
-    std::fprintf(meta, "system_info\t%s\nrows\t%zu\nctx\t%d\nthreads\t1\nubatch\t1\nflash_attn\ton\nkv\tf16\nextra_bufts\toff\n"
-                       "load\tmmap\nuntouched_low_mib\t%ld\n", llama_print_system_info(), toks.size(), ctx, low_mib.load());
+    std::fprintf(meta, "system_info\t%s\nrows\t%zu\nctx\t%d\nthreads\t1\nubatch\t%u\nflash_attn\ton\nkv\tf16\nextra_bufts\toff\n"
+                       "load\tmmap\nspan\t%d-%d\nuntouched_low_mib\t%ld\n", llama_print_system_info(), toks.size(), ctx, cp.n_ubatch, span_a, span_b,
+                 low_mib.load());
     std::fclose(meta);
     stop = true;
     guard.join();
