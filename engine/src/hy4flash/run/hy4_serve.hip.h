@@ -834,6 +834,9 @@ inline int hy4_serve_main(const ServeOpts& o) {
                 fprintf(stderr, "[serve] decode cold: %.2f SSD reads per row (%.2f MB), %.2f cache hits per row, pool waited %.3f ms per step for reads\n",
                         (c1.cold_reads - st_cpu0.cold_reads) / rows, (c1.cold_bytes - st_cpu0.cold_bytes) / 1e6 / rows, (c1.cold_hits - st_cpu0.cold_hits) / rows,
                         (c1.cold_wait_s - st_cpu0.cold_wait_s) * 1000.0 / (double)st_steps);
+                if (c1.cold_slots_cap > 0)
+                    fprintf(stderr, "[serve] cold cache elastic: %d of %d slots (%.0f MiB) now, fewest %d; %llu shrinks, %llu grows since the start\n", c1.cold_slots, c1.cold_slots_cap,
+                            c1.cold_slots * (double)c1.cold_slot_bytes / 1048576.0, c1.cold_slots_lowest, (unsigned long long)c1.cold_shrinks, (unsigned long long)c1.cold_grows);
             }
         }
         if (o.expert_profile_save_min > 0.0 && now_s() - profile_saved_at >= o.expert_profile_save_min * 60.0) save_profile("after a request");
