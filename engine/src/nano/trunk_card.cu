@@ -454,6 +454,26 @@ void TrunkCard::moe_in(const DevBlock& b, const float* s_in, float* latent, int 
     TrunkLaunch::prod<kProStream, kEpiStore>(*this, g, kW, R, pa, EpiArgs{});
 }
 
+void TrunkCard::moe_in(const DevBlock& b, const float* s_in, float* latent, float* x_moe, int R) {
+    BlockDebug d;
+    d.m_x = x_moe;
+    moe_in(b, s_in, latent, R, &d);
+}
+
+void TrunkCard::read_norm(const DevBlock& b, const float* s_in, float* x, int R) {
+    using namespace kern;
+    Segs g;   // no output rows: one block runs the prologue, which stores the normalised F32 input
+    g.n = 1;
+    g.s[0] = Seg{nullptr, nullptr, 0, 0};
+    ProArgs pa;
+    pa.streams = s_in;
+    pa.read_w = b.attn_read;
+    pa.norm_w = b.attn_norm;
+    pa.eps = 1e-5f;
+    pa.dbg_x = x;
+    TrunkLaunch::prod<kProStream, kEpiStore>(*this, g, kW, R, pa, EpiArgs{});
+}
+
 void TrunkCard::block(const DevBlock& b, RecState* st, const float* s_in, float* s_out, int R, const float* moe_sum,
                       const float* att, float* latent, BlockDebug* dbg) {
     if (R > max_rows_) throw std::runtime_error("span longer than the card's scratch");

@@ -62,6 +62,11 @@ public:
     void routed_tail(const DevBlock& b, const float* moe_sum, const float* d, const float* s_mid, float* s_out, int R,
                      BlockDebug* dbg);
     void moe_in(const DevBlock& b, const float* s_in, float* latent, int R, BlockDebug* dbg);
+    // Step 6 (the joined token): moe_in that also returns the normalised F32 routed input x_moe (R x 3072), the
+    // router's input, as a regular output; and the attention block's normalised stream read x (hc_attn_read and
+    // attn_norm, R x 3072 F32), the attention mixer's input, in one kernel of its own.
+    void moe_in(const DevBlock& b, const float* s_in, float* latent, float* x_moe, int R);
+    void read_norm(const DevBlock& b, const float* s_in, float* x, int R);
     // the BF16 activations the up product writes and the down product reads (R x 12288)
     uint16_t* act_bf16() { return actb_; }
 
