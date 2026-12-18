@@ -12,7 +12,11 @@
 //                                        card's position-keyed hash, mark "trunk on card" (a part of milestone 2; the
 //                                        first safe request also needs residents and the cold path); takes the shared
 //                                        GPU lock ${XDG_RUNTIME_DIR:-/run/user/UID}/gpu.lock, waits for it, holds it
-//                                        until the card memory is freed, and leaves the wait out of the times
+//                                        until the card memory is freed, and leaves the wait out of the times;
+//                                        prints the upload's seconds (read, card copy and hash) besides the milestones
+// Locks: real work first takes ${XDG_RUNTIME_DIR:-/run/user/UID}/nano-model.lock (one Nano model reader at a time),
+// then, for a card, the GPU lock: always in this order. --model-lock-fd FD and --lock-fd FD take descriptors from a
+// caller that already holds them (a quiet-window runner); each is checked to be that lock file and to hold it.
 // Every real-work option passes live admission (12 GiB reserve by default) first, and checks the owner's 8 GiB
 // floor (untouched memory) before and after its work; a breach fails the run.
 // The model path is a parameter; nothing here names a location on the build machine.
@@ -20,13 +24,15 @@
 #include "memory.hpp"
 #if defined(NANO_CUDA)
 #include "upload.hpp"
+#endif
 
 #include <fcntl.h>
 #include <sys/file.h>
+#include <sys/stat.h>
 #include <unistd.h>
-#endif
 
 #include <atomic>
+#include <memory>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -49,24 +55,40 @@ bool flag(int argc, char** argv, const char* name) {
 #if defined(NANO_CUDA)
 // The shared GPU lock of the machine: exclusive flock, file opened in a creating mode (its folder is a tmpfs). Held
 // by the object; declared before any card memory, so it is released only after that memory is freed.
-struct GpuLock {
+#endif
+
+// A shared lock in the runtime folder (opened in a creating mode: the folder is a tmpfs), held until destruction.
+// Given a caller's descriptor, it checks that the descriptor is this file and holds the lock (a non-blocking flock
+// succeeds at once only on the holder's own open description, or on a free lock, which it then holds), and leaves
+// the descriptor open for the caller.
+struct RuntimeLock {
     int fd = -1;
+    bool own = false;
     double waited_s = 0;
-    GpuLock() {
+    RuntimeLock(const char* file, const char* passed_fd) {
         const char* rt = std::getenv("XDG_RUNTIME_DIR");
-        const std::string dir = rt && *rt ? rt : "/run/user/" + std::to_string(getuid());
-        fd = open((dir + "/gpu.lock").c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
-        if (fd < 0) throw std::runtime_error("cannot open the GPU lock in " + dir);
-        std::fprintf(stderr, "waiting for the GPU lock\n");
+        const std::string path = (rt && *rt ? std::string(rt) : "/run/user/" + std::to_string(getuid())) + "/" + file;
+        if (passed_fd) {
+            fd = std::atoi(passed_fd);
+            struct stat a{}, b{};
+            if (fstat(fd, &a) != 0 || stat(path.c_str(), &b) != 0 || a.st_dev != b.st_dev || a.st_ino != b.st_ino)
+                throw std::runtime_error(std::string("descriptor ") + passed_fd + " is not " + path);
+            if (flock(fd, LOCK_EX | LOCK_NB) != 0)
+                throw std::runtime_error(std::string("descriptor ") + passed_fd + " does not hold " + path);
+            return;
+        }
+        fd = open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+        if (fd < 0) throw std::runtime_error("cannot open " + path);
+        own = true;
+        std::fprintf(stderr, "waiting for %s\n", file);
         const auto t0 = Clock::now();
-        if (flock(fd, LOCK_EX) != 0) { close(fd); throw std::runtime_error("flock on the GPU lock failed"); }
+        if (flock(fd, LOCK_EX) != 0) { close(fd); throw std::runtime_error("flock on " + path + " failed"); }
         waited_s = std::chrono::duration<double>(Clock::now() - t0).count();
     }
-    ~GpuLock() { close(fd); }
-    GpuLock(const GpuLock&) = delete;
-    GpuLock& operator=(const GpuLock&) = delete;
+    ~RuntimeLock() { if (own) close(fd); }
+    RuntimeLock(const RuntimeLock&) = delete;
+    RuntimeLock& operator=(const RuntimeLock&) = delete;
 };
-#endif
 
 // The owner's floor: memory that the engine never touches (MemAvailable minus the model's resident mapped pages)
 // stays at least 8 GiB. Checked before work with the bytes the work may add, and after it; a breach fails the run.
@@ -119,6 +141,12 @@ int main(int argc, char** argv) {
             throw std::runtime_error("--reserve-gib below the owner's 8 GiB is refused");
         if (work && arg(argc, argv, "--meminfo"))
             throw std::runtime_error("--meminfo (a simulated machine) only with --admission alone, never before real work");
+        // one Nano model reader at a time, taken before the GPU lock; held until the end of main
+        std::unique_ptr<RuntimeLock> model_lock;
+        if (work) {
+            model_lock = std::make_unique<RuntimeLock>("nano-model.lock", arg(argc, argv, "--model-lock-fd"));
+            ms.exclude(model_lock->waited_s);
+        }
         if (flag(argc, argv, "--admission") || work) {      // real work always passes live admission first
             const char* mi = arg(argc, argv, "--meminfo");
             const MemInfo info = mi ? read_meminfo(mi) : read_meminfo();
@@ -183,7 +211,7 @@ int main(int argc, char** argv) {
         if (const char* dv = arg(argc, argv, "--upload-trunk")) {
 #if defined(NANO_CUDA)
             require_floor(m, 0, "before the upload");
-            GpuLock lock;                          // released after the arena below is freed
+            RuntimeLock lock("gpu.lock", arg(argc, argv, "--lock-fd"));     // released after the arena below is freed
             ms.exclude(lock.waited_s);
             const auto ts = trunk_tensors(m);
             std::vector<ReadItem> items = whole_tensors(ts);
@@ -197,6 +225,7 @@ int main(int argc, char** argv) {
             std::vector<TensorCheck> checks(ts.size());
             const char* th = arg(argc, argv, "--threads");
             QueuedReader reader(argv[1], th ? std::atoi(th) : 4, 8ull << 20, true);
+            const auto up0 = Clock::now();
             const ReadStats s = reader.run(items, [&](const ReadItem& it, uint64_t at, const uint8_t* p, uint64_t n) {
                 card.put(it.dest + at, p, n);
                 host_hash += upload_host_hash(it.dest + at, p, n);
@@ -204,13 +233,16 @@ int main(int argc, char** argv) {
             uint64_t bad = 0;
             for (const TensorCheck& k : checks) bad += k.bad;
             const uint64_t dh = card.device_hash();
+            const double upload_s = std::chrono::duration<double>(Clock::now() - up0).count();
             if (dh == host_hash.load() && bad == 0 && s.bytes == c.trunk_bytes) ms.mark_trunk_on_card();
             require_floor(m, 0, "after the upload");
             std::printf("trunk on card %s: %llu bytes in %llu requests, arena %llu bytes, non-finite values %llu, "
-                        "hash host %016llx card %016llx: %s\n%s(functional only, not a timing run; GPU lock wait %.1f s excluded)\n",
+                        "hash host %016llx card %016llx: %s\nupload %.3f s (reader %.3f s), %.2f GB/s\n%s"
+                        "(GPU lock wait %.1f s excluded)\n",
                         dv, (unsigned long long) s.bytes, (unsigned long long) s.requests, (unsigned long long) arena,
                         (unsigned long long) bad, (unsigned long long) host_hash.load(), (unsigned long long) dh,
-                        dh == host_hash.load() ? "equal" : "DIFFERENT", ms.report().c_str(), lock.waited_s);
+                        dh == host_hash.load() ? "equal" : "DIFFERENT", upload_s, s.seconds, double(s.bytes) / upload_s / 1e9,
+                        ms.report().c_str(), lock.waited_s);
             if (ms.trunk_on_card_s < 0) return 1;
 #else
             (void) dv;
