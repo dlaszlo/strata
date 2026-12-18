@@ -10,6 +10,7 @@
 #include "ink_attn_pf_gqa.cuh"     // opt-in STRATA_INK_PF_FA: fused prompt attention, one block per KV head
 #include "ink_attn_probe.cuh"   // debug only (STRATA_INK_ATTN_PROBE), no effect unless that env var is set
 #include "ink_cuda.cuh"
+#include "ink_cuda_identity.h"
 #include "ink_dflash2_path.cuh"
 #include "ink_hybrid.cuh"
 #include "../ink_elastic_sec4.hpp"
@@ -342,6 +343,7 @@ struct InkCudaModel {
     std::string expert_profile_path, expert_profile_save_path;
     ink2::InkExpertProfile expert_profile;          // the loaded profile, empty unless it was used for this model's placement
     uint64_t expert_profile_model_bytes = 0;
+    uint64_t initial_placement_hash = 0;
 
     // Reorder the load order (directory indices; key_of(di) = layer * experts + expert id) by the profile, most picked first. true when it was used.
     template <class Idx, class KeyOf>
@@ -1518,6 +1520,7 @@ struct InkCudaModel {
                         ? sf4_body_c : e.body_bytes;
                 }
         }
+        initial_placement_hash = ink_placement_hash(h_exp, expert_profile.cnt);
         h_exp_shadow = h_exp;
         elastic_cpu_threads = cpu_threads;
         elastic_heat_on();
@@ -2809,6 +2812,7 @@ struct InkCudaModel {
             }
         }
         INK_CK(cudaSetDevice(primary_gpu));
+        initial_placement_hash = ink_placement_hash(h_exp0, expert_profile.cnt);
         if (elastic_sec4.active()) {   // (the layer split's elastic pool) the table the evictions rewrite, and the CPU threads arming starts the hybrid engine with
             h_exp_shadow = h_exp0;
             elastic_cpu_threads = cpu_threads;
@@ -3312,6 +3316,7 @@ struct InkCudaModel {
         ls_active = false; n_stages = 1;
         if (d_elastic_heat) { ink_heat_cfg().dev = nullptr; cudaFree(d_elastic_heat); d_elastic_heat = nullptr; }
         if (elastic_sec4.active()) { elastic_sec4.release(); d_sec4 = nullptr; }
+        initial_placement_hash = 0;
         h_exp_shadow.clear();
         elastic_src.clear(); elastic_arena_off.clear(); elastic_armed = false; elastic_arena_ready = false; elastic_tier = false; elastic_arena_used = 0; elastic_compact = false; elastic_compact_sf4_only = false;
         if (d_sec4) { cudaFree(d_sec4); d_sec4 = nullptr; }

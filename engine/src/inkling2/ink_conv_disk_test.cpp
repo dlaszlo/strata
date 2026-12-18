@@ -64,6 +64,12 @@ int main() {
     // change only PF_FA in each direction and refuse the previous prefix.
     {
         using strata::ink::ink_cuda_math_id;
+        using strata::ink::ink_placement_hash;
+        struct Entry { int tier, gu_code, dn_code; };
+        const std::vector<Entry> left{{0, 1, 2}, {2, 1, 2}}, right{{2, 1, 2}, {0, 1, 2}};
+        CHECK(ink_placement_hash(left, {}) != ink_placement_hash(right, {}));
+        CHECK(ink_placement_hash(left, {3., 1.}) != ink_placement_hash(left, {4., 1.}));
+        CHECK(ink_placement_hash(left, {3., 1.}) == ink_placement_hash(left, {3., 1.}));
         const strata::ink::InkTailCfg plain{};
         const auto base = ink_cuda_math_id(false, false, plain);
         CHECK(!base.empty() && base != ink_cuda_math_id(false, true, plain));

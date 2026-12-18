@@ -1506,7 +1506,8 @@ public:
             layout = (layout ^ static_cast<uint64_t>(kv.kv_fmt * 4 + (kv.is_swa ? 1 : 0) + 2)) * 1099511628211ull;
         }
         const auto math = strata::ink::ink_cuda_math_id(runner_->pf_fa, model_.hybrid.exact_mode, strata::ink::ink_tail_cfg());
-        if (math.empty()) return {};
+        if (math.empty() || !model_.initial_placement_hash) return {};
+        const auto& hybrid = model_.hybrid;
         const auto& sm = strata::ink::sm120_cfg(gpu_id_);
         namespace tc = strata::ink::tcattn;
         char b[512];
@@ -1518,7 +1519,9 @@ public:
             runner_->fp8_sm.ready, runner_->fp8_eng.cache_ready, tc::rule_env_on(), runner_->tc_rule_block,
             tc::min_ctx_cur(), tc::kv8_enabled(), tc::splits_dev(gpu_id_));
         if (n < 0 || static_cast<size_t>(n) >= sizeof b) return {};
-        return b + math;
+        return b + math + ";placement=" + std::to_string(model_.initial_placement_hash)
+             + ";tier=" + std::to_string(hybrid.tier_on) + "," + std::to_string(hybrid.tier_round_rows)
+             + "," + std::to_string(hybrid.tier_swaps_per_round) + "," + std::to_string(hybrid.n_promo_slots);
     }
     bool unpark_slot(int slot, int seq_len, ParkedState& st) override {
         if (!initialized_ || model_.ls_active || slot < 0 || slot >= max_slots_ || slot >= (int)prompt_ckpts_.size()) return false;
