@@ -1,0 +1,417 @@
+"""Unit tests of Mistral 5 Nano's server kind (serve/nano_kind.py), its dialect (serve/nano_dialect.py) and the engine stand-in's reuse
+rule (tools/nano_fake_engine.py, the same rule as engine/src/nano/serve.hpp).
+
+They run on a small Nano-shaped GGUF written here (the real vocabulary's 1,000 control ids, the maker's chat template from
+tests/data/nano, byte tokens and a few merges).  The real model's header is read only when STRATA_TEST_NANO_GGUF names it; the test
+then takes the model lock (${XDG_RUNTIME_DIR:-/run/user/<uid>}/nano-model.lock) for the read.
+
+    python -m pytest serve/test_nano.py
+"""
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+TERMINAL = Path(__file__).resolve().parents[1]
+for p in (TERMINAL, TERMINAL / "tools"):
+    if str(p) not in sys.path:
+        sys.path.insert(0, str(p))
+
+import strata_tokenizer  # noqa: E402
+from gguf_writer import GGUFWriter  # noqa: E402
+
+from serve import nano_dialect, nano_kind  # noqa: E402
+from serve.frontend import literal_tags, unmark_think_literals  # noqa: E402
+
+TEMPLATE = TERMINAL / "tests" / "data" / "nano" / "chat_template.jinja"
+SPECIALS = {0: "<unk>", 1: "<s>", 2: "</s>", 3: "[INST]", 4: "[/INST]", 5: "[AVAILABLE_TOOLS]", 6: "[/AVAILABLE_TOOLS]",
+            7: "[TOOL_RESULTS]", 8: "[/TOOL_RESULTS]", 9: "[TOOL_CALLS]", 10: "[IMG]", 11: "<pad>", 17: "[SYSTEM_PROMPT]",
+            18: "[/SYSTEM_PROMPT]", 32: "[ARGS]", 33: "[CALL_ID]", 34: "[THINK]", 35: "[/THINK]", 36: "[MODEL_SETTINGS]",
+            37: "[/MODEL_SETTINGS]"}
+MERGES = (("a", "b"), ("o", "k"))
+TOOLS = [{"type": "function", "function": {"name": "get_time", "description": "The time.",
+                                           "parameters": {"type": "object", "properties": {"zone": {"type": "string"}}}}}]
+
+
+def write_nano_gguf(path: Path, *, pre: str = "tekken-num3", template: str | None = None, add_bos: bool = True) -> Path:
+    """A Nano-shaped GGUF header: ids 0..999 control tokens (the named ones at their real ids), then the 256 byte tokens, then MERGES."""
+    b2u = strata_tokenizer.bytes_to_unicode()
+    tokens = [SPECIALS.get(i, f"<SPECIAL_{i}>") for i in range(1000)] + [b2u[b] for b in range(256)]
+    types = [3] * 1000 + [1] * 256
+    merges = []
+    for a, b in MERGES:
+        merges.append(f"{a} {b}")
+        tokens.append(a + b)
+        types.append(1)
+    w = GGUFWriter()
+    w.add("general.architecture", "nemochonk")
+    w.add("tokenizer.ggml.model", "gpt2")
+    w.add("tokenizer.ggml.pre", pre)
+    w.add("tokenizer.ggml.tokens", tokens)
+    w.add("tokenizer.ggml.token_type", types, "array:i32")
+    w.add("tokenizer.ggml.merges", merges)
+    w.add("tokenizer.ggml.bos_token_id", 1, "u32")
+    w.add("tokenizer.ggml.eos_token_id", 2, "u32")
+    w.add("tokenizer.ggml.padding_token_id", 11, "u32")
+    w.add("tokenizer.ggml.unknown_token_id", 0, "u32")
+    w.add("tokenizer.ggml.add_bos_token", add_bos)
+    w.add("tokenizer.chat_template", TEMPLATE.read_text(encoding="utf-8") if template is None else template)
+    return w.write(path)
+
+
+class Tmp(unittest.TestCase):
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.tmp = Path(d.name)
+
+
+def assets(tmp: Path):
+    return nano_kind.load_assets(write_nano_gguf(tmp / "nano.gguf"))
+
+
+# ---------------------------------------------------------------------------------------------------- run config
+
+class EngineArgs(Tmp):
+    def cfg(self, **kw):
+        exe = self.tmp / "strata-nano"
+        exe.write_bytes(b"engine v1")
+        model = write_nano_gguf(self.tmp / "nano.gguf")
+        cfg = {"arch": "nano", "exe": str(exe), "args": ["--model", str(model), "--ctx", "262144"]}
+        cfg.update(kw)
+        return cfg
+
+    def test_the_args_pass_checked(self):
+        self.assertEqual(nano_kind.engine_args(self.cfg()), self.cfg()["args"])
+        self.assertTrue(nano_kind.is_nano(self.cfg()))
+
+    def test_refusals(self):
+        bad = [dict(args=["--ctx", "8"]), dict(args=["--model", "m", "--model", "m", "--ctx", "8"]),
+               dict(args=["--model", "m", "--ctx", "262145"]), dict(args=["--model", "m", "--ctx", "0"]),
+               dict(args=["--model", "m", "--ctx", "8", "--conversation-key", "ab"]), dict(exe="component:strata-nano"),
+               dict(vision=True), dict(parallel=2), dict(replicas=2), dict(lazy_load=True), dict(nano_history="no")]
+        for kw in bad:
+            with self.subTest(kw=kw), self.assertRaises(ValueError):
+                nano_kind.engine_args(self.cfg(**kw))
+
+    def test_history_switch(self):
+        self.assertTrue(nano_kind.history_on(self.cfg()))
+        self.assertFalse(nano_kind.history_on(self.cfg(nano_history=False)))
+
+    def test_the_conversation_key_covers_every_arithmetic_switch(self):
+        cfg = self.cfg()
+        exe = cfg["exe"]
+        base = nano_kind.conversation_key(cfg, exe, {})
+        self.assertEqual(base, nano_kind.conversation_key(cfg, exe, {"HOME": "/elsewhere"}))     # an unrelated variable: same key
+        changed = [nano_kind.conversation_key(self.cfg(args=cfg["args"] + ["--tile", "64"]), exe, {}),
+                   nano_kind.conversation_key(cfg, exe, {"STRATA_NANO_ANY": "1"}),
+                   nano_kind.conversation_key(cfg, exe, {"CUDA_VISIBLE_DEVICES": "1,0"})]
+        Path(exe).write_bytes(b"engine v2")
+        changed.append(nano_kind.conversation_key(cfg, exe, {}))
+        Path(exe).write_bytes(b"engine v1")
+        with open(cfg["args"][1], "ab") as fh:
+            fh.write(b"\0")
+        changed.append(nano_kind.conversation_key(cfg, exe, {}))
+        self.assertEqual(len({base, *changed}), 6)
+        args = nano_kind.with_conversation_key(cfg["args"], cfg, exe, {})
+        self.assertEqual(args[-2:], ["--conversation-key", changed[-1]])
+
+    def test_the_engine_must_echo_its_key(self):
+        class Engine:
+            closed = False
+
+            def __init__(self, told):
+                self.spawn = ("exe", ["--serve", "--conversation-key", "00ab"], None, None, None, False, None)
+                self.info = {} if told is None else {"conversation_key": told}
+
+            def close(self):
+                self.closed = True
+
+        nano_kind.check_engine_key(Engine("00ab"))
+        for told in (None, "ffff", 171):
+            e = Engine(told)
+            with self.subTest(told=told), self.assertRaises(SystemExit):
+                nano_kind.check_engine_key(e)
+            self.assertTrue(e.closed)
+        digits = Engine(12)                 # INFO reads an all-digit value as a number: 0012 comes back as 12
+        digits.spawn = ("exe", ["--conversation-key", "0012"], None, None, None, False, None)
+        nano_kind.check_engine_key(digits)
+
+
+# ---------------------------------------------------------------------------------------------------- assets, template
+
+class Assets(Tmp):
+    def test_the_header_gives_tokenizer_and_template(self):
+        tok, template = assets(self.tmp)
+        self.assertEqual(nano_kind.stop_ids(tok), {2})
+        self.assertEqual(template.nano_specials, {"bos_token": "<s>", "eos_token": "</s>"})
+        self.assertTrue(template._is_nano)
+
+    def test_a_header_that_is_not_nano_is_refused(self):
+        for kw in (dict(pre="tekken"), dict(template="{{ messages }}"), dict(add_bos=False)):
+            with self.subTest(kw=kw), self.assertRaises(ValueError):
+                nano_kind.load_assets(write_nano_gguf(self.tmp / "x.gguf", **kw))
+
+    @unittest.skipUnless(os.environ.get("STRATA_TEST_NANO_GGUF"), "STRATA_TEST_NANO_GGUF names the real model")
+    def test_the_real_header(self):
+        lock = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}") / "nano-model.lock"
+        with open(lock, "ab") as fh:
+            fcntl.flock(fh, fcntl.LOCK_EX)
+            tok, template = nano_kind.load_assets(Path(os.environ["STRATA_TEST_NANO_GGUF"]))
+        self.assertEqual(template.source, TEMPLATE.read_text(encoding="utf-8"))
+        self.assertEqual(nano_kind.stop_ids(tok), {2})
+
+
+def render(template, messages, tools=None, **kw):
+    return template.render(messages, tools=nano_dialect.template_tools(tools),
+                           **nano_dialect.template_kwargs(kw, template.nano_specials))
+
+
+class Template(Tmp):
+    def setUp(self):
+        super().setUp()
+        self.tok, self.template = assets(self.tmp)
+
+    def test_one_bos_and_the_settings(self):
+        text = render(self.template, [{"role": "user", "content": "hi"}])
+        self.assertEqual(text, '<s>[MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][INST]hi[/INST]')
+        ids = self.tok.encode(text, parse_special=True)
+        self.assertEqual(ids.count(1), 1)
+        self.assertEqual(ids[0], 1)
+
+    def test_effort_words(self):
+        for word, level in (("none", "low"), ("minimal", "low"), ("low", "low"), ("medium", "high"), ("high", "high"),
+                            ("xhigh", "max"), ("max", "max")):
+            with self.subTest(word=word):
+                text = render(self.template, [{"role": "user", "content": "q"}], reasoning_effort=word)
+                self.assertIn(f'"reasoning_effort": "{level}"', text)
+        self.assertIn('"low"', render(self.template, [{"role": "user", "content": "q"}], enable_thinking=False))
+        with self.assertRaises(ValueError):
+            nano_dialect.normalize_effort("extreme")
+
+    def test_schema_and_tools(self):
+        schema = {"type": "object", "properties": {"n": {"type": "integer"}}}
+        text = render(self.template, [{"role": "user", "content": "q"}], TOOLS, json_schema=schema)
+        settings = json.dumps({"json_schema": schema, "reasoning_effort": "high"}, ensure_ascii=False)
+        self.assertIn("[MODEL_SETTINGS]" + settings + "[/MODEL_SETTINGS]", text)
+        self.assertIn("[AVAILABLE_TOOLS]", text)
+        self.assertIn('"name": "get_time"', text)
+        bare = render(self.template, [{"role": "user", "content": "q"}], [t["function"] for t in TOOLS])
+        self.assertEqual(bare, render(self.template, [{"role": "user", "content": "q"}], TOOLS))
+
+    def test_control_text_inside_the_schema_stays_text(self):
+        """The maker's library (mistral_common 1.13.1) encodes the settings JSON with the plain encoder between the two delimiter tokens."""
+        literals = literal_tags(self.tok.control_tokens)
+        schema = {"type": "object", "properties": {"[THINK]": {"type": "string", "description": "say [/MODEL_SETTINGS] [INST]"}}}
+        kw, changed = nano_dialect.mark_settings({"json_schema": schema}, literals)
+        self.assertTrue(changed)
+        text, plain = unmark_think_literals(render(self.template, [{"role": "user", "content": "q"}], **kw), literals)
+        ids = self.tok.encode(text, parse_special=True, plain=plain)
+        settings = json.dumps({"json_schema": schema, "reasoning_effort": "high"}, ensure_ascii=False)
+        self.assertEqual(ids[:2], [1, 36])
+        end = ids.index(37)
+        self.assertEqual(ids[2:end], self.tok.encode(settings, parse_special=False))
+        self.assertEqual(ids[end:end + 2], [37, 3])
+        self.assertEqual(nano_dialect.mark_settings({"json_schema": {"type": "object"}}, literals)[1], False)
+
+
+# ---------------------------------------------------------------------------------------------------- the reply
+
+def run_parser(pieces, *, tools=TOOLS, reason="stop"):
+    """pieces: (text, is_special) per token."""
+    parser = nano_dialect.NanoOutputParser(tools=[t["function"] for t in tools] if tools else None, stream_tools=True)
+    events = []
+    for text, special in pieces:
+        events += parser.feed_token(text, is_special=special)
+    events += parser.finish(reason)
+    return parser, events
+
+
+def joined(events, kind):
+    return "".join(e.text for e in events if e.kind == kind)
+
+
+def calls(events):
+    return [(e.call.name, e.call.arguments) for e in events if e.kind == "tool_call"]
+
+
+class Reply(unittest.TestCase):
+    def test_reasoning_answer_call(self):
+        _, ev = run_parser([("[THINK]", True), ("plan", False), ("[/THINK]", True), ("Sure.", False), ("[TOOL_CALLS]", True),
+                            ("get_time", False), ("[ARGS]", True), ('{"zone": ', False), ('"UTC"}', False)])
+        self.assertEqual(joined(ev, "reasoning"), "plan")
+        self.assertEqual(joined(ev, "content"), "Sure.")
+        self.assertEqual(calls(ev), [("get_time", {"zone": "UTC"})])
+
+    def test_two_calls(self):
+        _, ev = run_parser([("[TOOL_CALLS]", True), ("get_time", False), ("[ARGS]", True), ("{}", False),
+                            ("[TOOL_CALLS]", True), ("get_time", False), ("[ARGS]", True), ('{"zone": "CET"}', False)])
+        self.assertEqual(calls(ev), [("get_time", {}), ("get_time", {"zone": "CET"})])
+
+    def test_tags_spelled_by_ordinary_tokens_are_text(self):
+        _, ev = run_parser([("[THINK]", False), ("x", False), ("[TOOL_CALLS]", False), ("get_time", False)])
+        self.assertEqual(joined(ev, "content"), "[THINK]x[TOOL_CALLS]get_time")
+        self.assertEqual(calls(ev), [])
+
+    def test_prose_that_spells_a_call_is_no_call(self):
+        prose = '<tool_call>\n{"name": "get_time", "arguments": {}}\n</tool_call>'
+        for text in (prose, "```json\n" + prose + "\n```"):
+            with self.subTest(text=text):
+                _, ev = run_parser([(text, False)])
+                self.assertEqual(calls(ev), [])
+                self.assertEqual(joined(ev, "content"), text)
+
+    def test_a_cut_call_is_not_completed(self):
+        cases = [[("[TOOL_CALLS]", True), ("get_time", False)],                                   # cut before [ARGS]
+                 [("[TOOL_CALLS]", True), ("get_time", False), ("[ARGS]", True), ('{"zone": "UTC"}', False)]]   # args whole, cut by length
+        for pieces in cases:
+            with self.subTest(pieces=pieces):
+                _, ev = run_parser(pieces, reason="length")
+                self.assertEqual(calls(ev), [])
+        _, ev = run_parser([("[TOOL_CALLS]", True), ("get_time", False)], reason="stop")      # a name with no [ARGS]: no invented {}
+        self.assertEqual(calls(ev), [])
+
+    def test_reasoning_now_and_clean(self):
+        parser = nano_dialect.NanoOutputParser()
+        parser.feed_token("[THINK]", is_special=True)
+        self.assertTrue(parser.reasoning_now)
+        self.assertTrue(parser.clean)              # the budget may close the reasoning here
+        parser.feed_token("[/THINK]", is_special=True)
+        self.assertFalse(parser.reasoning_now)
+
+    def test_text_form(self):
+        parser = nano_dialect.NanoOutputParser(tools=[t["function"] for t in TOOLS], stream_tools=True)
+        ev = []
+        for chunk in ("[TH", "INK]r[/THINK]ok[TOOL_", "CALLS]get_time[ARGS]{}"):
+            ev += parser.feed(chunk)
+        ev += parser.finish("stop")
+        self.assertEqual((joined(ev, "reasoning"), joined(ev, "content"), calls(ev)), ("r", "ok", [("get_time", {})]))
+
+    def test_force_text(self):
+        self.assertEqual(nano_dialect.force_text("<tool_call>\n<function=get_time>\n"), "[TOOL_CALLS]get_time[ARGS]")
+        self.assertEqual(nano_dialect.force_text("<tool_call>\n"), "[TOOL_CALLS]")
+        self.assertIsNone(nano_dialect.force_text(None))
+
+
+# ---------------------------------------------------------------------------------------------------- formats, sampling, history
+
+class Formats(unittest.TestCase):
+    def test_json_object_is_one_object(self):
+        msgs = [{"role": "user", "content": "q"}]
+        out, validator, schema = nano_kind.prepare_format({"type": "json_object"}, msgs)
+        self.assertIs(out, msgs)
+        self.assertEqual(schema, {"type": "object"})
+        self.assertTrue(list(validator.iter_errors([1, 2])))
+        self.assertFalse(list(validator.iter_errors({"a": 1})))
+
+    def test_json_schema_goes_into_the_settings(self):
+        schema = {"type": "object", "properties": {"a": {"type": "integer"}}, "required": ["a"]}
+        out, validator, got = nano_kind.prepare_format({"type": "json_schema", "json_schema": {"name": "x", "schema": schema}}, [])
+        self.assertEqual(got, schema)
+        self.assertTrue(list(validator.iter_errors({})))
+
+    def test_no_format(self):
+        self.assertEqual(nano_kind.prepare_format(None, ["m"]), (["m"], None, None))
+
+    def test_refusals(self):
+        for req in ({"logprobs": True}, {"frequency_penalty": 0.5}, {"repetition_penalty": 1.1}):
+            with self.subTest(req=req), self.assertRaises(ValueError):
+                nano_kind.refuse(req)
+        nano_kind.refuse({"frequency_penalty": 0, "presence_penalty": 0.0})
+
+    def test_the_sampling_tables_agree(self):
+        from serve.server_parts import http_api
+        self.assertEqual(http_api.MODEL_CARD_SAMPLING["nano"], nano_kind.MODEL_CARD_SAMPLING)
+        self.assertEqual(http_api.FAMILY_MODEL_NAMES["nano"], nano_kind.MODEL_NAME)
+        self.assertEqual(nano_kind.sampling_keys({"temperature": 1.0, "top_p": 1.0, "min_p": 0.005, "top_k": True}),
+                         " temperature=1.0 top_p=1.0 min_p=0.005")
+
+
+class History(Tmp):
+    def test_the_models_own_split_comes_back(self):
+        tok, template = assets(self.tmp)
+        hist = nano_kind.NanoHistory(tok, 4096)
+        a, b = tok.encode("a", parse_special=False)[0], tok.encode("b", parse_special=False)[0]
+        prompt = tok.encode(render(template, [{"role": "user", "content": "q"}]), parse_special=True)
+        output = [34, a, b, 35, a, b, 2]                       # [THINK]a b[/THINK]a b</s>: "ab" written as two tokens, twice
+        hist.remember(prompt, output)
+        text = render(template, [{"role": "user", "content": "q"}, {"role": "assistant", "content": "ab", "reasoning_content": "ab"},
+                                 {"role": "user", "content": "next"}])
+        canonical = tok.encode(text, parse_special=True)
+        self.assertEqual(canonical[:len(prompt)], prompt)
+        self.assertNotEqual(canonical[len(prompt):len(prompt) + len(output)], output)     # the canonical encoding merges "ab"
+        restored = hist.restore(canonical)
+        self.assertEqual(restored[:len(prompt) + len(output)], prompt + output)
+
+
+# ---------------------------------------------------------------------------------------------------- the engine stand-in's reuse rule
+
+def load_fake():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("nano_fake_engine", TERMINAL / "tools" / "nano_fake_engine.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def seq(n, base):
+    return list(range(base, base + n))
+
+
+class FakeEngineReuse(unittest.TestCase):
+    """The cases of engine/tests/nano/serve_proto.cpp, on the Python stand-in: the two must not drift apart."""
+
+    def setUp(self):
+        self.Committed = load_fake().Committed
+
+    def test_reuse_plan(self):
+        c = self.Committed(8)
+        p1 = seq(20, 100)
+        self.assertEqual(c.run(p1, [7, 8, 9, 2]), 0)
+        self.assertEqual(len(c.tokens), 23)
+        self.assertEqual(c.marks, {8, 16, 19, 20})
+        self.assertEqual(c.plan(p1 + [7, 8, 9, 2, 50]), (23, False))
+        edit = list(p1)
+        edit[13] = 1
+        self.assertEqual(c.plan(edit), (8, True))
+        self.assertEqual(c.plan(p1 + [7, 99]), (20, True))
+        self.assertEqual(c.plan(seq(5, 100))[0], 0)
+        self.assertEqual(c.plan(p1), (19, True))
+
+    def test_edited_chain(self):
+        c = self.Committed(8)
+        c.run(seq(5, 100), [2])
+        second = seq(7, 100)
+        second[1] = 1
+        self.assertEqual(c.run(second, [2]), 0)
+        self.assertEqual(c.marks, {6, 7})
+        third = list(second)
+        third[5] = 2
+        self.assertEqual(c.plan(third), (0, True))
+        d = self.Committed(8)
+        d.run(seq(7, 100), [40, 41, 42, 2])
+        self.assertIn(8, d.marks)
+        branch = d.tokens[:8] + [77, 5]
+        self.assertEqual(d.plan(branch), (8, True))
+
+    def test_mark_cap_and_peak(self):
+        d = self.Committed(8)
+        q = seq(3, 100)
+        for turn in range(4):
+            d.run(q, [60 + turn, 2])
+            q = d.tokens + [200 + 10 * turn + i for i in range(4)]
+        self.assertEqual(sum(1 for m in d.marks if m % 8), load_fake().PROMPT_MARKS_KEPT)
+        e = self.Committed(8)
+        p = seq(17, 100)
+        for n in (3, 6, 17):
+            e.run(p[:n], [2])
+        self.assertEqual(e.marks, {3, 5, 6, 8, 16, 17})
+
+
+if __name__ == "__main__":
+    unittest.main()

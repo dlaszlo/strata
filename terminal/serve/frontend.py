@@ -246,6 +246,10 @@ def use_family(family: str | None) -> None:
         from serve import qwen4_dialect
         EFFORT.update(qwen4_dialect.EFFORT)
         return
+    if family == "nano":                                     # Mistral 5 Nano: low, high, max; no off (serve/nano_dialect.py)
+        from serve import nano_dialect
+        EFFORT.update(nano_dialect.EFFORT)
+        return
     EFFORT.update(_EFFORT_QWEN)
 
 
@@ -265,6 +269,9 @@ def effort_kwargs(value) -> dict:
     if _FAMILY == "qwen4":
         from serve import qwen4_dialect
         return qwen4_dialect.effort_kwargs(value)
+    if _FAMILY == "nano":
+        from serve import nano_dialect
+        return nano_dialect.effort_kwargs(value)
     key = str(value).strip().lower()
     if key not in EFFORT:
         raise ValueError(f"unknown reasoning effort {value!r}: use none, low, medium or high")
@@ -292,6 +299,8 @@ def thinking_enabled(kwargs: dict) -> bool:
     if _FAMILY == "qwen4":                                   # the generation prompt ends inside <think> unless thinking is off (serve/qwen4_dialect.py)
         from serve import qwen4_dialect
         return qwen4_dialect.thinking_enabled(qwen4_dialect.template_kwargs(kwargs))
+    if _FAMILY == "nano":                                    # Nano's prompt never opens the reasoning; the model's own [THINK] does, at every level
+        return True
     return kwargs.get("enable_thinking") is not False and not (_FAMILY == "hy4-flash" and kwargs.get("reasoning_effort") == "no_think")
 
 
