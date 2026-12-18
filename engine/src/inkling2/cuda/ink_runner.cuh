@@ -1845,21 +1845,29 @@ struct InkCudaModel {
                 trunk_bytes = (size_t)ei_h.off;
             }
         }
-        INK_CK(cudaMalloc(&d_trunk, std::max<size_t>(256, trunk_bytes)));
-        if (trunk_bytes > 0) INK_CK(cudaMemcpy(d_trunk, sec1.data(), trunk_bytes, cudaMemcpyHostToDevice));
-        double t_trunk = now_s() - t0;
-
+        // A split can upload stage zero directly from sec1 after partitioning.
+        // Keep the full upload available if partitioning drops all peers.
+        const char* direct = std::getenv("STRATA_INK_LS_DIRECT");
+        const bool defer_trunk = ls_active && direct && direct[0] == '1';
         trunk_attn_fp16 = stage_trunk_attn_fp16[0];
-        if (trunk_attn_fp16) {
+        auto convert_primary = [&]() {
+            if (!trunk_attn_fp16) return;
             for (const auto& kv : man.trunk) {
-                if (kv.second.fmt == FMT_BF16 && kv.first.find(".attn.") != std::string::npos) {
+                if (kv.second.off != kTrunkOffGone && kv.second.fmt == FMT_BF16 && kv.first.find(".attn.") != std::string::npos) {
                     const size_t nw = (size_t)kv.second.rows() * kv.second.cols();
                     __nv_bfloat16* ptr = reinterpret_cast<__nv_bfloat16*>(d_trunk + kv.second.off);
                     k_ink_bf16_to_fp16<<<(nw + 255) / 256, 256>>>(ptr, reinterpret_cast<__half*>(ptr), nw);
                 }
             }
             INK_CK(cudaDeviceSynchronize());
-        }
+        };
+        auto upload_full = [&]() {
+            INK_CK(cudaMalloc(&d_trunk, std::max<size_t>(256, trunk_bytes)));
+            if (trunk_bytes > 0) INK_CK(cudaMemcpy(d_trunk, sec1.data(), trunk_bytes, cudaMemcpyHostToDevice));
+        };
+        if (!defer_trunk) upload_full();
+        double t_trunk = now_s() - t0;
+        if (!defer_trunk) convert_primary();
 
         // 3. Prepare all 3072 experts (native SF4/MX8/S_K/GGUF_RAW, auto-repacking exotic GGUF quants -> SF4 in parallel!)
         double t1 = now_s();
@@ -1941,8 +1949,9 @@ struct InkCudaModel {
                 for (int s = 1; s < n_stages; ++s) INK_CK(ink_cuda_mem_info(&gpu_vf[s], &gpu_vt[s], stage_gpu[s]));
                 INK_CK(cudaSetDevice(primary_gpu));
             }
-            // Refresh free VRAM on GPU0 after trunk upload
+            // Preserve the partition weights, including on retries, even when the full trunk is only budgeted.
             INK_CK(ink_cuda_mem_info(&gpu_vf[0], &gpu_vt[0], stage_gpu[0]));
+            if (defer_trunk) gpu_vf[0] -= std::min(gpu_vf[0], trunk_bytes);
 
             std::vector<int> counts;
             // VRAM a peer stage s > 0 can give to (experts + trunk + 48 MiB per layer): the same overhead the auto weights below use.
@@ -2158,7 +2167,7 @@ struct InkCudaModel {
             break;
             }   // the #7093 retry loop
         }
-        // Layer split: the first card keeps only the trunk it reads. Cut after the partition (which measured the card with the whole Section 1 on it)
+        // Layer split: the first card keeps only the trunk it reads. Cut after the partition (which budgets the whole Section 1)
         // and before any expert is placed, so the VRAM freed here goes to the first card's experts. The input embedding goes to mapped pinned host
         // RAM as on one card (embed_ptr(): one row per token over PCIe, 0 MiB of VRAM); the other tensors are packed at 256-byte steps as on a peer
         // card, and their manifest offsets are moved to the packed copy, so every d_trunk + off read stays right. A tensor left out gets kTrunkOffGone.
@@ -2184,7 +2193,7 @@ struct InkCudaModel {
                 if (kv.first == "model.llm.embed.weight" || later_stage_owns(kv.first)) kv.second.off = kTrunkOffGone;
                 else keep0.push_back(&kv.second);
             }
-            for (auto& kv : man.dspark) kv.second.off = kTrunkOffGone;   // no drafter is built on a layer split (ink_cuda_backend.cu: the drafter needs !ls_active)
+            for (auto& kv : man.dspark) kv.second.off = kTrunkOffGone;   // the split drafter reads its own weights
             std::vector<size_t> off0(keep0.size());
             size_t pack0 = 0;
             for (size_t k = 0; k < keep0.size(); ++k) {
@@ -2192,7 +2201,7 @@ struct InkCudaModel {
                 off0[k] = pack0;
                 pack0 += keep0[k]->bytes;
             }
-            INK_CK(cudaFree(d_trunk));   // first, so the packed copy never needs room beside the whole trunk
+            if (d_trunk) INK_CK(cudaFree(d_trunk));   // first, so the packed copy never needs room beside the whole trunk
             d_trunk = nullptr;
             INK_CK(cudaMalloc(&d_trunk, std::max<size_t>(256, pack0)));
             for (size_t k = 0; k < keep0.size(); ++k) {
@@ -2202,16 +2211,12 @@ struct InkCudaModel {
                 ti.off = off0[k];
             }
             trunk_bytes = pack0;
-            if (trunk_attn_fp16) {   // sm_70/75: the conversion above was done on the old buffer
-                for (const auto& kv : man.trunk) {
-                    if (kv.second.off != kTrunkOffGone && kv.second.fmt == FMT_BF16 && kv.first.find(".attn.") != std::string::npos) {
-                        const size_t nw = (size_t)kv.second.rows() * kv.second.cols();
-                        __nv_bfloat16* ptr = reinterpret_cast<__nv_bfloat16*>(d_trunk + kv.second.off);
-                        k_ink_bf16_to_fp16<<<(nw + 255) / 256, 256>>>(ptr, reinterpret_cast<__half*>(ptr), nw);
-                    }
-                }
-                INK_CK(cudaDeviceSynchronize());
-            }
+            convert_primary();
+            if (defer_trunk)
+                std::fprintf(stderr, "[InkCUDA] direct split trunk: uploaded %zu bytes on primary, skipped initial %zu bytes\n", pack0, sec1.size());
+        } else if (defer_trunk) {
+            upload_full();
+            convert_primary();
         }
         sec1.clear();
         sec1.shrink_to_fit();
