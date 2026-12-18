@@ -608,6 +608,7 @@ inline int hy4_serve_main(const ServeOpts& o) {
             cc.ck_pos = -1;
         };
         if (failed) {
+            r.drain_engram();
             proto("ERR forward: %s", err.c_str());
             if (!Runner::cold_read_error(err)) return 1;
             drop_conversation();
@@ -619,6 +620,7 @@ inline int hy4_serve_main(const ServeOpts& o) {
         const double t1 = now_s();
         if (cancelled) {
             proto("DONE 0 %d %.1f 0.0 cancel", T0, prompt_ms);
+            r.drain_engram();
             fwd = 0;
             continue;
         }
@@ -651,6 +653,7 @@ inline int hy4_serve_main(const ServeOpts& o) {
                 return !in.stop.load();
             }, fin, e2, made, &q.s, &rng);
             if (fin == "error") {
+                r.drain_engram();
                 proto("ERR spec: %s", e2.c_str());
                 if (!Runner::cold_read_error(e2)) return 1;
                 drop_conversation();
@@ -705,6 +708,7 @@ inline int hy4_serve_main(const ServeOpts& o) {
             r.pflush();
         }
         if (failed) {
+            r.drain_engram();
             proto("ERR forward: %s", err.c_str());
             if (!Runner::cold_read_error(err)) return 1;
             drop_conversation();
@@ -712,6 +716,7 @@ inline int hy4_serve_main(const ServeOpts& o) {
         }
         if (nonfinite) finish = "nonfinite";
         if (!reuse || has_images) fwd = 0;
+        r.drain_engram();
         r.vis = nullptr;
         const double decode_ms = (now_s() - t1) * 1000.0;
 #if HY4_CUDA
@@ -742,6 +747,7 @@ inline int hy4_serve_main(const ServeOpts& o) {
             }
         }
     }
+    r.drain_engram();
     if (cc.on && dirty && fwd >= cc.min_tokens) cc.park(r, tok, fwd);
     HCK(hipDeviceSynchronize());
     return 0;
