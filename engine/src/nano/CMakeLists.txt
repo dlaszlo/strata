@@ -27,11 +27,24 @@ if(STRATA_BUILD_TESTS)
   add_test(NAME nano-unit COMMAND nano-unit)
 endif()
 
-# Step 4: the attention mixer's card kernels (attn.cu, -fmad=false: every fused multiply-add is written out).
+# Step 4: the attention mixer's card kernels (attn.cu, -fmad=false: every fused multiply-add is written out) and its
+# tests: nano-attn-unit (synthetic, one card) and nano-attn-t1 (the recorded oracle rows; reads ROW.bin.zst with
+# libzstd).
 if(STRATA_ENABLE_CUDA)
   add_library(nano-attn STATIC attn.cu)
   target_link_libraries(nano-attn PUBLIC nano-host CUDA::cudart)
   set_source_files_properties(attn.cu PROPERTIES COMPILE_OPTIONS "-fmad=false")
+  if(STRATA_BUILD_TESTS)
+    add_executable(nano-attn-unit ../../tests/nano/attn_unit.cpp)
+    target_link_libraries(nano-attn-unit PRIVATE nano-attn)
+    find_library(STRATA_ZSTD_LIBRARY zstd)
+    find_path(STRATA_ZSTD_INCLUDE zstd.h)
+    if(STRATA_ZSTD_LIBRARY AND STRATA_ZSTD_INCLUDE)
+      add_executable(nano-attn-t1 ../../tests/nano/attn_t1.cpp)
+      target_include_directories(nano-attn-t1 PRIVATE ${STRATA_ZSTD_INCLUDE})
+      target_link_libraries(nano-attn-t1 PRIVATE nano-attn ${STRATA_ZSTD_LIBRARY})
+    endif()
+  endif()
 endif()
 
 # Tests against the reference ("oracle"): they link the reference's own CPU library. Both locations are parameters
