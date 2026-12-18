@@ -3222,6 +3222,12 @@ class InklingOutputParser(JsonOutputParser):
         return self._dialect.state in ("think", "think_end")
 
     @property
+    def text_closed(self) -> bool:
+        """A text message has just been closed by `<|end_message|>` and nothing but blank space has come since: the next structural tag
+        either ends the reply or opens another message (the server's `inkling_text_ends_reply` ends the reply there)."""
+        return self._dialect.state == "text_end"
+
+    @property
     def clean(self) -> bool:
         """A clean point to close the thinking at: nothing held in the base parser, the dialect holds no half tag, and the
         block's end is not waiting to be confirmed (`think_end`: the next token decides whether `<|end_message|>` was quoted)."""

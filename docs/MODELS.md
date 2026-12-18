@@ -403,7 +403,9 @@ does not think for minutes. Every other budget a client sends (any other `budget
 thinking with a short wrap-up and the model answers. Whatever `max_tokens` is, a quarter of it (at least 512 tokens, but never more
 than half of it) stays for the answer. A reply that still ends with no text and no tool call is retried once with the answer
 opened, and if nothing visible can be produced the reply says so (`[No answer: ...]`) with `finish_reason` left as it was: never an
-empty string. See [DETAILS.md](DETAILS.md) for the settings.
+empty string. `"inkling_text_ends_reply": true` (off by default) ends the reply to a request without tools when its first text
+message closes, for the rare greedy reply that opens a second message after a finished answer and repeats it. See
+[DETAILS.md](DETAILS.md) for the settings.
 
 ## Adding or switching models
 

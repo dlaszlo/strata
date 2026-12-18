@@ -197,3 +197,11 @@ test('inkling_budget_cap (#7133: false keeps a client\'s full thinking budget) i
   const bad = checkRunConfig(JSON.stringify({ exe: 'x', args: [], inkling_budget_cap: 'no' }));
   assert.ok(bad.issues.some(i => i.key === 'inkling_budget_cap'), 'a string is reported');
 });
+
+test('inkling_text_ends_reply (I1: the reply to a request without tools ends at its first closed text message) is a known key and must be true or false', () => {
+  assert.ok(KNOWN_KEYS.has('inkling_text_ends_reply'));
+  const ok = checkRunConfig(JSON.stringify({ exe: 'component:strata-inkling', arch: 'inkling2_loop', args: ['--native', 'Inkling-2-Mini-SQ-10.strata'], inkling_text_ends_reply: true }));
+  assert.equal(ok.issues.filter(i => i.key === 'inkling_text_ends_reply').length, 0, JSON.stringify(ok.issues));
+  const bad = checkRunConfig(JSON.stringify({ exe: 'x', args: [], inkling_text_ends_reply: 'yes' }));
+  assert.ok(bad.issues.some(i => i.key === 'inkling_text_ends_reply'), 'a string is reported');
+});

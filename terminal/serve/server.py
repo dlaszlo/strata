@@ -4900,6 +4900,10 @@ class Service:
         # minutes of hidden thinking; any other budget a client sends is used as it is.  STRATA_INKLING_BUDGET_CAP=0 / the config's inkling_budget_cap false: the full budget.
         self.inkling_budget_cap = os.environ.get("STRATA_INKLING_BUDGET_CAP", "").strip().lower() not in ("0", "false", "no", "off")
         self.inkling_budget_cap_said = False          # the line that says a client's budget was lowered is printed once
+        # I1 (opt-in, off by default): Inkling's chat template never puts a message after a text message unless it is a tool call, so on a request
+        # that declares no tools the reply ends when its first text message closes; the model's own <|message_model|> after it is read as the end.
+        # The config's inkling_text_ends_reply true (or STRATA_INKLING_TEXT_ENDS_REPLY=1) turns it on.
+        self.inkling_text_ends_reply = os.environ.get("STRATA_INKLING_TEXT_ENDS_REPLY", "").strip().lower() in ("1", "true", "yes", "on")
         self.inkling_cpu_pictures = False             # #7043: the engine reads pictures on the CPU (CUDA, cpu): a request with pictures gets a silence allowance by their size
         self.inkling_cfg = {}                         # the run config (its inkling_image_max_mp and --vision-reader), for the cap that follows the engine's reader
         self.inkling_image_max_px = 0                # #7043: pictures for Inkling's CPU reader are scaled down to this many pixels (0: no cap; set at start-up from the config)
@@ -6873,6 +6877,11 @@ class Service:
                     i for i, ty in enumerate(types)
                     if ty == 3 and i < len(toks) and toks[i] in inkling_dialect.ALL_CHANNEL_TAGS
                 }
+        # I1: the id that ends the reply right after a closed text message (inkling_text_ends_reply on, no tools declared); None: off
+        text_end_stop = None
+        if self.inkling and self.inkling_text_ends_reply and not tools and hasattr(parser, "text_closed"):
+            got = self.tok.encode(inkling_dialect.MSG_MODEL, parse_special=True)
+            text_end_stop = int(got[0]) if len(got) == 1 else None
         detok, n, finish = Detokenizer(self.tok), 0, "length"
         run_tok, run_len, repeated = None, 0, False     # #606: the current run of one repeated token
         thinking_n = 0                                  # tokens written while thinking (Responses' reasoning_tokens)
@@ -7112,6 +7121,10 @@ class Service:
                                 if trace is not None and trace["first_token_s"] is None:
                                     with self.status_lock:
                                         trace["first_token_s"] = round(time.perf_counter() - trace["_clock"], 3)
+                                if t == text_end_stop and parser.text_closed:
+                                    finish = "stop"     # I1: another message after the closed text message: the reply ends there
+                                    raw_ids.append(t)
+                                    break
                                 if t in self.stop_ids:
                                     if force and parser.state == "reasoning" and parser.buf == THINK_END:
                                         opens = True    # #537: the held </think> was the end: the call opens there
@@ -10797,6 +10810,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         if not isinstance(cfg["inkling_budget_cap"], bool):
             raise SystemExit(f"[strata] config \"inkling_budget_cap\" must be true or false, not {cfg['inkling_budget_cap']!r}")
         svc.inkling_budget_cap = cfg["inkling_budget_cap"]
+    if cfg.get("inkling_text_ends_reply") is not None:     # I1: true = the reply to a request without tools ends when its first text message closes (off by default)
+        if not isinstance(cfg["inkling_text_ends_reply"], bool):
+            raise SystemExit(f"[strata] config \"inkling_text_ends_reply\" must be true or false, not {cfg['inkling_text_ends_reply']!r}")
+        svc.inkling_text_ends_reply = cfg["inkling_text_ends_reply"]
     svc.reasoning_close_retry = cfg.get("reasoning_close_retry") is True    # #1053: opt-in, off by default
     if cfg.get("images"):                               # image generation (serve/images.py), set up by setup --images
         icfg = {k: (os.path.abspath(os.path.join(cfg.get("cwd") or ".", v))
