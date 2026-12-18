@@ -10,7 +10,9 @@
 Every location is a parameter; this file finds Strata's own modules from its own place in the tree. Run with
 Strata's terminal Python (it needs `regex` and `jinja2`). Exit 0 only when Strata equals the reference on every text
 case and on the rendered prompt and token IDs of every chat request, except where the reference and mistral_common
-disagree and Strata gives mistral_common's tokens; those cases are listed as decisions, not passed silently. Token IDs of chat requests are compared too: the reference's server tokenizes
+disagree and Strata gives mistral_common's tokens (owner decision 2026-12-18: where the two differ, Strata follows the
+maker's library; the one known case is a JSON schema, which the reference leaves out of [MODEL_SETTINGS]); those
+cases are listed, not passed silently. A request mistral_common cannot encode fails the test. Token IDs of chat requests are compared too: the reference's server tokenizes
 each rendered part on its own and parses special tokens only outside the request's own text, while Strata's present
 encoder tokenizes the rendered string as a whole, with the server's own rule for control-token text inside a message
 (serve/frontend.py mark_think_literals: such text stays text); the template gets bos_token and eos_token from the
@@ -113,7 +115,15 @@ for line in sys.stdin:
             else:
                 r["tokens"] = raw.encode(c["text"], bos=False, eos=False)
         else:
-            req = {"messages": c["messages"]}
+            msgs = []
+            for m in c["messages"]:
+                m = dict(m)
+                rc = m.pop("reasoning_content", None)
+                if rc is not None:     # mistral_common takes reasoning as a leading thinking chunk of the content
+                    text = m.get("content") or ""
+                    m["content"] = [{"type": "thinking", "thinking": rc}] + ([{"type": "text", "text": text}] if text else [])
+                msgs.append(m)
+            req = {"messages": msgs}
             if "tools" in c: req["tools"] = c["tools"]
             if "reasoning_effort" in c: req["reasoning_effort"] = c["reasoning_effort"]
             if "json_schema" in c:
@@ -233,9 +243,9 @@ def main():
     for d in report.get("references_disagree", []):
         print("references_disagree", json.dumps(d, ensure_ascii=False)[:600])
     ok = (not report["text_differ"] and not report["chat_tokens_differ"] and not report["reference_errors"]
-          and all(d["id"] in disagree for d in report["render_differ"]))
+          and not report["mistral_errors"] and all(d["id"] in disagree for d in report["render_differ"]))
     print("T7:", ("Strata equals the reference on every case" + (f", except {len(disagree)} where the references "
-                  "disagree and Strata gives the maker's tokens (a decision)" if disagree else "")) if ok else "DIFFERENCES")
+                  "disagree and Strata gives the maker's tokens (owner decision)" if disagree else "")) if ok else "DIFFERENCES")
     return 0 if ok else 1
 
 
