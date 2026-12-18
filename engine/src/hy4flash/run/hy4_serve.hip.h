@@ -600,7 +600,7 @@ inline int hy4_serve_main(const ServeOpts& o) {
         // HY4_LAYER_SPAN=N: two or more full chunks ahead are read as one span, one layer at a time (Runner::forward_span); it fetches their Engram rows itself
         auto span_next = [&](int at) { return r.span_max >= 2 && (T0 - at) / r.Tc >= 2 && r.span_ok(r.Tc); };
         const uint64_t span_n0 = r.span_n, span_c0 = r.span_chunks, span_a0 = r.span_area_bytes, span_ae0 = r.span_area_experts;
-        const uint64_t span_x0 = r.span_extra_bytes, span_xe0 = r.span_extra_experts, span_r0 = r.span_restore_bytes;
+        const uint64_t span_x0 = r.span_extra_bytes, span_xe0 = r.span_extra_experts, span_r0 = r.span_restore_bytes, span_b0 = r.span_xbuf_n;
         if (!span_next(done)) r.prefetch_engram(tok.data(), done, std::min(r.Tc, T0 - done));
         bool cold_retried = false;  // a failed cold expert read is retried once: the reads are idempotent and the chunk rewrites its K/V positions
         while (done < T0) {
@@ -656,8 +656,8 @@ inline int hy4_serve_main(const ServeOpts& o) {
         skd::measure_cublas_prefill = false;
 #endif
         if (r.span_n > span_n0)
-            fprintf(stderr, "[span] prompt: %llu span(s) of %llu chunks; layer area %.2f GB (%llu experts), copied per chunk %.2f GB (%llu experts), slot experts put back %.2f GB\n",
-                    (unsigned long long)(r.span_n - span_n0), (unsigned long long)(r.span_chunks - span_c0), (r.span_area_bytes - span_a0) / 1e9,
+            fprintf(stderr, "[span] prompt: %llu span(s) (%llu with two residual buffers on the card) of %llu chunks; layer area %.2f GB (%llu experts), copied per chunk %.2f GB (%llu experts), slot experts put back %.2f GB\n",
+                    (unsigned long long)(r.span_n - span_n0), (unsigned long long)(r.span_xbuf_n - span_b0), (unsigned long long)(r.span_chunks - span_c0), (r.span_area_bytes - span_a0) / 1e9,
                     (unsigned long long)(r.span_area_experts - span_ae0), (r.span_extra_bytes - span_x0) / 1e9, (unsigned long long)(r.span_extra_experts - span_xe0),
                     (r.span_restore_bytes - span_r0) / 1e9);
         // a cold expert read that failed twice ends this request, not the engine: nothing this request computed is trusted any more,

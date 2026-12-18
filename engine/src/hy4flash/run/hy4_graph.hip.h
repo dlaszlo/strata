@@ -3780,6 +3780,10 @@ public:
     std::vector<SpanCold> span_cold;           // the area's cold experts, read through h_bounce[p % nhb] piece by piece
     size_t span_cold_issued = 0;               // pieces whose read was started
     bool span_cold_pending = false;            // their copies into the area are not queued yet (span_cold_finish)
+    bool span_xbuf = true;                     // HY4_LAYER_SPAN_XBUF=0: one residual buffer, copies in line on st
+    hipStream_t st_x = nullptr;                // residual copies of a span with two buffers
+    hipEvent_t ev_sx_in[2] = {nullptr, nullptr}, ev_sx_done[2] = {nullptr, nullptr};
+    uint64_t span_xbuf_n = 0;                  // spans that had the second buffer
     uint64_t span_n = 0, span_chunks = 0, span_area_bytes = 0, span_area_experts = 0, span_extra_bytes = 0, span_extra_experts = 0, span_restore_bytes = 0;
 
     bool span_init(int n) {
@@ -3815,6 +3819,12 @@ public:
             }
         HCK(hipEventCreateWithFlags(&ev_span_free, hipEventDisableTiming));
         HCK(hipEventCreateWithFlags(&ev_span_area, hipEventDisableTiming));
+        HCK(hipStreamCreate(&st_x));
+        for (int b = 0; b < 2; ++b) {
+            HCK(hipEventCreateWithFlags(&ev_sx_in[b], hipEventDisableTiming));
+            HCK(hipEventCreateWithFlags(&ev_sx_done[b], hipEventDisableTiming));
+        }
+        if (getenv("HY4_LAYER_SPAN_XBUF")) span_xbuf = atoi(getenv("HY4_LAYER_SPAN_XBUF")) != 0;
         if (getenv("HY4_LAYER_SPAN_MIN_MB")) span_min_area = (size_t)std::max(0, atoi(getenv("HY4_LAYER_SPAN_MIN_MB"))) << 20;
         span_max = n;
         fprintf(stderr, "[span] HY4_LAYER_SPAN=%d: runs of %d..%d full chunks of %d tokens are read one layer at a time; %.2f GB of pinned host memory for their residuals "
@@ -4203,55 +4213,107 @@ public:
                 }
             });
         }
+        const size_t xs = (size_t)T * 4 * HID;  // floats of one chunk's residual
+        // A second residual buffer on the card, when the card has room for it above the floor, lets the residual copies run on st_x while the
+        // previous chunk computes; otherwise they run in line on st. The buffer is freed when the span ends, before any K/V growth.
+        float* const x0 = x;
+        float* x2 = nullptr;
+        if (span_xbuf) {
+            size_t fr = 0, tot = 0;
+            HCK(hipMemGetInfo(&fr, &tot));
+            const size_t floor_b = std::max<size_t>((size_t)(wddm_vram_floor_gb(tot) * 1e9), (size_t)640 << 20);
+            if (fr > xs * 4 + floor_b && hipMalloc((void**)&x2, xs * 4) != hipSuccess) {
+                (void)hipGetLastError();
+                x2 = nullptr;
+            }
+        }
+        if (x2) ++span_xbuf_n;
         auto end_span = [&]() {
             span_on = false;
             span_cold_drain();
             if (sp_eng_task.valid()) sp_eng_task.wait();
             HCK(hipStreamSynchronize(st));
+            if (x2) {
+                HCK(hipStreamSynchronize(st_x));
+                x = x0;
+                HCK(hipFree(x2));
+                x2 = nullptr;
+            }
         };
         span_on = true;
         ++span_n;
         span_chunks += (uint64_t)n;
-        const size_t xs = (size_t)T * 4 * HID;  // floats of one chunk's residual
         for (int k = 0; k < n; ++k) {
             HCK(hipMemcpyAsync(d_ids, tok_all + p0 + k * T, (size_t)T * 4, hipMemcpyHostToDevice, st));
-            hipLaunchKernelGGL(k_embed_hc, dim3(T), dim3(256), 0, st, (const uint8_t*)tw("model.embed_tokens.weight"), d_ids, x, T);
-            HCK(hipMemcpyAsync(h_span_x + (size_t)k * xs, x, xs * 4, hipMemcpyDeviceToHost, st));
+            hipLaunchKernelGGL(k_embed_hc, dim3(T), dim3(256), 0, st, (const uint8_t*)tw("model.embed_tokens.weight"), d_ids, x0, T);
+            HCK(hipMemcpyAsync(h_span_x + (size_t)k * xs, x0, xs * 4, hipMemcpyDeviceToHost, st));
         }
-        for (int il = 0; il < c.n_layers; ++il) {
-            if (il >= 1) span_layer_begin(il - 1);
-            int mo = -1;
-            if (engram_ready)
-                for (int j = 0; j < 4; ++j)
-                    if (emeta.layers[j] == il) mo = j;
-            for (int k = 0; k < n; ++k) {
-                if (stop && stop->load()) {
+        // step t = (layer t / n, chunk t % n); with x2, step t computes in xb[t & 1]
+        float* xb[2] = {x0, x2};
+        const int nsteps = c.n_layers * n;
+        if (x2) {  // step 0's residual in, after the embeddings are out
+            HCK(hipEventRecord(ev_sx_done[1], st));
+            HCK(hipStreamWaitEvent(st_x, ev_sx_done[1], 0));
+            HCK(hipMemcpyAsync(xb[0], h_span_x, xs * 4, hipMemcpyHostToDevice, st_x));
+            HCK(hipEventRecord(ev_sx_in[0], st_x));
+        }
+        int mo = -1;
+        for (int t = 0; t < nsteps; ++t) {
+            const int il = t / n, k = t % n;
+            if (k == 0) {
+                if (il >= 1) span_layer_begin(il - 1);
+                mo = -1;
+                if (engram_ready)
+                    for (int j = 0; j < 4; ++j)
+                        if (emeta.layers[j] == il) mo = j;
+            }
+            if (stop && stop->load()) {
+                end_span();
+                stopped = true;
+                return 0;
+            }
+            if (x2) {
+                x = xb[t & 1];
+                HCK(hipStreamWaitEvent(st, ev_sx_in[t & 1], 0));
+            } else {
+                HCK(hipMemcpyAsync(x, h_span_x + (size_t)k * xs, xs * 4, hipMemcpyHostToDevice, st));
+            }
+            if (mo >= 0) {
+                if (!sp_eng_got[k]) {
+                    sp_fm[k].wait();
+                    sp_eng_got[k] = 1;
+                }
+                if (!sp_ep[k].ok) {
+                    err = sp_ep[k].err;
                     end_span();
-                    stopped = true;
                     return 0;
                 }
-                HCK(hipMemcpyAsync(x, h_span_x + (size_t)k * xs, xs * 4, hipMemcpyHostToDevice, st));
-                if (mo >= 0) {
-                    if (!sp_eng_got[k]) {
-                        sp_fm[k].wait();
-                        sp_eng_got[k] = 1;
-                    }
-                    if (!sp_ep[k].ok) {
-                        err = sp_ep[k].err;
-                        end_span();
-                        return 0;
-                    }
-                    HCK(hipMemcpyAsync(d_eraw[mo], sp_ep[k].raw + (size_t)mo * Tc * 16 * 100, (size_t)T * 16 * 100, hipMemcpyHostToDevice, st));
-                    HCK(hipMemcpyAsync(d_evalid[mo], sp_ep[k].valid + (size_t)mo * Tc * 16, (size_t)T * 16, hipMemcpyHostToDevice, st));
-                    HCK(hipEventRecord(sp_ep[k].used, st));
-                    { PS _q(this, "engram_layer"); engram_layer(mo, il, T); }
-                }
-                attention_layer(il, p0 + k * T, T);
-                mlp_layer(il, T);
-                // the last layer leaves the last chunk in x for head(); the other chunks' final residuals are not needed
+                HCK(hipMemcpyAsync(d_eraw[mo], sp_ep[k].raw + (size_t)mo * Tc * 16 * 100, (size_t)T * 16 * 100, hipMemcpyHostToDevice, st));
+                HCK(hipMemcpyAsync(d_evalid[mo], sp_ep[k].valid + (size_t)mo * Tc * 16, (size_t)T * 16, hipMemcpyHostToDevice, st));
+                HCK(hipEventRecord(sp_ep[k].used, st));
+                { PS _q(this, "engram_layer"); engram_layer(mo, il, T); }
+            }
+            attention_layer(il, p0 + k * T, T);
+            mlp_layer(il, T);
+            // the last layer leaves the last chunk in x for head(); the other chunks' final residuals are not needed
+            if (!x2) {
                 if (il + 1 < c.n_layers) HCK(hipMemcpyAsync(h_span_x + (size_t)k * xs, x, xs * 4, hipMemcpyDeviceToHost, st));
+                continue;
+            }
+            HCK(hipEventRecord(ev_sx_done[t & 1], st));
+            // while step t computes: step t-1's residual out of the other buffer, then step t+1's residual into it (its chunk's previous layer
+            // went out at step t+1-n <= t-1, earlier on st_x)
+            if (t >= 1) {
+                HCK(hipStreamWaitEvent(st_x, ev_sx_done[(t - 1) & 1], 0));  // step t-1 is done with its buffer
+                if ((t - 1) / n + 1 < c.n_layers) HCK(hipMemcpyAsync(h_span_x + (size_t)((t - 1) % n) * xs, xb[(t - 1) & 1], xs * 4, hipMemcpyDeviceToHost, st_x));
+            }
+            if (t + 1 < nsteps) {
+                // (t == 0: buffer 1 was not used yet, and st_x already waits for the embeddings above)
+                HCK(hipMemcpyAsync(xb[(t + 1) & 1], h_span_x + (size_t)((t + 1) % n) * xs, xs * 4, hipMemcpyHostToDevice, st_x));
+                HCK(hipEventRecord(ev_sx_in[(t + 1) & 1], st_x));
             }
         }
+        if (x2 && ((nsteps - 1) & 1)) HCK(hipMemcpyAsync(x0, x2, xs * 4, hipMemcpyDeviceToDevice, st));  // the last chunk's residual where head() reads it
         end_span();
         if (pf_cold_read_failed || cpu.stats().cold_errors > cold_err0) {
             pf_cold_read_failed = false;
