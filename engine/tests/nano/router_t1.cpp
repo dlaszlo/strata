@@ -114,26 +114,18 @@ public:
         size_t last = 0, got;
         while ((got = std::fread(in.data(), 1, in.size(), f)) > 0) {
             ZSTD_inBuffer ib{in.data(), got, 0};
-            while (ib.pos < ib.size) {
-                ZSTD_outBuffer ob{out.data(), out.size(), 0};
+            ZSTD_outBuffer ob{out.data(), out.size(), 0};
+            do {   // until the input is used and the decoder holds nothing more (a full output buffer may hide more)
+                ob.pos = 0;
                 last = ZSTD_decompressStream(d.get(), &ob, &ib);
                 if (ZSTD_isError(last)) { std::fclose(f); throw std::runtime_error(path + ": " + ZSTD_getErrorName(last)); }
                 copy(pos, out.data(), ob.pos);
                 pos += ob.pos;
-            }
-        }
-        for (;;) {   // flush what the decoder still holds
-            ZSTD_inBuffer ib{nullptr, 0, 0};
-            ZSTD_outBuffer ob{out.data(), out.size(), 0};
-            last = ZSTD_decompressStream(d.get(), &ob, &ib);
-            if (ZSTD_isError(last)) { std::fclose(f); throw std::runtime_error(path + ": " + ZSTD_getErrorName(last)); }
-            copy(pos, out.data(), ob.pos);
-            pos += ob.pos;
-            if (ob.pos == 0) break;
+            } while (ib.pos < ib.size || ob.pos == ob.size);
         }
         const bool err = std::ferror(f) != 0;
         std::fclose(f);
-        if (err || last != 0) throw std::runtime_error(path + ": truncated or unreadable zstd stream");
+        if (err || last != 0) throw std::runtime_error(path + ": truncated or unreadable zstd stream");   // 0: a frame ended
         for (const auto& [off, v] : parts_)
             if (off + v.size() > pos) throw std::runtime_error(path + ": ends before offset " + std::to_string(off + v.size()));
         size_ = pos;
