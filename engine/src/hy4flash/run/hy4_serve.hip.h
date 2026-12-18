@@ -63,6 +63,9 @@ struct ServeOpts {
     double vram_experts_gb = -1.0;
     double ram_experts_gb = -1.0;
     std::string layer_split;
+    std::string expert_profile;        // --expert-profile: placement order from a learned profile (hy4_placement.h); empty = the pack's order
+    std::string expert_profile_save;   // --expert-profile-save: count decode routes and save them as a profile; empty = nothing counted
+    double expert_profile_save_min = 10.0;  // --expert-profile-save-every: minutes between saves after a request (0: only at QUIT / end of input)
 #ifdef STRATA_HY4_DISTRIBUTED
     RemoteExperts* remote_experts = nullptr;
 #endif
@@ -311,6 +314,7 @@ inline int hy4_serve_main(const ServeOpts& o) {
     g.ram_experts_gb_cap = o.ram_experts_gb;
     g.layer_split_spec = o.layer_split;
     g.peer_devs = o.peer_devs;
+    g.expert_profile = o.expert_profile;
     bool expert_split = !o.peer_devs.empty();
     size_t min_peer_tot = 0;
     for (int pd : o.peer_devs) {
@@ -354,6 +358,28 @@ inline int hy4_serve_main(const ServeOpts& o) {
         proto("ERR init: %s", err.c_str());
         return 1;
     }
+    // --expert-profile-save: count the decode routes from here on and write them as a profile after a request (at most every
+    // --expert-profile-save-every minutes) and when the input ends
+    if (!o.expert_profile_save.empty()) r.route_heat.assign((size_t)41 * 512, 0);
+    double profile_saved_at = now_s();
+    auto save_profile = [&](const char* when) {
+        if (o.expert_profile_save.empty()) return;
+        uint64_t steps = 0;
+        for (int l = 0; l < 41; ++l) {
+            if (r.route_steps[l] == 0) {
+                fprintf(stderr, "[profile] not saved (%s): MoE layer %d routed no decode step through the host, so its experts would rank last\n", when, l);
+                return;
+            }
+            steps = std::max<uint64_t>(steps, r.route_steps[l]);
+        }
+        std::string perr;
+        if (!write_strp_profile(o.expert_profile_save, 41, 512, rank_by_heat(41, 512, r.route_heat, g.place_pos), perr)) {
+            fprintf(stderr, "[profile] not saved (%s): %s\n", when, perr.c_str());
+            return;
+        }
+        profile_saved_at = now_s();
+        fprintf(stderr, "[profile] saved %s (%s): %llu decode steps counted\n", o.expert_profile_save.c_str(), when, (unsigned long long)steps);
+    };
     DFly2 df(r);
     bool use_spec = false;
     if (o.draft != "off") {
@@ -810,7 +836,9 @@ inline int hy4_serve_main(const ServeOpts& o) {
                         (c1.cold_wait_s - st_cpu0.cold_wait_s) * 1000.0 / (double)st_steps);
             }
         }
+        if (o.expert_profile_save_min > 0.0 && now_s() - profile_saved_at >= o.expert_profile_save_min * 60.0) save_profile("after a request");
     }
+    save_profile("end of input");
     r.drain_engram();
     if (cc.on && dirty && fwd >= cc.min_tokens) cc.park(r, tok, fwd);
     HCK(hipDeviceSynchronize());
