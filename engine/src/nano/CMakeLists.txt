@@ -78,3 +78,5 @@ if(STRATA_BUILD_TESTS AND STRATA_NANO_REFERENCE AND STRATA_NANO_REFERENCE_CPU_BU
   target_link_libraries(nano-expert-oracle PRIVATE nano-host nano-refcpu-ggml nano-refcpu-ggml-cpu nano-refcpu-ggml-base)
   target_link_options(nano-expert-oracle PRIVATE "-Wl,-rpath-link,${STRATA_NANO_REFERENCE_CPU_BUILD}/bin")
 endif()
+
+include(trunk.cmake)
