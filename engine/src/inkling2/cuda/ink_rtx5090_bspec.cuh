@@ -626,6 +626,8 @@ struct Rtx5090BatchedSpec {
         }
         auto& r = ds.r;
         auto& m = ds.m;
+        if (r.expert_record)
+            for (int b = 0; b < B; ++b) r.expert_record->draft(slots_b[b], apos_b[b], kInkDsparkBlock);
         const int N_blk = B * 8;
         const int M_d   = B * K_draft;
 

@@ -1,4 +1,5 @@
 #include <fstream>
+#include "strata/core/expert_record_gpu.hpp"
 // src/prefill/prefill.cpp - see include/strata/prefill/prefill.hpp.
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/prefill/prefill.hpp"
@@ -1795,6 +1796,10 @@ struct Prefill::Impl {
     int64_t group_cap = 0;
     std::unique_ptr<mmq::Context> mmq_ctx;
     std::vector<int32_t> ids_host, slot_host, src_host, cnt, off;
+    // A stage can issue the next chunk before the writer has read this one.
+    std::array<std::shared_ptr<int32_t>, 8> trace_ids;
+    int trace_first_layer = 0;
+    size_t trace_layers = 0, trace_stride = 0;
     // set_cpu_pool: a small chunk's CPU experts. The layer's MoE input (T x N, from `mixed`), the rows the pool writes
     // (Dm's tail, in Dm's row order), ones for row_sd (the CPU's rows carry s_down already), all pinned; and the
     // pool's per-token activations and jobs.
@@ -2068,6 +2073,7 @@ void Prefill::release() {
     impl_->hand_worker.reset();   // idle here (run drains the chain before it returns); joins its thread
     if (impl_->cs) cudaStreamSynchronize(impl_->cs);
     if (impl_->copy) cudaStreamSynchronize(impl_->copy);
+    for (auto& ids : impl_->trace_ids) ids.reset();
     if (impl_->kv_copy) cudaStreamSynchronize(impl_->kv_copy);
     if (impl_->ple_copy) (void) cudaStreamSynchronize(impl_->ple_copy);
     for (int i = 0; i < RING_MAX; ++i) {
@@ -2873,6 +2879,20 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
     if (cudaStreamCreateWithFlags(&m.copy, cudaStreamNonBlocking) != cudaSuccess) { err = "prefill: copy stream"; return false; }
     const size_t T = (size_t) chunk;
     m.T_max = chunk;
+    if (core::expert_trace::requested && src != nullptr && chunk >= stream_all_min()) {
+        m.trace_first_layer = int(stage_lb_);
+        m.trace_layers = size_t(stage_le_ - stage_lb_);
+        m.trace_stride = size_t(chunk) * K;
+        for (auto& block : m.trace_ids) {
+            int32_t* ids = nullptr;
+            if (cudaHostAlloc((void**) &ids, m.trace_layers * m.trace_stride * sizeof(int32_t),
+                              cudaHostAllocPortable) != cudaSuccess) {
+                err = "expert-use: could not reserve pinned fused prompt routes";
+                return false;
+            }
+            block = std::shared_ptr<int32_t>(ids, [](int32_t* ptr) { cudaFreeHost(ptr); });
+        }
+    }
     m.borrowed = borrow != nullptr;
     m.borrow_spill = m.borrowed && borrow_spill;
     bool ok = true;
@@ -4945,6 +4965,44 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             std::fflush(stderr);
         }
         const int64_t T = std::min(C, n - c0), p0 = pos0 + c0;
+        auto trace = core::expert_trace::attached_forward;
+        const int trace_slot = core::expert_trace::request_slot;
+        auto* recorder = core::expert_trace::get_recorder();
+        if (!trace && recorder)
+            trace = recorder->forward(int(T), int(p0), expert_record::prompt, trace_slot);
+        core::expert_trace::PromptCopies trace_copies(trace.get());
+        const int64_t streamed_before = stats_.experts_streamed;
+        struct FusedRoute {
+            int layer;
+            uint64_t observed;
+            std::vector<uint8_t> lanes;
+        };
+        std::vector<FusedRoute> fused_routes;
+        std::shared_ptr<int32_t> fused_ids;
+        auto trace_routes = [&](int64_t layer, const int32_t* ids, const std::vector<char>& cpu,
+                                const std::vector<char>& peer) {
+            const auto lane = [&](int e) {
+                if (e >= m.g->n_expert) return expert_record::unavailable;
+                if (!peer.empty() && peer[e])
+                    return peer[e] == 1 ? expert_record::peer : expert_record::staged_ram;
+                if (!cpu.empty() && cpu[e]) return expert_record::cpu_ram;
+                if (m.host_res && m.cache && m.host_res[layer * m.g->n_expert + e] >= 0)
+                    return expert_record::card;
+                return expert_record::staged_ram;
+            };
+            using Work = expert_record::EngineWork;
+            auto& work = trace->work(int(layer), trace->rows.front().slot);
+            for (int e = 0; e < m.g->n_expert; ++e) {
+                const int executor = lane(e), assigned = m.cnt[e];
+                work[Work::hits] += executor == expert_record::card ? assigned : 0;
+                work[Work::lookups] += executor == expert_record::card || executor == expert_record::cpu_ram ? assigned : 0;
+                work[Work::cpu] += executor == expert_record::cpu_ram ? assigned : 0;
+                work[Work::peer] += executor == expert_record::peer ? assigned : 0;
+                work[Work::staged] += executor == expert_record::staged_ram ? assigned : 0;
+            }
+            trace->route(int(layer), recorder->stage(int(layer)), m.device, 0, int(T), ids,
+                         [&](int, int e) { return lane(e); });
+        };
         // A fused layout carved with a tail (relayout's `tail`, loan_rules.hpp) holds MMQ's rows for that many tokens of a
         // chunk below the stream floor: a longer one would overrun GU / H / Xq / Hq (an illegal access, or a hang).  The
         // lend sizes the tail from the segment, so this is the clean error for anything that drifts from it.
@@ -5323,12 +5381,15 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 const PeerPrefill::PsEntry& en = P.pseq[P.p_issued];
                 const size_t sl = P.p_issued % (size_t) P.RP;
                 if (P.plive[sl]) cudaStreamWaitEvent(P.s_cp, P.pused[sl], 0);
+                const uint64_t submitted = trace_copies.enabled() ? expert_record::now_ns() : 0;
 #if defined(STRATA_HAVE_Q4S)
                 cudaMemcpyAsync(P.pstage[sl], en.blob, (size_t) strata::kernels::cpu::expert_layout().blob_bytes(en.l, en.e),
 #else
                 cudaMemcpyAsync(P.pstage[sl], en.blob, (size_t) strata::kernels::cpu::expert_layout().blob_bytes(en.l),
 #endif
                                 cudaMemcpyHostToDevice, P.s_cp);
+                trace_copies.submitted(int(en.l * m.g->n_expert + en.e), en.l,
+                                       lay0.blob_bytes(en.l), submitted, "peer");
                 cudaEventRecord(P.pcopied[sl], P.s_cp);
                 P.plive[sl] = 1;
                 ++P.p_issued;
@@ -5458,6 +5519,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 const size_t bytes = (size_t) lay0.blob_bytes(en.l);
 #endif
                 if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
+                const uint64_t submitted = trace_copies.enabled() ? expert_record::now_ns() : 0;
                 if (en.job < 0) {
                     cudaMemcpyAsync(m.stage_dev[sl], en.blob, bytes, cudaMemcpyHostToDevice, m.copy);
                     ++stats_.experts_dma;
@@ -5466,6 +5528,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     cudaMemcpyAsync(m.stage_dev[sl], hb, bytes, cudaMemcpyHostToDevice, m.copy);
                     m.stager->issued_one(en.job, m.copy);
                 }
+                trace_copies.submitted(int(en.l * m.g->n_expert + en.e), en.l, bytes, submitted);
                 cudaEventRecord(m.copied[sl], m.copy);
                 m.stage_live[sl] = true;
                 stats_.ms_experts_host += ms_since(th);
@@ -5574,6 +5637,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             const size_t bytes = (size_t) lay0.blob_bytes(en.l);
 #endif
                             if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
+                            const uint64_t submitted = trace_copies.enabled() ? expert_record::now_ns() : 0;
                             if (en.job < 0) {
                                 cudaMemcpyAsync(m.stage_dev[sl], en.blob, bytes, cudaMemcpyHostToDevice, m.copy);
                                 ++iss_dma;
@@ -5582,6 +5646,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 cudaMemcpyAsync(m.stage_dev[sl], hb, bytes, cudaMemcpyHostToDevice, m.copy);
                                 m.stager->issued_one(en.job, m.copy);
                             }
+                            trace_copies.submitted(int(en.l * m.g->n_expert + en.e), en.l, bytes, submitted);
                             cudaEventRecord(m.copied[sl], m.copy);
                             m.stage_live[sl] = true;
                             iss_ms += ms_since(th);
@@ -5632,6 +5697,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     } else {
                         prev_rel = -1;
                     }
+                    const uint64_t submitted = trace_copies.enabled() ? expert_record::now_ns() : 0;
                     if (en.job < 0) {
                         cudaMemcpyAsync(m.stage_dev[sl], en.blob, bytes, cudaMemcpyHostToDevice, m.copy);
                         ++iss_dma;
@@ -5641,6 +5707,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         cudaMemcpyAsync(m.stage_dev[sl], hb, bytes, cudaMemcpyHostToDevice, m.copy);
                         m.stager->issued_one(en.job, m.copy);
                     }
+                    trace_copies.submitted(int(en.l * m.g->n_expert + en.e), en.l, bytes, submitted);
                     if (!sparse_copied) cudaEventRecord(m.copied[sl], m.copy);
                     else if (strata::prefill::copy_event_due(idx, seq.size(), copy_event_every)) record(idx);
                     m.stage_live[sl] = true;
@@ -7039,6 +7106,27 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // STRATA_PF_P1A=1 (gfx1151): the layer input's FP16 rows for the P1A kernels (p1a_input keeps nullptr otherwise)
                         if (fused_nat && !fp4_nat && !fp8_nat) fused::p1a_input(had_gu ? nullptr : m.mixed_h, m.H_bytes);
                         bool p1a_layer = false;
+                        FusedRoute* observation = nullptr;
+                        if (trace) {
+                            // This branch executes the primary card's resident and streamed pointers only.
+                            if (ps_on || peer_now || rows_cpu != 0 || !on_cpu.empty()) trace->bad = true;
+                            if (!fused_ids && fused_routes.empty()) {
+                                for (const auto& block : m.trace_ids)
+                                    if (block && block.use_count() == 1) { fused_ids = block; break; }
+                            }
+                            const size_t entries = size_t(T * K);
+                            const size_t index = size_t(l - m.trace_first_layer);
+                            if (!fused_ids || entries > m.trace_stride || index >= m.trace_layers) {
+                                trace->bad = true;
+                            } else if (cudaMemcpyAsync(fused_ids.get() + index * m.trace_stride, m.ids,
+                                                       entries * sizeof(int32_t), cudaMemcpyDeviceToHost, cs) != cudaSuccess) {
+                                trace->bad = true;
+                            } else {
+                                fused_routes.push_back({int(l), expert_record::now_ns(),
+                                    std::vector<uint8_t>(size_t(m.g->n_expert), expert_record::unavailable)});
+                                observation = &fused_routes.back();
+                            }
+                        }
                         fused::group(m.ids, T * K, (int) K, (int) m.g->n_expert, m.GU, m.slot_dev, m.src_dev, m.cs);
                         // launches over the experts in id order, each at most kMaxBatch experts (STRATA_PF_BATCH: below)
                         // of which at most a third of the ring streamed: the next batch's blobs arrive while one computes.
@@ -7073,9 +7161,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 if (k < kend && seq[k].e == e) {
                                     if (k - k0 == per) break;
                                     blob[e - b.e0] = m.stage_dev[k % (size_t) m.ring];
+                                    if (observation) observation->lanes[e] = expert_record::staged_ram;
                                     ++k;
                                 } else {                  // not streamed: resident (the walk streams all others)
                                     blob[e - b.e0] = m.cache->device_slot(m.host_res[(size_t) l * m.g->n_expert + e]);
+                                    if (observation) observation->lanes[e] = expert_record::card;
                                     // counted whether routed or not (the routing stays on the GPU): at a streamed
                                     // chunk's size (>= 1024 tokens x 10 of 512) nearly every expert is routed
                                     ++stats_.experts_resident;
@@ -7394,6 +7484,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             }
                             rows_local = T * K - rows_peer;
                         }
+                        if (trace) trace_routes(l, ids_h, on_cpu, on_peer);
                         // STRATA_PF_PEER_CPU: beside the peer the CPU's block goes before the peer's, which stays the tail
                         // (its combine takes every row from back_at on); alone, last as before
                         const bool tier_sort = detail::mmq_tier_sort_requested();
@@ -8520,6 +8611,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             const bool pinned = m.src->pinned(l, e);   // pinned: never transient
                             const uint8_t* b = pinned ? m.src->blob_stable(l, e) : nullptr;
                             if (pinned && !b) { err = "prefill: expert source has no blob"; return false; }
+                            const uint64_t submitted = trace_copies.enabled() ? expert_record::now_ns() : 0;
                             if (pinned) {
                                 // DMA straight from the page-locked arena: the copy stream only waits for the slot
                                 if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
@@ -8540,6 +8632,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #endif
                                 m.stager->issued_one(job_of[j], m.copy);
                             }
+                            trace_copies.submitted(int(l * m.g->n_expert + e), int(l), lay.blob_bytes(l), submitted);
                             cudaEventRecord(m.copied[sl], m.copy);
                             m.stage_live[sl] = true;
                             stage_of[j] = sl;
@@ -9682,6 +9775,50 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 std::fprintf(stderr, "strata prefill copies: %lld slot waits, %lld skipped as the same release event\n",
                              (long long) iss_waits, (long long) iss_dedup);
         }
+        if (trace) {
+            trace->count_copies(int(stage_lb_), stats_.experts_streamed - streamed_before +
+                                (ps_on ? m.pp->p_issued : 0));
+            if (!fused_routes.empty()) {
+                auto fence = std::make_shared<core::expert_trace::Fence>(cs);
+                trace->defer([fence, ids = std::move(fused_ids), routes = std::move(fused_routes),
+                              device = m.device, recorder, rows = int(T), first = m.trace_first_layer,
+                              stride = m.trace_stride](core::expert_trace::Forward& f) {
+                    if (!fence->wait()) { f.bad = true; return; }
+                    for (const auto& route : routes) {
+                        const int32_t* picks = ids.get() + size_t(route.layer - first) * stride;
+                        const auto executor = [&](int e) {
+                            return size_t(e) < route.lanes.size() ? int(route.lanes[e]) : expert_record::unavailable;
+                        };
+                        using Work = expert_record::EngineWork;
+                        auto& work = f.work(route.layer, f.rows.front().slot);
+                        for (int i = 0; i < rows * K; ++i) {
+                            const int kind = executor(picks[i]);
+                            work[Work::lookups] += kind == expert_record::card;
+                            work[Work::hits] += kind == expert_record::card;
+                            work[Work::staged] += kind == expert_record::staged_ram;
+                        }
+                        f.route(route.layer, recorder->stage(route.layer), device, 0, rows, picks,
+                                [&](int, int e) { return executor(e); });
+                        f.visits[route.layer].stamp = route.observed;
+                    }
+                });
+            }
+            std::function<uint64_t()> wait;
+            if (recorder->detailed() && trace_copies.has_notes()) {
+                auto local = std::make_shared<core::expert_trace::Fence>(m.copy);
+                std::shared_ptr<core::expert_trace::Fence> peer;
+                if (ps_on) {
+                    const core::OnDevice peer_device(m.pp->dev);
+                    peer = std::make_shared<core::expert_trace::Fence>(m.pp->s_cp);
+                }
+                wait = [local, peer] {
+                    const uint64_t local_ready = local->wait();
+                    const uint64_t peer_ready = peer ? peer->wait() : local_ready;
+                    return local_ready && peer_ready ? std::max(local_ready, peer_ready) : 0;
+                };
+            }
+            trace_copies.defer(*trace, size_t(m.g->n_expert), std::move(wait));
+        }
 #ifdef STRATA_WITH_LOOP
         if (cyc_vis_ == nullptr || cyc_vis_->owner_first) stats_.tokens += T;
 #else
@@ -9799,13 +9936,17 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #endif
             if (handoff_pipe_worker()) {
                 if (!m.hand_worker) m.hand_worker = std::make_unique<HandWorker>();
-                next_run_ = m.hand_worker->submit(std::packaged_task<bool()>([this, tokens, c0, T, p0] {
+                next_run_ = m.hand_worker->submit(std::packaged_task<bool()>([this, tokens, c0, T, p0, trace, trace_slot] {
+                    core::expert_trace::RequestContext request(trace_slot);
+                    core::expert_trace::AttachForward attach(trace);
                     const bool r = next_->run_impl(tokens + c0, T, p0, next_err_);
                     (void) cudaGetLastError();   // clear what a thread's end cleared (std::async)
                     return r;
                 }));
             } else
-            next_run_ = std::async(std::launch::async, [this, tokens, c0, T, p0] {
+            next_run_ = std::async(std::launch::async, [this, tokens, c0, T, p0, trace, trace_slot] {
+                core::expert_trace::RequestContext request(trace_slot);
+                core::expert_trace::AttachForward attach(trace);
                 strata::aux_cpus::pin_current_thread();
                 return next_->run_impl(tokens + c0, T, p0, next_err_);
             });
@@ -9879,6 +10020,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             host_sync_ms += std::chrono::duration<double, std::milli>(toc2 - toc).count();
             host_chunk_ms += ms_since(toc2);
         }
+        if (trace) recorder->submit(std::move(trace));
     }
     // Do not drain the successor here. This is the overlap: an intermediate
     // stage can return while later GPUs are still processing the previous chunk.
@@ -10705,8 +10847,11 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     const int64_t G = m.group_cap > 0 ? std::min(m.T * K, m.group_cap) : m.T * K;
 
     // ---- one layer's experts over the super-chunk's Sn tokens
+    std::shared_ptr<core::expert_trace::Forward> trace;
     auto lm_experts = [&](int64_t l, int64_t Sn) -> bool {
         const auto th0 = Clock::now();
+        const int64_t streamed_before = lm_streamed;
+        core::expert_trace::PromptCopies trace_copies(trace.get());
         const int64_t rows = Sn * K;
         int32_t* idsw = lb.idsw_host;
         cudaMemcpyAsync(idsw, lb.ids, (size_t) rows * 4, cudaMemcpyDeviceToHost, cs);
@@ -10743,6 +10888,21 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         for (int32_t e = 0; e < NEr; ++e)
             if (cnt[(size_t) e] > 0) uniq.push_back(e);
         auto resident = [&](int32_t e) { return m.host_res && m.cache && m.host_res[(size_t) l * NEr + e] >= 0; };
+        if (trace) {
+            using Work = expert_record::EngineWork;
+            trace->account(int(l), 0, int(Sn), [&](Work& work, int row) {
+                for (int i = 0; i < K; ++i) {
+                    const bool cached = resident(ids_h[row * K + i]);
+                    work[Work::hits] += cached;
+                    work[Work::lookups] += cached;
+                    work[Work::staged] += !cached;
+                }
+            });
+            trace->route(int(l), core::expert_trace::get_recorder()->stage(int(l)), m.device,
+                         0, int(Sn), ids_h, [&](int, int e) {
+                return e < NEr && resident(e) ? expert_record::card : expert_record::staged_ram;
+            });
+        }
         if (!fp16_l && !fz_l && detail::mmq_tier_sort_requested()) {
             const int32_t* layer_res = m.host_res && m.cache ? m.host_res + (size_t) l * NEr : nullptr;
             std::vector<char> layer_pin;
@@ -10903,6 +11063,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             const uint8_t* b = pinned ? m.src->blob_stable(l, e) : nullptr;
             if (pinned && !b) { err = "prefill (layer-major): expert source has no blob"; return false; }
             if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
+            const uint64_t submitted = trace_copies.enabled() ? expert_record::now_ns() : 0;
             if (pinned) {
                 cudaMemcpyAsync(m.stage_dev[sl], b, (size_t) lay.blob_bytes(l), cudaMemcpyHostToDevice, m.copy);
                 ++stats_.experts_dma;
@@ -10912,6 +11073,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 cudaMemcpyAsync(m.stage_dev[sl], hb, (size_t) lay.blob_bytes(l), cudaMemcpyHostToDevice, m.copy);
                 m.stager->issued_one(job_of[u], m.copy);
             }
+            trace_copies.submitted(int(l * NEr + e), int(l), lay.blob_bytes(l), submitted);
             cudaEventRecord(m.copied[sl], m.copy);
             m.stage_live[sl] = true;
             stage_of[u] = sl;
@@ -11123,6 +11285,15 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             core::progress_beat();
         }
         ms_experts += ms_since(th0);
+        if (trace) {
+            trace->count_copies(int(l), lm_streamed - streamed_before);
+            std::function<uint64_t()> wait;
+            if (core::expert_trace::get_recorder()->detailed() && trace_copies.has_notes()) {
+                auto fence = std::make_shared<core::expert_trace::Fence>(m.copy);
+                wait = [fence] { return fence->wait(); };
+            }
+            trace_copies.defer(*trace, size_t(NEr), std::move(wait));
+        }
         return true;
     };
 
@@ -11164,6 +11335,19 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         const int64_t nc = (int64_t) subs.size();
         int64_t last_seg0 = -1;
         for (int64_t c = 0; c < nc; ++c) if (subs[(size_t) c].seg == 0) last_seg0 = c;
+        trace = core::expert_trace::attached_forward;
+        const int trace_slot = core::expert_trace::request_slot;
+        auto* recorder = core::expert_trace::get_recorder();
+        if (!trace && recorder) {
+            trace = recorder->forward(int(Sn), 0, expert_record::prompt, trace_slot);
+            if (trace) for (const auto& sub : subs) {
+                const auto& segment = segs[sub.seg];
+                const int slot = segment.trace_slot >= 0 ? segment.trace_slot : trace_slot;
+                if (segs.size() > 1 && segment.trace_slot < 0) trace->bad = true;
+                for (int t = 0; t < sub.T; ++t)
+                    trace->rows[size_t(sub.t0 + t)] = {slot, int(segment.pos0 + sub.c0 + t), -1, expert_record::prompt};
+            }
+        }
         ++lm_supers;
         lm_mid_ = true;
         for (int64_t l = LB; l <= LE; ++l) {
@@ -11663,10 +11847,14 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 return false;
             next_err_.clear();
             next_run_ = std::async(std::launch::async, [this, segs_c = std::make_shared<std::vector<Seg>>(segs), depth,
-                                                        sp_super = std::make_shared<std::vector<LmSub>>(supers[sci])] {
+                                                        sp_super = std::make_shared<std::vector<LmSub>>(supers[sci]), trace, trace_slot] {
+                core::expert_trace::RequestContext request(trace_slot);
+                core::expert_trace::AttachForward attach(trace);
                 strata::aux_cpus::pin_current_thread();
                 return next_->lm_run(*segs_c, depth + 1, sp_super.get(), next_err_);
             });
+         } else if (trace) {
+            recorder->submit(std::move(trace));
         }
     }
     lm_mid_ = false;

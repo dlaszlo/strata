@@ -189,6 +189,11 @@ public:
     // a sliding window of the context (DFlash 2) can skip the prompt rows older than its window; default: ignored.
     virtual void hint_prompt_len(int slot, int prompt_len) { (void)slot; (void)prompt_len; }
 
+    // Optional expert-use attribution. The ID is the native protocol request ID.
+    virtual void expert_request_begin(int, const char*, int) {}
+    virtual void expert_request_end(int) {}
+    virtual void expert_verify_rollback(int, int) {}
+
     // Opt-in router tail skip (lane TAILSKIP, 2026-11-26; spec syntax in cuda/ink_tail_skip.cuh). Off by default; only the CUDA backend has it.
     // set_tail_skip("off") switches it off. tail_stats() returns [48 visits][10] counters (see kInkTailStatW) and can reset them.
     virtual bool set_tail_skip(const std::string& spec, std::string& err) { (void)spec; err = "this backend has no tail skip"; return false; }

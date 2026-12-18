@@ -1,3 +1,4 @@
+#include "strata/core/main_expert_record.hpp"
 // src/core/mtp.cpp - see include/strata/core/mtp.hpp.
 #include "strata/core/mtp.hpp"
 #include "strata/core/mtp_head_rule.hpp"
@@ -341,6 +342,7 @@ MtpDrafter::~MtpDrafter() {
         cudaFree(dense_);
     }
     if (owns_weights_ && experts_) cudaFree(experts_);
+    if (expert_trace_ids_) cudaFreeHost(expert_trace_ids_);
     if (experts_host_) cudaFreeHost(experts_host_);   // the prompt room's host snapshot (the device copy never left)
     strata::core::qsa_kv_host_release(st_);
     if (state_arena_) cudaFree(state_arena_);
@@ -1075,10 +1077,21 @@ bool MtpDrafter::experts_lend(std::string& err) {
     }
     // The block stays in VRAM, where it is: the prompt path's room slots ARE these bytes (set_ring_room_base), so
     // this snapshot is what they are worth again once the prompt has read over them.
+    const uint64_t submitted = expert_trace::get_recorder() ? expert_record::now_ns() : 0;
     if (cudaMemcpy(experts_host_, experts_, (size_t) bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
         (void) cudaGetLastError();
         err = "mtp: copying the 512 experts to host memory failed (they stay the decode's)";
         return false;
+    }
+    if (submitted && trace_expert_pool_ >= 0) {
+        expert_record::Movement copy{"card", "ram", "mtp-loan-copyback", bytes};
+        copy.submitted_ns = submitted;
+        copy.ready_ns = copy.completed_ns = expert_record::now_ns();
+        copy.readiness_upper_bound = copy.completion_upper_bound = true;
+        expert_trace::movement(copy);
+        for (int e = 0; e < g_->n_expert; ++e)
+            expert_trace::movement({"card", "ram", "mtp-loan", 0, -1, trace_expert_pool_, e,
+                                    int(trace_expert_layer_ * g_->n_expert + e), 0});
     }
     experts_lent_ = true;
     return true;
@@ -1089,10 +1102,23 @@ bool MtpDrafter::experts_reclaim(std::string& err) {
     const OnDevice on_device(device_);
     if (!idle(err)) return false;
     // IN PLACE: the address is the one the round and step graphs were captured with, so there is nothing to drop
+    const uint64_t submitted = expert_trace::get_recorder() ? expert_record::now_ns() : 0;
     if (cudaMemcpy(experts_, experts_host_, (size_t) experts_host_bytes_, cudaMemcpyHostToDevice) != cudaSuccess) {
         (void) cudaGetLastError();
         err = "mtp: copying the 512 experts back failed";
         return false;
+    }
+    if (submitted && trace_expert_pool_ >= 0) {
+        const uint64_t ready = expert_record::now_ns();
+        for (int e = 0; e < g_->n_expert; ++e) {
+            expert_trace::movement({"ram", "card", "mtp-refill", 0, -1, trace_expert_pool_, e, -1, 1});
+            expert_record::Movement copy{"ram", "card", "mtp-refill", expert_blob_bytes_,
+                                         int(trace_expert_layer_ * g_->n_expert + e), trace_expert_pool_, e};
+            copy.submitted_ns = submitted;
+            copy.ready_ns = copy.completed_ns = ready;
+            copy.readiness_upper_bound = copy.completion_upper_bound = true;
+            expert_trace::movement(copy);
+        }
     }
     experts_lent_ = false;
     return true;
@@ -1794,6 +1820,29 @@ void MtpDrafter::norm_rope(float* data, const float* gamma, int rows, int cols, 
     else rope_neox_apply(data, data, rows, cols, (int) s.n_rot, st_.cos_tab, st_.sin_tab, p, cs);
 }
 
+bool MtpDrafter::prepare_expert_trace(std::string& err) {
+    if (!expert_trace::requested || expert_trace_ids_) return true;
+    const size_t entries = size_t(std::max(64, max_t_)) * ss_->k;
+    if (cudaHostAlloc((void**) &expert_trace_ids_, entries * sizeof(int32_t), cudaHostAllocPortable) == cudaSuccess)
+        return true;
+    err = "expert-use: could not allocate the drafter's pinned route observations";
+    return false;
+}
+
+void MtpDrafter::trace_draft(int slot, int pos, int first, int end) {
+    auto* r = expert_trace::get_recorder();
+    if (!r || first >= end) return;
+    if (slot < 0 || !expert_trace_ids_ || !r->has_draft()) { r->drop(); return; }
+    auto f = r->forward(end - first, pos + first, expert_record::draft, slot);
+    if (!f) return;
+    const int visit = f->first_visit;
+    f->work(visit, slot)[expert_record::EngineWork::drafts] += end - first;
+    for (int j = first; j < end; ++j)
+        f->route(visit, r->draft_stage(), device_, j - first, 1, expert_trace_ids_ + size_t(j) * ss_->k,
+                 [](int, int) { return expert_record::card; });
+    r->submit(std::move(f));
+}
+
 bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
     using namespace strata::kernels;
     if (!decode_ready(err)) return false;   // this is the 512 experts' only reader
@@ -1940,6 +1989,12 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
             try {
                 native_route_resident(logits_, ids_, w_, rr_res_, T, rr_margin_, rr_lo_, rr_hi_, nullptr, cs);
             } catch (const std::exception& e) { err = std::string("mtp route-resident: ") + e.what(); return false; }
+        }
+        if (expert_trace_ids_ &&
+            cudaMemcpyAsync(expert_trace_ids_ + size_t(coupled_j_) * K, ids_, size_t(T * K) * sizeof(int32_t),
+                            cudaMemcpyDeviceToHost, cs) != cudaSuccess) {
+            err = "expert-use: could not capture draft routes";
+            return false;
         }
         g_mp.stamp(9, cs);
 #if defined(STRATA_HAVE_Q4S)
@@ -2303,6 +2358,7 @@ bool MtpDrafter::capture_round(int T, bool coupled, int tier, std::string& err) 
     cudaGraphExec_t& exec = coupled ? round_exec_c_[tier][T] : round_exec_[tier][T];
     if (exec) return true;
     g_mp.init();   // (its allocation before the capture)
+    if (!prepare_expert_trace(err)) return false;
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
     tier_rec_ = tier;
     have_pre_rec_ = false;
@@ -2324,6 +2380,7 @@ bool MtpDrafter::capture_step(int j, bool coupled, int tier, std::string& err) {
     cudaGraphExec_t& exec = coupled ? step_exec_c_[tier][j] : step_exec_[tier][j];
     if (exec) return true;
     g_mp.init();
+    if (!prepare_expert_trace(err)) return false;
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
     tier_rec_ = tier;
     have_pre_rec_ = dual_stream_active() && !top2_env();
@@ -2346,6 +2403,7 @@ bool MtpDrafter::capture_cond_chain(int T, int max_steps, bool coupled, int tier
     static_assert(sizeof(cudaGraphConditionalHandle) == sizeof(unsigned long long),
                   "cudaGraphConditionalHandle must fit in unsigned long long");
     if (cond_disabled_ || max_steps < 2 || max_steps >= 9) return false;
+    if (!prepare_expert_trace(err)) return false;   // (the route copy in record_rest needs its pinned buffer before the capture)
     const int key = (tier << 12) | (coupled ? 1024 : 0) | (T << 4) | max_steps;
     auto it = cond_exec_.find(key);
     if (it != cond_exec_.end() && it->second != nullptr) {
@@ -2997,6 +3055,9 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
             if (g_mp.n[0] % 300 == 0) g_mp.report();
         }
     }
+    if (expert_trace::get_recorder())
+        trace_draft(expert_trace_slot_ >= 0 ? expert_trace_slot_ : expert_trace::request_slot, int(p + a), 0,
+                    (min_p <= 0.0f || halo_pipe_minp) && !chain_rule_ ? std::max(0, max_steps) : n);
     for (int j = n; j < max_t_ - 1; ++j) { drafts[j] = 0; if (probs) probs[j] = 0.0f; }
     if (n_drafts) *n_drafts = n;
     if (result) *result = {n, max_steps};
@@ -3114,6 +3175,11 @@ bool MtpDrafter::chain_launch(int T, const int32_t* tokens, int64_t p, int a, co
     steps_seen_ = 0;
     chain_live_ = true;
     chain_n_ = n_out;
+    if (expert_trace::get_recorder()) {
+        trace_chain_slot_ = expert_trace_slot_ >= 0 ? expert_trace_slot_ : expert_trace::request_slot;
+        trace_chain_pos_ = int(p + a);
+        trace_chain_rows_ = 0;
+    }
     ms_draft += ms_since(t0);
     ++rounds;
     return true;
@@ -3165,6 +3231,10 @@ int MtpDrafter::chain_poll(std::string& err) {
     if (q == cudaErrorNotReady) return 0;
     chain_live_ = false;
     if (q != cudaSuccess) { err = std::string("mtp chain: ") + cudaGetErrorString(q); return -1; }
+    if (expert_trace::get_recorder()) {
+        trace_draft(trace_chain_slot_, trace_chain_pos_, trace_chain_rows_, chain_n_);
+        trace_chain_rows_ = chain_n_;
+    }
     for (int j = 0; j < chain_n_; ++j) {
         chain_tok_[j] = ((volatile int32_t*) h_out_)[j];
         chain_prob_[j] = ((volatile float*) h_prob_)[j];
@@ -3571,6 +3641,12 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
                     router_top10(logits_ + t * g.n_expert, 1, (int) g.n_expert, (int) K, ids_ + t * K, w_ + t * K, cs);
             }
         }
+        if (expert_trace_ids_ &&
+            cudaMemcpyAsync(expert_trace_ids_, ids_, size_t(T * K) * sizeof(int32_t),
+                            cudaMemcpyDeviceToHost, cs) != cudaSuccess) {
+            err = "expert-use: could not capture batch draft routes";
+            return false;
+        }
         if (native_experts_) {
             moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) expert_layout_.bytes, grp_ptr_,
                                grp_start_, grp_counts_, hit_dst_, hit_slot_, cs);
@@ -3698,6 +3774,7 @@ bool MtpDrafter::capture_batch_slots(const std::vector<uintptr_t>& key, int n_cu
     using namespace strata::kernels;
     const int64_t NH = g_->n_head;
     const int M = bm_max_t_;
+    if (!prepare_expert_trace(err)) return false;
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
         err = "mtp batch: begin capture";
         return false;
@@ -3884,6 +3961,23 @@ bool MtpDrafter::draft_slots(const BatchSlotDraft* items, int n_items, std::stri
         if (cudaStreamSynchronize(cs_) != cudaSuccess) {
             err = std::string("mtp batch: ") + cudaGetErrorString(cudaGetLastError());
             return false;
+        }
+        if (auto* r = expert_trace::get_recorder()) {
+            const BatchSlotDraft& head = items[order[size_t(base)]];
+            const int slot = head.slot->expert_trace_slot_;
+            if (slot < 0 || !expert_trace_ids_ || !r->has_draft()) r->drop();
+            else if (auto f = r->forward(chunk, 0, expert_record::draft, slot)) {
+                for (int i = 0; i < chunk; ++i) {
+                    const BatchSlotDraft& it = items[order[size_t(base + i)]];
+                    f->rows[i].slot = it.slot->expert_trace_slot_;
+                    f->rows[i].position = int(it.pos0 + it.keep - 1);
+                    if (f->rows[i].slot >= 0)
+                        ++f->work(f->first_visit, f->rows[i].slot)[expert_record::EngineWork::drafts];
+                }
+                f->route(f->first_visit, r->draft_stage(), device_, 0, chunk, expert_trace_ids_,
+                         [](int, int) { return expert_record::card; });
+                r->submit(std::move(f));
+            }
         }
         strata_load_fence();
         const double chunk_ms = ms_since(t0);

@@ -1,0 +1,16 @@
+{"type":"header","format":"strata-cache-replay","version":1,"dropped_records":0,"engine":"strata","session":"synthetic-eval","learned_sessions":["synthetic-training"],"geometry":{"experts":[3,2,0]},"tiers":[{"id":"card-a","kind":"card"},{"id":"card-b","kind":"card"},{"id":"ram","kind":"ram"}],"bodies":[{"id":[0,0],"bytes":10,"saved_ns":{"card-a":25}},{"id":[0,1],"bytes":10,"saved_ns":{"card-a":100}},{"id":[0,2],"bytes":12},{"id":[1,0],"bytes":18},{"id":[1,1],"bytes":18}],"pools":[{"id":"a","tier":"card-a","role":"primary","slot_bytes":12,"layer":0,"slots":[[0,0]]},{"id":"b","tier":"card-b","role":"primary","slot_bytes":20,"layer":1,"slots":[[1,0]]},{"id":"host","tier":"ram","role":"backing","slot_bytes":10,"layer":0,"slots":[[0,1]]}],"settings":{"ram_exchange":true,"exchange_slots":1},"rankings":{"fixed":[[0,0],[1,0],[0,1]],"learned":[[0,1],[1,0],[0,0]]}}
+{"type":"route","request":"r","phase":"prompt","layer":0,"rows":[[1],[1],[2]]}
+{"type":"round","request":"r","compare":{"max_admissions":1,"max_bytes":10,"prompt_ready":true,"schedule":[[0,0],[1,0]]},"expect":[{"kind":"move","source":"card-a","destination":"ram","bytes":10,"reason":"exchange","body":[0,0]},{"kind":"evict","pool":"a","slot":0,"body":[0,0]},{"kind":"move","source":"ram","destination":"card-a","bytes":10,"reason":"admit","body":[0,1]},{"kind":"submit","pool":"a","slot":0,"body":[0,1]}]}
+{"type":"route","request":"r","phase":"verify","layer":0,"rows":[[0,1]]}
+{"type":"round","compare":false,"expect":[]}
+{"type":"ready","pool":"a","slot":0,"expect":[{"kind":"evict","pool":"host","slot":0,"body":[0,1]},{"kind":"admit","pool":"host","slot":0,"body":[0,0]},{"kind":"admit","pool":"a","slot":0,"body":[0,1]}]}
+{"type":"route","request":"r","phase":"decode","layer":0,"rows":[[1]]}
+{"type":"dispatch","request":"r","executor":"card-a","source":"card-a","assignments":1}
+{"type":"commit","request":"r","committed_rows":1,"rejected_rows":1}
+{"type":"capacity","pool":"b","slots":[0],"active":false,"expect":[{"kind":"evict","pool":"b","slot":0,"body":[1,0]},{"kind":"loan","pool":"b","slot":0}]}
+{"type":"route","request":"r","phase":"prompt","layer":1,"rows":[[0]]}
+{"type":"movement","source":"storage","destination":"scratch","bytes":18,"reason":"cold-wave","body":[1,0],"late":true}
+{"type":"capacity","pool":"b","slots":[0],"active":true}
+{"type":"movement","source":"scratch","destination":"card-b","bytes":18,"reason":"loan-refill","pool":"b","slot":0,"body":[1,0],"install":[1,0]}
+{"type":"route","request":"r","phase":"decode","layer":1,"rows":[[0]]}
+{"type":"end","complete":true,"dropped_records":0,"events":14,"assignments":8,"expect":{"assignments":8,"modeled_body_bytes":20,"movement_bytes":56,"recorded_movement_bytes":36,"submit":1,"loan":1,"regrow":1,"late_bytes":18}}

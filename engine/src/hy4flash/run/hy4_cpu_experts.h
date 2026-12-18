@@ -16,11 +16,13 @@
 
 namespace hy4 {
 
+struct ColdTrace;
+
 struct CpuExpertStats {
     uint64_t bytes = 0;               // unique expert weight bytes consumed (gate/up + down + sq_xd_dn) by all jobs
     double wall_s = 0;                // sum over jobs of (job finished - submit() called)
     uint64_t jobs = 0, pairs = 0;     // jobs run, (token,slot) pairs evaluated
-    uint64_t skipped_unresident = 0;  // pairs with use_pair != 0 whose expert is not CPU-resident (they are NOT computed)
+    uint64_t skipped_unresident = 0;  // requested pairs rejected by the CPU planner (invalid ID or neither RAM nor cold)
     double phase_s[5] = {0, 0, 0, 0, 0};  // wall seconds in: plan, quantize z, gate/up(+h), down, combine (sum over jobs)
     // cold experts (set_cold_experts): bodies read from the .strata file on demand
     uint64_t cold_bytes = 0;          // expert body bytes read from the file (cache misses only)
@@ -135,8 +137,9 @@ public:
     //   accumulate = true : zout[t] += partial sum
     // All input/output pointers must stay valid and unchanged until wait() returns. One job in flight: submit() first
     // waits for the previous one. T may be 1..any (T > 512 runs in chunks of 512 tokens).
+    // Optional skipped_rows points at T zeroed masks, one bit per pick rejected by the CPU planner.
     void submit(int layer, int T, const float* z, const int32_t* idx, const float* w, const uint8_t* use_pair, float* zout,
-                bool accumulate = false);
+                bool accumulate = false, uint16_t* skipped_rows = nullptr);
     // Non-blocking next-layer CPU L3 cache prefetch (STRATA_L3_PF): wakes idle workers to stream the specified resident
     // experts of `layer` into CPU L2/L3 caches while the GPU computes attention; preempts immediately on next submit().
     void prefetch_experts(int layer, const int32_t* experts, int n_experts);
@@ -145,6 +148,9 @@ public:
 
     CpuExpertStats stats() const;  // call after wait()
     void reset_stats();
+    void record_cold(ColdTrace* trace);  // between jobs
+    size_t cold_slot_bytes() const;
+    int cold_slots() const;
 
 private:
     struct Impl;

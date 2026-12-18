@@ -20,6 +20,7 @@
 // Requires the default native decode configuration (native projections, fused GR, fused GDN, fast attention and
 // selection, native indexer) and a profile-filled VRAM expert tier with its residency table on the device.
 #pragma once
+#include <memory>
 
 #include "strata/core/green_ctx.hpp"
 #include <array>
@@ -49,6 +50,7 @@
 #include <vector>
 
 namespace strata::core {
+namespace expert_trace { struct Forward; }
 
 class PeerExperts;
 
@@ -57,6 +59,7 @@ class PeerExperts;
 /// bytes arrive layer by layer: `run` holds a layer's plan (the first thing that lets the GPU read the layer's expert
 /// slots) back until `landed >= layer` for a layer with a swap (`has[layer]`).  Set `active` only around one window.
 struct AdaptGate {
+    std::function<void(int32_t, int32_t)> trace_ready;
     struct Tick { std::atomic<int32_t>* counter; int32_t layer; };
     std::atomic<int32_t> landed{-1};      ///< the highest layer whose swap copies have landed (n_layers: all of them)
     std::atomic<bool> active{false};
@@ -105,6 +108,7 @@ struct VerifyHits {
 
 class Verifier {
 public:
+    void set_expert_forward(std::shared_ptr<expert_trace::Forward> f) { expert_forward_ = std::move(f); }
     Verifier() = default;
     ~Verifier();
     Verifier(const Verifier&) = delete;
@@ -714,6 +718,11 @@ private:
     void refresh_ar();
     uint32_t* h_plan_err_ = nullptr; uint32_t* m_plan_err_ = nullptr;   // set by resident_plan on a -1 (all-resident graph)
     const int32_t* h_res_ = nullptr;      ///< the host residency table (VerifyHits::h_res)
+    std::shared_ptr<expert_trace::Forward> expert_forward_;
+    int32_t* expert_trace_ids_ = nullptr;  // pinned per-layer copies for graphs that bypass the host pool
+    uint32_t* expert_trace_device_plan_ = nullptr;
+    void collect_expert_routes(int rows, int groups);
+
     bool device_plan_ = false;            ///< E-6: resident-only layers planned on the device (STRATA_VERIFY_DEVICE_PLAN)
     bool device_hits_ = false;            ///< STRATA_VERIFY_DEVICE_HITS: partial-VRAM hit groups planned on the device
     bool no_pcie_share_ = false;          ///< set_no_pcie_share: --pcie-frac 0 without dynamic PCIe staging

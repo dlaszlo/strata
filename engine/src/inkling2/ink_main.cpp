@@ -165,6 +165,8 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
             return 1;
         }
         backend->hint_prompt_len(s, prompt_len);
+        const std::string id = "bench-" + std::to_string(s);
+        backend->expert_request_begin(s, id.c_str(), prompt_len);
     }
     // Optional real-token corpus prompt (STRATA_INK_BENCH_CORPUS=<int32_tok_bin_or_space_sep_txt>)
     std::vector<int32_t> corpus_toks;
@@ -376,6 +378,7 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
     printf("[bench] backend=%s format=%s parallel=%d gpus=%d kv=%s prompt=%d gen=%d | prefill=%.1f ppts (%.2fs) | decode=%.1f tps agg (%.1f tps/slot, %.2fs)\n",
            backend->backend_name(), source_kind_name(mf.kind), P, bo.gpus, kv_dtype_name(backend->stats().kv_dtype),
            prompt_len, gen_len, ppts, pf_s, tps_agg, tps_agg / P, dec_s);
+    for (int s = 0; s < P; ++s) backend->expert_request_end(s);
     return 0;
 }
 
@@ -1482,6 +1485,7 @@ int main(int argc, char** argv) {
     } else {
         ids = {200002, 200004, 100, 200010, 200000, 200004, 101, 200010, 200001, 200004};
     }
+    backend->expert_request_begin(0, "cli-0", static_cast<int>(ids.size()));
     const int V = mf.m.c.vocab_unpadded;
     std::vector<float> logits(V);
     StepBatch batch;
@@ -1520,5 +1524,6 @@ int main(int argc, char** argv) {
         }
         logits_hash(g);
     }
+    backend->expert_request_end(0);
     return 0;
 }

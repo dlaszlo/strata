@@ -320,6 +320,9 @@ struct InkCudaModel {
     // Elastic expert pool (ink_elastic_sec4.hpp): d_sec4 in virtual memory, the coldest tail goes to the K/V when it grows. The hybrid engine
     // is not started until the first expert leaves the card (elastic_arm); until then the card holds all 3072 experts exactly as before.
     InkElasticSec4Pool elastic_sec4;
+    std::vector<size_t> record_body_bytes;
+    std::vector<int> record_static_slots;
+    int record_ram_pool = -1;
     std::vector<InkExpertDev> h_exp_shadow;         // the host copy of d_experts[] (a leaving or returning expert rewrites its layer's table)
     std::vector<InkHostExpertMeta> elastic_src;     // per key: layout facts of the expert (size, codes, down offset); its host copy is made when it leaves the card
     size_t elastic_max_body = 0;
@@ -1503,6 +1506,16 @@ struct InkCudaModel {
         }
         double t_exp = now_s() - t1;
 
+        if (const char* path = InkExpertRecord::path(); path && *path) {
+            record_body_bytes.resize(h_exp.size());
+            for (int il = 0; il < man.c.n_phys; ++il)
+                for (int di = il * man.c.n_experts; di < (il + 1) * man.c.n_experts; ++di) {
+                    const auto& e = dir[di];
+                    const int key = il * man.c.n_experts + e.expert_id;
+                    record_body_bytes[key] = h_exp[key].gu_code == FMT_SF4 && e.gu_code_id != FMT_SF4
+                        ? sf4_body_c : e.body_bytes;
+                }
+        }
         h_exp_shadow = h_exp;
         elastic_cpu_threads = cpu_threads;
         elastic_heat_on();
@@ -1908,6 +1921,7 @@ struct InkCudaModel {
         // 3. Prepare all 3072 experts (native SF4/MX8/S_K/GGUF_RAW, auto-repacking exotic GGUF quants -> SF4 in parallel!)
         double t1 = now_s();
         const auto& dir = mf.expert_directory();
+        if (const char* path = InkExpertRecord::path(); path && *path) record_body_bytes.resize(dir.size());
         const int n_total = (int)dir.size();
         const int D = man.c.hidden, F = man.c.inter;
         const size_t sf4_dn_off_const = 16u + (size_t)(2 * F) * (D / 2) + (size_t)(2 * F) * (D / 16);
@@ -2728,6 +2742,7 @@ struct InkCudaModel {
                 const auto& e = dir[di];
                 const int key = il * E + e.expert_id;
                 const auto& body = layer_bodies[r];
+                if (!record_body_bytes.empty()) record_body_bytes[key] = body.size();
                 InkExpertDev d0{}, d1{};
                 d0.dn_off = d1.dn_off = layer_dn_off[r];
                 d0.gu_code = d1.gu_code = layer_gu_code[r];
@@ -3117,6 +3132,7 @@ struct InkCudaModel {
                 const int il = key / E;
                 const auto& src = elastic_src[(size_t)key];
                 int64_t off = elastic_arena_off[(size_t)key];
+                const bool new_backing = off < 0 || !hybrid.host_meta[(size_t)key].body;
                 if (off < 0) {
                     off = (int64_t)elastic_arena_used;
                     elastic_arena_used += (src.body_bytes + 63ull) & ~63ull;
@@ -3136,6 +3152,15 @@ struct InkCudaModel {
                 if (n_vram_experts > 0) --n_vram_experts;
                 ++n_host_experts;
                 ++elastic_evicted_total;
+                if (hybrid.expert_record) {
+                    if (new_backing)
+                        hybrid.expert_record->movement({"reserved", "ram", "backing-enable", src.body_bytes,
+                                                       -1, record_ram_pool, key, -1, 1});
+                    hybrid.expert_record->movement({"gpu0", "ram", "loan-copy", src.body_bytes,
+                                                   key, record_ram_pool, key});
+                    hybrid.expert_record->movement({"gpu0", "kv", "loan", src.body_bytes,
+                                                   -1, 0, record_static_slots[key], key, 0});
+                }
             }
             for (int il = 0; il < man.c.n_phys; ++il) {
                 if (dirty_layer[il] && d_experts[il]) {
@@ -3181,8 +3206,13 @@ struct InkCudaModel {
         if (elastic_tier) return hybrid.tier_regrow(sync_st, max_chunks, allow_os);
         if (!elastic_sec4.active() || !elastic_armed || max_chunks <= 0 || (!allow_os && elastic_sec4.donated_chunk_count() == 0) || h_exp_shadow.empty()) return 0;
         const int E = man.c.n_experts;
+        std::map<int, uint64_t> submissions;
         auto h2d_reload = [&](int key, uint64_t dst_off, uint32_t bytes) -> bool {
             if ((size_t)key >= hybrid.host_meta.size() || !hybrid.host_meta[(size_t)key].body) return false;
+            if (hybrid.expert_record) {
+                const auto submitted = hybrid.expert_record->transfer_submit();
+                if (submitted) submissions.emplace(key, submitted);
+            }
             return cudaMemcpyAsync(d_sec4 + dst_off, hybrid.host_meta[(size_t)key].body, bytes, cudaMemcpyHostToDevice, sync_st) == cudaSuccess;
         };
         auto sync_fn = [&]() {
@@ -3190,12 +3220,27 @@ struct InkCudaModel {
             cudaStreamSynchronize(sync_st);
         };
         auto restore_pub = [&](const std::vector<std::pair<int, uint64_t>>& restored) {
+            const uint64_t completed = submissions.empty() ? 0 : er::now_ns();
             bool dirty_layer[24] = {};
             for (const auto& r : restored) {
                 const int key = r.first;
                 const int il  = key / E;
                 h_exp_shadow[(size_t)key].body_off = r.second;
                 h_exp_shadow[(size_t)key].tier     = 0;
+                if (hybrid.expert_record) {
+                    hybrid.expert_record->movement({"kv", "gpu0", "regrow", elastic_src[key].body_bytes,
+                                                   -1, 0, record_static_slots[key], -1, 1});
+                    er::Movement move{"ram", "gpu0", "refill", elastic_src[key].body_bytes,
+                                      key, 0, record_static_slots[key]};
+                    if (completed) {
+                        move.submitted_ns = submissions.at(key);
+                        move.ready_ns = move.completed_ns = completed;
+                        move.readiness_upper_bound = move.completion_upper_bound = true;
+                    }
+                    hybrid.expert_record->movement(move);
+                    hybrid.expert_record->movement({"ram", "reserved", "backing-release", 0,
+                                                   -1, record_ram_pool, key, -1, 0});
+                }
                 hybrid.host_meta[(size_t)key].body = nullptr;   // on the card again: the prefill streamer and the doorbell must not treat it as cold
                 dirty_layer[il] = true;
                 ++n_vram_experts;
@@ -3277,6 +3322,7 @@ struct InkCudaModel {
 // ============================================================================
 struct InkCudaRunner {
     InkCudaModel& m;
+    std::unique_ptr<InkExpertRecord> expert_record;
     cudaStream_t st = nullptr;
     cublasHandle_t cublas = nullptr;
 
@@ -6967,12 +7013,28 @@ struct InkCudaRunner {
         prof_mark_end(0); prof_mark_start();
         dbg_hash(visit * 4 + 1, moe_in_ptr, M, kInkHidden);
 
+        InkRouteSink route_sink{};
+        if (expert_record) {
+            const auto& hyb = m.hybrid;
+            er::Lane cold = er::unavailable;
+            if (lm_stop_at_router || (m.layer_has_host[ip] && hyb.active && cur_stage == 0)) {
+                if (!lm_stop_at_router && M == 1 && !hyb.exact_mode)
+                    cold = er::cpu_ram;
+                else if (!lm_stop_at_router && M == 1 && hyb.exact_graph)
+                    cold = er::staged_direct;
+                else
+                    cold = er::staged_ram;
+            }
+            route_sink = expert_record->sink(visit, cur_stage, m.d_experts[ip], cold,
+                                             m.ep2_active && m.layer_has_peer[ip]);
+        }
+
         if (lm_stop_at_router) {
             launch_ink_moe_router(
                 st, cublas,
                 (const float*)m.trunk_ptr_stage(cur_stage, p + ".mlp.gate.weight"),
                 (const float*)m.trunk_ptr_stage(cur_stage, p + ".mlp.gate.bias"),
-                d_moe_in, M, *cur_moe_ws, m.man.c.route_scale, false);
+                d_moe_in, M, *cur_moe_ws, m.man.c.route_scale, false, false, nullptr, route_sink);
             return;
         }
 
@@ -6981,7 +7043,7 @@ struct InkCudaRunner {
                 st, cublas,
                 (const float*)m.trunk_ptr_stage(cur_stage, p + ".mlp.gate.weight"),
                 (const float*)m.trunk_ptr_stage(cur_stage, p + ".mlp.gate.bias"),
-                d_moe_in, M, *cur_moe_ws, m.man.c.route_scale, (mode == 2));
+                d_moe_in, M, *cur_moe_ws, m.man.c.route_scale, (mode == 2), false, nullptr, route_sink);
             const size_t x_bytes   = (size_t)M * kInkHidden * sizeof(float);
             const size_t idx_bytes = (size_t)M * kInkTopK * sizeof(int32_t);
             const size_t w_bytes   = (size_t)M * kInkTopK * sizeof(float);
@@ -7034,7 +7096,7 @@ struct InkCudaRunner {
                 st, cublas, m.d_sec4, m.d_experts[ip], m.moe_info[ip], ip, m.hybrid,
                 (const float*)m.trunk_ptr_stage(cur_stage, p + ".mlp.gate.weight"),
                 (const float*)m.trunk_ptr_stage(cur_stage, p + ".mlp.gate.bias"),
-                d_moe_in, d_moe_raw, M, *cur_moe_ws, m.man.c.route_scale, (mode == 2));
+                d_moe_in, d_moe_raw, M, *cur_moe_ws, m.man.c.route_scale, (mode == 2), route_sink, visit);
             prof_mark_end(5); prof_mark_start();
             run_sconv_uniform(d_moe_raw, m.d_sconv_mlp[ip], nullptr, d_cur, kInkHidden, 2 * kInkKVDim + kInkHidden, 0, true);
         } else {
@@ -7048,7 +7110,7 @@ struct InkCudaRunner {
                     st, cublas,
                     (const float*)m.trunk_ptr_stage(cur_stage, p + ".mlp.gate.weight"),
                     (const float*)m.trunk_ptr_stage(cur_stage, p + ".mlp.gate.bias"),
-                    d_moe_in, M, *cur_moe_ws, m.man.c.route_scale, (mode == 2));
+                    d_moe_in, M, *cur_moe_ws, m.man.c.route_scale, (mode == 2), false, nullptr, route_sink);
                 const size_t x_pairs = (size_t)M * (kInkHidden / 2);
                 opt5060::k_f32_to_h2<<<(x_pairs + 255) / 256, 256, 0, st>>>(d_moe_in, fp8_sm.d_x_h2, x_pairs);
                 if (M == 1) {
@@ -7075,13 +7137,13 @@ struct InkCudaRunner {
                     moe_in_ptr, d_moe_raw, M, *cur_moe_ws,
                     d_ctrl_gain, reinterpret_cast<__half2*>(d_x_bf16),
                     m.man.c.route_scale, (mode == 2), !fuse_moe_sconv && !atomic_pf_moe, atomic_pf_moe,
-                    fp8_eng.cache_ready ? fp8_eng.w_router_h2[ip] : nullptr, (max_slots == 1));
+                    fp8_eng.cache_ready ? fp8_eng.w_router_h2[ip] : nullptr, (max_slots == 1), route_sink);
             } else {
                 launch_ink_moe(
                     st, cublas, m.sec4_stage(cur_stage), m.d_experts[ip], m.moe_info[ip],
                     (const float*)m.trunk_ptr_stage(cur_stage, p + ".mlp.gate.weight"),
                     (const float*)m.trunk_ptr_stage(cur_stage, p + ".mlp.gate.bias"),
-                    moe_in_ptr, d_moe_raw, M, *cur_moe_ws, m.man.c.route_scale, (mode == 2), !fuse_moe_sconv);
+                    moe_in_ptr, d_moe_raw, M, *cur_moe_ws, m.man.c.route_scale, (mode == 2), !fuse_moe_sconv, route_sink);
             }
             prof_mark_end(5); prof_mark_start();
             if (visit == dbg_tap_visit) { dbg_hash(204, cur_moe_ws->y_pair, M, kInkTopK * kInkHidden); dbg_hash(205, cur_moe_ws->topk_w, M, kInkTopK); dbg_hash(206, reinterpret_cast<const float*>(cur_moe_ws->topk_idx), M, kInkTopK); }
@@ -7127,6 +7189,163 @@ struct InkCudaRunner {
     }
 
     // ---- Full 48-Visit Body (Capturable inside a SINGLE CUDA Graph on single GPU, or Pipeline Layer-Split on 2..4 GPUs!) ----
+    static constexpr int kMacroPrefillRows = 4224;
+    static constexpr int kLayerMajorRows = 8704;
+
+    bool start_expert_record(const char* model_build) {
+        const char* path = InkExpertRecord::path();
+        if (!path || !*path) return true;
+        const char* mode = std::getenv("STRATA_EXPERT_RECORD_MODE");
+        if (mode && std::strcmp(mode, "counters") && std::strcmp(mode, "detailed")) return false;
+        const auto& c = m.man.c;
+        std::vector<int> schedule, owners;
+        const auto add = [&](int first, int end) {
+            for (int layer = first; layer < end; ++layer) {
+                schedule.push_back(layer);
+                owners.push_back(m.ls_active ? m.layer_owner[layer] : 0);
+            }
+        };
+        add(0, c.core_start);
+        for (int pass = 0; pass < c.num_passes; ++pass) add(c.core_start, c.core_end);
+        add(c.core_end, c.n_phys);
+        std::vector<InkExpertRecord::Stage> stages;
+        std::vector<er::Pool> pools;
+        for (int s = 0; s < m.n_stages; ++s) {
+            stages.push_back({m.ls_active ? m.stage_gpu[s] : m.primary_gpu, m.ls_active ? ls_stages[s].st : st});
+            const std::string tier = "gpu" + std::to_string(s);
+            pools.push_back({tier + "-static", tier, "static"});
+        }
+        const int peer_pool = int(pools.size());
+        if (m.ep2_active) pools.push_back({"peer-static", "peer", "static"});
+        m.record_ram_pool = int(pools.size());
+        pools.push_back({"ram-backing", "ram", "backing"});
+        auto& hyb = m.hybrid;
+        const bool direct_elastic = m.elastic_sec4.active() && !m.elastic_tier;
+        const int keys = c.n_phys * c.n_experts;
+        std::vector<InkExpertDev> table(c.n_experts), peer(c.n_experts);
+        m.record_static_slots.assign(keys, -1);
+        auto& backing = pools[m.record_ram_pool];
+        if (direct_elastic) {
+            backing.owners.assign(keys, -1);
+            backing.active.assign(keys, false);
+            backing.sizes = m.record_body_bytes;
+        }
+        for (int layer = 0; layer < c.n_phys; ++layer) {
+            const int s = m.ls_active ? m.layer_owner[layer] : 0;
+            INK_CK(cudaSetDevice(stages[s].gpu));
+            INK_CK(cudaMemcpy(table.data(), m.d_experts[layer], table.size() * sizeof(InkExpertDev),
+                              cudaMemcpyDeviceToHost));
+            if (m.ep2_active) {
+                INK_CK(cudaSetDevice(m.peer_gpu));
+                INK_CK(cudaMemcpy(peer.data(), m.d_experts_peer[layer], peer.size() * sizeof(InkExpertDev),
+                                  cudaMemcpyDeviceToHost));
+            }
+            for (int e = 0; e < c.n_experts; ++e) {
+                const int key = layer * c.n_experts + e;
+                const bool mutable_slot = !hyb.key_to_slot.empty() && hyb.key_to_slot[key] >= 0;
+                if (!mutable_slot && (table[e].tier == 0 || direct_elastic)) {
+                    auto& p = pools[s];
+                    m.record_static_slots[key] = int(p.owners.size());
+                    p.owners.push_back(table[e].tier == 0 ? key : -1);
+                    p.active.push_back(table[e].tier == 0);
+                    p.sizes.push_back(m.record_body_bytes[key]);
+                }
+                if (m.ep2_active && peer[e].tier == 0) pools[peer_pool].owners.push_back(key);
+                if (table[e].tier == 1 || (key < int(hyb.host_meta.size()) && hyb.host_meta[key].body)) {
+                    if (direct_elastic) {
+                        backing.owners[key] = key;
+                        backing.active[key] = true;
+                    } else backing.owners.push_back(key);
+                }
+            }
+        }
+        INK_CK(cudaSetDevice(m.primary_gpu));
+        hyb.record_class_base = int(pools.size());
+        for (size_t i = 0; hyb.tier_on && i < hyb.tclass.size(); ++i) {
+            const auto& tc = hyb.tclass[i];
+            er::Pool p{"adaptive-" + std::to_string(i), "gpu0", "adaptive", tc.slot_bytes};
+            p.swaps = tc.pol.config().swaps_cap;
+            p.owners.assign(tc.n_slots, -1);
+            for (int slot = 0; slot < tc.n_slots; ++slot) p.active.push_back(tc.pol.slot_alive(slot));
+            for (int key : tc.keys)
+                if (hyb.key_to_slot[key] >= 0) p.owners[hyb.key_to_slot[key]] = key;
+            pools.push_back(std::move(p));
+        }
+        if (hyb.n_promo_slots > 0) {
+            hyb.record_legacy_pool = int(pools.size());
+            pools.push_back({"legacy", "gpu0", "primary", hyb.promo_slot_bytes, hyb.promo_owner});
+        }
+        if (hyb.cold_store) {
+            er::Pool cold{"cold-start", "ram", "cold", hyb.cold_store->slot_bytes()};
+            cold.snapshot_only = true;
+            hyb.cold_store->record_snapshot(cold.owners, cold.pending, cold.ticks);
+            pools.push_back(std::move(cold));
+        }
+        int capacity = std::max(max_batch, std::max(bspec_m_cap, kInkMaxTree));
+        if (can_allvram_macro_prefill()) capacity = std::max(capacity, kMacroPrefillRows);
+        if (can_layer_major_prefill()) capacity = std::max(capacity, kLayerMajorRows);
+        auto recorder = std::make_unique<InkExpertRecord>(path, c.n_experts, c.top_k, std::move(schedule),
+                                                          std::move(owners), std::move(stages), capacity, max_slots,
+                                                          hyb.cold_store ? hyb.d_seq : nullptr);
+        er::InkPolicyState policy;
+        policy.adaptive = hyb.tier_on;
+        policy.legacy = !hyb.tier_on && hyb.n_promo_slots > 0;
+        policy.legacy_step = hyb.promo_step;
+        policy.round_rows = hyb.tier_round_rows;
+        policy.rows_since = hyb.tier_rows_since;
+        policy.snapshot_age = hyb.snap_age;
+        policy.snapshot_pending = hyb.snap_pending;
+        if ((policy.adaptive || policy.legacy) && hyb.d_use_cnt) {
+            policy.device.resize(keys);
+            INK_CK(cudaMemcpy(policy.device.data(), hyb.d_use_cnt, keys * sizeof(float), cudaMemcpyDeviceToHost));
+        }
+        if (policy.adaptive) {
+            policy.previous = hyb.last_snap;
+            policy.batch = hyb.h_use_batch;
+            policy.scores.resize(keys);
+            for (const auto& tc : hyb.tclass)
+                for (size_t i = 0; i < tc.keys.size(); ++i) policy.scores[tc.keys[i]] = tc.pol.usage()[i];
+            if (policy.snapshot_pending) {
+                INK_CK(cudaEventSynchronize(hyb.ev_snap));
+                policy.snapshot.assign(hyb.h_cnt_snap, hyb.h_cnt_snap + keys);
+            }
+        }
+        std::vector<uint8_t> ssd;
+        if (hyb.cold_store) {
+            ssd.resize(keys);
+            for (int k = 0; k < keys; ++k) ssd[k] = hyb.host_meta[k].cold_ssd;
+        }
+        if (!recorder->start(mode && !std::strcmp(mode, "detailed"), model_build,
+                             m.record_body_bytes, std::move(pools), policy, ssd)) return false;
+        // Any graph captured before the recorder was installed lacks its route sink.
+        drop_all_graphs();
+        expert_record = std::move(recorder);
+        hyb.expert_record = expert_record.get();
+        if (hyb.cold_store) {
+            hyb.expert_record_doorbell.store(expert_record.get(), std::memory_order_release);
+            hyb.cold_store->record_unused_prefetch([record = expert_record.get()](
+                    int key, int slot, size_t bytes, uint64_t submitted, uint64_t ready) {
+                er::Movement move{"ssd", "cold", "prefetch-unused", bytes, key,
+                                  -1, -1, -1, -1, -1, 0, false, false, slot};
+                move.submitted_ns = submitted;
+                move.ready_ns = move.completed_ns = ready;
+                record->cold_background(move);
+            });
+        }
+        return true;
+    }
+
+    struct RecordForward {
+        InkCudaRunner* runner;
+        ~RecordForward() {
+            if (!runner) return;
+            const auto& c = runner->m.man.c;
+            const int n = runner->max_passes_override > 0 ?
+                std::min(runner->max_passes_override, c.num_passes) : c.num_passes;
+            runner->expert_record->finish(n, c.core_start, c.core_end, c.num_passes);
+        }
+    };
+
     void emit_48_visits(int M, int mode, int slot0, int tree_p0, bool want_taps) {
         if (m.ls_active && cur_stage != 0) bind_stage(0);
         if (ls_pack) ls_hold_reset();
@@ -7415,7 +7634,7 @@ struct InkCudaRunner {
             if (d_q8_tile_id)  { cudaFree(d_q8_tile_id);  d_q8_tile_id  = nullptr; }
             if (d_logits)      { cudaFree(d_logits);      d_logits      = nullptr; logits_cap = 0; }
         }
-        if (!opt5060_macro.ensure(std::min(N, 4224), m.primary_gpu)) return false;
+        if (!opt5060_macro.ensure(std::min(N, kMacroPrefillRows), m.primary_gpu)) return false;
 
         constexpr int D = kInkHidden;
         auto arch_for_block = [](int b) noexcept -> int { return (b < 6) ? b : (b + 1); };  // 0..5 -> 0..5, 6..7 -> 7..8
@@ -7467,9 +7686,13 @@ struct InkCudaRunner {
         while (win_off < N) {
             const int W = std::min(win_W, N - win_off);
             const int wp0 = p0 + win_off;
+            if (expert_record) expert_record->begin(W, slot0, wp0, er::prompt, nullptr, nullptr, nullptr, nullptr, true);
+            RecordForward record{expert_record ? this : nullptr};
             cur_max_pos = wp0 + W - 1;
             std::vector<std::pair<int, int>> mcs;
             for (int off = 0; off < W; off += max_batch) mcs.push_back({off, std::min(max_batch, W - off)});
+
+            if (expert_record) expert_record->chunks(mcs, false);
 
             // 1. Embed all W tokens -> opt5060_macro.d_cur (BF16)
             auto te0 = mnow();
@@ -7521,6 +7744,7 @@ struct InkCudaRunner {
                         bst.count = n_bank + 1;
                     }
                     int nb_tmp = n_blocks;
+                    if (expert_record) expert_record->offset(off);
                     run_visit(visit, ip, has_msg ? &bst : nullptr, mc, 0, slot0, wp0 + off, nb_tmp, bptrs, /*pf_bf16_res=*/false, /*lm_stop_at_router=*/true);
                     if (ip % m.man.c.block_size == 0) {
                         save_arch(arch_for_block(n_blocks), off, mc, d_blocks[n_blocks]);
@@ -7609,7 +7833,14 @@ struct InkCudaRunner {
                             he[e].gu_code  = hm.gu_code;
                             he[e].dn_code  = hm.dn_code;
                             he[e].tier     = 0;
+                            const auto submitted = expert_record ? expert_record->transfer_submit() : 0;
                             INK_CK(cudaMemcpyAsync(hyb.d_pf_stage[buf] + ch.offs[i], hm.body, hm.body_bytes, cudaMemcpyHostToDevice, hyb.pf_dma_st));
+                            if (expert_record) {
+                                er::Movement move{"ram", "gpu0-scratch", "macro-staging", hm.body_bytes,
+                                                        ip * m.man.c.n_experts + e, -1, -1, -1, -1, visit};
+                                move.submitted_ns = submitted;
+                                expert_record->movement(move, hyb.pf_dma_st);
+                            }
                         }
                         INK_CK(cudaMemcpyAsync(hyb.d_pf_exp_tmp[buf], he, (size_t)kInkExperts * sizeof(InkExpertDev), cudaMemcpyHostToDevice, hyb.pf_dma_st));
                         INK_CK(cudaEventRecord(hyb.pf_ev_dma[buf], hyb.pf_dma_st));
@@ -7736,7 +7967,7 @@ struct InkCudaRunner {
         if (!can_layer_major_prefill() || N < 1024) return false;
         const int fhc = first_host_coda_layer();
         const int n_blk_pre = (fhc + m.man.c.block_size - 1) / m.man.c.block_size;
-        constexpr int kMaxWin = 8704;
+        constexpr int kMaxWin = kLayerMajorRows;
         const int first_W = std::min(N, kMaxWin);
         if (!opt5060_pf.ensure(first_W, m.primary_gpu)) return false;
 
@@ -7745,6 +7976,8 @@ struct InkCudaRunner {
             int W = std::min(kMaxWin, N - win_off);
             if (N - win_off - W > 0 && N - win_off - W < 64) W -= 64;
             const int wp0 = p0 + win_off;
+            if (expert_record) expert_record->begin(W, slot0, wp0, er::prompt, nullptr, nullptr, nullptr, nullptr, true);
+            RecordForward record{expert_record ? this : nullptr};
             cur_max_pos = wp0 + W - 1;
 
             // Build micro-chunk ranges (every chunk strictly >= 32 tokens so sm120::available() TC path is ALWAYS taken!)
@@ -7758,6 +7991,8 @@ struct InkCudaRunner {
                 off += mc;
             }
 
+            if (expert_record) expert_record->chunks(mcs, true);
+
             // Stage A: Pure-VRAM Prefix + Core (Visits 0 .. 42+(fhc-18)-1) in micro-chunks (ZERO PCIe expert traffic!)
             for (const auto& [off, mc] : mcs) {
                 int32_t* slot_buf = h_meta_pin + (meta_ring_idx++ & 63ull) * meta_ring_stride;
@@ -7767,6 +8002,7 @@ struct InkCudaRunner {
                 INK_CK(cudaMemcpyAsync(d_tok_ids, slot_buf, (size_t)mc * 4, cudaMemcpyHostToDevice, st));
                 INK_CK(cudaMemcpyAsync(d_pos, h_pos, (size_t)mc * 4, cudaMemcpyHostToDevice, st));
 
+                if (expert_record) expert_record->offset(off);
                 emit_visits_prefix_to(fhc, mc, 0, slot0, wp0 + off, want_taps);
 
                 const size_t hb = (size_t)mc * kInkHidden * sizeof(float);
@@ -7803,6 +8039,7 @@ struct InkCudaRunner {
                         bptrs[b] = d_blocks[b];
                     }
                     int nb = n_blk_in;
+                    if (expert_record) expert_record->offset(off);
                     run_visit(visit, ip, nullptr, mc, 0, slot0, wp0 + off, nb, bptrs, /*pf_bf16_res=*/false, /*lm_stop_at_router=*/true);
 
                     INK_CK(cudaMemcpyAsync(opt5060_pf.h_cur.data() + (size_t)off * kInkHidden, d_cur, hb, cudaMemcpyDeviceToHost, st));
@@ -7871,10 +8108,26 @@ struct InkCudaRunner {
                         h_exp[e].dn_code  = hm.dn_code;
                         h_exp[e].tier     = 0;
                         if (use_bounce) std::memcpy(hyb.h_pf_bounce[buf] + ch.offs[i], hm.body, hm.body_bytes);
-                        else INK_CK(cudaMemcpyAsync(hyb.d_pf_stage[buf] + ch.offs[i], hm.body, hm.body_bytes, cudaMemcpyHostToDevice, hyb.pf_dma_st));
+                        else {
+                            const auto submitted = expert_record ? expert_record->transfer_submit() : 0;
+                            INK_CK(cudaMemcpyAsync(hyb.d_pf_stage[buf] + ch.offs[i], hm.body, hm.body_bytes, cudaMemcpyHostToDevice, hyb.pf_dma_st));
+                            if (expert_record) {
+                                er::Movement move{"ram", "gpu0-scratch", "layer-staging", hm.body_bytes,
+                                                        ip * m.man.c.n_experts + e, -1, -1, -1, -1, visit};
+                                move.submitted_ns = submitted;
+                                expert_record->movement(move, hyb.pf_dma_st);
+                            }
+                        }
                     }
                     if (use_bounce && ch.total_bytes > 0) {
+                        const auto submitted = expert_record ? expert_record->transfer_submit() : 0;
                         INK_CK(cudaMemcpyAsync(hyb.d_pf_stage[buf], hyb.h_pf_bounce[buf], ch.total_bytes, cudaMemcpyHostToDevice, hyb.pf_dma_st));
+                        if (expert_record) {
+                            er::Movement move{"ram-bounce", "gpu0-scratch", "layer-staging",
+                                                    ch.total_bytes, -1, -1, -1, -1, -1, visit};
+                            move.submitted_ns = submitted;
+                            expert_record->movement(move, hyb.pf_dma_st);
+                        }
                     }
                     INK_CK(cudaMemcpyAsync(hyb.d_pf_exp_tmp[buf], h_exp, (size_t)kInkExperts * sizeof(InkExpertDev), cudaMemcpyHostToDevice, hyb.pf_dma_st));
                     INK_CK(cudaEventRecord(hyb.pf_ev_dma[buf], hyb.pf_dma_st));
@@ -8059,6 +8312,8 @@ struct InkCudaRunner {
                     cur_max_pos + 1, true);
             }
         }
+        if (expert_record) expert_record->begin(M, 0, 0, er::verify, h_sl_m, h_pos);
+        RecordForward record{expert_record ? this : nullptr};
         emit_48_visits(M, 3, 0, 0, want_taps);
         mc_kv_pf_active = false;
         if (prof_enabled) {
@@ -8082,8 +8337,10 @@ struct InkCudaRunner {
     }
 
     // ---- Launch Full 48-Visit Forward (with Safe CUDA Graph Capture -> Eager Fallback, NEVER exit(3)!) ----
-    void forward_seq(const int32_t* tok_ids, int p0, int M, int slot0, bool want_taps) {
+    void forward_seq(const int32_t* tok_ids, int p0, int M, int slot0, bool want_taps, bool compatibility_verify = false) {
         if (m.ls_active && cur_stage != 0) bind_stage(0);
+        if (expert_record) expert_record->begin(M, slot0, p0, compatibility_verify ? er::verify : er::decode);
+        RecordForward record{expert_record ? this : nullptr};
         cur_max_pos = p0 + M - 1;
         int32_t* slot_buf = h_meta_pin + (meta_ring_idx++ & 63ull) * meta_ring_stride;
         std::memcpy(slot_buf, tok_ids, (size_t)M * 4);
@@ -8279,6 +8536,8 @@ struct InkCudaRunner {
     void forward_tree_verify(const InkTreeSpec& tree, int p0, int slot0, bool want_taps) {
         if (m.ls_active && cur_stage != 0) bind_stage(0);
         const int M = tree.M;
+        if (expert_record) expert_record->begin(M, slot0, p0, er::verify, nullptr, nullptr, tree.depth, tree.parent);
+        RecordForward record{expert_record ? this : nullptr};
         {
             int md = 0;
             for (int i = 0; i < M; ++i) md = std::max(md, (int)tree.depth[i]);
@@ -8419,6 +8678,8 @@ struct InkCudaRunner {
 
     // Batched multi-slot 1-token-per-slot step (B = 1..64 concurrent requests, with safe eager fallback!)
     void forward_batched(const int32_t* tok_ids, const int32_t* slot_ids, const int32_t* pos_arr, int B, bool want_taps = false) {
+        if (expert_record) expert_record->begin(B, 0, 0, er::decode, slot_ids, pos_arr);
+        RecordForward record{expert_record ? this : nullptr};
         if (m.ls_active && cur_stage != 0) bind_stage(0);
         {
             int mp = 0;
@@ -8489,6 +8750,8 @@ struct InkCudaRunner {
     void forward_batched_spec(const int32_t* tok_ids, const int32_t* slot_ids, const int32_t* pos_arr, int B, int K_slot, bool want_taps = true) {
         if (m.ls_active && cur_stage != 0) bind_stage(0);
         const int M = B * K_slot;
+        if (expert_record) expert_record->begin(M, 0, 0, er::verify, slot_ids, pos_arr);
+        RecordForward record{expert_record ? this : nullptr};
         bspec_k_slot = K_slot;
         int32_t* slot_buf = h_meta_pin + (meta_ring_idx++ & 63ull) * meta_ring_stride;
         std::memcpy(slot_buf, tok_ids, (size_t)M * 4);
@@ -8834,6 +9097,14 @@ struct InkCudaRunner {
     }
 
     void free_all() {
+        if (expert_record && m.hybrid.cold_store) {
+            // Complete any last doorbell callback before releasing its recorder.
+            INK_CK(cudaStreamSynchronize(st));
+            m.hybrid.expert_record_doorbell.store(nullptr, std::memory_order_release);
+            m.hybrid.cold_store->record_unused_prefetch({});
+        }
+        m.hybrid.expert_record = nullptr;
+        expert_record.reset();
         hs.free_all();
         if (d_cublas_ws_5090) {
             if (cublas) cublasSetWorkspace(cublas, nullptr, 0);

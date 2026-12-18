@@ -1463,6 +1463,41 @@ __global__ void __launch_bounds__(256) k_ink_decay_use_cnt(float* __restrict__ c
 
 // Multi-threaded spin-wait CPU worker pool attached to InkMappedDoorbell
 struct InkHybridEngine {
+    InkExpertRecord* expert_record = nullptr;    // owned by the runner, used on its launch thread
+    std::atomic<InkExpertRecord*> expert_record_doorbell{nullptr};
+    int record_legacy_pool = -1;
+
+    template<class Emit>
+    static void report_cold_demand(int key, int slot, int visit,
+                                   const ink2::InkColdStore::DemandObservation& obs, Emit emit) {
+        if (obs.unused_bytes) {
+            er::Movement m{"ssd", "cold", "prefetch-unused", obs.unused_bytes, obs.evicted,
+                           -1, -1, -1, -1, visit, 0, false, false, slot};
+            m.submitted_ns = obs.unused_submitted_ns;
+            m.ready_ns = obs.unused_ready_ns;
+            emit(m);
+        }
+        if (obs.read_bytes || obs.prefetch_bytes) {
+            const bool prefetched = obs.prefetch_bytes != 0;
+            const auto time = er::now_ns();
+            er::Movement m{"ssd", "cold", prefetched ? "prefetch-use" : "demand-read",
+                           prefetched ? obs.prefetch_bytes : obs.read_bytes, key,
+                           -1, -1, prefetched ? -1 : obs.evicted, -1, visit,
+                           prefetched ? 1 : -1, false, obs.late, slot};
+            m.admission = true;
+            m.submitted_ns = obs.submitted_ns;
+            m.ready_ns = obs.ready_ns ? obs.ready_ns : time;
+            m.readiness_upper_bound = !obs.ready_ns;
+            m.consumed_ns = time;
+            emit(m);
+        }
+    }
+
+    void record_cold_demand(int key, int slot, int visit, const ink2::InkColdStore::DemandObservation& obs) {
+        if (expert_record) report_cold_demand(key, slot, visit, obs,
+                                             [&](er::Movement move) { expert_record->movement(move); });
+    }
+    int record_class_base = -1;
     bool active = false;
     int n_layers = kInkPhysLayers;
     int n_experts = kInkExperts;
@@ -2310,6 +2345,9 @@ struct InkHybridEngine {
                 cur_layer = h_bell->layer;
                 cur_nj    = std::min((int)h_bell->n_jobs, kInkTopK);
                 const uint64_t g_now = step_gen.load(std::memory_order_relaxed);
+                auto* recorder = cold_store ? expert_record_doorbell.load(std::memory_order_acquire) : nullptr;
+                ink2::InkColdStore::DemandObservation cold_observations[kInkTopK];
+                if (recorder) std::fill_n(cold_observations, kInkTopK, ink2::InkColdStore::DemandObservation{});
                 for (int j = 0; j < cur_nj; ++j) {
                     cur_slot_k[j]    = h_bell->slot_k[j];
                     cur_eid[j]       = h_bell->expert_id[j];
@@ -2317,7 +2355,9 @@ struct InkHybridEngine {
                     cur_cold_ptr[j]  = nullptr;
                     const int key = cur_layer * n_experts + cur_eid[j];
                     if (cold_store && host_meta[key].cold_ssd && !host_meta[key].body) {
-                        cur_cold_ptr[j] = cold_store->demand_begin(key, cur_layer, g_now, cur_cold_slot[j]);
+                        cur_cold_ptr[j] = cold_store->demand_begin(key, cur_layer, g_now, cur_cold_slot[j],
+                                                                 recorder ? &cold_observations[j] : nullptr);
+                        if (recorder && !cur_cold_ptr[j]) recorder->incomplete();
                     }
                 }
                 std::memcpy(cur_x, const_cast<const float*>(h_bell->x), kInkHidden * sizeof(float));
@@ -2358,6 +2398,13 @@ struct InkHybridEngine {
                 if (cold_store) {
                     for (int j = 0; j < cur_nj; ++j) {
                         if (cur_cold_slot[j] >= 0) {
+                            if (recorder) {
+                                if (cold_store->observed_ready(cur_cold_slot[j])) {
+                                    const int key = cur_layer * n_experts + cur_eid[j];
+                                    report_cold_demand(key, cur_cold_slot[j], -1, cold_observations[j],
+                                        [&](er::Movement move) { recorder->cold_doorbell(seq, move); });
+                                } else recorder->incomplete();
+                            }
                             cold_store->unpin_slot(cur_cold_slot[j]);
                             cur_cold_slot[j] = -1;
                         }
@@ -2456,6 +2503,7 @@ struct InkHybridEngine {
         const bool in_warmup = (stp <= 32u);
         const uint32_t period = in_warmup ? 4u : 16u;
         if ((stp % period) != 0u) return;
+        if (expert_record) expert_record->policy_round();
         int32_t nw = 0;
         INK_CK(cudaMemcpyAsync(&nw, d_n_want, 4, cudaMemcpyDeviceToHost, main_st));
         INK_CK(cudaStreamSynchronize(main_st));
@@ -2493,8 +2541,14 @@ struct InkHybridEngine {
             const uint8_t* src_body = nm.body;
             int cold_slot = -1;
             if (!src_body && nm.cold_ssd && cold_store) {
-                src_body = cold_store->demand_wait(key, key / n_experts, g_now, cold_slot);
-                if (!src_body) continue;
+                ink2::InkColdStore::DemandObservation obs{};
+                src_body = cold_store->demand_wait(key, key / n_experts, g_now, cold_slot,
+                                                   expert_record ? &obs : nullptr);
+                if (!src_body) {
+                    if (expert_record) expert_record->incomplete();
+                    continue;
+                }
+                if (expert_record) record_cold_demand(key, cold_slot, -1, obs);
                 pinned_cold_slots.push_back(cold_slot);
             }
             const int old_key = promo_owner[victim];
@@ -2506,6 +2560,8 @@ struct InkHybridEngine {
                     INK_CK(cudaMemcpyAsync(h_copyback_buf, dst_slot, om.body_bytes, cudaMemcpyDeviceToHost, promo_st));
                     INK_CK(cudaStreamSynchronize(promo_st));
                     cold_store->insert_from_copyback(old_key, h_copyback_buf, om.body_bytes);
+                    if (expert_record)
+                        expert_record->movement({"gpu0", "cold", "copyback", om.body_bytes, old_key});
                 }
                 key_to_slot[old_key] = -1;
                 InkExpertDev dem{};
@@ -2516,11 +2572,14 @@ struct InkHybridEngine {
                 dem.tier     = 2;
                 INK_CK(cudaMemcpyAsync(&d_experts[old_key / n_experts][old_key % n_experts], &dem, sizeof(dem), cudaMemcpyHostToDevice, promo_st));
             }
+            uint64_t submitted = 0;
             if (cold_slot < 0 && !sec4_is_pinned && h_promo_stg) {
                 INK_CK(cudaStreamSynchronize(promo_st));
                 std::memcpy(h_promo_stg, src_body, nm.body_bytes);
+                if (expert_record) submitted = expert_record->transfer_submit();
                 INK_CK(cudaMemcpyAsync(dst_slot, h_promo_stg, nm.body_bytes, cudaMemcpyHostToDevice, promo_st));
             } else {
+                if (expert_record) submitted = expert_record->transfer_submit();
                 INK_CK(cudaMemcpyAsync(dst_slot, src_body, nm.body_bytes, cudaMemcpyHostToDevice, promo_st));
             }
             InkExpertDev pro{};
@@ -2530,6 +2589,12 @@ struct InkHybridEngine {
             pro.dn_code  = nm.dn_code;
             pro.tier     = 0;
             INK_CK(cudaMemcpyAsync(&d_experts[key / n_experts][key % n_experts], &pro, sizeof(pro), cudaMemcpyHostToDevice, promo_st));
+            if (expert_record) {
+                er::Movement move{cold_slot >= 0 ? "cold" : "ram", "gpu0", "promotion",
+                                  nm.body_bytes, key, record_legacy_pool, victim, old_key, -1, -1, -1, true};
+                move.submitted_ns = submitted;
+                expert_record->movement(move, promo_st);
+            }
             promo_owner[victim] = key;
             key_to_slot[key] = victim;
             ++promoted;
@@ -2776,6 +2841,10 @@ struct InkHybridEngine {
                 if (end <= new_bytes) { all_below = true; break; }
                 if (!tc.pol.slot_alive(s)) continue;
                 const int owner = tc.pol.kill_slot(s);
+                if (expert_record)
+                    expert_record->movement({"gpu0", "kv", "loan", tc.slot_bytes, -1,
+                                             record_class_base + c, s,
+                                             owner < 0 ? -1 : tc.keys[(size_t)owner], 0});
                 if (owner < 0) continue;
                 const int out_g = tc.keys[(size_t)owner];
                 const auto& om = host_meta[(size_t)out_g];
@@ -2806,7 +2875,12 @@ struct InkHybridEngine {
         const uint64_t bytes = tier_vmm->mapped_bytes();
         for (auto& tc : tclass)
             for (int s = 0; s < tc.n_slots; ++s)
-                if (!tc.pol.slot_alive(s) && (uint64_t)tc.pool_off + (uint64_t)(s + 1) * tc.slot_bytes <= bytes) tc.pol.revive_slot(s);
+                if (!tc.pol.slot_alive(s) && (uint64_t)tc.pool_off + (uint64_t)(s + 1) * tc.slot_bytes <= bytes) {
+                    tc.pol.revive_slot(s);
+                    if (expert_record)
+                        expert_record->movement({"kv", "gpu0", "regrow", tc.slot_bytes, -1,
+                                                 record_class_base + int(&tc - tclass.data()), s, -1, 1});
+                }
         return got;
     }
     uint64_t tier_demoted_total = 0;
@@ -2819,6 +2893,7 @@ struct InkHybridEngine {
 
     // One round: usage -> policy -> swaps (all enqueued on `st`, after whatever the decode stream still has to do).
     void tier_round(uint8_t* d_sec4, InkExpertDev* const d_experts[24], cudaStream_t st) {
+        if (expert_record) expert_record->policy_round();
         const size_t nk = (size_t)n_layers * n_experts;
         for (size_t k = 0; k < nk; ++k) {
             const float d = (h_cnt_snap[k] - last_snap[k]) + h_use_batch[k];
@@ -2848,6 +2923,7 @@ struct InkHybridEngine {
                     tier_flip(&d_experts[out_g / n_experts][out_g % n_experts], dem, st);
                     key_to_slot[(size_t)out_g] = -1;
                 }
+                const auto submitted = expert_record ? expert_record->transfer_submit() : 0;
                 INK_CK(cudaMemcpyAsync(dst, im.body, im.body_bytes, cudaMemcpyHostToDevice, st));
                 InkExpertDev pro{};
                 pro.body_off = (uint64_t)((intptr_t)dst - (intptr_t)d_sec4);
@@ -2856,6 +2932,12 @@ struct InkHybridEngine {
                 pro.dn_code = im.dn_code;
                 pro.tier = 0;
                 tier_flip(&d_experts[in_g / n_experts][in_g % n_experts], pro, st);
+                if (expert_record) {
+                    er::Movement move{"ram", "gpu0", "promotion", im.body_bytes, in_g,
+                                      record_class_base + int(&tc - tclass.data()), s.slot, out_g, -1, -1, -1, true};
+                    move.submitted_ns = submitted;
+                    expert_record->movement(move, st);
+                }
                 key_to_slot[(size_t)in_g] = s.slot;
                 ++swaps;
             }
@@ -2873,6 +2955,7 @@ struct InkHybridEngine {
         if (probing) return;
         trace_flush(false);
         if (!active) return;
+        if (expert_record) expert_record->policy_step(rows);
         if (!tier_on) {
             if (rows == 1) step_promote(d_sec4, d_experts, st);
             return;
@@ -3005,7 +3088,7 @@ inline void launch_ink_moe_hybrid(
     int M,
     InkMoeWorkspace& ws,
     float route_scale = kInkRouteScale,
-    bool force_exact_dec = false) {
+    bool force_exact_dec = false, InkRouteSink sink = {}, int visit = -1) {
     // 1. Exact Top-8 / 128 sigmoid router
     if (M <= 16) {
         if (M == 1)      k_ink_router_gemv_smallM<1><<<kInkExperts, 256, 0, st>>>(x_f32, gate_w, ws.r_logits, M);
@@ -3021,7 +3104,8 @@ inline void launch_ink_moe_hybrid(
             ink_has_int8_tc() ? CUBLAS_COMPUTE_32F_FAST_TF32 : CUBLAS_COMPUTE_32F,
             CUBLAS_GEMM_DEFAULT_TENSOR_OP));
     }
-    k_ink_router_select_topk8<<<M, 32, 0, st>>>(ws.r_logits, gate_b, ws.topk_idx, ws.topk_w, route_scale, M, ink_tail_args_now(ws.y_pair, experts));   // opt-in tail skip: a dropped slot has id < 0
+    launch_recorded_topk(st, ws.r_logits, gate_b, ws.topk_idx, ws.topk_w, route_scale, M,
+                         ink_tail_args_now(ws.y_pair, experts), sink);   // opt-in tail skip: a dropped slot has id < 0
     ink_heat_launch(st, ws.topk_idx, M);
 
     if (M == 1 && hyb.exact_mode && hyb.exact_graph) {
@@ -3113,6 +3197,7 @@ inline void launch_ink_moe_hybrid(
                 for (size_t i = split; i < host_list.size(); ++i) {
                     is_cpu[host_list[i]] = 1;
                     cpu_eids.push_back(host_list[i]);
+                    if (sink.out) hyb.expert_record->cpu(visit, host_list[i]);
                 }
                 host_list.resize(split);
                 for (int p = 0; p < M * kInkTopK; ++p) {
@@ -3209,13 +3294,16 @@ inline void launch_ink_moe_hybrid(
             // Pre-issue NVMe demand reads for all cold_ssd experts in this chunk in parallel!
             std::vector<const uint8_t*> ptrs(ch.eids.size(), nullptr);
             std::vector<int> cslots(ch.eids.size(), -1);
+            std::vector<ink2::InkColdStore::DemandObservation> cold_observations;
+            if (sink.out && hyb.cold_store) cold_observations.resize(ch.eids.size());
             for (size_t i = 0; i < ch.eids.size(); ++i) {
                 const int key = ip * kInkExperts + ch.eids[i];
                 const auto& hm = hyb.host_meta[key];
                 if (hm.body) {
                     ptrs[i] = hm.body;
                 } else if (hm.cold_ssd && hyb.cold_store) {
-                    ptrs[i] = hyb.cold_store->demand_begin(key, ip, pf_gen, cslots[i]);
+                    ptrs[i] = hyb.cold_store->demand_begin(key, ip, pf_gen, cslots[i],
+                        cold_observations.empty() ? nullptr : &cold_observations[i]);
                     if (cslots[i] >= 0) buf_cold_slots[buf].push_back(cslots[i]);
                 }
             }
@@ -3228,10 +3316,13 @@ inline void launch_ink_moe_hybrid(
                     ok_io = hyb.cold_store->wait_gate_up(cslots[i]) && hyb.cold_store->wait_down(cslots[i]);
                 }
                 if (!ptrs[i] || !ok_io) {
+                    if (sink.out) hyb.expert_record->incomplete();
                     std::fprintf(stderr, "[inkling-cuda] WARN cold_store expert key=%d ptr=%p ok_io=%d slot=%d\n",
                                  ip * kInkExperts + e, (const void*)ptrs[i], (int)ok_io, cslots[i]);
                     continue;
                 }
+                if (!cold_observations.empty() && cslots[i] >= 0)
+                    hyb.record_cold_demand(key, cslots[i], visit, cold_observations[i]);
                 const uint8_t* pinned = nullptr;
                 size_t offset = ch.offs[i];
                 if (use_hot_cache) {
@@ -3254,12 +3345,26 @@ inline void launch_ink_moe_hybrid(
                 if (use_bounce && !pinned) {
                     std::memcpy(hyb.h_pf_bounce[buf] + offset, ptrs[i], hm.body_bytes);
                 } else {
+                    const auto submitted = sink.out ? hyb.expert_record->transfer_submit() : 0;
                     INK_CK(cudaMemcpyAsync(hyb.d_pf_stage[buf] + offset, pinned ? pinned : ptrs[i], hm.body_bytes, cudaMemcpyHostToDevice, hyb.pf_dma_st));
+                    if (sink.out) {
+                        er::Movement move{cslots[i] >= 0 ? "cold" : "ram", "gpu0-scratch",
+                                                "staging", hm.body_bytes, key, -1, -1, -1, -1, visit};
+                        move.submitted_ns = submitted;
+                        hyb.expert_record->movement(move, hyb.pf_dma_st);
+                    }
                 }
             }
             const size_t bounce_bytes = use_hot_cache ? packed_bytes : ch.total_bytes;
             if (use_bounce && bounce_bytes > 0) {
+                const auto submitted = sink.out ? hyb.expert_record->transfer_submit() : 0;
                 INK_CK(cudaMemcpyAsync(hyb.d_pf_stage[buf], hyb.h_pf_bounce[buf], bounce_bytes, cudaMemcpyHostToDevice, hyb.pf_dma_st));
+                if (sink.out) {
+                    er::Movement move{"ram-bounce", "gpu0-scratch", "staging", bounce_bytes,
+                                            -1, -1, -1, -1, -1, visit};
+                    move.submitted_ns = submitted;
+                    hyb.expert_record->movement(move, hyb.pf_dma_st);
+                }
             }
             INK_CK(cudaMemcpyAsync(hyb.d_pf_exp_tmp[buf], h_exp, (size_t)kInkExperts * sizeof(InkExpertDev), cudaMemcpyHostToDevice, hyb.pf_dma_st));
             INK_CK(cudaEventRecord(hyb.pf_ev_dma[buf], hyb.pf_dma_st));

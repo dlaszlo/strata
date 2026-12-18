@@ -3,7 +3,7 @@
 // serve (terminal/serve/server.py StrataEngine) starts the engine as `strata-hy4 --serve <args>` with text pipes and talks to it in lines; tokenizer, chat template, tool-call
 // parsing and the HTTP APIs stay in Python. The protocol is written down in phaseA-tests/hy4/HY4-INTEGRATION-DESIGN.md section 1:
 //
-//   stdout, at start:        INFO engine=... arch=hy4flash ...   then exactly one   READY <max_context> stop hold
+//   stdout, at start:        INFO engine=... arch=hy4flash ...   then exactly one   READY <max_context> stop hold rid
 //   stdin, per request:      GEN <max_new> [temperature=F top_p=F top_k=N min_p=F penalty_repeat=F penalty_freq=F penalty_present=F penalty_last_n=N seed=N] id,id,...
 //   stdout, per request:     [RESUME n]  PP <read> <total> <ms> <tok/s> (per prefill chunk)  T <id> (per token)  DONE <generated> <prompt_tokens> <prompt_ms> <decode_ms> <finish>
 //   stdin, any time:         STOP (end the running request at the next token / chunk boundary: DONE ... cancel)   QUIT (or EOF: free the GPU and exit)
@@ -130,6 +130,7 @@ public:
 // ---- parsing a GEN line ---------------------------------------------------------------------------------------------------------------------------------------
 struct GenReq {
     int max_new = 0;
+    std::string rid;
     SampleOpts s;
     std::vector<int32_t> ids;
     bool prefill_only = false;
@@ -166,6 +167,14 @@ inline bool parse_gen(const std::string& line, GenReq& r, std::string& err) {
             return false;
         }
         std::string key = w[k].substr(0, eq), val = w[k].substr(eq + 1);
+        if (key == "rid") {
+            if (!r.rid.empty() || !er::valid_request_id(val)) {
+                err = "malformed or duplicate rid";
+                return false;
+            }
+            r.rid = std::move(val);
+            continue;
+        }
         double d = atof(val.c_str());
         if (key == "temperature") r.s.temperature = (float)d;
         else if (key == "top_p") r.s.top_p = (float)d;
@@ -446,7 +455,11 @@ inline int hy4_serve_main(const ServeOpts& o) {
             proto("INFO cuda_compile_version=%d cuda_runtime_version=%d", CUDART_VERSION, runtime_version);
 #endif
     }
-    proto("READY %d stop hold", max_ctx);
+    if (!r.trace_init(o.model, err)) {
+        proto("ERR %s", err.c_str());
+        return 1;
+    }
+    proto("READY %d stop hold rid", max_ctx);
 
     LineInput in;
     in.start();
@@ -597,6 +610,7 @@ inline int hy4_serve_main(const ServeOpts& o) {
         skd::measured_cublas_prefill_calls = 0;
         skd::measured_cublas_captures = 0;
 #endif
+        if (r.expert_trace) r.trace_request(q.rid.empty() ? "local" : q.rid.c_str(), T0);
         // HY4_LAYER_SPAN=N: two or more full chunks ahead are read as one span, one layer at a time (Runner::forward_span); it fetches their Engram rows itself
         auto span_next = [&](int at) { return r.span_max >= 2 && (T0 - at) / r.Tc >= 2 && r.span_ok(r.Tc); };
         const uint64_t span_n0 = r.span_n, span_c0 = r.span_chunks, span_a0 = r.span_area_bytes, span_ae0 = r.span_area_experts;
@@ -676,10 +690,12 @@ inline int hy4_serve_main(const ServeOpts& o) {
             continue;
         }
         const double prompt_ms = (now_s() - t0) * 1000.0;
+        if (r.expert_trace) r.trace_finish_prompt(done - start);
         int made = 0;
         const char* finish = "length";
         const double t1 = now_s();
         if (cancelled) {
+            if (r.expert_trace) r.trace_end_request(0);
             proto("DONE 0 %d %.1f 0.0 cancel", T0, prompt_ms);
             const int discarded = r.drain_engram();
             if (cc_test) fprintf(stderr, "[convcache-test] STOP drained %d pending Engram slot(s)\n", discarded);
@@ -778,6 +794,7 @@ inline int hy4_serve_main(const ServeOpts& o) {
             drop_conversation();
             continue;
         }
+        if (r.expert_trace) r.trace_end_request(made);
         if (nonfinite) finish = "nonfinite";
         if (!reuse || has_images) fwd = 0;
         r.drain_engram();

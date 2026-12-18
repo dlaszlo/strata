@@ -192,6 +192,8 @@ bool RemoteExpertOpt::adapt(const std::vector<float>& usage, const std::vector<i
         if (!check(cudaStreamSynchronize(r.stream_), err)) return false;
         for (const auto& s : swaps) {
             r.cache_.replace(s.layer, s.out, s.in);
+            if (r.cache_.trace_pool() >= 0)
+                r.cache_.trace_replacement(s.layer, s.out, s.in, lay.blob_bytes(s.layer));
             const size_t base = (size_t) s.layer * r.n_expert_;
             resident[base + s.out] = 0;
             resident[base + s.in] = 1;

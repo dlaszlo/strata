@@ -84,6 +84,8 @@ public:
     void revive_slot(int s) {
         if (s >= 0 && s < (int)owner_.size()) alive_[(size_t)s] = 1;
     }
+    const InkExpertPolicyCfg& config() const { return cfg_; }
+    const std::vector<float>& usage() const { return use_; }
     bool slot_alive(int s) const { return s >= 0 && s < (int)alive_.size() && alive_[(size_t)s]; }
     int n_alive_slots() const {
         int n = 0;

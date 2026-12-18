@@ -39,6 +39,7 @@
 #include "strata/qwen35/context_fit.hpp"
 #include "strata/qwen35/engine.hpp"
 #include "strata/qwen35/sampling.hpp"
+#include "strata/qwen35/speculation.hpp"
 #include "strata/qwen35/expert_info.hpp"
 #include "strata/qwen35/hybrid_fit.hpp"
 #include "q36_kernels.cuh"
@@ -89,6 +90,14 @@ namespace FQ = strata::prefill::fused_q36;      // the fused kernels for Qwen3.6
             std::exit(1);                                                                                              \
         }                                                                                                              \
     } while (0)
+
+}  // namespace
+
+#include "q36_expert_record.cuh"
+
+namespace {
+namespace ER = strata::expert_record;
+namespace ET = strata::qwen35::expert_trace;
 
 using Clock = std::chrono::steady_clock;
 double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
@@ -1834,6 +1843,93 @@ struct ImgKey {
 
 struct Engine {
     const Model* m = nullptr;
+    std::unique_ptr<ET::Recorder> expert_record;
+
+    ~Engine() {
+        if (expert_record) {
+            expert_record->close(expert_work());
+            expert_record.reset();
+        }
+    }
+
+    ET::Work expert_work() const {
+        using W = ET::Work;
+        W work;
+        work[W::hybrid_card] = hy_gpu;
+        work[W::cpu] = hy_cpu;
+        work[W::peer] = peer.entries;
+        work[W::peer_launches] = peer.launches;
+        work[W::tier_hits] = tier_hits;
+        work[W::tier_misses] = tier_misses;
+        work[W::tier_in] = tier_in;
+        work[W::tier_out] = tier_out;
+        work[W::tier_blob] = tier_blob;
+        work[W::primary_swaps] = hy_swaps;
+        work[W::peer_swaps] = peer.swaps;
+        work[W::peer_swap_bytes] = peer.swap_bytes;
+        work[W::prompt_layers] = prompt_chunks;
+        work[W::peer_prompt_refusals] = peer_prompt_refusals;
+        work[W::check_rows] = chk_rows;
+        work[W::check_bad] = chk_bad;
+        work[W::offered] = spec_offered;
+        work[W::accepted] = spec_accepted;
+        work[W::rejected] = spec_offered - spec_accepted;
+        work[W::cpu_skips] = hy_cpu_skips;
+        work[W::cpu_shadow] = hy_cpu_shadow;
+        work[W::stage_card_copies] = stage_card_copies;
+        work[W::stage_ram_copies] = stage_ram_copies;
+        work[W::stage_card_bytes] = stage_card_bytes;
+        work[W::stage_ram_bytes] = stage_ram_bytes;
+        work[W::merge_bytes] = hy_merge_bytes;
+        work[W::peer_activation_download_bytes] = tier_activation_download_bytes;
+        return work;
+    }
+
+    void open_expert_record(FILE* file, bool detailed) {
+        int primary_device = 0;
+        CK(cudaGetDevice(&primary_device));
+        const int ne = int(m->g.n_expert), main = int(m->layers.size()), layers = main + m->has_mtp;
+        std::vector<size_t> bytes;
+        std::vector<ER::Pool> pools;
+        const std::string primary = "gpu" + std::to_string(primary_device);
+        const std::string remote = "gpu" + std::to_string(peer.device);
+        auto add_pool = [&](int li, const std::string& tier, const char* role, const Layer& L,
+                            int n, const std::vector<int>* owners) {
+            // Reserve pool indices even for empty layers, so slot changes can
+            // name their physical pool without a lookup on the hot path.
+            ER::Pool pool(tier + ".layer" + std::to_string(li), tier, role, L.stride);
+            pool.layer = li;
+            for (int i = 0; i < n; ++i) pool.owners.push_back(li * ne + (owners ? (*owners)[i] : i));
+            pools.push_back(std::move(pool));
+        };
+        for (int li = 0; li < layers; ++li) {
+            const Layer& L = layer_at(li);
+            bytes.insert(bytes.end(), ne, L.L.bytes);
+            const bool hybrid = lhy(li);
+            add_pool(li, primary, "primary", L, hybrid ? L.n_slots : ne, hybrid ? &hy[li].exp_in_slot : nullptr);
+        }
+        if (peer.arena != nullptr) {
+            for (int li = 0; li < main; ++li) {
+                const auto& owners = peer.exp_in_slot[li];
+                add_pool(li, remote, "peer", layer_at(li), int(owners.size()), &owners);
+            }
+        }
+        for (int li = 0; li < layers; ++li)
+            if (lhy(li)) add_pool(li, "ram", "backing", layer_at(li), ne, nullptr);
+
+        expert_record = std::make_unique<ET::Recorder>(file, detailed, ne, int(m->top_k), int(m->g.n_embd), tmax, layers,
+                                                       m->has_mtp ? main : -1, primary_device,
+                                                       peer.comp ? peer.device : -1, native_path.c_str(),
+                                                       std::move(bytes), std::move(pools));
+    }
+
+    void expert_forward(int n, int64_t p, ER::Phase phase) {
+        expert_record->begin_forward(n, phase == ER::draft, expert_work(), st, [&](int r) {
+            return ER::Row{cur, int(p + r), phase == ER::verify ? r : -1, phase,
+                           phase == ER::verify ? r - 1 : -1};
+        });
+    }
+
     cudaStream_t st = nullptr;
     int ctx = 32768, tmax = 512;
     int kv_mode = KV_FP32;   // --kv: the K / V caches' width (fp32 default; fp16 / int8 / fp4 buy context)
@@ -2097,6 +2193,11 @@ struct Engine {
     std::vector<int> stream_seq;   // the state indices a streamed forward visits, in order
     int stream_pos = 0;
     long long hy_cpu = 0, hy_gpu = 0, hy_swaps = 0;   // entries computed on the CPU / GPU, slot replacements
+    uint64_t hy_cpu_skips = 0, hy_cpu_shadow = 0;
+    uint64_t stage_card_copies = 0, stage_ram_copies = 0;
+    uint64_t stage_card_bytes = 0, stage_ram_bytes = 0;
+    uint64_t hy_merge_bytes = 0;
+    uint64_t spec_offered = 0, spec_accepted = 0;
     double hy_cpu_ms = 0;
     // ---- S7: the tier, measured.  Flag off, every counter stays zero and nothing is printed.  A "hit" is a batch
     // entry whose expert card 1 held (its row is computed there); a "miss" is an entry card 1 held no expert for, so
@@ -2104,6 +2205,7 @@ struct Engine {
     long long tier_hits = 0, tier_misses = 0;
     unsigned long long tier_blob = 0;               // expert-blob bytes card 1 read out of its own VRAM for those rows
     unsigned long long tier_in = 0, tier_out = 0;   // PCIe: the activation image and tables up / the rows back
+    uint64_t tier_activation_download_bytes = 0;
     double tier_wait_ms = 0, tier_launch_ms = 0;     // host time blocked on card 1's event / spent issuing its work
     struct TierSnap {
         long long hits, misses;
@@ -3216,6 +3318,7 @@ struct Engine {
             K::native_router_topk(logits_r, ids, ewts, (int) g.n_expert, Kp, T, st);
         const int64_t n_ent = (int64_t) T * Kp;
         const int32_t* prow = nullptr;
+        if (expert_record && !hy_rows) expert_record->device_routes(int(li), T, ids, st);
         if (hy_rows) {
             moe_hybrid_gpu(L, li, T);
         } else if (T > kGemmT && use_pf) {
@@ -3261,6 +3364,7 @@ struct Engine {
                 maxr = hpin[10];
             }
             const uint8_t* wbase = lhy(li) ? stream_take((int) li) : L.blobs;
+            if (expert_record) expert_record->path(int(li), lhy(li) ? ET::Path::streamed : ET::Path::prompt);
             if (fz) {
                 // the layer's input to int8 once per token, the rows of each expert grouped on the device (no host wait),
                 // then per batch of experts gate/up + SwiGLU + H to int8 + down into the entries' rows (f_slot)
@@ -3434,12 +3538,18 @@ struct Engine {
         // of consecutive experts from the same source in one copy each.  STRATA_Q36_STREAM_ALL=1: the whole layer from
         // host memory (the first version: PCIe-bound)
         static const bool all = std::getenv("STRATA_Q36_STREAM_ALL") != nullptr;
+        static const bool mixed = std::getenv("STRATA_Q36_STREAM_MIXED") != nullptr;
         const int ne = (int) m->g.n_expert;
         const Hy& H = hy[(size_t) stream_seq[(size_t) i]];
         // fewer than half the experts resident (a 12 GB card): the one whole-layer copy is faster than many small ones
         // (RTX 3060, UD-Q4_K_XL at 37 of 256: pp2048 1970 whole vs 1540 in runs)
-        if (all || 2 * L.n_slots < ne) {
-            CK(cudaMemcpyAsync(stage[b], L.hblobs, L.stride * (size_t) ne, cudaMemcpyHostToDevice, cst));
+        // STRATA_Q36_STREAM_MIXED=1 exercises both sources even with a smaller resident set.
+        if (all || (!mixed && 2 * L.n_slots < ne)) {
+            const size_t n = L.stride * size_t(ne);
+            if (expert_record) expert_stage_copy(stream_seq[i], 0, ne, n, false);
+            CK(cudaMemcpyAsync(stage[b], L.hblobs, n, cudaMemcpyHostToDevice, cst));
+            ++stage_ram_copies;
+            stage_ram_bytes += n;
         } else {
             for (int x = 0; x < ne;) {
                 const bool dev = H.slot_of[(size_t) x] >= 0;
@@ -3449,17 +3559,32 @@ struct Engine {
                 else
                     while (y < ne && H.slot_of[(size_t) y] < 0) ++y;
                 const size_t n = (size_t) (y - x) * L.stride;
-                if (dev)
+                if (expert_record) expert_stage_copy(stream_seq[i], x, y - x, n, dev);
+                if (dev) {
                     CK(cudaMemcpyAsync(stage[b] + (size_t) x * L.stride, L.blobs + (size_t) H.slot_of[(size_t) x] * L.stride,
                                        n, cudaMemcpyDeviceToDevice, cst));
-                else
+                    ++stage_card_copies;
+                    stage_card_bytes += n;
+                } else {
                     CK(cudaMemcpyAsync(stage[b] + (size_t) x * L.stride, L.hblobs + (size_t) x * L.stride, n,
                                        cudaMemcpyHostToDevice, cst));
+                    ++stage_ram_copies;
+                    stage_ram_bytes += n;
+                }
                 x = y;
             }
         }
         CK(cudaEventRecord(ev_copy[b], cst));
     }
+    void expert_stage_copy(int layer, int first, int count, size_t bytes, bool card) {
+        ER::Movement move{card ? "card" : "ram", "card", card ? "q36-stage-card" : "q36-stage-ram",
+                          bytes, layer * int(m->g.n_expert) + first};
+        move.visit = layer;
+        move.body_count = count;
+        move.submission_lower_bound = true;
+        expert_record->movement(move);
+    }
+
     const uint8_t* stream_take(int li) {
         if (stream_pos >= (int) stream_seq.size() || stream_seq[(size_t) stream_pos] != li) {
             std::fprintf(stderr, "strata-q36: the expert stream is out of step (layer %d)\n", li);
@@ -3502,6 +3627,7 @@ struct Engine {
         // path (card 0, every expert staged once); the tier's tables are sized for a batch of hybrid_t rows and its work
         // would be a second copy of the same rows.  The check is here so a future caller cannot hand it one.
         if (T > hybrid_t) {
+            if (expert_record) expert_record->movement({"peer", "ram", "q36-peer-refusal"});
             if (peer_prompt_refusals++ == 0)
                 std::fprintf(stderr, "strata-q36: a prompt chunk (%d rows, layer %zu) was offered to the tier on CUDA%d: "
                              "kept on card 0 (the tier serves decode only)\n", T, li, P.device);
@@ -3517,6 +3643,7 @@ struct Engine {
         if (L.L.had_block != 0 || L.L.gu_nib) return 0;
         const std::vector<int>& slot0 = hy[li].slot_of;
         static const bool vs_c0 = std::getenv("STRATA_Q36_PEER_VS_C0") != nullptr;   // the check: card 0's own experts
+        if (expert_record) expert_record->peer_plan(int(li), vs_c0, cpu_chk != nullptr);
         const auto t_launch = Clock::now();   // S7: the host's own share of a launch (grouping, copies, kernels)
         h_kind.resize((size_t) n_ent);
         std::vector<int>& ent = peer_ent;
@@ -3577,6 +3704,7 @@ struct Engine {
             if (!P.xq_peer_copy) {   // these cards cannot copy to each other: the image goes through the host
                 CK(cudaSetDevice(prev));
                 CK(cudaMemcpyAsync(P.xq_stage, xq, xb, cudaMemcpyDeviceToHost, st));
+                tier_activation_download_bytes += xb;
                 CK(cudaStreamSynchronize(st));
                 CK(cudaSetDevice(P.device));
                 CK(cudaMemcpyAsync(P.xq, P.xq_stage, xb, cudaMemcpyHostToDevice, P.comp));
@@ -3589,6 +3717,13 @@ struct Engine {
                                  (const int32_t*) ((uint8_t*) P.tab + P.off_et), std::min<int64_t>(n_peer, ne),
                                  n_peer, P.xq, P.escr, cpu_out, P.comp);
         CK(cudaEventRecord(P.ev_done, P.comp));
+        if (expert_record) {
+            expert_record->movement({"ram", "peer", "q36-peer-input", P.off_et + 4ull * n_peer + 8ull * ng});
+            expert_record->movement({P.xq_peer_copy ? "card" : "ram", "peer", "q36-peer-input", P.xq_bytes * size_t(T)});
+            if (!P.xq_peer_copy)
+                expert_record->movement({"card", "ram", "q36-peer-activation-download", P.xq_bytes * size_t(T)});
+            expert_record->movement({"peer", "ram", "q36-peer-output", size_t(n_peer) * g.n_embd * 4});
+        }
         CK(cudaSetDevice(prev));
         P.entries += n_peer;
         ++P.launches;
@@ -3618,6 +3753,7 @@ struct Engine {
         const auto t0 = Clock::now();
         // --peer-device (S3): the second card's share of this layer, launched before the pool so the two run side by
         // side; ev_xq is card 0's promise that xq holds this layer's image.
+        if (expert_record) expert_record->path(int(li), ET::Path::hybrid);
         const bool peer_on = peer.comp != nullptr && li < m->layers.size();
         if (peer_on) CK(cudaEventRecord(peer.ev_xq, st));
         const int n_peer = peer_on ? peer_share(li, T) : 0;
@@ -3636,10 +3772,18 @@ struct Engine {
             if (!defer) H.score[(size_t) x] += 1.0;
             // Only read h_kind when peer_share populated it (n_peer > 0); otherwise fall back cleanly to card-0/CPU split.
             const int8_t k = n_peer > 0 ? h_kind[(size_t) e] : (int8_t) (H.slot_of[(size_t) x] < 0 ? 1 : 0);
+            if (expert_record) expert_record->hybrid_pick(int(li), e, x, k);
             h_miss[e] = k != 0;
             if (k == 0) continue;
-            if (k == 2 && cpu_chk == nullptr) continue;   // the second card computes this entry's row
-            if (k != 2) ++n_cpu;
+            if (k == 2) {
+                if (cpu_chk == nullptr) {
+                    ++hy_cpu_skips;   // the second card computes this entry's row
+                    continue;
+                }
+                ++hy_cpu_shadow;
+            } else {
+                ++n_cpu;
+            }
             const int t = e / Kp;
             if (!quantized[(size_t) t]) {
                 C::native_quant_act(H.fmt, h_h + (size_t) t * N, acts + (size_t) t * C::kNativeActBytes);
@@ -3670,6 +3814,9 @@ struct Engine {
         CK(cudaMemcpyAsync(ecpu, cpu_out, (size_t) n_ent * N * 4, cudaMemcpyHostToDevice, st));
         CK(cudaMemcpyAsync(d_miss, h_miss, (size_t) n_ent * 4, cudaMemcpyHostToDevice, st));
         k_merge_cpu<<<n_ent, kThreads, 0, st>>>(eparts, ecpu, d_miss, N);
+        const size_t merge_bytes = size_t(n_ent) * (size_t(N) + 1) * sizeof(float);
+        hy_merge_bytes += merge_bytes;
+        if (expert_record) expert_record->movement({"ram", "card", "q36-merge-upload", merge_bytes});
         if (n_peer > 0 && cpu_chk != nullptr) {
             static const bool vs_c0 = std::getenv("STRATA_Q36_PEER_VS_C0") != nullptr;
             CK(cudaEventSynchronize(peer.ev_done));
@@ -3702,6 +3849,14 @@ struct Engine {
             }
             chk_rows += n_cmp;
             chk_bad += bad;
+            if (expert_record) {
+                ER::Movement check{"peer", "ram", "q36-peer-check"};
+                check.units = n_cmp;
+                expert_record->movement(check);
+                check.reason = "q36-peer-check-bad";
+                check.units = bad;
+                expert_record->movement(check);
+            }
             static int shown = 0;
             if (bad != 0 || shown < 8) {
                 std::fprintf(stderr, "strata-q36: peer rows L%zu: %d entries%s, %d differ (max %.3g); total %lld of %lld "
@@ -3751,12 +3906,24 @@ struct Engine {
             std::fprintf(stderr, "strata-q36: cannot rename %s\n", tmp.c_str());
     }
 
-    void rebalance(int max_swaps) {
+    void expert_replacement(int li, int slot, int incoming, int outgoing, size_t bytes, bool remote) {
+        const int ne = int(m->g.n_expert);
+        const int pool = remote ? int(m->layers.size()) + m->has_mtp + li : li;
+        ER::Movement move{"ram", remote ? "peer" : "card", remote ? "q36-peer-swap" : "q36-primary-swap",
+                          bytes, li * ne + incoming, pool, slot, li * ne + outgoing};
+        move.visit = li;
+        move.pending = remote;
+        move.submission_lower_bound = true;
+        expert_record->movement(move);
+    }
+
+    void rebalance(int max_swaps, int owner = -1) {
         static const bool off = std::getenv("STRATA_Q36_FIXED_SLOTS") != nullptr;   // the slots as placed (tests)
         if (!m->hybrid || off || warming) return;
         const int64_t ne = m->g.n_expert;
         int left = max_swaps;
         dump_expert_profile();
+        if (expert_record) expert_record->begin_replacement(owner < 0 ? cur : owner, expert_work());
         for (size_t li = 0; li < hy.size() && left > 0; ++li) {
             Hy& H = hy[li];
             const Layer& L = layer_at((int) li);
@@ -3788,6 +3955,7 @@ struct Engine {
                     H.slot_of[(size_t) y] = -1;
                     H.slot_of[(size_t) x] = s;
                     H.exp_in_slot[(size_t) s] = x;
+                    if (expert_record) expert_replacement(int(li), s, x, y, L.L.bytes, false);
                     CK(cudaMemcpyAsync(L.blobs + (size_t) s * L.stride, L.hblobs + (size_t) x * L.stride, L.L.bytes,
                                        cudaMemcpyHostToDevice, st));
                     --left;
@@ -3802,6 +3970,7 @@ struct Engine {
             for (double& v : H.score) v *= 0.5;
         }
         CK(cudaStreamSynchronize(st));   // slot_of's host copy is pageable: the upload is done before it changes
+        if (expert_record) expert_record->end_replacement(expert_work());
     }
 
     /// S6 --peer-device: the tier follows the conversation the way card 0's slots do.  Same ledger, no new accounting:
@@ -3835,6 +4004,7 @@ struct Engine {
         int prev = 0;
         if (cudaGetDevice(&prev) != cudaSuccess) { (void) cudaGetLastError(); prev = 0; }
         if (cudaSetDevice(P.device) != cudaSuccess) { (void) cudaGetLastError(); return; }
+        if (expert_record) expert_record->begin_replacement(cur, expert_work());
         int swaps = 0;
         int layers_touched = 0;
         for (size_t li = 0; li < m->layers.size(); ++li) {
@@ -3874,6 +4044,7 @@ struct Engine {
                 so[(size_t) y] = -1;
                 so[(size_t) x] = s;
                 es[(size_t) s] = x;
+                if (expert_record) expert_replacement(int(li), s, x, y, L.L.bytes, true);
                 CK(cudaMemcpyAsync(P.arena + P.off[li] + (size_t) s * P.stride[li],
                                    L.hblobs + (size_t) x * L.stride, L.L.bytes, cudaMemcpyHostToDevice, P.comp));
                 budget -= (long long) L.L.bytes;
@@ -3888,6 +4059,7 @@ struct Engine {
             if (mine > 0) ++layers_touched;
             if (budget <= 0) break;
         }
+        if (expert_record) expert_record->end_replacement(expert_work(), P.comp);
         CK(cudaSetDevice(prev));
         if (swaps > 0) {
             const long long n = tier_hits + tier_misses;
@@ -3996,7 +4168,7 @@ struct Engine {
     /// token's logits stay in `logits` (its greedy pick in `pick`), hlast its normed hidden.  With the MTP block the
     /// prompt also runs through it (its K / V for every position: row q reads h_{q-1} and token q).  on_chunk(done) runs
     /// after every chunk; false ends the read there (a cancelled request): the tokens processed are returned.
-    template <class F> int64_t process(const int32_t* toks, int64_t n, F on_chunk_) {
+    template <class F> int64_t process(const int32_t* toks, int64_t n, F on_chunk_, ER::Phase phase = ER::prompt) {
         const int N = (int) m->g.n_embd;
         auto on_chunk = [&](int64_t done) -> bool {   // a callback returning void never cancels
             if constexpr (std::is_void_v<decltype(on_chunk_(done))>) {
@@ -4014,9 +4186,11 @@ struct Engine {
             CK(cudaMemcpyAsync(pos0, hpin + 1, 4, cudaMemcpyHostToDevice, st));
             chunk_pictures(pos, 1);
             rows_deferred = true;
+            if (expert_record && !warming) expert_forward(1, pos, phase);
             // a prompt cell of a picture request (its rotary position is in the table, its row a picture's) runs eagerly
             if (mtab_now || map_on) forward(1, pos, 1, false, false);
             else graph_run(gs().g1, [&] { forward(1, pos, 1, use_graph, false); });
+            if (expert_record && !warming) expert_record->end_forward(expert_work(), st);
             mtab_now = nullptr;
             map_on = false;
             rows_deferred = false;
@@ -4034,7 +4208,9 @@ struct Engine {
             CK(cudaMemcpyAsync(tok, toks + i, (size_t) T * 4, cudaMemcpyHostToDevice, st));
             CK(cudaMemcpyAsync(pos0, hpin + 1, 4, cudaMemcpyHostToDevice, st));
             chunk_pictures(pos, T);
+            if (expert_record && !warming) expert_forward(T, pos, phase);
             forward(T, pos, i + T == n ? 1 : 0, false, false);
+            if (expert_record && !warming) expert_record->end_forward(expert_work(), st);
             if (m->has_mtp && mtp_d > 0) {
                 // seeds: h_{q-1} for each row q: hlast, then this chunk's rows 0 .. T - 2 (in `y`, free here)
                 CK(cudaMemcpyAsync(mtp_seed(), hlast, (size_t) N * 4, cudaMemcpyDeviceToDevice, st));
@@ -4042,7 +4218,9 @@ struct Engine {
                     CK(cudaMemcpyAsync(mtp_seed() + N, hmain, (size_t) (T - 1) * N * 4, cudaMemcpyDeviceToDevice, st));
                 CK(cudaMemcpyAsync(tok_m, toks + i, (size_t) T * 4, cudaMemcpyHostToDevice, st));
                 CK(cudaMemcpyAsync(pos0_m, hpin + 1, 4, cudaMemcpyHostToDevice, st));
+                if (expert_record && !warming) expert_forward(T, pos, ER::draft);
                 forward_mtp(T, pos, mtp_seed(), false, false);
+                if (expert_record && !warming) expert_record->end_forward(expert_work(), st);
             }
             CK(cudaMemcpyAsync(hlast, hmain + (size_t) (T - 1) * N, (size_t) N * 4, cudaMemcpyDeviceToDevice, st));
             pos += T;
@@ -4108,7 +4286,18 @@ struct Engine {
         rows_mode = true;
         rows_G = G;
         rows_deferred = true;
+        if (expert_record) {
+            int group = 0;
+            expert_record->begin_forward(T, false, expert_work(), st, [&](int r) {
+                if (group + 1 < G && r == hrow[48 + group + 1]) ++group;
+                const bool spec = verify && gr[group].n > 1;
+                const int branch = spec ? r - hrow[48 + group] : -1;
+                return ER::Row{hrow[16 + r], hrow[8 + r], branch, spec ? ER::verify : ER::decode,
+                               spec ? branch - 1 : -1};
+            });
+        }
         run_graph_key((verify ? 1000 : 0) + G * 10 + (T - G), [&] { forward(T, pmax, T, use_graph, verify); });
+        if (expert_record) expert_record->end_forward(expert_work(), st);
         rows_deferred = false;
         rows_mode = false;
         CK(cudaMemcpyAsync(hrow + 32, pick, (size_t) T * 4, cudaMemcpyDeviceToHost, st));
@@ -4120,7 +4309,7 @@ struct Engine {
         rows_G_last = G;
         if (m->hybrid) {
             count_rows(T);
-            if (++win_count % kRebalanceEvery == 0) rebalance(8);
+            if (++win_count % kRebalanceEvery == 0) rebalance(8, gr[0].slot);
         }
     }
     /// One window for the next token of each of the rows' sessions (no proposals): the greedy picks in rows_pick.
@@ -4152,7 +4341,14 @@ struct Engine {
         });
         rows_mode = false;
         CK(cudaStreamSynchronize(st));
-        for (int i = 0; i < G; ++i) sess[(size_t) gr[i].slot].pos += keep[i];
+        for (int i = 0; i < G; ++i) {
+            sess[(size_t) gr[i].slot].pos += keep[i];
+            if (gr[i].n > 1) {
+                spec_offered += gr[i].n - 1;
+                spec_accepted += keep[i] - 1;
+                if (expert_record) expert_record->verdict(gr[i].slot, gr[i].n, keep[i]);
+            }
+        }
         pos = sess[(size_t) cur].pos;
     }
 
@@ -4190,6 +4386,9 @@ struct Engine {
         rows_mode = true;
         rows_G = T;
         rows_deferred = true;
+        if (expert_record) expert_record->begin_forward(T, true, expert_work(), st, [&](int r) {
+            return ER::Row{rows[r].slot, int(rows[r].cell), -1, ER::draft, -1};
+        });
         run_graph_key(3000 + T, [&] {
             K::iq_embed_rows(m->embd_type, m->embd, m->embd_row, tok_m, T, N, y, st);
             k_rms_ld<<<T, kThreads, 0, st>>>(y, N, m->mtp_enorm, mtp_cat, 2 * N, N, m->eps);                 // [e | ...]
@@ -4201,6 +4400,7 @@ struct Engine {
             k_argmax<<<dim3(kArgBlocks, T), kThreads, 0, st>>>(logits_mr, (int) g.n_vocab, pick_mr, amv, ami, false);
             k_argmax<<<dim3(1, T), kThreads, 0, st>>>(logits_mr, kArgBlocks, pick_mr, amv, ami, true);
         });
+        if (expert_record) expert_record->end_forward(expert_work(), st);
         rows_deferred = false;
         rows_mode = false;
         CK(cudaMemcpyAsync(hrow + 32, pick_mr, (size_t) T * 4, cudaMemcpyDeviceToHost, st));
@@ -4263,14 +4463,15 @@ struct Engine {
     /// One speculative step with D MTP drafts (greedy): `x` is the next token (decided, not processed); `fix` the
     /// tokens of the rows the block must redo first (the drafts the last window accepted, seeded by hmain rows
     /// 0 .. fix.size() - 1 of that window).  Drafts d1 .. dD, then the window [x, d1 .. dD] through the main model;
-    /// returns the accepted count a and writes the picks of rows 0 .. a (row a's pick is the token after them).
+    /// returns the drafts offered and accepted, and writes the picks of rows 0 .. a (row a's pick follows them).
     /// `cancel`: a stop asked for before the state moves keeps only x (the caller then emits no draft), so that a request
     /// stopped mid-answer leaves the state at the tokens it has shown: a conversation that continues from them (the server's
     /// hand-over of a stopped request to a batch slot) reuses it instead of reading them again.
-    int spec_step(int x_tok, const std::vector<int32_t>& fix, int D, std::vector<int32_t>& drafts, int32_t* picks,
-                  const std::atomic<bool>* cancel = nullptr) {
+    strata::qwen35::SpecStep spec_step(int x_tok, const std::vector<int32_t>& fix, int D,
+                                      std::vector<int32_t>& drafts, int32_t* picks,
+                                      const std::atomic<bool>* cancel = nullptr) {
         const int N = (int) m->g.n_embd;
-        if (main_hybrid) D = std::min<int>(D, (int) (kRebalanceEvery - pos % kRebalanceEvery) - 1);
+        D = strata::qwen35::spec_draft_limit(D, pos, main_hybrid ? kRebalanceEvery : 0);
         const int T0 = (int) fix.size() + 1;   // the redo rows and the row of x
         CK(cudaStreamSynchronize(st));
         // rows of the first MTP call: (hmain row i, fix[i]) at positions pos - fix.size() + i, then (hlast, x) at pos
@@ -4284,7 +4485,9 @@ struct Engine {
         if (!fix.empty())
             CK(cudaMemcpyAsync(seeds, hmain, fix.size() * (size_t) N * 4, cudaMemcpyDeviceToDevice, st));
         CK(cudaMemcpyAsync(seeds + fix.size() * (size_t) N, hlast, (size_t) N * 4, cudaMemcpyDeviceToDevice, st));
+        if (expert_record && !warming) expert_forward(T0, pos - int64_t(fix.size()), ER::draft);
         forward_mtp(T0, pos - (int64_t) fix.size(), seeds, D > 0, false);
+        if (expert_record && !warming) expert_record->end_forward(expert_work(), st);
         drafts.assign((size_t) D, 0);
         if (D > 0) {
             CK(cudaMemcpyAsync(hpin + 2, pick_m, 4, cudaMemcpyDeviceToHost, st));
@@ -4299,8 +4502,10 @@ struct Engine {
             CK(cudaMemcpyAsync(pos0_m, hpin + 1, 4, cudaMemcpyHostToDevice, st));
             CK(cudaMemcpyAsync(seeds, hmtp + (size_t) last_row * N, (size_t) N * 4, cudaMemcpyDeviceToDevice, st));
             last_row = 0;
+            if (expert_record && !warming) expert_forward(1, pos + d, ER::draft);
             if (mtp_graph) graph_run(gs().gm1, [&] { forward_mtp(1, pos + d, seeds, true, use_graph); });
             else forward_mtp(1, pos + d, seeds, true, false);
+            if (expert_record && !warming) expert_record->end_forward(expert_work(), st);
             CK(cudaMemcpyAsync(hpin + 2, pick_m, 4, cudaMemcpyDeviceToHost, st));
             CK(cudaStreamSynchronize(st));
             drafts[(size_t) d] = hpin[2];
@@ -4313,7 +4518,9 @@ struct Engine {
         CK(cudaMemcpyAsync(tok, hpin + 16, (size_t) T * 4, cudaMemcpyHostToDevice, st));
         CK(cudaMemcpyAsync(pos0, hpin + 1, 4, cudaMemcpyHostToDevice, st));
         rows_deferred = true;
+        if (expert_record && !warming) expert_forward(T, pos, ER::verify);
         graph_run(gs().gv[T], [&] { forward(T, pos, T, use_graph, true); });
+        if (expert_record && !warming) expert_record->end_forward(expert_work(), st);
         rows_deferred = false;
         CK(cudaMemcpyAsync(hpin + 2, pick, (size_t) T * 4, cudaMemcpyDeviceToHost, st));
         CK(cudaStreamSynchronize(st));
@@ -4322,11 +4529,14 @@ struct Engine {
         if (cancel != nullptr && cancel->load()) a = 0;
         for (int i = 0; i <= a; ++i) picks[i] = hpin[2 + i];
         commit(a + 1);
+        spec_offered += D;
+        spec_accepted += a;
+        if (expert_record && !warming) expert_record->verdict(cur, T, a + 1);
         CK(cudaMemcpyAsync(hlast, hmain + (size_t) a * N, (size_t) N * 4, cudaMemcpyDeviceToDevice, st));
         pos += a + 1;
         after_rows(a + 1);
         ckpt_maybe();   // (a speculative step crossed a multiple of the checkpoint interval)
-        return a;
+        return {D, a};
     }
 
     /// The first prompt after load ran at about half speed (pp4096 rep 0: ~1770 tok/s against ~3290): the GPU's code
@@ -4455,6 +4665,8 @@ static bool open_peer_tier(Model& m, Engine& E, int64_t keep0, std::string& err)
     }
     size_t total = tails;
     for (const Layer& L : m.layers) total += L.stride * (size_t) S;
+    if (std::getenv("STRATA_Q36_PLACE_DEBUG"))
+        std::fprintf(stderr, "strata-q36: peer expert placement headroom: %zu MiB\n", (budget - total) >> 20);
     uint8_t* arena = nullptr;
     if (cudaMalloc(&arena, total) != cudaSuccess) {
         const cudaError_t e2 = cudaGetLastError();
@@ -4626,6 +4838,9 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
         }
     }
     if (slots <= 0 && total <= budget2 && total + ((size_t) 256 << 20) <= fr) {
+        if (std::getenv("STRATA_Q36_PLACE_DEBUG"))
+            std::fprintf(stderr, "strata-q36: primary expert placement headroom: %zu MiB\n",
+                         (std::min(budget2, fr - ((size_t) 256 << 20)) - total) >> 20);
         std::vector<uint8_t> blob;
         for (Layer* L : all) {
             CK(cudaMalloc(&L->blobs, L->stride * (size_t) ne + kMmqTail));
@@ -4694,6 +4909,9 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
               (slots > 0 ? ", or fewer --expert-slots" : "");
         return false;
     }
+    if (std::getenv("STRATA_Q36_PLACE_DEBUG"))
+        std::fprintf(stderr, "strata-q36: primary expert placement headroom: %zu MiB\n",
+                     (fr - plan.need - hin.headroom) >> 20);
     // --peer-device: card 0's slots are known now, so the second card takes the ranked experts card 0 does not hold.
     // The tier is a device-1 allocation; card 0's headroom above reserves room for portable pinned mappings.
     // STRATA_Q36_PEER_VS_C0 (a check): the tier is given card 0's OWN experts instead, so both cards compute the same
@@ -5216,6 +5434,12 @@ struct Serve {
             if (!done) sl.x = y;
         }
         E.commit_rows(gr.data(), keep.data(), S);
+        if (E.expert_record)
+            for (int i = 0; i < S; ++i)
+                if (!alive[i]) {
+                    const Slot& sl = slots[(size_t) act[i]];
+                    E.expert_record->request_end(act[i], sl.offered, sl.accepted);
+                }
         // the hidden state after each slot's last kept row (the seed of a later first proposal), and the next proposals
         std::vector<Engine::MtpRow> nx;
         std::vector<int> nx_of, nx_last;
@@ -5302,6 +5526,7 @@ struct Serve {
                 sl.active = false;
                 ss.active = false;
                 --n_active;
+                if (E.expert_record) E.expert_record->request_end(b, sl.offered, sl.accepted);
             } else {
                 sl.x = y;
             }
@@ -5384,6 +5609,7 @@ struct Serve {
         }
         const long long max_new = std::strtoll(p, &p, 10);
         Sampling smp;
+        std::string_view rid;
         std::vector<uint64_t> img_keys;
         for (;;) {
             while (*p == ' ') ++p;
@@ -5403,6 +5629,15 @@ struct Serve {
             else if (key == "penalty_freq") smp.freq = std::strtof(v, nullptr);
             else if (key == "penalty_present") smp.present = std::strtof(v, nullptr);
             else if (key == "seed") smp.seed = std::strtoull(v, nullptr, 10);
+            else if (key == "rid") {
+                const std::string_view value(st0 + eq + 1, tk.size() - eq - 1);
+                if (!rid.empty() || !ER::valid_request_id(value)) {
+                    std::printf("ERR bad request: malformed or duplicate rid\n");
+                    std::fflush(stdout);
+                    return;
+                }
+                rid = value;
+            }
             else if (key == "img_keys") {
                 const char* q = v;
                 img_keys.clear();
@@ -5492,6 +5727,7 @@ struct Serve {
         const auto t0 = Clock::now();
         const Engine::TierSnap tstart = E.tier_snap();   // S7: the tier's counters for this request alone
         const int64_t fresh = (int64_t) (ids.size() - reuse);
+        if (E.expert_record) E.expert_record->request_begin(s, rid, int(ids.size()));
         bool cancelled = false;
         const int64_t got = E.process(ids.data() + reuse, fresh, [&](int64_t done) -> bool {
             std::printf("PP %lld %lld %.0f %.1f\n", (long long) done, (long long) fresh, ms_since(t0),
@@ -5507,6 +5743,7 @@ struct Serve {
             if (stop.load() && done < fresh) { cancelled = true; return false; }
             return true;
         });
+        if (E.expert_record) E.expert_record->prompt_done(s, int(got));
         ss.live.insert(ss.live.end(), ids.begin() + (long) reuse, ids.begin() + (long) reuse + (long) got);
         ss.imgs.clear();
         bool cut = false;
@@ -5523,6 +5760,7 @@ struct Serve {
         if (cancelled) {
             std::printf("DONE 0 %zu %.1f 0.0 cancel 0 0 %zu 0 0 0 0 0.0 %lld 0\n", ids.size(), prompt_ms, reuse, (long long) got);
             if (adm) std::printf("BADM %d 0\n", slot);
+            if (E.expert_record) E.expert_record->request_end(s);
             std::fflush(stdout);
             return;
         }
@@ -5532,7 +5770,8 @@ struct Serve {
         static const bool pen_prompt = strata::kernels::penalty_counts_prompt(std::getenv("STRATA_PENALTY_PROMPT"));
         std::vector<int32_t> hist = strata::qwen35::penalty_history_start(ids, pen_prompt);
         const auto d0 = Clock::now();
-        long long produced = 0, offered = 0, accepted = 0;
+        long long produced = 0;
+        strata::qwen35::SpecCounts spec_counts;
         const char* finish = "length";
         // greedy requests alone with the MTP block: speculative steps of mtp_d drafts (verified, so the text is the greedy
         // text); sampled ones, and requests beside others, one token at a time
@@ -5569,6 +5808,7 @@ struct Serve {
                 ss.active = true;
                 ++n_active;
             }
+            if (!cont && E.expert_record) E.expert_record->request_end(s);
             std::printf("BADM %d %d\n", slot, cont ? 1 : 0);
             std::fflush(stdout);
             std::fprintf(stderr, "strata batch: slot %d takes a prompt of %zu tokens = %zu reused + %lld read in %.0f ms (%.1f "
@@ -5596,9 +5836,7 @@ struct Serve {
             if (!emit(nx)) break;
             if (n_active > 0) window();
             if (spec && n_active == 0 && E.pos + E.mtp_d + 1 <= E.ctx) {
-                const int a = E.spec_step(nx, fix, E.mtp_d, drafts, picks, &stop);
-                offered += E.mtp_d;
-                accepted += a;
+                const int a = spec_counts.add(E.spec_step(nx, fix, E.mtp_d, drafts, picks, &stop));
                 // the state now holds x and every accepted draft, whether or not the answer ends inside them (an end of
                 // answer, max_new): the held tokens say so, so a later request that continues this conversation matches them
                 // (a prompt that has the same tokens next reuses the state, any other reads from the start) and never reads
@@ -5616,21 +5854,22 @@ struct Serve {
             }
             if (E.pos + 1 > E.ctx) break;
             const int32_t one = nx;
-            E.process(&one, 1, [](int64_t) {});
+            E.process(&one, 1, [](int64_t) {}, ER::decode);
             ss.live.push_back(nx);
             fix.clear();
             if (!smp.needs_logits()) nx = E.greedy();
         }
         E.sess[(size_t) E.cur].pos = E.pos;
+        if (E.expert_record) E.expert_record->request_end(s, spec_counts.offered, spec_counts.accepted);
         const double decode_ms = ms_since(d0);
         std::printf("DONE %lld %zu %.1f %.1f %s %lld %lld %zu 0 0 0 0 0.0 %lld 0\n", produced, ids.size(), prompt_ms,
-                    decode_ms, finish, accepted, offered, reuse, (long long) fresh);
+                    decode_ms, finish, spec_counts.accepted, spec_counts.offered, reuse, (long long) fresh);
         std::fflush(stdout);
         std::fprintf(stderr, "strata serve: session %d: prompt %zu tokens = %zu reused + %lld read in %.0f ms (%.1f tok/s), "
                      "%lld generated in %.0f ms (%.1f tok/s), drafts accepted %lld of %lld (%s), %d ckpt\n", s, ids.size(), reuse,
                      (long long) fresh, prompt_ms, prompt_ms > 0 ? 1000.0 * (double) fresh / prompt_ms : 0.0, produced,
-                     decode_ms, decode_ms > 0 ? 1000.0 * (double) produced / decode_ms : 0.0, accepted, offered, finish,
-                     E.ckpt_count(ss));
+                     decode_ms, decode_ms > 0 ? 1000.0 * (double) produced / decode_ms : 0.0,
+                     spec_counts.accepted, spec_counts.offered, finish, E.ckpt_count(ss));
         if (E.peer.comp != nullptr) {   // S7: the same request's tier counters (the DONE line above is the launcher's)
             char where[32];
             std::snprintf(where, sizeof where, " session %d", s);
@@ -5642,7 +5881,7 @@ struct Serve {
         if (E.n_sess > 1) std::printf("INFO batch_slots=%d slot_cache=1\n", E.n_sess);
         if (E.expert_info.experts > 0) std::fputs(strata::qwen35::expert_info_line(E.expert_info).c_str(), stdout);   // #5012
         if (strata::core::device_evidence::measuring()) std::fputs(device_lines(E).c_str(), stdout);   // T14: measurement off prints nothing new
-        std::printf("READY %d stop\n", E.ctx);
+        std::printf("READY %d stop rid\n", E.ctx);
         std::fflush(stdout);
         std::thread reader([&] {
             std::string l;
@@ -5923,7 +6162,21 @@ int strata::qwen35::run(int argc, char** argv) {
     E.draft_n = std::max(0, draft_vocab);
     E.bmtp = (batch_mtp || (std::getenv("STRATA_BATCH_MTP") != nullptr && std::string(std::getenv("STRATA_BATCH_MTP")) != "0")) && E.n_sess > 1 && E.mtp_d > 0;
     if (batch_mtp && !E.bmtp) std::fprintf(stderr, "strata-q36: --batch-mtp needs --batch N (2 or more) and --mtp N: ignored\n");
+    if (const char* path = std::getenv("STRATA_EXPERT_RECORD"); path && *path) {
+        const char* mode = std::getenv("STRATA_EXPERT_RECORD_MODE");
+        if (mode && std::strcmp(mode, "counters") && std::strcmp(mode, "detailed")) {
+            std::fprintf(stderr, "strata-q36: expert recording mode must be counters or detailed\n");
+            return 2;
+        }
+        FILE* file = std::fopen(path, "w");
+        if (!file) {
+            std::perror(path);
+            return 2;
+        }
+        E.open_expert_record(file, mode && std::strcmp(mode, "detailed") == 0);
+    }
     if (warm) E.warmup();
+    if (E.expert_record) E.expert_record->baseline(E.expert_work());
     if (serve_mode) return serve(E);
     if (bench_pp > 0 || bench_tg > 0) {
         // llama-bench's shapes: a prompt of bench_pp tokens from a fresh state, then bench_tg tokens one at a time
@@ -5934,17 +6187,20 @@ int strata::qwen35::run(int argc, char** argv) {
             E.reset();
             const Engine::TierSnap tstart = E.tier_snap();   // S7: the tier's counters for this rep alone
             const auto t0 = Clock::now();
+            if (E.expert_record) E.expert_record->request_begin(0, {}, int(toks.size()));
             E.process(toks.data(), (int64_t) toks.size(), [](int64_t) {});
+            if (E.expert_record) E.expert_record->prompt_done(0, int(toks.size()));
             CK(cudaStreamSynchronize(E.st));
             const double pp_ms = ms_since(t0);
             const auto t1 = Clock::now();
             int nx = E.greedy();
             for (int i = 0; i < bench_tg; ++i) {
                 const int32_t one = nx;
-                E.process(&one, 1, [](int64_t) {});
+                E.process(&one, 1, [](int64_t) {}, ER::decode);
                 nx = E.greedy();
             }
             const double tg_ms = ms_since(t1);
+            if (E.expert_record) E.expert_record->request_end(0);
             std::printf("bench %d: pp%d %.1f tok/s, tg%d %.1f tok/s\n", rep, (int) toks.size(),
                         (double) toks.size() / (pp_ms / 1000.0), bench_tg,
                         bench_tg > 0 ? (double) bench_tg / (tg_ms / 1000.0) : 0.0);
@@ -5973,32 +6229,33 @@ int strata::qwen35::run(int argc, char** argv) {
                      ir.rows.size() / (size_t) m.g.n_embd, (int) ir.delta);
     }
     const auto t0 = Clock::now();
+    if (E.expert_record) E.expert_record->request_begin(0, {}, int(prompt.size()));
     E.process(prompt.data(), (int64_t) prompt.size(), [](int64_t) {});
+    if (E.expert_record) E.expert_record->prompt_done(0, int(prompt.size()));
     const double pp_ms = ms_since(t0);
     const auto t1 = Clock::now();
     if (E.mtp_d > 0 && forced.empty() && !ff) {
-        long long offered = 0, accepted = 0;
+        strata::qwen35::SpecCounts spec_counts;
         std::vector<int32_t> fix, drafts;
         int32_t picks[16];
         int nx = E.greedy();
         while ((int) gen.size() < n_gen) {
             gen.push_back(nx);
             if ((int) gen.size() >= n_gen) break;
-            const int a = E.spec_step(nx, fix, E.mtp_d, drafts, picks);
-            offered += E.mtp_d;
-            accepted += a;
+            const int a = spec_counts.add(E.spec_step(nx, fix, E.mtp_d, drafts, picks));
             fix.assign(drafts.begin(), drafts.begin() + a);
             for (int i = 0; i < a && (int) gen.size() < n_gen; ++i) gen.push_back(drafts[(size_t) i]);
             nx = picks[a];
         }
         gen.resize((size_t) n_gen);
+        if (E.expert_record) E.expert_record->request_end(0, spec_counts.offered, spec_counts.accepted);
         std::printf("gen:");
         for (int t : gen) std::printf(" %d", t);
         std::printf("\n");
         std::fprintf(stderr, "strata-q36: prompt %zu tokens in %.1f ms, %zu generated in %.1f ms (%.1f tok/s), MTP %d drafts: "
                      "%lld of %lld accepted (%.0f%%)\n", prompt.size(), pp_ms, gen.size(), ms_since(t1),
-                     gen.size() / (ms_since(t1) / 1000.0), E.mtp_d, accepted, offered,
-                     offered ? 100.0 * accepted / offered : 0.0);
+                     gen.size() / (ms_since(t1) / 1000.0), E.mtp_d, spec_counts.accepted, spec_counts.offered,
+                     spec_counts.offered ? 100.0 * spec_counts.accepted / spec_counts.offered : 0.0);
         return 0;
     }
     for (int i = 0; i < n_gen; ++i) {
@@ -6010,8 +6267,9 @@ int strata::qwen35::run(int argc, char** argv) {
         }
         if (i + 1 == n_gen) break;
         const int32_t nx = i < (int) forced.size() ? forced[(size_t) i] : a;
-        E.process(&nx, 1, [](int64_t) {});
+        E.process(&nx, 1, [](int64_t) {}, ER::decode);
     }
+    if (E.expert_record) E.expert_record->request_end(0);
     if (ff) std::fclose(ff);
     std::printf("gen:");
     for (int t : gen) std::printf(" %d", t);

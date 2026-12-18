@@ -284,10 +284,14 @@ inline bool detect_repetition_loop(const std::vector<int32_t>& gen_ids) noexcept
     return false;
 }
 
+inline int compatibility_verify_keep_position(int anchor, int accepted, bool nonfinite) {
+    return anchor + (nonfinite ? 0 : accepted);
+}
+
 struct ParsedGen {
     std::string cmd;      // GEN, BGEN, GENERATE
     int slot = 0;         // for BGEN <slot> ...
-    std::string req_id;   // for GENERATE <req_id> ...
+    std::string req_id;   // GENERATE positional ID or GEN/BGEN rid= key
     int max_new = 128;
     SampleOpts s;
     std::vector<int32_t> ids;
@@ -375,6 +379,17 @@ inline bool parse_gen_cmd(const std::string& line, ParsedGen& r, std::string& er
         }
         else if (key == "prefill") r.prefill_only = (d != 0.0);
         else if (key == "slot_read") r.slot_read = (d != 0.0);
+        else if (key == "rid" && r.cmd != "GENERATE") {
+            const auto alnum = [](char c) {
+                return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+            };
+            if (!r.req_id.empty() || val.empty() || val.size() > 128 || !alnum(val.front()) ||
+                !std::all_of(val.begin(), val.end(), [&](char c) { return alnum(c) || c == '_' || c == '-'; })) {
+                err = "bad rid";
+                return false;
+            }
+            r.req_id = val;
+        }
         else if (key == "ckpt") r.no_ckpt = (d == 0.0);
         else if (key == "image") r.images.push_back(pct_decode(val));
         else if (key == "hold") {
@@ -826,6 +841,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
     };
 
     auto finish_req = [&](ActiveReq& rq, const char* reason) {
+        backend.expert_request_end(rq.slot);
         const double dec_ms = (rq.decode_t0 > 0.0) ? (now_s() - rq.decode_t0) * 1000.0 : 0.0;
         // ENGINE-FIXES 10: the drafter's acceptance per request in the engine's own log (the DONE line carries the counts to the server only).
         if (rq.drafts_offered > 0)
@@ -1112,6 +1128,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
             if (first <= rq.prompt_len - 2) rq.rewind_next = first;
         }
         backend.hint_prompt_len(rq.slot, rq.prompt_len);
+        backend.expert_request_begin(rq.slot, rq.req_id.c_str(), rq.prompt_len);
         rq.hist = rq.prompt_ids;
         rq.next_tok = -1;
         rq.gov_plain_left = 0; rq.gov_win_steps = 0; rq.gov_win_emit = 0; rq.gov_gain = -1.0; rq.gov_fail = 0;
@@ -1459,6 +1476,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                 backend.snapshot_slot(rq.slot);
                 batch.clear();
                 batch.capture_taps = true;
+                batch.compatibility_verify = true;
                 batch.push(rq.slot, rq.cur_pos, rq.next_tok, true);
                 for (int i = 0; i < nd; ++i) {
                     batch.push(rq.slot, rq.cur_pos + 1 + i, draft_ids[i], true);
@@ -1471,17 +1489,13 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                 }
                 rq.drafts_offered += nd;
                 int accepted = 0;
-                bool done = false;
+                bool done = false, nonfinite = false;
                 const char* fin = nullptr;
                 for (int i = 0; i <= nd; ++i) {
                     float* lg = logits_buf.data() + static_cast<size_t>(i) * V;
                     if (!finite_logits(lg, V)) {
-                        // Never leave poisoned KV/ShortConv prefix cached across retries (#879)!
-                        rq.cached_prefix.clear();
-                        rq.prompt_ckpt_prefix.clear();
-                        rq.shared_prefix.clear();
-                        backend.reset_slot(rq.slot);
-                        finish_req(rq, "nonfinite");
+                        fin = "nonfinite";
+                        nonfinite = true;
                         done = true;
                         break;
                     }
@@ -1518,6 +1532,14 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                     rq.cur_pos += accepted;
                     if (spec_adapt) gov_step(rq, accepted, (now_s() - gov_b0) * 1000.0);
                 } else if (fin) {
+                    backend.expert_verify_rollback(rq.slot, compatibility_verify_keep_position(rq.cur_pos, accepted, nonfinite));
+                    if (nonfinite) {
+                        // Never leave poisoned KV/ShortConv prefix cached across retries (#879)!
+                        rq.cached_prefix.clear();
+                        rq.prompt_ckpt_prefix.clear();
+                        rq.shared_prefix.clear();
+                        backend.reset_slot(rq.slot);
+                    }
                     finish_req(rq, fin);
                 }
                 continue;

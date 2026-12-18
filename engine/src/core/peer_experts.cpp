@@ -1,3 +1,4 @@
+#include "strata/core/main_expert_record.hpp"
 // src/core/peer_experts.cpp - see include/strata/core/peer_experts.hpp.
 #include "strata/core/peer_experts.hpp"
 
@@ -702,6 +703,7 @@ bool PeerExperts::adapt(const float* usage, const int32_t* res0, int max_swaps, 
     for (const Swap& s : swaps) {
         const size_t in = (size_t) (s.layer * n_expert_ + s.in), out = (size_t) (s.layer * n_expert_ + s.out);
         const int32_t slot = res_[out];
+        const uint64_t submitted = expert_trace::get_recorder() ? expert_record::now_ns() : 0;
 #if defined(STRATA_HAVE_Q4S)
         if (lay.sk) {   // Qwen4 .strata (Q4S): a variable-size blob in pieces (header + mapped body), checked against the slot
             const uint64_t need_bytes = lay.blob_bytes(s.layer, s.in);
@@ -741,6 +743,19 @@ bool PeerExperts::adapt(const float* usage, const int32_t* res0, int max_swaps, 
         }
         res_[out] = kNotResident;              // evicted now: the CPU computes it meanwhile
         pending_.emplace_back((int32_t) in, slot);
+        if (submitted && cache_.trace_pool() >= 0) {
+            trace_ready_.push_back(0);
+#if defined(STRATA_HAVE_Q4S)
+            const uint64_t moved = lay.sk ? (uint64_t) lay.blob_bytes(s.layer, s.in) : (uint64_t) lay.blob_bytes(s.layer);
+#else
+            const uint64_t moved = lay.blob_bytes(s.layer);
+#endif
+            expert_record::Movement m{"ram", "card", "peer-swap", moved,
+                                      int(in), cache_.trace_pool(), slot, int(out)};
+            m.submitted_ns = submitted;
+            m.pending = m.defer_ready = true;
+            expert_trace::movement(m);
+        }
         ++swaps_;
     }
     if (gated && issued_layer >= 0) tick(issued_layer);
@@ -793,6 +808,16 @@ void PeerExperts::flip_pending() {
     upload_device_table();   // (STRATA_ADAPT_OVERLAP: the host table flips now; the device table must follow, not wait for apply_pending)
 }
 
+void PeerExperts::trace_landed_through(int32_t layer) {
+    for (size_t j = 0; j < trace_ready_.size(); ++j) {
+        const auto [key, slot] = pending_[j];
+        if (!trace_ready_[j] && key / n_expert_ <= layer) {
+            trace_ready_[j] = 1;
+            expert_trace::landed(cache_.trace_pool(), slot);
+        }
+    }
+}
+
 void PeerExperts::apply_pending(bool wait) {
     if (pending_.empty()) return;
     {
@@ -800,6 +825,8 @@ void PeerExperts::apply_pending(bool wait) {
         if (wait) cudaEventSynchronize(refill_ev_);
         else if (cudaEventQuery(refill_ev_) != cudaSuccess) return;
     }
+    trace_landed_through(int32_t(n_layers_));
+    trace_ready_.clear();
     for (const auto& [i, slot] : pending_) res_[(size_t) i] = slot;
     upload_device_table();
     pending_.clear();

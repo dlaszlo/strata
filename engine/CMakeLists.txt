@@ -390,6 +390,36 @@ if(STRATA_BUILD_TESTS)
   add_executable(mapped_pages_test tests/core/mapped_pages_test.cpp)
   target_include_directories(mapped_pages_test PRIVATE include)
   add_test(NAME mapped_pages_test COMMAND mapped_pages_test)
+  # Host-only producer, transport and independent JSONL checker.
+  find_package(Python3 REQUIRED COMPONENTS Interpreter)
+  find_package(Threads REQUIRED)
+  add_executable(expert_record_test tests/core/expert_record_test.cpp)
+  target_include_directories(expert_record_test PRIVATE include)
+  target_link_libraries(expert_record_test PRIVATE Threads::Threads)
+  foreach(mode IN ITEMS counters detailed)
+    add_test(NAME expert_record_${mode}
+      COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/check_expert_record.py"
+              "$<TARGET_FILE:expert_record_test>" "${CMAKE_CURRENT_BINARY_DIR}/expert-record-${mode}" "${mode}")
+  endforeach()
+  add_executable(main_expert_record_test tests/core/main_expert_record_test.cpp)
+  target_include_directories(main_expert_record_test PRIVATE include)
+  target_link_libraries(main_expert_record_test PRIVATE Threads::Threads)
+  foreach(mode counters detailed)
+    add_test(NAME main_expert_record_${mode}
+      COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/check_main_expert_record.py"
+              "$<TARGET_FILE:main_expert_record_test>" "${CMAKE_CURRENT_BINARY_DIR}/main-expert-record-${mode}" "${mode}")
+  endforeach()
+
+  add_executable(ornith_expert_record_test tests/core/ornith_expert_record_test.cpp)
+  target_include_directories(ornith_expert_record_test PRIVATE include)
+  target_link_libraries(ornith_expert_record_test PRIVATE Threads::Threads)
+  foreach(mode counters detailed)
+    add_test(NAME ornith_expert_record_${mode}
+      COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/check_ornith_expert_record.py"
+              "$<TARGET_FILE:ornith_expert_record_test>" "${CMAKE_CURRENT_BINARY_DIR}/ornith-expert-record-${mode}" "${mode}")
+  endforeach()
+
+
   # strata-inkling's hot-expert tier: the Qwen-style adaptive rules over a pool of slots (no GPU)
   add_executable(ink_expert_policy_test tests/core/ink_expert_policy_test.cpp)
   target_include_directories(ink_expert_policy_test PRIVATE include)
@@ -565,6 +595,9 @@ if(STRATA_BUILD_TESTS)
   add_executable(q36_peer_reserve_test tests/program/q36_peer_reserve_test.cpp)
   target_include_directories(q36_peer_reserve_test PRIVATE include)
   add_test(NAME q36_peer_reserve_test COMMAND q36_peer_reserve_test)
+  add_executable(q36_speculation_test tests/program/q36_speculation_test.cpp)
+  target_include_directories(q36_speculation_test PRIVATE include)
+  add_test(NAME q36_speculation_test COMMAND q36_speculation_test)
   # #5012: the qwen35moe engine's INFO line for the Monitor's expert cache (strata/qwen35/expert_info.hpp; no GPU)
   add_executable(q36_expert_info_test tests/program/q36_expert_info_test.cpp)
   target_include_directories(q36_expert_info_test PRIVATE include)
@@ -1160,6 +1193,17 @@ if(STRATA_BUILD_HY4)
     target_link_libraries(strata-hy4 PRIVATE "${STRATA_HY4_ZSTD_LIBRARY}")
   elseif(_strata_hy4_zstd_bundled)
     target_link_libraries(strata-hy4 PRIVATE strata_zstd_dec)
+  endif()
+  if(STRATA_BUILD_TESTS)
+    add_executable(hy4_expert_record_test tests/core/hy4_expert_record_test.cpp
+      src/hy4flash/run/hy4_cpu_experts.cpp src/hy4flash/run/hy4_cpu_k512.cpp)
+    target_include_directories(hy4_expert_record_test PRIVATE include src/hy4flash/run)
+    target_link_libraries(hy4_expert_record_test PRIVATE strata_quant Threads::Threads)
+    foreach(mode IN ITEMS counters detailed)
+      add_test(NAME hy4_expert_record_${mode}
+        COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/check_hy4_expert_record.py"
+                "$<TARGET_FILE:hy4_expert_record_test>" "${CMAKE_CURRENT_BINARY_DIR}/hy4-expert-record-${mode}" "${mode}")
+    endforeach()
   endif()
 endif()
 

@@ -1,3 +1,4 @@
+#include "strata/core/main_expert_record.hpp"
 // src/core/expert_cache.cpp - R4's slot storage and residency table.  Read the header first.
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/expert_cache_refuse.hpp"
@@ -780,6 +781,17 @@ void ExpertCache::layer_slot_range(int64_t layer, int64_t& lo, int64_t& hi) cons
 int32_t ExpertCache::slot_of(int64_t layer, int64_t expert) const {
     if (layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return kNotResident;
     return residency_[(size_t) (layer * n_expert_ + expert)];
+}
+
+void ExpertCache::trace_replacement(int64_t layer, int32_t out, int32_t in, uint64_t bytes, uint64_t submitted) const {
+    if (!expert_trace::get_recorder() || trace_pool_ < 0) return;
+    expert_record::Movement m{"ram", "card", out < 0 ? "fill" : "remote-swap", bytes,
+                              int(layer * n_expert_ + in), trace_pool_, slot_of(layer, in),
+                              out < 0 ? -1 : int(layer * n_expert_ + out)};
+    m.submitted_ns = submitted;
+    m.ready_ns = m.completed_ns = expert_record::now_ns();
+    m.readiness_upper_bound = m.completion_upper_bound = true;
+    expert_trace::movement(m);
 }
 
 int32_t ExpertCache::admit(int64_t layer, int64_t expert) {

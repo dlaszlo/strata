@@ -237,6 +237,7 @@ static int run_dump_dfly_batch(Runner& r, const std::string& manifest_path, cons
         tidx_all.reserve((size_t)max_T * 64);
         tlp_all.reserve((size_t)max_T * 64);
         tp_all.reserve((size_t)max_T);
+        if (r.expert_trace) r.trace_request(("dump-" + std::to_string(pi)).c_str(), T0);
         const double t0 = now_s();
         if (!r.forward_chunk(tok.data(), 0, T0, err)) {
             fprintf(stderr, "[dump-dfly] prefill err seq %zu: %s\n", pi, err.c_str());
@@ -282,6 +283,7 @@ static int run_dump_dfly_batch(Runner& r, const std::string& manifest_path, cons
             }
             return ids[keep - 1];
         };
+        if (r.expert_trace) r.trace_finish_prompt(T0);
         int cur_row = T0 - 1;
         while ((int)tok.size() < max_T) {
             const int32_t nx = pick_next(cur_row);
@@ -330,6 +332,7 @@ static int run_dump_dfly_batch(Runner& r, const std::string& manifest_path, cons
         fwrite(tlp_all.data(), 2, (size_t)T * 64, fo);
         fwrite(tp_all.data(), 2, (size_t)T, fo);
         fclose(fo);
+        if (r.expert_trace) r.trace_end_request(T - T0);
         total_toks += T;
         const double dt = now_s() - t0;
         fprintf(stderr, "[dump-dfly] %zu/%zu -> %s (T=%d, prompt=%d, gen=%d, temp=%.2f, %.1f tok/s, cum=%ld tok)\n",
@@ -738,6 +741,10 @@ int main(int argc, char** argv) {
         return 1;
     }
     if (!dump_dfly_batch.empty()) {
+        if (!r.trace_init(model, err)) {
+            fprintf(stderr, "expert recording: %s\n", err.c_str());
+            return 1;
+        }
         return run_dump_dfly_batch(r, dump_dfly_batch, dump_dfly_out.empty() ? out_dir : dump_dfly_out, dump_dfly_gen, dump_dfly_temp, cli_samp.seed);
     }
     tok.reserve(max_ctx + 8);
@@ -778,6 +785,12 @@ int main(int argc, char** argv) {
         fprintf(stderr, "[engram-probe] %zu random pages in %.3f s = %.0f pages/s (%.0f MB/s) ok=%d %s\n", NP, dtp, NP / dtp, NP * 4096 / dtp / 1e6, (int)okp, e2.c_str());
         engram_aligned_free(buf);
     }
+    if (!r.trace_init(model, err)) {
+        fprintf(stderr, "expert recording: %s\n", err.c_str());
+        return 1;
+    }
+    if (r.expert_trace) r.trace_request("bench-0", T0);
+    int trace_generated = 0;
     std::string top_out;
     // prefill in chunks
     const hy4::CpuExpertStats pf_cpu0 = r.hyb ? r.cpu.stats() : hy4::CpuExpertStats();
@@ -845,6 +858,7 @@ int main(int argc, char** argv) {
     }
     // greedy decode
     const double cpu_wait0 = r.t_cpu_wait;
+    if (r.expert_trace) r.trace_finish_prompt(done);
     if (knobs16) { skd::lin_gemv_max_m() = 16; skd::moe_dec_max_m() = 16; }
     if (trace_m > 0) {
         // layer-by-layer bit comparison of an M-token window against the same positions one at a time: dumps x after every attention / MLP of every layer into out/seq<i> and out/win
@@ -870,6 +884,7 @@ int main(int argc, char** argv) {
         }
         HCK(hipStreamSynchronize(r.st));
         printf("[trace] M=%d window p0=%d dumped\n", M, p0);
+        if (r.expert_trace) r.trace_end_request(0);
         return 0;
     }
     const hy4::CpuExpertStats cold0 = r.hyb ? r.cpu.stats() : hy4::CpuExpertStats();
@@ -965,6 +980,7 @@ int main(int argc, char** argv) {
                 fflush(stdout);
             }
         }
+        if (r.expert_trace) r.trace_end_request(0);
         return 0;
     }
     if (ab_rounds > 0 && spec_mode) {
@@ -1028,6 +1044,7 @@ int main(int argc, char** argv) {
                    sp.S.spec_iters ? (double)sp.S.accepted / sp.S.spec_iters : 0.0, steps, same, pids.size());
             fflush(stdout);
             sp.report(stderr, tsd * 1000.0);
+            if (r.expert_trace) trace_generated += (int)pids.size() + made;
             if (ab_sab) {
                 // worst case: the same controller, every draft replaced by a random id (acceptance ~0)
                 restore();
@@ -1040,6 +1057,7 @@ int main(int argc, char** argv) {
                 const double tb0 = now_s();
                 sb.run(tok, gen, max_ctx, r.c.eos, -1, [&](int t) { bids.push_back(t); return true; }, fin2, e3, made2);
                 const double tbd = now_s() - tb0;
+                if (r.expert_trace) trace_generated += made2;
                 printf("[ab-sab] ctx %d round %d: plain %.2f tok/s | dfly2 with random drafts (worst case) %zu tok %.2f s = %.2f tok/s | speedup %.3f | backoffs %ld, probes %ld, plain-mode iterations %ld, plain after draft %ld\n", T0, round,
                        pids.size() / tp, bids.size(), tbd, bids.size() / tbd, (bids.size() / tbd) / (pids.size() / tp), sb.S.backoffs, sb.S.probes, sb.S.plain_mode_iters, sb.S.plain_after_draft);
                 fflush(stdout);
@@ -1059,6 +1077,7 @@ int main(int argc, char** argv) {
             fprintf(stderr, "spec: %s\n", e2.c_str());
             return 1;
         }
+        if (r.expert_trace) trace_generated += made;
         printf("generated ids: %s\n", gen_ids.c_str());
         fprintf(stderr, "[decode] %d tokens in %.2f s = %.2f tok/s (spec dfly2, finish %s)\n", made, td, made / td, finish.c_str());
         sp.report(stderr, td * 1000.0);
@@ -1082,7 +1101,13 @@ int main(int argc, char** argv) {
             int yy[9] = {};
             float cc[9] = {};
             df.rv = 256;
-            if (!df.draft(T0, next, 7, yy, cc)) fprintf(stderr, "dfly warm-up draft refused\n");
+            constexpr int warm_rows = 7;
+            const int warmed = df.draft(T0, next, warm_rows, yy, cc) ? warm_rows : 0;
+            if (!warmed) fprintf(stderr, "dfly warm-up draft refused\n");
+            else if (r.expert_trace) {
+                r.trace_spec_work[er::Hy4Work::drafts] += warmed;
+                r.expert_trace->draft(T0 + 1, warmed);
+            }
         }
         std::string gen_ids;
         double t1 = now_s();
@@ -1106,6 +1131,7 @@ int main(int argc, char** argv) {
         for (int s = 0; s < gen; ++s) {
             tok.push_back(next);
             gen_ids += std::to_string(next) + " ";
+            if (r.expert_trace) ++trace_generated;
             if (next == r.c.eos) break;
             double ts = now_s();
             int pos = (int)tok.size() - 1;
@@ -1176,5 +1202,6 @@ int main(int argc, char** argv) {
     auto s = r.eio.stats();
     fprintf(stderr, "[engram] lookups %llu seed %llu lru %llu page reads %llu (%.1f MB) io %.2f s\n", (unsigned long long)s.lookups, (unsigned long long)s.seed_hits,
             (unsigned long long)s.lru_hits, (unsigned long long)s.page_reads, s.bytes_read / 1e6, s.io_seconds);
+    if (r.expert_trace) r.trace_end_request(trace_generated);
     return 0;
 }
