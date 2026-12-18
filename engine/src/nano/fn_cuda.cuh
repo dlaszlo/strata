@@ -41,9 +41,17 @@ __device__ __forceinline__ float exp(float x) {
     return __double2float_rn(__dmul_rn(y, s));
 }
 __device__ __forceinline__ float sigmoid(float x) { return __fdiv_rn(1.0f, __fadd_rn(1.0f, exp(-x))); }
-__device__ __forceinline__ float softplus(float x) {
-    return (x > 20.0f) ? x : __double2float_rn(::log1p(double(exp(x))));
+// glibc's log1pf (CORE-MATH, correctly rounded). log1p in double precision rounded once to float equals it except
+// where the double result lands exactly on a float midpoint and ties-to-even picks the wrong side; over the inputs
+// softplus gives it (expf of every float) T5 found two such y, listed here with glibc's results, as CORE-MATH itself
+// lists its hard cases.
+__device__ __forceinline__ float log1p(float y) {
+    const uint32_t b = __float_as_uint(y);
+    if (b == 0x3efd81adu) return __uint_as_float(0x3ecdeee1u);
+    if (b == 0x3710001bu) return __uint_as_float(0x370ffff3u);
+    return __double2float_rn(::log1p(double(y)));
 }
+__device__ __forceinline__ float softplus(float x) { return (x > 20.0f) ? x : log1p(exp(x)); }
 __device__ __forceinline__ float silu_tail(float x) { return __fdiv_rn(x, __fadd_rn(1.0f, exp(-x))); }
 __device__ __forceinline__ float relu2(float x) {
     float t = __fmul_rn(tanh(__fmul_rn(x, 0.0625f)), 16.0f);
