@@ -25,7 +25,8 @@
 // listed under row A, its logits under each row; every other position is one decode as before. A span needs
 // n_ubatch = its length, so nodes.tsv of the rows before it is the check that this setting changes nothing there.
 //
-// Segments: with --segment-s S the run stops after the first decode that ends S seconds or more after its start,
+// Segments: with --segment-s S the run stops after the first decode that ends S seconds or more after the process
+// started (model load and resume included, so the lock hold of a segment is S plus one decode and the checkpoint),
 // saves the reference's whole context state (llama_state_save_file: history, recurrent states, outputs) and its own
 // counters and file lengths in DIR/checkpoint.state and DIR/checkpoint.tsv, and exits with 10. The same command with
 // --resume added truncates the recording files to the saved lengths, loads the state and goes on from the next row,
@@ -265,6 +266,9 @@ long read_kib(const char* file, const char* key) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    // the segment clock starts with the process, which a runner starts right after taking the model lock: model
+    // load and resume count against --segment-s, so a segment's lock hold is bounded by it plus one decode
+    const auto t0 = std::chrono::steady_clock::now();
     std::string model_path, out_dir, tokens_file, text, text_file;
     std::vector<std::pair<int, int>> full_ranges;
     int span_a = -1, span_b = -2, max_rows = 0;
@@ -478,7 +482,6 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "resumed at row %d (segment %d)\n", start, segments);
     }
 
-    const auto t0 = std::chrono::steady_clock::now();
     for (int p = start; p < int(toks.size());) {
         const int n = p == span_a ? span_b - span_a + 1 : 1;
         llama_batch b = llama_batch_init(n, 0, 1);
