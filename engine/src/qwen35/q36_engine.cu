@@ -28,6 +28,7 @@
 #include "strata/kernels/native_router.hpp"
 #include "strata/kernels/q36_prompt_route.hpp"
 #include "strata/prefill/gemm.hpp"
+#include "strata/qwen35/peer_reserve.hpp"
 #include "strata/prefill/moe_fused.hpp"
 #include "strata/prefill/fused_tile_rule.hpp"
 #include "strata/prefill/own_only_switches.hpp"
@@ -5471,6 +5472,10 @@ int strata::qwen35::run(int argc, char** argv) {
         }
     }
     if (model.empty()) { std::fprintf(stderr, "strata-q36: --model is required\n"); return 2; }
+    if (const std::string why = strata::qwen35::peer_reserve_refusal(peer_device, peer_reserve); !why.empty()) {
+        std::fprintf(stderr, "strata-q36: %s\n", why.c_str());
+        return 2;
+    }
     if (strata::core::apply_default_cuda_module_loading()) {
         std::fprintf(stderr, "strata-q36: volta-forever detected: setting CUDA_MODULE_LOADING=LAZY\n");
     }
