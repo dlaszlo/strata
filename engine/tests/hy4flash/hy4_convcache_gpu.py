@@ -122,7 +122,12 @@ def engine(args, work, name, *, cache=None, reuse=True, fault_offset=None, draft
             assert f" drafter={'dfly2' if draft else 'none'} " in info, info
             if cache:
                 assert " conversation_cache=-1" not in info, info
-            assert client.read() == f"READY {args.context} stop"
+            # INFO lines may follow (device evidence, CUDA versions); READY lists the features after the context
+            ready = client.read()
+            while ready.startswith("INFO "):
+                ready = client.read()
+            words = ready.split()
+            assert words[:2] == ["READY", str(args.context)] and "stop" in words[2:], ready
             yield client
             client.send("QUIT")
             assert process.wait(timeout=args.timeout) == 0
