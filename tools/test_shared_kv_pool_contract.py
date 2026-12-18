@@ -96,11 +96,15 @@ def audit_shared_kv_pool_sources(generate_src: str, *, require_all_sites: bool =
 
     # 2. Every slot-finish / sl.cached=false invalidation site must release shared KV pages (directly or deferred).
     #    Patterns match BOTH braced `{ ... }` and unbraced forms so mutations cannot silently evade the anchor.
+    # The recorder ends the request before clearing active in pmtp (it tests
+    # active), and just after in finish_group. Never skip arbitrary statements.
+    nonfinite = r'BDONE %d %lld nonfinite %\.1f\\n", b,[^\n]*\n\s*'
+    trace_end = r'(?:if \(trace::get_recorder\(\)(?: && sl\.active)?\) trace::get_recorder\(\)->end\(b\);\s*)?'
     #    Tuple: (name, pattern, before_lines, after_lines, allow_deferred)
     site_checks: list[tuple[str, str, int, int, bool]] = [
         (
             "pmtp_nonfinite",
-            r'BDONE %d %lld nonfinite %.1f\\n", b,[^\n]*\n\s*sl\.active = false;\s*\n\s*sl\.fly = 0;',
+            nonfinite + trace_end + r'sl\.active = false;\s*sl\.fly = 0;',
             0,
             10,
             True,
@@ -114,7 +118,7 @@ def audit_shared_kv_pool_sources(generate_src: str, *, require_all_sites: bool =
         ),
         (
             "pump_nonfinite",
-            r'BDONE %d %lld nonfinite %.1f\\n", b,[^\n]*\n\s*sl\.active = false;\s*\n\s*sl\.cached = false;\s*\n\s*sl\.checks\.clear\(\);',
+            nonfinite + r'sl\.active = false;\s*' + trace_end + r'sl\.cached = false;\s*sl\.checks\.clear\(\);',
             0,
             10,
             False,
@@ -159,6 +163,8 @@ def audit_shared_kv_pool_sources(generate_src: str, *, require_all_sites: bool =
     for site_name, pat, before, after, allow_deferred in site_checks:
         # The non-pipelined finish loop emits the same protocol lines; it defers its own releases.
         start = generate_src.find("auto finish_group =") if site_name.startswith("pump_") else 0
+        if site_name.startswith("pmtp_"):
+            start = generate_src.find("auto pmtp_verdict =")
         m = re.compile(pat, re.DOTALL).search(generate_src, max(0, start))
         if not m:
             if require_all_sites:
@@ -378,6 +384,14 @@ def audit_shared_kv_pool_sources(generate_src: str, *, require_all_sites: bool =
                 and "const int b = G.rows[t];" in generate_src.partition("auto finish_group =")[2].partition("if (deferred ?")[0]
                 and "batch_repack_rows(" in generate_src):
             errors.append("PIPE_ROW_MAPPING")
+        if "trace::get_recorder()" in generate_src:
+            finish = generate_src.partition("auto finish_group =")[2].partition("auto pipe_group_need_on_stage =")[0]
+            retain = generate_src.partition("auto pipe_retain_rows =")[2].partition("auto pipe_skv_recover =")[0]
+            if not ("if (k == 0) G.record = trace::batch(G.S, G.rows, G.pos);" in generate_src
+                    and finish.count("trace::get_recorder()->end(b);") == 2
+                    and generate_src.count("recorder->end(victim);") == 2
+                    and "trace::get_recorder()->drop();" in retain and "G.record.reset();" in retain):
+                errors.append("PIPE_TRACE_ROW_MAPPING")
         if not ("shared_kv_trim_proposals(" in generate_src
                 and "pipe_trim_optional(G);" in generate_src
                 and "pipe_group_need_on_stage(G, s) - binding->arena->free_pages()" in generate_src):
@@ -443,10 +457,18 @@ class TestSharedKvPoolContract(unittest.TestCase):
             self.skipTest("STRATA_SHARED_KV_POOL not present in this checkout")
 
         mutations: list[tuple[str, str, str, str]] = [
+            ("remove_pmtp_nonfinite_release", "sl.shared_kv_release_pending = true;\n                    nan_flush = true;",
+             "nan_flush = true;", "MISSING_SLOT_TRUNCATE:pmtp_nonfinite"),
+            ("remove_pump_nonfinite_release", "release_slot_shared_kv(b);\n                        nan_flush = true;",
+             "nan_flush = true;", "MISSING_SLOT_TRUNCATE:pump_nonfinite"),
             ("leak_draft_page", "pipe_trim_optional(G);", "", "PIPE_DRAFT_PAGES_RETAINED"),
             ("omit_pending_drain", "while (pipe_inflight() || pipe_skv_drain)", "while (pipe_inflight())",
              "PIPE_UPLOAD_LIFETIME"),
             ("omit_compaction", "G.compact = true;", "G.compact = false;", "PIPE_ROW_MAPPING"),
+            ("trace_contiguous_rows", "G.record = trace::batch(G.S, G.rows, G.pos);",
+             "G.record = trace::batch(G.S, rows, G.pos);", "PIPE_TRACE_ROW_MAPPING"),
+            ("trace_misses_victim", "recorder->end(victim);", "", "PIPE_TRACE_ROW_MAPPING"),
+            ("trace_keeps_stale_rows", "G.record.reset();", "", "PIPE_TRACE_ROW_MAPPING"),
             ("lose_verdict_owner", "const int b = G.rows[t];\n                    BSlot& sl = bs[(size_t) b];\n                    if (!sl.active) continue;",
              "const int b = gi * GS + t;", "PIPE_ROW_MAPPING"),
             ("remove_pump_finish_release", "if (!sl.cached) release_slot_shared_kv(b);", "",

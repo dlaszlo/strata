@@ -21241,6 +21241,7 @@ int main(int argc, char** argv) {
                 std::printf("BDONE %d %lld length %.1f%s\n", victim, (long long) vsl.produced, vms,
                             strata::program::bdone_drafts_text(vsl.drafts_off, vsl.drafts_acc).c_str());
                 std::fflush(stdout);
+                if (auto* recorder = trace::get_recorder()) recorder->end(victim);
                 vsl.active = false;
                 vsl.cached = false;
                 vsl.partial = false;
@@ -22271,7 +22272,7 @@ int main(int argc, char** argv) {
                         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
                         std::printf("BDONE %d %lld nonfinite %.1f\n", b, (long long) sl.produced, ms);
                         sl.active = false;
-                        if (trace::get_recorder()) trace::get_recorder()->end(gi * GS + t);
+                        if (trace::get_recorder()) trace::get_recorder()->end(b);
                         sl.cached = false;
                         sl.checks.clear();
                         release_slot_shared_kv(b);
@@ -22293,7 +22294,7 @@ int main(int argc, char** argv) {
                         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
                         std::printf("BDONE %d %lld %s %.1f%s\n", b, (long long) sl.produced, fin, ms, strata::program::bdone_drafts_text(sl.drafts_off, sl.drafts_acc).c_str());
                         sl.active = false;
-                        if (trace::get_recorder()) trace::get_recorder()->end(gi * GS + t);
+                        if (trace::get_recorder()) trace::get_recorder()->end(b);
                         // a pipelined slot is a cache again (#857: a request left alone in its slot goes back to the solo path with its
                         // drafts): its state is final once its last window has left the last stage.  A later group window whose pad
                         // row writes this slot clears the flag (below, where the group starts), so a stale state is never reused
@@ -22373,6 +22374,8 @@ int main(int argc, char** argv) {
                             strata::program::bdone_drafts_text(vsl.drafts_off, vsl.drafts_acc).c_str());
                 std::fflush(stdout);
                 if (vsl.rd_ck_due && rd_ck_pending > 0) --rd_ck_pending;
+                // pipe_skv_recover has settled any outstanding MTP drafts.
+                if (auto* recorder = trace::get_recorder()) recorder->end(victim);
                 vsl.active = false;
                 vsl.cached = false;
                 vsl.partial = false;
@@ -22417,6 +22420,13 @@ int main(int argc, char** argv) {
                     return bs[(size_t) b].active && (!bare || G.forced || j == 0);
                 });
                 if (G.S == old_S) return true;
+                // Earlier stages have already recorded a different row set.
+                // A Forward has one shared row map across all stages, so a
+                // changed map makes this trace incomplete.
+                if (G.record) {
+                    trace::get_recorder()->drop();
+                    G.record.reset();
+                }
                 G.fixed = false;
                 G.compact = true;
                 G.active = 0;
@@ -22840,14 +22850,8 @@ int main(int argc, char** argv) {
                     }
                 }
                 if (trace::get_recorder()) {
-                    if (k == 0) {
-                        if (pmtp) G.record = trace::batch(G.S, G.rows, G.pos);
-                        else {
-                            int rows[strata::kernels::kVerifyMaxT];
-                            std::iota(rows, rows + G.S, pick * GS);
-                            G.record = trace::batch(G.S, rows, G.pos);
-                        }
-                    }
+                    // A non-MTP group may have lost interior padding under KV pressure.
+                    if (k == 0) G.record = trace::batch(G.S, G.rows, G.pos);
                     stage_verifier(k).set_expert_forward(G.record);
                 }
                 if (!(pmtp ? stage_verifier(k).batch_launch_rows(G.rows, G.S, G.hbase, G.tok, G.pos, err)
