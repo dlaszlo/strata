@@ -93,6 +93,7 @@ inline void zstd_read(const std::string& file, uint8_t* out, uint64_t n) {
 
 class Row {
 public:
+    static constexpr uint64_t kMaxRowBytes = uint64_t(4) << 30;   // a full row is about 310 MB
     // `before_alloc(bytes)` is called with the row's size before its buffer is taken (the caller's memory check).
     // Every node's bytes are checked against the recorded hash and its size against its shape.
     Row(const std::string& dir, int row, const std::function<void(uint64_t)>& before_alloc = {}) : row_(row) {
@@ -123,8 +124,20 @@ public:
             }
             n.view = f[11];
             if (n.index != int(nodes_.size())) throw std::runtime_error("node indices out of order in " + stem + ".tsv");
-            if (n.bytes != uint64_t(n.ne[0] * n.ne[1] * n.ne[2] * n.ne[3]) * type_size(n.type))
-                throw std::runtime_error("node " + n.name + " in " + stem + ".tsv: size and shape disagree");
+            // shape, size and place checked before any arithmetic on them is trusted: every dimension in
+            // 0..2^31, the product without overflow, the node inside the largest row this test accepts
+            const std::string where = "node " + std::to_string(n.index) + " (" + n.name + ") in " + stem + ".tsv: ";
+            if (n.type != "f32" && n.type != "f16" && n.type != "bf16" && n.type != "i32" && n.type != "i64")
+                throw std::runtime_error(where + "unknown type " + n.type);
+            unsigned __int128 count = 1;
+            for (int d = 0; d < 4; ++d) {
+                if (n.ne[d] < 0 || n.ne[d] > (int64_t(1) << 31)) throw std::runtime_error(where + "dimension out of range");
+                count *= uint64_t(n.ne[d]);
+                if (count > kMaxRowBytes) throw std::runtime_error(where + "shape too large");
+            }
+            if (n.bytes > kMaxRowBytes || n.offset > kMaxRowBytes - n.bytes)
+                throw std::runtime_error(where + "offset and size outside the largest accepted row");
+            if (count * type_size(n.type) != n.bytes) throw std::runtime_error(where + "size and shape disagree");
             nodes_.push_back(std::move(n));
         }
         uint64_t end = 0;
