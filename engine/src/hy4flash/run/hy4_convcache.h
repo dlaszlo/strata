@@ -2,6 +2,7 @@
 #pragma once
 
 #include <cmath>
+#include <cstdlib>
 #include <limits>
 
 #include "hy4_convcache_store.h"
@@ -76,6 +77,36 @@ public:
         a.vcache_max_swaps = r.vcache_max_swaps;
         a.span_max = r.span_max;
         a.span_min_area = r.span_min_area;
+        // Match the linear dispatch choices in Runner's graph key. The
+        // attention and cuBLAS overrides also change accumulation order.
+        a.lin_gemv_max = skd::lin_gemv_max_m();
+        a.moe_dec_max = skd::moe_dec_max_m();
+        auto override_int = [](const char* name, int fallback) {
+            const char* s = std::getenv(name);
+            return s ? std::atoi(s) : fallback;
+        };
+        a.host_kv_stage = override_int("HY4_HOST_KV_STAGE", -1);
+#if HY4_MMA
+        a.mma = 1;
+#if HY4_CUDA
+        a.int8_mma = skd::lin_int8_mma();
+        a.dp4a = skd::lin_dp4a();
+#else
+        a.int8_mma = skd::int8_wmma_mode();
+#endif
+#endif
+#if HY4_CUDA
+        a.cuda = 1;
+        a.cublas_pf = skd::cublas_pf_mode();
+        a.cublas_min_m = skd::cublas_pf_min_m();
+        a.cublas_mla = override_int("HY4_CUBLAS_MLA", 2);
+        a.cublas_scratch_mb = std::max(16, override_int("HY4_CUBLAS_SCRATCH_MB", 64));
+        a.mla_split_div = std::max(1, override_int("HY4_MLA_SPLIT_DIV", 1));
+#else
+        a.mla_split_div = std::max(1, override_int("HY4_MLA_SPLIT_DIV", 2));
+        a.rdna2_one_term = override_int("HY4_RDNA2_1TERM", 0) != 0;
+        a.no_w16 = std::getenv("HY4_NO_W16") != nullptr;
+#endif
         if (r.hyb) {
             a.hi_activations = r.cpu.hi_activations();
             const char* kernel = r.cpu.kernel_name();

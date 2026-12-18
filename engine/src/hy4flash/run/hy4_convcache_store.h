@@ -43,8 +43,11 @@ struct CcArithmetic {
     int32_t dec_pcie_min_cnt, vcache_max_swaps, span_max, hi_activations, pf_nbuf;
     int32_t gather_buffer;
     char cpu_kernel[28];
+    int32_t cuda, mma, lin_gemv_max, moe_dec_max, int8_mma, dp4a;
+    int32_t cublas_pf, cublas_min_m, cublas_mla, cublas_scratch_mb;
+    int32_t mla_split_div, rdna2_one_term, no_w16, host_kv_stage;
 };
-static_assert(sizeof(CcArithmetic) == 120, "no padding in disk fingerprint");
+static_assert(sizeof(CcArithmetic) == 176, "no padding in disk fingerprint");
 struct CcHeader {
     char magic[8];
     uint32_t hdr_bytes;

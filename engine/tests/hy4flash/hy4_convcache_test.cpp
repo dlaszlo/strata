@@ -302,7 +302,8 @@ static void compatibility(const fs::path& dir) {
         parked.arithmetic = current.arithmetic;
         CHECK(cc_valid_header(parked, current, 256));
         for (auto field : {&CcArithmetic::pf_cold_gpu, &CcArithmetic::pf_min_T, &CcArithmetic::pf_gather_max_T,
-                           &CcArithmetic::span_max, &CcArithmetic::hi_activations, &CcArithmetic::gather_buffer}) {
+                           &CcArithmetic::span_max, &CcArithmetic::hi_activations, &CcArithmetic::gather_buffer,
+                           &CcArithmetic::int8_mma, &CcArithmetic::dp4a, &CcArithmetic::cublas_mla, &CcArithmetic::mla_split_div}) {
             auto other = current;
             other.arithmetic.*field = 1;
             CHECK(!cc_valid_header(parked, other, 256));
