@@ -33,6 +33,8 @@ if(STRATA_BUILD_TESTS AND STRATA_NANO_REFERENCE AND STRATA_NANO_REFERENCE_BUILD)
     set_target_properties(nano-ref-${lib} PROPERTIES IMPORTED_LOCATION ${STRATA_NANO_REFERENCE_BUILD}/bin/lib${lib}.so
       IMPORTED_NO_SONAME OFF INTERFACE_INCLUDE_DIRECTORIES ${STRATA_NANO_REFERENCE}/ggml/include)
   endforeach()
+  add_executable(nano-ties ../../tests/nano/ties.cpp)
+  target_link_libraries(nano-ties PRIVATE nano-host nano-ref-ggml-base nano-ref-ggml-cpu)
   add_executable(nano-fn-oracle ../../tests/nano/fn_oracle.cpp)
   target_link_libraries(nano-fn-oracle PRIVATE nano-host nano-ref-ggml-base nano-ref-ggml-cpu)
   if(STRATA_ENABLE_CUDA)
