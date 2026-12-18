@@ -827,6 +827,10 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
 
     auto finish_req = [&](ActiveReq& rq, const char* reason) {
         const double dec_ms = (rq.decode_t0 > 0.0) ? (now_s() - rq.decode_t0) * 1000.0 : 0.0;
+        // ENGINE-FIXES 10: the drafter's acceptance per request in the engine's own log (the DONE line carries the counts to the server only).
+        if (rq.drafts_offered > 0)
+            std::fprintf(stderr, "[ink-serve] slot %d: %d tokens (%s), drafter accepted %d of %d drafted tokens (%.1f%%)\n", rq.slot, rq.generated, reason,
+                         rq.drafts_accepted, rq.drafts_offered, 100.0 * rq.drafts_accepted / rq.drafts_offered);
         if (rq.is_solo) {
             // Emit full 9-field DONE line so server.py _parse_done() records drafts_accepted, drafts_offered, reused (#6633, #6627)!
             proto("DONE %d %d %.1f %.1f %s %d %d %d",
