@@ -869,11 +869,17 @@ public:
             ls_draft_ok = (why == nullptr);
             std::fprintf(stderr, "[InkCUDA] STRATA_INK_LS_DRAFT=1: the drafter on the layer split %s%s\n", ls_draft_ok ? "allowed" : "off: ", why ? why : "");
         }
+        // A lookup proposal needs the split verifier's per-stage buffers, but no
+        // drafter weights, taps or drafter KV reservation of its own.
+        const char* lookup = std::getenv("STRATA_INK_LS_LOOKUP");
+        bool lookup_ok = lookup && lookup[0] == '1' && model_.ls_active &&
+            model_.n_stages == 2 && max_slots_ == 1 && !strata::ink::rtx5090::dspark_opt_on() &&
+            !strata::ink::rtx5090::deep_tree_on() && !strata::ink::ink_5090_draftpol_on(gpu_id_);
         for (;;) {
             runner_ = std::make_unique<strata::ink::InkCudaRunner>(model_);
             runner_->use_cuda_graph = vf_graph_ok && !model_.ep2_active && !model_.ls_active;
             runner_->drafter_loads = opts.enable_dspark && model_.man.has_dspark && (!model_.ls_active || ls_draft_ok);   // the condition the drafter is built on below
-            runner_->ls_draft = ls_draft_ok;
+            runner_->ls_draft = ls_draft_ok || lookup_ok;
             if (const char* ng = std::getenv("STRATA_INK_NO_GRAPH"); ng && ng[0] == '1' && runner_->use_cuda_graph) {
                 // diagnostic: launch every kernel of a step eagerly, as the layer-split / EP2 paths always do
                 runner_->use_cuda_graph = false;
@@ -925,6 +931,12 @@ public:
                 runner_->free_all();
                 runner_.reset();
                 cudaGetLastError();
+                if (lookup_ok && !ls_draft_ok) {
+                    // Retry the same chunk without the optional per-stage buffers.
+                    lookup_ok = false;
+                    std::fprintf(stderr, "[InkCUDA] insufficient workspace for split lookup, retrying plain decode\n");
+                    continue;
+                }
                 if (chunk_try <= 64) {
                     // what one more slot costs on this card (the sliding-window K/V of 40 visits at 1,056 positions and the ShortConv state of 48), so the message can name a number that fits
                     size_t vf_now = 0, vt_now = 0;
@@ -959,11 +971,13 @@ public:
         const double led_runner = free_mib();
 
         if (ls_draft_ok && !runner_->ls_draft) ls_draft_ok = false;   // the runner's K/V plan turned it off: the whole K/V did not fit beside the drafter (it printed why)
-        if (ls_draft_ok && runner_->elastic_kv.enabled) {   // the SSD K/V tier's tree commit is not split-aware
+        if (runner_->ls_draft && runner_->elastic_kv.enabled) {   // the SSD K/V tier's tree commit is not split-aware
             ls_draft_ok = false;
             runner_->ls_draft = false;
-            std::fprintf(stderr, "[InkCUDA] STRATA_INK_LS_DRAFT=1: the drafter on the layer split off: the SSD K/V tier is on\n");
+            std::fprintf(stderr, "[InkCUDA] split tree verification disabled with the SSD K/V tier\n");
         }
+        split_lookup_ = lookup_ok && runner_->ls_draft;
+        lookup_reported_ = false;
         if (opts.enable_dspark && model_.man.has_dspark && (!model_.ls_active || ls_draft_ok)) {
             if (model_.ls_active) {   // STRATA_INK_LS_DRAFT=1: the drafter lives on stage 0's card and uses stage 0's stream
                 runner_->bind_stage(0);
@@ -2137,6 +2151,54 @@ public:
     }
     bool draft_plain_now(int ctx_pos) const override {
         return strata::core::ink_draft_plain_step(draft_hybrid_now(), ctx_pos, draft_forced_, dev_cc_);
+    }
+
+    bool split_lookup_ready() const override { return initialized_ && split_lookup_; }
+
+    int split_lookup_greedy(const std::vector<int32_t>& hist, int slot, int32_t anchor, int pos,
+                            int max_emit, int32_t* emitted, int* drafted) override {
+        if (!split_lookup_ready() || slot != 0 || pos <= 0 || max_emit < 2 || !emitted ||
+            hist.empty() || hist.back() != anchor) return 0;
+        const bool taps = dspark_ready();
+        if (taps && dspark_slot_ != 0) return 0;
+
+        strata::ink::InkTreeSpec tr{};
+        const int cap = std::min(max_emit, std::min(runner_->tree_cap, strata::ink::kInkMaxTreeDepth));
+        const int n = strata::ink::ink_pld_find_chain(hist, anchor, cap - 1, tr.tok + 1);
+        if (n < 2) return 0;
+        tr.M = n + 1;
+        if (pos + tr.M >= eff_max_ctx_ || (taps && pos + tr.M >= dspark_->max_ctx)) return 0;
+        if (!runner_->ensure_global_kv_cap(pos + tr.M) || (taps && !dspark_->ensure_ctx_cap(pos + tr.M))) return 0;
+        tr.tok[0] = anchor;
+        for (int i = 0; i < tr.M; ++i) {
+            tr.parent[i] = (int8_t)(i - 1);
+            tr.depth[i] = (uint8_t)i;
+        }
+        tr.build();
+        spec_sconv_snap(0, true);
+        runner_->forward_tree_verify(tr, pos, 0, taps);
+        runner_->head_argmax_exact(tr.M, emitted);
+        // Keep the target token at the first mismatch. Later rows depend on
+        // the rejected proposal and must never reach live KV or ShortConv.
+        int keep = 1;
+        while (keep < tr.M && emitted[keep - 1] == tr.tok[keep]) ++keep;
+        for (int i = 0; i < keep; ++i) tree_snap_path_[i] = i;
+        spec_commit(tree_snap_path_, keep, pos, 0, true);
+        if (taps) {
+            for (int t = 0; t < 4; ++t)
+                strata::ink::k_ink_compact_taps<<<keep, 256, 0, runner_->st>>>(
+                    runner_->d_taps[t], runner_->d_taps_compact[t], runner_->d_acc_path, keep);
+            dspark_->ingest_taps_from(runner_->d_taps_compact, pos, keep);
+        }
+        tree_snap_ready_ = true;
+        tree_snap_p0_ = pos;
+        tree_snap_M_ = keep;
+        if (drafted) *drafted = n;
+        if (!lookup_reported_) {
+            std::fprintf(stderr, "[InkCUDA] split lookup: verified %d rows, committed %d\n", tr.M, keep);
+            lookup_reported_ = true;
+        }
+        return keep;
     }
 
     int dspark_spec_step_greedy(
@@ -3393,6 +3455,7 @@ private:
     std::vector<PromptCkpt> prompt_ckpts_;
     std::vector<PromptCkpt> shared_ckpts_;
     std::vector<std::vector<PromptCkpt>> rewind_ckpts_;   // per slot: the STRATA_INK_REWIND_CKPTS entries (ink_serve.h chooses the entry)
+    bool split_lookup_ = false, lookup_reported_ = false;
     bool tree_snap_ready_ = false;
     int tree_snap_p0_ = 0;
     int tree_snap_M_ = 0;
