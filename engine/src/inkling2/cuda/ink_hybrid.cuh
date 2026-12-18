@@ -1868,6 +1868,14 @@ struct InkHybridEngine {
     InkExpertDev* d_pf_exp_tmp[2] = {};
     InkExpertDev* h_pf_exp_pin[2] = {};
     bool pf_buf_busy[2] = {false, false};
+    // STRATA_INK_HYB_PF_XVISIT (opt-in): a prompt chunk's MoE (M > 16) sends the first staging chunk of the NEXT visit's host experts right after its
+    // own, so the copy runs during that visit's attention instead of after its router. pfx_ip / pfx_buf / pfx_eids name what was sent; the next call
+    // uses it only if its own first chunk is the same experts at the same offsets. pf_dma_pending: a copy into the buffer may still be reading its
+    // pinned expert table (no compute waited for it).
+    int pfx_ip = -1;
+    int pfx_buf = 0;
+    std::vector<int> pfx_eids;
+    bool pf_dma_pending[2] = {false, false};
 
     // Spin-wait worker threads (shared by M=1 doorbell AND M=2..16 expert-grouped verify — ZERO std::thread spawns!)
     struct CpuVerifyGroup {
@@ -3088,7 +3096,8 @@ inline void launch_ink_moe_hybrid(
     int M,
     InkMoeWorkspace& ws,
     float route_scale = kInkRouteScale,
-    bool force_exact_dec = false, InkRouteSink sink = {}, int visit = -1) {
+    bool force_exact_dec = false, InkRouteSink sink = {}, int visit = -1, int next_ip = -1) {
+    // next_ip: the physical layer of the next visit of this forward pass (-1: none or not a host-expert layer), for STRATA_INK_HYB_PF_XVISIT
     // 1. Exact Top-8 / 128 sigmoid router
     if (M <= 16) {
         if (M == 1)      k_ink_router_gemv_smallM<1><<<kInkExperts, 256, 0, st>>>(x_f32, gate_w, ws.r_logits, M);
@@ -3243,13 +3252,14 @@ inline void launch_ink_moe_hybrid(
 
         // Partition GPU-assigned host_list into ping-pong VRAM chunks fitting inside pf_stage_bytes (and cold_store slots/2 when SSD-only)!
         struct PfChunk { std::vector<int> eids; std::vector<size_t> offs; size_t total_bytes = 0; };
-        std::vector<PfChunk> chunks;
         const size_t max_e_per_chunk = hyb.cold_store ? (size_t)std::max(1, hyb.cold_store->num_slots() / 2 - 2) : (size_t)kInkExperts;
-        if (!host_list.empty() && hyb.d_pf_stage[0] && hyb.pf_stage_bytes > 0) {
+        auto make_chunks = [&](int lip, const std::vector<int>& list) {
+          std::vector<PfChunk> chunks;
+          if (!list.empty() && hyb.d_pf_stage[0] && hyb.pf_stage_bytes > 0) {
             PfChunk cur;
             size_t used = 0;
-            for (int e : host_list) {
-                const size_t b = (hyb.host_meta[ip * kInkExperts + e].body_bytes + 255ull) & ~255ull;
+            for (int e : list) {
+                const size_t b = (hyb.host_meta[lip * kInkExperts + e].body_bytes + 255ull) & ~255ull;
                 if ((used + b > hyb.pf_stage_bytes || cur.eids.size() >= max_e_per_chunk) && !cur.eids.empty()) {
                     cur.total_bytes = used;
                     chunks.push_back(std::move(cur));
@@ -3264,6 +3274,22 @@ inline void launch_ink_moe_hybrid(
                 cur.total_bytes = used;
                 chunks.push_back(std::move(cur));
             }
+          }
+          return chunks;
+        };
+        const std::vector<PfChunk> chunks = make_chunks(ip, host_list);
+        // STRATA_INK_HYB_PF_XVISIT: only the static prompt list (all of a layer's off-card experts), straight from pinned or pageable memory without the
+        // hot cache, the cold store or a recording; the copies only move earlier, every expert is computed as before (same bytes, same kernels, same pairs)
+        static const bool xvisit_env = [] { const char* e = std::getenv("STRATA_INK_HYB_PF_XVISIT"); return e && std::atoi(e) > 0; }();
+        const bool xvisit = xvisit_env && M > 16 && !hyb.ssd_only && !hyb.cold_store && !sink.out && !hyb.h_hot_pinned;
+        int base = 0;          // chunk ci sits in buffer (base + ci) & 1
+        bool have0 = false;    // chunk 0 was sent by the previous visit
+        if (hyb.pfx_ip >= 0) {
+            if (xvisit && hyb.pfx_ip == ip && !chunks.empty() && chunks[0].eids == hyb.pfx_eids) {
+                base = hyb.pfx_buf;
+                have0 = true;
+            }
+            hyb.pfx_ip = -1;
         }
 
         // Track cold_store pinned slots per ping-pong buffer so we unpin only after DMA finishes!
@@ -3278,14 +3304,23 @@ inline void launch_ink_moe_hybrid(
         };
 
         // Kick off Chunk `ci` DMA into ping-pong buffer `buf` (uses bounce ring cleanly when host arena is pageable!)
-        auto issue_dma = [&](size_t ci, int buf) {
+        auto issue_dma = [&](const PfChunk& ch, int lip, int buf) {
+            if (hyb.pf_dma_pending[buf]) {
+                INK_CK(cudaEventSynchronize(hyb.pf_ev_dma[buf]));   // its pinned expert table is free again
+                hyb.pf_dma_pending[buf] = false;
+            }
             if (hyb.pf_buf_busy[buf]) {
-                INK_CK(cudaEventSynchronize(hyb.pf_ev_done[buf]));
+                if (xvisit) {
+                    // the copy waits on the card for the compute that still reads this buffer; the host only waits for the buffer's last copy (its table)
+                    INK_CK(cudaEventSynchronize(hyb.pf_ev_dma[buf]));
+                    INK_CK(cudaStreamWaitEvent(hyb.pf_dma_st, hyb.pf_ev_done[buf], 0));
+                } else {
+                    INK_CK(cudaEventSynchronize(hyb.pf_ev_done[buf]));
+                }
                 hyb.pf_buf_busy[buf] = false;
                 if (hyb.h_hot_pinned) hyb.release_hot_dma(buf);
             }
             unpin_buf_slots(buf);
-            const auto& ch = chunks[ci];
             InkExpertDev* h_exp = hyb.h_pf_exp_pin[buf];
             for (int e = 0; e < kInkExperts; ++e) { h_exp[e] = {}; h_exp[e].tier = 2; }
             const bool use_bounce = (!hyb.sec4_is_pinned && !hyb.ssd_only && hyb.h_pf_bounce[buf] != nullptr);
@@ -3298,19 +3333,19 @@ inline void launch_ink_moe_hybrid(
             std::vector<ink2::InkColdStore::DemandObservation> cold_observations;
             if (sink.out && hyb.cold_store) cold_observations.resize(ch.eids.size());
             for (size_t i = 0; i < ch.eids.size(); ++i) {
-                const int key = ip * kInkExperts + ch.eids[i];
+                const int key = lip * kInkExperts + ch.eids[i];
                 const auto& hm = hyb.host_meta[key];
                 if (hm.body) {
                     ptrs[i] = hm.body;
                 } else if (hm.cold_ssd && hyb.cold_store) {
-                    ptrs[i] = hyb.cold_store->demand_begin(key, ip, pf_gen, cslots[i],
+                    ptrs[i] = hyb.cold_store->demand_begin(key, lip, pf_gen, cslots[i],
                         cold_observations.empty() ? nullptr : &cold_observations[i]);
                     if (cslots[i] >= 0) buf_cold_slots[buf].push_back(cslots[i]);
                 }
             }
             for (size_t i = 0; i < ch.eids.size(); ++i) {
                 const int e = ch.eids[i];
-                const int key = ip * kInkExperts + e;
+                const int key = lip * kInkExperts + e;
                 const auto& hm = hyb.host_meta[key];
                 bool ok_io = true;
                 if (cslots[i] >= 0 && hyb.cold_store) {
@@ -3319,7 +3354,7 @@ inline void launch_ink_moe_hybrid(
                 if (!ptrs[i] || !ok_io) {
                     if (sink.out) hyb.expert_record->incomplete();
                     std::fprintf(stderr, "[inkling-cuda] WARN cold_store expert key=%d ptr=%p ok_io=%d slot=%d\n",
-                                 ip * kInkExperts + e, (const void*)ptrs[i], (int)ok_io, cslots[i]);
+                                 lip * kInkExperts + e, (const void*)ptrs[i], (int)ok_io, cslots[i]);
                     continue;
                 }
                 if (!cold_observations.empty() && cslots[i] >= 0)
@@ -3370,22 +3405,40 @@ inline void launch_ink_moe_hybrid(
             INK_CK(cudaMemcpyAsync(hyb.d_pf_exp_tmp[buf], h_exp, (size_t)kInkExperts * sizeof(InkExpertDev), cudaMemcpyHostToDevice, hyb.pf_dma_st));
             INK_CK(cudaEventRecord(hyb.pf_ev_dma[buf], hyb.pf_dma_st));
         };
-        if (!chunks.empty()) issue_dma(0, 0);
+        if (!chunks.empty() && !have0) issue_dma(chunks[0], ip, base);
+        if (have0 && chunks.size() > 1) issue_dma(chunks[1], ip, (base + 1) & 1);
 
         // Run resident tier==0 VRAM experts on main stream `st` (quantizes x once!)
         launch_ink_moe_dispatch_only(st, sec4_base, experts, info, x_f32, M, ws, force_exact_dec, false);
 
         // Execute each streamed host chunk on GPU Tensor Cores while pf_dma_st overlaps the NEXT chunk!
         for (size_t ci = 0; ci < chunks.size(); ++ci) {
-            const int buf = (int)(ci & 1);
-            if (ci + 1 < chunks.size()) {
-                issue_dma(ci + 1, 1 - buf);
+            const int buf = (int)((base + ci) & 1);
+            if (ci + 1 < chunks.size() && !(have0 && ci + 1 == 1)) {
+                issue_dma(chunks[ci + 1], ip, (int)((base + ci + 1) & 1));
             }
             INK_CK(cudaStreamWaitEvent(st, hyb.pf_ev_dma[buf], 0));
             ink_moe_mark(6);   // STRATA_INK_PROF: the card waited for this chunk's copy (exposed host-to-card transfer), not billed to "bin"
             launch_ink_moe_dispatch_only(st, hyb.d_pf_stage[buf], hyb.d_pf_exp_tmp[buf], info, x_f32, M, ws, force_exact_dec, true);
             INK_CK(cudaEventRecord(hyb.pf_ev_done[buf], st));
             hyb.pf_buf_busy[buf] = true;
+        }
+        // STRATA_INK_HYB_PF_XVISIT: send the next visit's first chunk into the buffer the last chunk does not use; it waits on the card for the compute that
+        // still reads that buffer, and the next visit uses it only if its own first chunk is the same (else the copy is only wasted transfer)
+        if (xvisit && next_ip >= 0 && next_ip < kInkPhysLayers) {
+            std::vector<int> next_list;
+            for (int e = 0; e < kInkExperts; ++e) {
+                if (is_off_gpu(next_ip * kInkExperts + e)) next_list.push_back(e);
+            }
+            const auto next_chunks = make_chunks(next_ip, next_list);
+            if (!next_chunks.empty()) {
+                const int nb = (int)((base + chunks.size()) & 1);
+                issue_dma(next_chunks[0], next_ip, nb);
+                hyb.pf_dma_pending[nb] = true;
+                hyb.pfx_ip = next_ip;
+                hyb.pfx_buf = nb;
+                hyb.pfx_eids = next_chunks[0].eids;
+            }
         }
 
         // Concurrently evaluate CPU-assigned pairs for M=2..16 on the PERSISTENT worker pool (ZERO std::thread spawns!)
