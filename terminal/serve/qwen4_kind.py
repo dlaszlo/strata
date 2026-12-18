@@ -35,6 +35,24 @@ LOOP_OFF_NOTE = ("Loop (2 steps) is off for this run config: its model is none o
 NO_MTP_NOTE = "Qwen4-35B-A3B: this engine does not take the MTP sidecar (mtp=0 in its --info --kv line), so it starts without it"
 
 
+# The generation prompt of Qwen4's template (tests/data/qwen4/chat_template.jinja, add_generation_prompt): thinking on, and effort "off".
+GENERATION_THINKING = "<|im_start|>assistant\n<think>"
+GENERATION_DIRECT = "<|im_start|>assistant\n<think></think>"
+
+
+def assistant_history(tok, capacity):
+    """The server's record of generated assistant segments for Qwen4 ("qwen4_history": true in the run config).
+
+    The template writes an earlier turn as '<think>' + reasoning|trim + '</think>' + content|trim, while the model
+    wrote other whitespace (the server's thinking-budget wrap-up '...\n</think>\n\n'), and the model's own token splits
+    are not always the ones the tokenizer would choose: the next request's prompt then differs from the engine's held
+    prefix inside the turn, and Qwen4's recurrent layers resume only from a saved state, so the whole turn is read again.  comet_kind.AssistantHistory with trim=True puts the generated IDs back where the incoming segment is
+    exactly the trimmed text of a recorded one, after an identical preceding history (see there)."""
+    from serve import comet_kind
+    return comet_kind.AssistantHistory(tok, capacity, thinking=GENERATION_THINKING, direct=GENERATION_DIRECT, trim=True,
+                                       markup=("<tool_call>", "</tool_call>"))
+
+
 def is_qwen4(cfg) -> bool:
     """The run config is Qwen4-35B-A3B's: its arch, or its engine reference."""
     if not isinstance(cfg, dict):

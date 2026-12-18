@@ -7364,8 +7364,9 @@ class Service:
                             if self.hy4:
                                 # Hy4 renders assistant content immediately after the close marker.
                                 closing = closing.rstrip("\n")
-                            elif self.comet_history is not None:
-                                # Comet renders the answer immediately after </think>.
+                            elif self.comet_history is not None and not self.comet_history.trim:
+                                # Comet renders the answer immediately after </think>.  (Qwen4's history, trim=True, keeps
+                                # the model's own wrap-up: its template trims the answer, and the history restores the newlines.)
                                 closing = closing.rstrip("\n")
                             text = closing + opener + (force or "")
                         else:
@@ -10711,6 +10712,12 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     svc.launch_attestation = launch_attestation
     if native_comet and cfg.get("comet_history") is True:
         svc.comet_history = comet_kind.AssistantHistory(tok, engine.max_context)
+    elif cfg.get("qwen4_history") is True and (qwen4_kind.is_qwen4(cfg) or getattr(svc.template, "_is_qwen4", False)):
+        # ENGINE-FIXES 16 (opt-in): Qwen4's template writes '<think>' + reasoning|trim + '</think>' + content|trim, so the
+        # next agent turn's prompt left the engine's held prefix at the first newline the model wrote after <think>
+        # and the thinking was read again.  The history puts the generated IDs back for an unchanged segment.  It changes
+        # what the model sees (its own whitespace instead of the template's), so it is off until a task check decides.
+        svc.comet_history = qwen4_kind.assistant_history(tok, engine.max_context)
     if cfg.get("arch") == "hy4-flash" and "--vision-shard" in cfg.get("args", []) and a.engine == "strata":
         svc.vision = Hy4FlashPictures(tmp_dir=Path(cfg["log"]).parent / "hy4-flash-pictures" if cfg.get("log") else None)
     svc.offline = a.offline
