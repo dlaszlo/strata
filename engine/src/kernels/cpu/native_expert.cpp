@@ -384,6 +384,81 @@ bool kq512_ok(int type, bool direct) {
     memo[key] = ok;
     return ok;
 }
+
+// A5: the AVX2 multi-token rows of Qwen4 UD-Q4_K_XL's Q5_K gate/up and Q5_K / Q6_K down (kq_dots_k56_avx2.cpp) repeat the pool's one-token dot
+// bit for bit (the quant layer's Avx2 contract; kq_dots_avx2_test checks that per build).  Like kq512_ok, they are checked once per type against
+// this build's dot on synthetic blocks - 256 / 512 / 2048 columns, 1 to 13 tokens, the SwiGLU of the gate/up rows included - and a mismatch keeps
+// the type on the per-token dot (slower, never different).  Asked only under STRATA_KQ256=1.
+bool kq256_ok(int type) {
+    static std::mutex mu;
+    static std::map<int, bool> memo;
+    std::lock_guard<std::mutex> lk(mu);
+    if (const auto it = memo.find(type); it != memo.end()) return it->second;
+    bool ok = false;
+    const Tr tr = traits(type);
+    if (cpu_avx2_ok() && flavour_avx2() && (type == 13 || type == 14) && tr.has_dot()) {
+        const Tr ta = traits(tr.vec_dot_type);
+        if (ta.has_from_float()) {
+            ok = true;
+            const size_t bb = type_size_of(type);
+            uint32_t seed = 4242u + (uint32_t) type;
+            auto rnd = [&seed] { seed = seed * 1664525u + 1013904223u; return seed >> 8; };
+            for (const int n : {256, 512, 2048}) {
+                if (!ok) break;
+                constexpr int rows = 16, kT = 13;
+                const size_t rb = row_size_of(type, (int64_t) n), nb = rb / bb;
+                std::vector<uint8_t> w((size_t) 2 * rows * rb);
+                for (auto& b : w) b = (uint8_t) rnd();
+                for (int r = 0; r < 2 * rows; ++r)
+                    for (size_t k = 0; k < nb; ++k) {
+                        uint8_t* d = &w[(size_t) r * rb + k * bb];
+                        if (type == 14) {
+                            d[208] = 0x66; d[209] = 0x2e;   // Q6_K::d at byte 208 (ql[128]+qh[64]+scales[16]), ~0.1
+                        } else {
+                            d[0] = 0x66; d[1] = 0x2e; d[2] = 0x66; d[3] = 0x2e;   // Q5_K::d and dmin ~0.1
+                        }
+                    }
+                const size_t ab = row_size_of(tr.vec_dot_type, (int64_t) n);
+                std::vector<uint8_t> act((size_t) kT * ab);
+                const void* ap[kT];
+                for (int t = 0; t < kT; ++t) {
+                    std::vector<float> x((size_t) n);
+                    for (auto& v : x) v = ((float) (rnd() % 2001) - 1000.f) * 0.001f * (t % 3 == 0 ? 4.f : 1.f);
+                    ta.from_float(x.data(), act.data() + (size_t) t * ab, n);
+                    ap[t] = act.data() + (size_t) t * ab;
+                }
+                for (const int nt : {1, 2, 5, 7, 13}) {
+                    std::vector<float> got((size_t) nt * rows), want((size_t) nt * rows);
+                    float* gp[kT];
+                    for (int t = 0; t < nt; ++t) gp[t] = &got[(size_t) t * rows];
+                    kq256_gu_rows(type, w.data(), rb, (size_t) rows * rb, n, ap, nt, gp, 0, rows);
+                    for (int t = 0; t < nt; ++t)
+                        for (int r = 0; r < rows; ++r) {
+                            float g = 0.f, u = 0.f;
+                            tr.dot(n, &g, w.data() + (size_t) r * rb, ap[t]);
+                            tr.dot(n, &u, w.data() + (size_t) rows * rb + (size_t) r * rb, ap[t]);
+                            want[(size_t) t * rows + r] = (g / (1.f + std::exp(-g))) * u;
+                        }
+                    if (std::memcmp(got.data(), want.data(), got.size() * sizeof(float)) != 0) {
+                        std::fprintf(stderr, "strata: the AVX2 multi-token gu rows of type %d differ from this build's dot (n=%d, %d tokens): its dot runs per token instead\n", type, n, nt);
+                        ok = false;
+                        break;
+                    }
+                    kq256_rows(type, w.data(), rb, n, ap, nt, gp, 0, rows);
+                    for (int t = 0; t < nt; ++t)
+                        for (int r = 0; r < rows; ++r) tr.dot(n, &want[(size_t) t * rows + r], w.data() + (size_t) r * rb, ap[t]);
+                    if (std::memcmp(got.data(), want.data(), got.size() * sizeof(float)) != 0) {
+                        std::fprintf(stderr, "strata: the AVX2 multi-token rows of type %d differ from this build's dot (n=%d, %d tokens): its dot runs per token instead\n", type, n, nt);
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    memo[type] = ok;
+    return ok;
+}
 }  // namespace
 
 bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err) {
@@ -781,7 +856,9 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
         return;
     }
     // KQ matches the ggml AVX2/FMA dot; other builds keep their own singleton arithmetic.
-    if (kq && f.gu_type == 12 && nt >= 2 &&
+    // A5: under the same switch, Qwen4's Q5_K gate/up rows (kq_dots_k56_avx2.cpp), once kq256_ok has found them equal to this build's dot.
+    static const bool kq_q5k = kq && kq256_ok(13);
+    if (kq && (f.gu_type == 12 || (f.gu_type == 13 && kq_q5k)) && nt >= 2 &&
         (Arithmetic == NativeArithmetic::Default || (flavour_avx2()))) {   // one token: ggml's own dot below (the same bits, less overhead)
         kq256_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
         return;
@@ -941,8 +1018,10 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
         kq512_rows(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1, rdna23_cpu);
         return;
     }
-    if (cpu_avx2_ok() && kq && nt >= 2 && (f.d_type == 7 || f.d_type == 8) &&
-        (Arithmetic == NativeArithmetic::Default || (flavour_avx2()))) {   // Q5_1 / Q8_0 down: bit-exact, any group size
+    // A5: Qwen4's Q5_K / Q6_K down rows (kq_dots_k56_avx2.cpp) under the same switch, once kq256_ok has found them equal to this build's dot
+    static const bool kq_q5k = kq && cpu_avx2_ok() && kq256_ok(13), kq_q6k = kq && cpu_avx2_ok() && kq256_ok(14);
+    if (cpu_avx2_ok() && kq && nt >= 2 && (f.d_type == 7 || f.d_type == 8 || (f.d_type == 13 && kq_q5k) || (f.d_type == 14 && kq_q6k)) &&
+        (Arithmetic == NativeArithmetic::Default || (flavour_avx2()))) {   // Q5_1 / Q8_0 / Q5_K / Q6_K down: bit-exact, any group size
         kq256_rows(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
         return;
     }

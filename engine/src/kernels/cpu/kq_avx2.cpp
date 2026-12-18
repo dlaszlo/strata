@@ -1,5 +1,5 @@
-// src/kernels/cpu/kq_avx2.cpp - Unsloth UD-Q4_K_XL's expert rows (Q4_K gate/up, Q5_1 and Q8_0 down) for several tokens at once, and the BF16
-// router dots of the routing-aware prefetch.
+// src/kernels/cpu/kq_avx2.cpp - Unsloth UD-Q4_K_XL's expert rows (Q4_K gate/up, Q5_1 and Q8_0 down; Q5_K gate/up and Q5_K / Q6_K down as Qwen4's
+// pack has them) for several tokens at once, and the BF16 router dots of the routing-aware prefetch.
 //
 // The dot kernels themselves (one weight row against up to 8 tokens' quantised activations, every token's result bit-identical to the
 // single-token Avx2 dot of the quant layer) are in kq_dots_avx2.cpp; this file is the glue: the token-group loop, the SwiGLU of the gate / up
@@ -7,7 +7,7 @@
 //
 // The gain over one-token dots is the weight-side work and the weight bytes, read once per verify window instead of once per token.
 #include "strata/kernels/cpu/kq_avx2.hpp"
-#include "kq_dots_avx2.hpp"   // kqd::q4k_dot, q5_1_dot_nt, q8_0_dot_nt (and the block types)
+#include "kq_dots_avx2.hpp"   // kqd::q4k_dot, q5_1_dot_nt, q8_0_dot_nt, q5k_dot, q6k_dot (and the block types)
 
 #include <immintrin.h>
 
@@ -32,6 +32,8 @@ void dot_rows(int type, const uint8_t* row, int n, const void* const* act, int n
         case 12: kqd::q4k_dot((const block_q4_K*) row, n / QK_K, act, nt, res); break;
         case 7: kqd::q5_1_dot_nt((const block_q5_1*) row, n / QK5_1, act, nt, res); break;
         case 8: kqd::q8_0_dot_nt((const block_q8_0*) row, n / QK8_0, act, nt, res); break;
+        case 13: kqd::q5k_dot((const block_q5_K*) row, n / QK_K, act, nt, res); break;
+        case 14: kqd::q6k_dot((const block_q6_K*) row, n / QK_K, act, nt, res); break;
         default: break;
     }
 }

@@ -39,13 +39,17 @@ if(STRATA_BUILD_TESTS)
       target_include_directories(act_avx512_verify PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/quant)
       target_link_libraries(act_avx512_verify PRIVATE strata_quant)
       set_tests_properties(act_avx512_verify PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)   # needs an AVX-512 CPU: 77 = skipped
-      strata_clean_p2_test(kq_dots_avx2_test ${_cp2_dir}/kq_dots_avx2_test.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cpu/kq_dots_avx2.cpp)
+      strata_clean_p2_test(kq_dots_avx2_test ${_cp2_dir}/kq_dots_avx2_test.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cpu/kq_dots_avx2.cpp
+                           ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cpu/kq_dots_k56_avx2.cpp)
       target_include_directories(kq_dots_avx2_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/quant ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml)
       target_link_libraries(kq_dots_avx2_test PRIVATE strata_quant)
       if(MSVC)
         set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cpu/kq_dots_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+        set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cpu/kq_dots_k56_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
       else()
         set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cpu/kq_dots_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+        # dot_avx2.cpp's options (cpu.cmake): Q5_K's scalar min step must contract as it does there
+        set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cpu/kq_dots_k56_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-ffp-contract=fast")
       endif()
     endif()
   endfunction()
