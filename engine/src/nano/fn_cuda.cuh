@@ -4,9 +4,11 @@
 // The C library's tanhf and log1pf are correctly rounded in glibc 2.41 and later (one result per input), so a
 // computation in double precision rounded once to float returns the same value wherever the double result is not
 // within its own error of a rounding boundary. glibc's expf is not correctly rounded (its error bound is about
-// 0.502 ULP); the double-precision form equals it where both round the same way. Whether these forms equal the
-// oracle for every input is not argued here: nano-fn-oracle compares them over all 2^32 inputs (test T5), and an
-// input where they differ is listed by the test, never waved through.
+// 0.502 ULP; a correctly rounded exp differs from it on 170,648 inputs), so exp() below is a port of glibc's own
+// algorithm (sysdeps/ieee754/flt-32/e_expf.c: k/32 table, cubic in double precision) with the multiply-adds fused
+// the way the library's FMA build runs them on an AVX2 machine. Whether these forms equal the oracle for every input
+// is not argued here: nano-fn-oracle compares them over all 2^32 inputs (test T5), and an input where they differ is
+// listed by the test, never waved through.
 #pragma once
 
 #include <cstdint>
@@ -14,7 +16,30 @@
 namespace strata::nano::fn_cuda {
 
 __device__ __forceinline__ float tanh(float x) { return __double2float_rn(::tanh(double(x))); }
-__device__ __forceinline__ float exp(float x) { return __double2float_rn(::exp(double(x))); }
+// 2^(i/32) as double bits, minus i << 47 (the exponent part that ki adds back)
+__constant__ unsigned long long kExp2Tab[32] = {0x3ff0000000000000ull, 0x3fefd9b0d3158574ull, 0x3fefb5586cf9890full, 0x3fef9301d0125b51ull, 0x3fef72b83c7d517bull, 0x3fef54873168b9aaull, 0x3fef387a6e756238ull, 0x3fef1e9df51fdee1ull, 0x3fef06fe0a31b715ull, 0x3feef1a7373aa9cbull, 0x3feedea64c123422ull, 0x3feece086061892dull, 0x3feebfdad5362a27ull, 0x3feeb42b569d4f82ull, 0x3feeab07dd485429ull, 0x3feea47eb03a5585ull, 0x3feea09e667f3bcdull, 0x3fee9f75e8ec5f74ull, 0x3feea11473eb0187ull, 0x3feea589994cce13ull, 0x3feeace5422aa0dbull, 0x3feeb737b0cdc5e5ull, 0x3feec49182a3f090ull, 0x3feed503b23e255dull, 0x3feee89f995ad3adull, 0x3feeff76f2fb5e47ull, 0x3fef199bdd85529cull, 0x3fef3720dcef9069ull, 0x3fef5818dcfba487ull, 0x3fef7c97337b9b5full, 0x3fefa4afa2a490daull, 0x3fefd0765b6e4540ull};
+
+__device__ __forceinline__ float exp(float x) {
+    const uint32_t abstop = (__float_as_uint(x) >> 20) & 0x7ff;
+    if (abstop >= 0x42b) {                                      // |x| >= 88 or NaN
+        if (__float_as_uint(x) == 0xff800000u) return 0.0f;
+        if (abstop >= 0x7f8) return __fadd_rn(x, x);
+        if (x > 0x1.62e42ep6f) return __int_as_float(0x7f800000);
+        if (x < -0x1.9fe368p6f) return 0.0f;
+    }
+    const double inv_ln2_n = 0x1.71547652b82fep+0 * 32, shift = 0x1.8p+52;
+    const double xd = double(x);
+    double kd = __fma_rn(inv_ln2_n, xd, shift);
+    const unsigned long long ki = __double_as_longlong(kd);
+    kd = __dsub_rn(kd, shift);
+    const double r = __fma_rn(inv_ln2_n, xd, -kd);
+    const double s = __longlong_as_double(kExp2Tab[ki % 32] + (ki << 47));
+    const double z = __fma_rn(0x1.c6af84b912394p-5 / 32 / 32 / 32, r, 0x1.ebfce50fac4f3p-3 / 32 / 32);
+    const double r2 = __dmul_rn(r, r);
+    double y = __fma_rn(0x1.62e42ff0c52d6p-1 / 32, r, 1.0);
+    y = __fma_rn(z, r2, y);
+    return __double2float_rn(__dmul_rn(y, s));
+}
 __device__ __forceinline__ float sigmoid(float x) { return __fdiv_rn(1.0f, __fadd_rn(1.0f, exp(-x))); }
 __device__ __forceinline__ float softplus(float x) {
     return (x > 20.0f) ? x : __double2float_rn(::log1p(double(exp(x))));
