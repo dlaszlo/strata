@@ -5225,7 +5225,13 @@
    "reads": [
     {
      "file": "engine/src/hy4flash/run/hy4_cpu_experts.cpp",
-     "line": 2735,
+     "line": 3074,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/hy4flash/run/hy4_graph.hip.h",
+     "line": 734,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -20760,6 +20766,62 @@
    "status": "research",
    "owner": "H5",
    "note": "Hy4 H5: =1 counts down-projection hidden groups of four that are zero in every row using an expert (ceiling of sparse host packing); counting only. Measured 0.00% on A/E 2026-12-18.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_DEC_COLD_GPU",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash/run/hy4_graph.hip.h",
+     "line": 712,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "H5b",
+   "note": "Hy4 H5b: =1 computes every routed cold expert of a decode/verify step (T <= 8) on the primary card from a pinned LRU ring (misses read from the SSD straight into it) instead of the CPU pool. Output changes (card rounding); off by default; needs two scratch buffers.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_DEC_COLD_GPU_MB",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash/run/hy4_graph.hip.h",
+     "line": 733,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "H5b",
+   "note": "Hy4 H5b: size of the STRATA_HY4_DEC_COLD_GPU pinned ring in MiB (default STRATA_CPUEXP_COLD_CACHE_MB, else 256; at least 128 slots).",
    "retire_after": "",
    "retired_in": ""
   },
