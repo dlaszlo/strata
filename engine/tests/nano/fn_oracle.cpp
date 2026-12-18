@@ -4,6 +4,11 @@
 // so what is tested is the oracle's compiled code, not a reading of its source.
 //
 //   nano-fn-oracle [--fn NAME[,NAME...]] [--device N] [--threads T] [--chunk-log2 L] [--first-bits B --count C]
+//                  [--card-against-host]
+//
+// --card-against-host compares the card with the host routine instead of the oracle, so that the card part holds the
+// GPU lock for minutes, not for the oracle's whole run. It is valid only after the host routines have equalled the
+// oracle over the same range (bit equality is transitive); the host comparison is then skipped.
 //
 // Run with LD_LIBRARY_PATH naming the reference's library folder (libggml-base, libggml-cpu); the card part needs
 // the shared GPU lock, which the caller takes. Exit 0 only when every compared value is bit-identical. Two NaNs
@@ -85,10 +90,13 @@ void parallel(int threads, size_t n, const std::function<void(size_t, size_t)>& 
 
 int main(int argc, char** argv) {
     std::string only;
+    bool card_against_host = false;
     int device = -1, threads = 4, chunk_log2 = 22;
     uint64_t first = 0, count = 1ull << 32;
-    for (int i = 1; i + 1 < argc; i += 2) {
+    for (int i = 1; i < argc; i += 2) {
         const std::string k = argv[i];
+        if (k == "--card-against-host") { card_against_host = true; --i; continue; }
+        if (i + 1 >= argc) { std::fprintf(stderr, "option %s needs a value\n", argv[i]); return 2; }
         if (k == "--fn") only = argv[i + 1];
         else if (k == "--device") device = std::atoi(argv[i + 1]);
         else if (k == "--threads") threads = std::atoi(argv[i + 1]);
@@ -102,7 +110,9 @@ int main(int argc, char** argv) {
 #endif
     const size_t chunk = size_t(1) << chunk_log2;
     if (first + count > (1ull << 32) || chunk % 4096) { std::fprintf(stderr, "bad range\n"); return 2; }
-    std::printf("oracle: ggml %s, %d threads; inputs 0x%08llx + %llu\n", ggml_version(), threads,
+    if (card_against_host && device < 0) { std::fprintf(stderr, "--card-against-host needs --device\n"); return 2; }
+    std::printf("%s: ggml %s, %d threads; inputs 0x%08llx + %llu\n",
+                card_against_host ? "card against the host routines" : "oracle", ggml_version(), threads,
                 (unsigned long long) first, (unsigned long long) count);
     bool all_ok = true;
     std::vector<float> in(chunk), want(chunk), host(chunk), dev(device >= 0 ? chunk : 0);
@@ -123,11 +133,15 @@ int main(int argc, char** argv) {
         for (uint64_t base = first; base < first + count; base += chunk) {
             const size_t n = size_t(std::min<uint64_t>(chunk, first + count - base));
             for (size_t i = 0; i < chunk; ++i) in[i] = fn::bits_f(uint32_t(base + std::min<size_t>(i, n - 1)));
-            std::memcpy(x->data, in.data(), chunk * sizeof(float));
-            if (ggml_graph_compute(g, &plan) != GGML_STATUS_SUCCESS) { std::fprintf(stderr, "compute failed\n"); return 1; }
-            std::memcpy(want.data(), y->data, chunk * sizeof(float));
             parallel(threads, n, [&](size_t a, size_t b) { for (size_t i = a; i < b; ++i) host[i] = f.host(in[i]); });
-            for (size_t i = 0; i < n; ++i) th.add(fn::f_bits(in[i]), fn::f_bits(want[i]), fn::f_bits(host[i]));
+            if (card_against_host) {
+                std::memcpy(want.data(), host.data(), n * sizeof(float));
+            } else {
+                std::memcpy(x->data, in.data(), chunk * sizeof(float));
+                if (ggml_graph_compute(g, &plan) != GGML_STATUS_SUCCESS) { std::fprintf(stderr, "compute failed\n"); return 1; }
+                std::memcpy(want.data(), y->data, chunk * sizeof(float));
+                for (size_t i = 0; i < n; ++i) th.add(fn::f_bits(in[i]), fn::f_bits(want[i]), fn::f_bits(host[i]));
+            }
 #ifdef NANO_FN_DEVICE
             if (device >= 0) {
                 std::string err;
@@ -147,8 +161,8 @@ int main(int argc, char** argv) {
             std::printf("\n");
             if (t.differ) all_ok = false;
         };
-        show("host", th);
-        if (device >= 0) show("card", td);
+        if (!card_against_host) show("host", th);
+        if (device >= 0) show(card_against_host ? "card=host" : "card", td);
         ggml_free(ctx);
         std::fflush(stdout);
     }
