@@ -494,9 +494,32 @@ int main(int argc, char** argv) {
                 const BlockNodes& n = bn[bi];
                 const HostWeights& w = weights.at(b);
                 const std::string where = "row " + std::to_string(row) + " block " + std::to_string(b);
-                check(n.n_kv == padded_len(visible), where + ": history length is the padded length");
-                check(n.indexer == (visible > kTopK), where + ": indexer present exactly above 2,048");
-                check(n.cache_k->ne[1] >= capacity && n.cache_ik->ne[1] >= capacity, where + ": cache rows");
+                // the recorded structure, before any byte is used: a mismatch stops the run
+                auto need = [&](bool ok, const char* what) {
+                    if (!ok) throw std::runtime_error(where + ": " + what);
+                    check(true);
+                };
+                auto shape = [&](const Node* p, const char* type, int64_t n0, int64_t n1, bool at_least = false) {
+                    return p->type == type && p->ne[0] == n0 && (at_least ? p->ne[1] >= n1 : p->ne[1] == n1) &&
+                           p->ne[2] == 1 && p->ne[3] == 1;
+                };
+                need(n.n_kv == padded_len(visible), "history length is not the padded length");
+                need(n.indexer == (visible > kTopK), "indexer present other than exactly above 2,048 rows");
+                need(shape(n.x, "f32", kWidth, 1), "input x shape");
+                need(shape(n.ikraw, "f32", kIdxHead, 1) && shape(n.ikN, "f32", kIdxHead, 1) &&
+                         shape(n.ikM, "f32", kIdxHead, 1) && shape(n.ikA, "f32", kIdxHead, 1), "index key shapes");
+                need(shape(n.q, "f32", kQRows, 1) && shape(n.k, "f32", kHead, 1) && shape(n.v, "f32", kHead, 1),
+                     "query, key, value shapes");
+                need(shape(n.cache_k, "f16", kHead, capacity, true) && shape(n.cache_v, "f16", kHead, capacity, true) &&
+                         shape(n.cache_ik, "f16", kIdxHead, capacity, true),
+                     "K, V and index-key cache shapes (rows at least the history capacity)");
+                need(shape(n.fa, "f32", kHead, kHeads) && shape(n.out, "f32", kWidth, 1), "attention output shapes");
+                if (n.indexer)
+                    need(shape(n.iqN, "f32", kWidth, 1) && shape(n.iqM, "f32", kWidth, 1) && shape(n.iqA, "f32", kWidth, 1) &&
+                             shape(n.iq, "f32", kIdxQRows, 1) && shape(n.proj, "f32", kIdxHeads, 1) &&
+                             shape(n.scale, "f32", kIdxHeads, 1) && shape(n.scores, "f32", n.n_kv, 1) &&
+                             shape(n.topk, "i32", kTopK, 1) && shape(n.mask, "f16", n.n_kv, 1),
+                         "indexer shapes");
                 check(uint32_t(n.ikN->params[0]) == 0x358637BDu, where + ": index key eps 1e-6");
                 if (n.indexer) {
                     check(uint32_t(n.iqN->params[0]) == 0x358637BDu, where + ": index query eps 1e-6");
