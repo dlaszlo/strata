@@ -3,6 +3,7 @@
 // MIT License
 // Copyright (c) 2026 Niko1221 and the Strata contributors
 #include "ink_backend.h"
+#include "ink_cuda_identity.h"
 #include "ink_batch.h"
 #include "ink_manifest.h"
 
@@ -1459,6 +1460,7 @@ public:
     // What a file's bytes depend on besides the model: the K/V type and per-visit layout, the K/V bytes per position, the sliding window, the classic drafter's state in the checkpoint.
     // "" (no file is written or read) with a layer split, with the elastic 1M tiers (their K/V layout is not exported), or on a big-endian host.
     std::string conversation_identity() const override {
+        // LS_TC and LS_PF_PIPE only affect a layer split, which has no disk cache.
         if (!initialized_ || model_.ls_active || !runner_) return std::string();
         const uint16_t one = 1;
         if (*reinterpret_cast<const uint8_t*>(&one) != 1) return std::string();
@@ -1468,10 +1470,20 @@ public:
             const auto& kv = runner_->kv_desc[v];
             layout = (layout ^ static_cast<uint64_t>(kv.kv_fmt * 4 + (kv.is_swa ? 1 : 0) + 2)) * 1099511628211ull;
         }
-        char b[256];
-        std::snprintf(b, sizeof b, "cuda;kvdtype=%d;kvbytes=%zu;layout=%016llx;visits=%d;swa=%d;dspark=%d", static_cast<int>(kv_dtype_), kv_park_bytes(1),
-                      static_cast<unsigned long long>(layout), strata::ink::kInkVisits, strata::ink::kInkSwaWin, (dspark_ && dspark_->ready && !dspark_->df2) ? 1 : 0);
-        return b;
+        const auto math = strata::ink::ink_cuda_math_id(runner_->pf_fa, model_.hybrid.exact_mode, strata::ink::ink_tail_cfg());
+        if (math.empty()) return {};
+        const auto& sm = strata::ink::sm120_cfg(gpu_id_);
+        namespace tc = strata::ink::tcattn;
+        char b[512];
+        const int n = std::snprintf(b, sizeof b, "cuda;kvdtype=%d;kvbytes=%zu;layout=%016llx;visits=%d;swa=%d;dspark=%d"
+            ";cc=%d;chunk=%d;ctx=%d;slots=%d;host=%zu;sm120=%u,%d;fp8=%d,%d;tc=%d,%d,%d,%d,%d",
+            static_cast<int>(kv_dtype_), kv_park_bytes(1), static_cast<unsigned long long>(layout), strata::ink::kInkVisits,
+            strata::ink::kInkSwaWin, (dspark_ && dspark_->ready && !dspark_->df2) ? 1 : 0, dev_cc_, eff_chunk_run_, eff_max_ctx_,
+            max_slots_, static_cast<size_t>(model_.n_host_experts), static_cast<unsigned>(sm.d.parts), static_cast<int>(sm.d.mode),
+            runner_->fp8_sm.ready, runner_->fp8_eng.cache_ready, tc::rule_env_on(), runner_->tc_rule_block,
+            tc::min_ctx_cur(), tc::kv8_enabled(), tc::splits_dev(gpu_id_));
+        if (n < 0 || static_cast<size_t>(n) >= sizeof b) return {};
+        return b + math;
     }
     bool unpark_slot(int slot, int seq_len, ParkedState& st) override {
         if (!initialized_ || model_.ls_active || slot < 0 || slot >= max_slots_ || slot >= (int)prompt_ckpts_.size()) return false;

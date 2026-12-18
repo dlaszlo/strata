@@ -1,5 +1,6 @@
 // Host-only test of the disk layer of the conversation cache (ink_conv_disk.h): round trip, longest prefix, restart, foreign identity, damage, cap and LRU, pictures.
 #include "ink_conv_disk.h"
+#include "cuda/ink_cuda_identity.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -58,6 +59,35 @@ int main() {
         CHECK(d.open(root.string(), 1u << 20, "model=abc;build=0.1.74;kv=fp8;win=1024", err));
         CHECK(d.count() == 0 && d.dropped() == 1);
         CHECK(only_file(root).empty());
+    }
+    // Same model, layout and tokens. Reopen with matching arithmetic, then
+    // change only PF_FA in each direction and refuse the previous prefix.
+    {
+        using strata::ink::ink_cuda_math_id;
+        const strata::ink::InkTailCfg plain{};
+        const auto base = ink_cuda_math_id(false, false, plain);
+        CHECK(!base.empty() && base != ink_cuda_math_id(false, true, plain));
+        strata::ink::InkTailCfg turbo, turbo_max;
+        CHECK(strata::ink::ink_tail_parse("turbo", turbo, err));
+        CHECK(strata::ink::ink_tail_parse("turbo-max", turbo_max, err));
+        CHECK(base != ink_cuda_math_id(false, false, turbo));
+        CHECK(ink_cuda_math_id(false, false, turbo) != ink_cuda_math_id(false, false, turbo_max));
+        turbo.comp_path = "bias";
+        CHECK(ink_cuda_math_id(false, false, turbo).empty());
+        for (bool fa : {false, true}) {
+            const auto key = ID + ink_cuda_math_id(fa, false, plain);
+            {
+                ink2::ConvDisk d;
+                CHECK(d.open(root.string(), 1u << 20, key, err));
+                CHECK(d.save(seq(1, 100), {}, blob(5000, 1).data(), 5000, err));
+            }
+            ink2::ConvDisk same, other;
+            CHECK(same.open(root.string(), 1u << 20, key, err));
+            CHECK(same.load_best(seq(1, 101), {}, out, n, note) && n == 100);
+            CHECK(other.open(root.string(), 1u << 20, ID + ink_cuda_math_id(!fa, false, plain), err));
+            CHECK(other.count() == 0 && other.dropped() == 1);
+            CHECK(!other.load_best(seq(1, 101), {}, out, n, note));
+        }
     }
     // damage: a flipped payload byte, then a cut file
     {
