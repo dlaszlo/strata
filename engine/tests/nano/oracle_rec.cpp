@@ -2,6 +2,7 @@
 //
 //   nano-oracle-rec --model GGUF --out DIR (--tokens FILE | --text TEXT | --text-file FILE) [--max-rows N]
 //                   [--full-rows A-B[,C-D...]] [--span A-B] [--zstd] [--ctx N] [--floor-gib G]
+//                   [--segment-s S] [--resume]
 //
 // The reference runs as the plan fixes it: a CPU-only build (refused if any other backend registers), one position
 // per decode, one thread, no extra buffer types, mapped load, 16-bit history, flash attention on, a small context.
@@ -23,6 +24,14 @@
 // the uncompressed stream). --span A-B decodes positions A..B as one batch (T1's multi-row span): its nodes are
 // listed under row A, its logits under each row; every other position is one decode as before. A span needs
 // n_ubatch = its length, so nodes.tsv of the rows before it is the check that this setting changes nothing there.
+//
+// Segments: with --segment-s S the run stops after the first decode that ends S seconds or more after its start,
+// saves the reference's whole context state (llama_state_save_file: history, recurrent states, outputs) and its own
+// counters and file lengths in DIR/checkpoint.state and DIR/checkpoint.tsv, and exits with 10. The same command with
+// --resume added truncates the recording files to the saved lengths, loads the state and goes on from the next row,
+// so a long recording can run in short slots and give the model's memory to others in between. A resumed run must
+// write the same bytes as an unbroken one (checked against an unbroken recording of the same tokens). The checkpoint
+// is removed when the recording completes; meta.txt then gives the number of segments.
 //
 // Run it inside a memory-limited scope (systemd-run --user --scope -p MemoryMax=...): mapped expert pages beyond the
 // limit are dropped instead of filling RAM. A guard thread watches MemAvailable minus this process's resident file
@@ -258,11 +267,13 @@ int main(int argc, char** argv) {
     std::string model_path, out_dir, tokens_file, text, text_file;
     std::vector<std::pair<int, int>> full_ranges;
     int span_a = -1, span_b = -2, max_rows = 0;
-    bool zstd = false;
+    bool zstd = false, resume = false;
+    double segment_s = 0;
     int ctx = 4096;
     double floor_gib = 8.0;
     for (int i = 1; i < argc; i += 2) {
         if (!std::strcmp(argv[i], "--zstd")) { zstd = true; --i; continue; }
+        if (!std::strcmp(argv[i], "--resume")) { resume = true; --i; continue; }
         if (i + 1 >= argc) { std::fprintf(stderr, "option %s needs a value\n", argv[i]); return 2; }
         const std::string k = argv[i], v = argv[i + 1];
         if (k == "--model") model_path = v;
@@ -273,6 +284,7 @@ int main(int argc, char** argv) {
         else if (k == "--floor-gib") floor_gib = std::atof(v.c_str());
         else if (k == "--text-file") text_file = v;
         else if (k == "--max-rows") max_rows = std::atoi(v.c_str());
+        else if (k == "--segment-s") segment_s = std::atof(v.c_str());
         else if (k == "--span") { if (std::sscanf(v.c_str(), "%d-%d", &span_a, &span_b) != 2 || span_b < span_a) return 2; }
         else if (k == "--full-rows") {
             std::stringstream ss(v);
@@ -379,15 +391,61 @@ int main(int argc, char** argv) {
     if (toks.empty() || int(toks.size()) > ctx) { std::fprintf(stderr, "need 1..ctx tokens\n"); return 2; }
     if (span_a >= 0 && span_b >= int(toks.size())) { std::fprintf(stderr, "the span ends after the last row\n"); return 2; }
 
+    // arguments without locations or prompt text: paths become their file names, a --text becomes its hash; the
+    // segment options are left out, so that every segment of one recording has the same arguments
+    std::string args;
+    for (int i = 1; i < argc; ++i) {
+        std::string a = argv[i];
+        const std::string prev = i > 1 ? argv[i - 1] : "";
+        if (a == "--resume" || a == "--segment-s" || prev == "--segment-s") continue;
+        if (prev == "--text") a = "hash:" + std::to_string(hash_bytes(reinterpret_cast<const uint8_t*>(a.data()), a.size(), 0));
+        else if (prev == "--model" || prev == "--out" || prev == "--tokens" || prev == "--text-file")
+            a = std::filesystem::path(a).filename().string();
+        args += (args.empty() ? "" : " ") + a;
+    }
+    const uint64_t tok_hash = hash_bytes(reinterpret_cast<const uint8_t*>(toks.data()), toks.size() * sizeof(llama_token), 0x746f6b);
+
     Rec rec;
     rec.dir = out_dir;
     rec.full_ranges = full_ranges;
     rec.zstd = zstd;
+    const std::string ck_tsv = out_dir + "/checkpoint.tsv", ck_state = out_dir + "/checkpoint.state";
+    const char* rec_files[4] = {"/experts.bin", "/experts.tsv", "/nodes.tsv", "/logits.tsv"};
+    int start = 0, segments = 1;
+    if (resume) {
+        std::ifstream ck(ck_tsv);
+        std::map<std::string, std::string> kv;
+        std::string line;
+        while (std::getline(ck, line)) {
+            const auto tab = line.find('\t');
+            if (tab != std::string::npos) kv[line.substr(0, tab)] = line.substr(tab + 1);
+        }
+        if (kv["args"] != args || kv["tokens_hash"] != std::to_string(tok_hash) || kv.count("row") == 0) {
+            std::fprintf(stderr, "--resume: no checkpoint in %s for these arguments and tokens\n", out_dir.c_str());
+            return 2;
+        }
+        start = std::atoi(kv["row"].c_str());
+        segments = std::atoi(kv["segments"].c_str()) + 1;
+        rec.expert_total = std::atol(kv["expert_total"].c_str());
+        rec.expert_off = std::strtoull(kv["expert_off"].c_str(), nullptr, 10);
+        low_mib = std::atol(kv["untouched_low_mib"].c_str());
+        sheds = std::atol(kv["page_outs"].c_str());
+        breaches = std::atol(kv["floor_breaches"].c_str());
+        for (const char* f : rec_files) {          // drop anything written after the checkpoint
+            const uintmax_t len = std::strtoull(kv[f + 1].c_str(), nullptr, 10);
+            if (std::filesystem::file_size(out_dir + f) < len) { std::fprintf(stderr, "--resume: %s is shorter than its checkpoint\n", f + 1); return 1; }
+            std::filesystem::resize_file(out_dir + f, len);
+        }
+    } else {
+        std::filesystem::remove(ck_tsv);
+        std::filesystem::remove(ck_state);
+    }
     std::filesystem::remove(out_dir + "/meta.txt");     // the completion marker of an earlier run in this folder
-    rec.experts = std::fopen((out_dir + "/experts.bin").c_str(), "wb");
-    rec.experts_idx = std::fopen((out_dir + "/experts.tsv").c_str(), "w");
-    rec.nodes = std::fopen((out_dir + "/nodes.tsv").c_str(), "w");
-    FILE* logits_f = std::fopen((out_dir + "/logits.tsv").c_str(), "w");
+    const char* mode = resume ? "ab" : "wb";
+    rec.experts = std::fopen((out_dir + "/experts.bin").c_str(), mode);
+    rec.experts_idx = std::fopen((out_dir + "/experts.tsv").c_str(), mode);
+    rec.nodes = std::fopen((out_dir + "/nodes.tsv").c_str(), mode);
+    FILE* logits_f = std::fopen((out_dir + "/logits.tsv").c_str(), mode);
     FILE* tok_f = std::fopen((out_dir + "/tokens.txt").c_str(), "w");
     if (!rec.experts || !rec.experts_idx || !rec.nodes || !logits_f || !tok_f) { std::fprintf(stderr, "cannot write in %s\n", out_dir.c_str()); return 1; }
     for (auto t : toks) std::fprintf(tok_f, "%d\n", t);
@@ -406,9 +464,19 @@ int main(int argc, char** argv) {
     llama_context* lctx = llama_init_from_model(model, cp);
     if (!lctx) return 1;
     const int n_vocab = llama_vocab_n_tokens(vocab);
+    if (resume) {
+        std::vector<llama_token> had(toks.size());
+        size_t n_had = 0;
+        if (!llama_state_load_file(lctx, ck_state.c_str(), had.data(), had.size(), &n_had) || int(n_had) != start ||
+            !std::equal(had.begin(), had.begin() + long(n_had), toks.begin())) {
+            std::fprintf(stderr, "--resume: the saved state does not belong to row %d of these tokens\n", start);
+            return 1;
+        }
+        std::fprintf(stderr, "resumed at row %d (segment %d)\n", start, segments);
+    }
 
     const auto t0 = std::chrono::steady_clock::now();
-    for (int p = 0; p < int(toks.size());) {
+    for (int p = start; p < int(toks.size());) {
         const int n = p == span_a ? span_b - span_a + 1 : 1;
         llama_batch b = llama_batch_init(n, 0, 1);
         for (int j = 0; j < n; ++j) {
@@ -432,8 +500,29 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "writing nodes.tsv or logits.tsv failed\n");
             return 1;
         }
-        std::fprintf(stderr, "row %d/%zu, %.0f s, untouched low %ld MiB, page-outs %ld\n", p, toks.size(),
-                     std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), low_mib.load(), sheds.load());
+        const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        std::fprintf(stderr, "row %d/%zu, %.0f s, untouched low %ld MiB, page-outs %ld\n", p, toks.size(), elapsed,
+                     low_mib.load(), sheds.load());
+        if (segment_s > 0 && elapsed >= segment_s && p < int(toks.size())) {
+            // checkpoint: the state first, then the table that names it (the table is the commit point)
+            if (std::fflush(rec.experts) != 0 || std::fflush(rec.experts_idx) != 0 ||
+                !llama_state_save_file(lctx, (ck_state + ".tmp").c_str(), toks.data(), size_t(p))) {
+                std::fprintf(stderr, "saving the checkpoint failed\n");
+                return 1;
+            }
+            std::filesystem::rename(ck_state + ".tmp", ck_state);
+            FILE* ck = std::fopen((ck_tsv + ".tmp").c_str(), "w");
+            if (!ck) return 1;
+            std::fprintf(ck, "row\t%d\nsegments\t%d\nexpert_total\t%ld\nexpert_off\t%" PRIu64 "\nuntouched_low_mib\t%ld\n"
+                             "page_outs\t%ld\nfloor_breaches\t%ld\ntokens_hash\t%s\nargs\t%s\n",
+                         p, segments, rec.expert_total, rec.expert_off, low_mib.load(), sheds.load(), breaches.load(),
+                         std::to_string(tok_hash).c_str(), args.c_str());
+            for (const char* f : rec_files) std::fprintf(ck, "%s\t%ju\n", f + 1, uintmax_t(std::filesystem::file_size(out_dir + f)));
+            if (std::fclose(ck) != 0) return 1;
+            std::filesystem::rename(ck_tsv + ".tmp", ck_tsv);
+            std::fprintf(stderr, "segment %d ends at row %d; run again with --resume\n", segments, p);
+            return 10;
+        }
     }
     if (std::fclose(rec.nodes) != 0 || std::fclose(logits_f) != 0 || std::fclose(rec.experts) != 0 ||
         std::fclose(rec.experts_idx) != 0) {
@@ -445,17 +534,6 @@ int main(int argc, char** argv) {
     {
         std::ifstream c(std::filesystem::read_symlink("/proc/self/exe").string() + ".commit");
         if (c) std::getline(c, commit);
-    }
-    const uint64_t tok_hash = hash_bytes(reinterpret_cast<const uint8_t*>(toks.data()), toks.size() * sizeof(llama_token), 0x746f6b);
-    // arguments without locations or prompt text: paths become their file names, a --text becomes its hash
-    std::string args;
-    for (int i = 1; i < argc; ++i) {
-        std::string a = argv[i];
-        const std::string prev = i > 1 ? argv[i - 1] : "";
-        if (prev == "--text") a = "hash:" + std::to_string(hash_bytes(reinterpret_cast<const uint8_t*>(a.data()), a.size(), 0));
-        else if (prev == "--model" || prev == "--out" || prev == "--tokens" || prev == "--text-file")
-            a = std::filesystem::path(a).filename().string();
-        args += (i > 1 ? " " : "") + a;
     }
     // provenance sidecar: every loaded shared library of the reference (name, size, 64-bit hash of its bytes) and the
     // hash of the file's first 32 MiB (the GGUF metadata and tensor table, then the start of the weights)
@@ -492,13 +570,15 @@ int main(int argc, char** argv) {
     std::fprintf(meta, "system_info\t%s\nrows\t%zu\nctx\t%d\nthreads\t1\nubatch\t%u\nflash_attn\ton\nkv\tf16\nextra_bufts\toff\n"
                        "load\tmmap\nspan\t%d-%d\nuntouched_low_mib\t%ld\nfloor_gib\t%.1f\nfloor_breaches\t%ld\npage_outs\t%ld\n"
                        "expert_records\t%ld\nexpert_bytes\t%" PRIu64 "\nrecorder_commit\t%s\nmodel_file\t%s\nmodel_bytes\t%ju\n"
-                       "tokens_hash\t%016" PRIx64 "\nmodel_header_hash\t%016" PRIx64 "\nargs\t%s\n%scomplete\t1\n",
+                       "tokens_hash\t%016" PRIx64 "\nmodel_header_hash\t%016" PRIx64 "\nargs\t%s\nsegments\t%d\n%scomplete\t1\n",
                  llama_print_system_info(), toks.size(), ctx, cp.n_ubatch, span_a, span_b, low_mib.load(), floor_gib,
                  breaches.load(), sheds.load(), rec.expert_total, rec.expert_off, commit.c_str(),
                  std::filesystem::path(model_abs).filename().c_str(), uintmax_t(std::filesystem::file_size(model_abs)), tok_hash,
-                 header_hash, args.c_str(), libs.c_str());
+                 header_hash, args.c_str(), segments, libs.c_str());
     if (std::fclose(meta) != 0) return 1;
     std::filesystem::rename(tmp, out_dir + "/meta.txt");
+    std::filesystem::remove(ck_tsv);
+    std::filesystem::remove(ck_state);
     stop = true;
     guard.t.join();
     llama_free(lctx);
