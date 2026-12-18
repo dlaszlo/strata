@@ -31056,6 +31056,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_INK_PF_FA",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/cuda/ink_cuda_backend.cu",
+     "line": 921,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "5c8986f20e",
+   "first_date": "2026-12-18",
+   "since": null,
+   "last_commit": "7e81cb3064",
+   "last_date": "2026-12-18",
+   "status": "opt-in",
+   "owner": "inkling2/cuda",
+   "note": "strata-inkling CUDA sm_80+: =1 runs every prompt chunk (64 tokens or more) through the fused tensor-core prompt attention k_ink_flash_pf_gqa (one block per KV head, ink_attn_pf_gqa.cuh) instead of cuBLAS BF16 GEMMs over 2048-key tiles; output-changing (rounding: KL about 7e-3 against the default on 4,096 tokens), off until two task runs pass (LOG U2-I3).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_INK_PF_TILE",
    "backends": [
     "cuda-hip"
