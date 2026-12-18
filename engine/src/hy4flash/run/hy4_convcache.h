@@ -55,6 +55,8 @@ public:
         geom_.index_topk = r.index_on ? r.index_topk : 0;
         geom_.tail_skip = r.tail_skip;
         geom_.det_mix = r.det_mix;
+        geom_.placement_hash = cc_placement_hash(r.g.place_order, r.g.expert_tier, r.vcache_nslots,
+                                                 r.vcache_frozen, !r.g.expert_profile.empty());
         if (!store_.init(dir, (uint64_t)bytes, geom_, r.max_ctx)) return false;
 
         HCK(hipHostMalloc((void**)&stg_, STG, hipHostMallocDefault));
