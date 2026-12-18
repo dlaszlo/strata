@@ -7,10 +7,22 @@
 //                                        read the whole trunk through the queue with the content checks, no card
 //   nano-load MODEL --warm-block B       read one routed block's experts as host tier (buffered, mapped), report
 //                                        how much of the mapping became resident and the guard quantity
+//   nano-load MODEL --upload-trunk DEV [--threads N]
+//                                        read the trunk (O_DIRECT) straight onto card DEV, compare the host's and the
+//                                        card's position-keyed hash, mark milestone 2 (first safe request); takes the
+//                                        shared GPU lock ${XDG_RUNTIME_DIR:-/run/user/UID}/gpu.lock and waits for it
 // The model path is a parameter; nothing here names a location on the build machine.
 #include "loader.hpp"
 #include "memory.hpp"
+#if defined(NANO_CUDA)
+#include "upload.hpp"
 
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
+#endif
+
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -30,6 +42,18 @@ bool flag(int argc, char** argv, const char* name) {
         if (!std::strcmp(argv[i], name)) return true;
     return false;
 }
+#if defined(NANO_CUDA)
+// The shared GPU lock of the machine: exclusive flock, file opened in a creating mode (its folder is a tmpfs).
+int take_gpu_lock() {
+    const char* rt = std::getenv("XDG_RUNTIME_DIR");
+    const std::string dir = rt && *rt ? rt : "/run/user/" + std::to_string(getuid());
+    const int fd = open((dir + "/gpu.lock").c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    if (fd < 0) throw std::runtime_error("cannot open the GPU lock in " + dir);
+    std::fprintf(stderr, "waiting for the GPU lock\n");
+    if (flock(fd, LOCK_EX) != 0) throw std::runtime_error("flock on the GPU lock failed");
+    return fd;
+}
+#endif
 const char* kind_name(const Block& b) {
     if (b.mixer == Mixer::Recurrent && b.ffn == Ffn::Dense) return "recurrent+dense";
     if (b.mixer == Mixer::Recurrent && b.ffn == Ffn::None) return "recurrent";
@@ -40,7 +64,7 @@ const char* kind_name(const Block& b) {
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::fprintf(stderr, "usage: nano-load MODEL [--admission ...|--read-trunk ...|--warm-block B]\n");
+        std::fprintf(stderr, "usage: nano-load MODEL [--admission ...|--read-trunk ...|--warm-block B|--upload-trunk DEV]\n");
         return 2;
     }
     try {
@@ -117,6 +141,41 @@ int main(int argc, char** argv) {
                         gib(before).c_str(), gib(after).c_str(),
                         gib(uint64_t(std::max<int64_t>(0, Guard::quantity(info, after)))).c_str());
             if (checks[0].bad || after < b.up_exps->bytes + b.down_exps->bytes - 2 * 4096) return 1;
+        }
+        if (const char* dv = arg(argc, argv, "--upload-trunk")) {
+#if defined(NANO_CUDA)
+            const int lock = take_gpu_lock();
+            const auto ts = trunk_tensors(m);
+            std::vector<ReadItem> items = whole_tensors(ts);
+            uint64_t arena = 0;
+            for (ReadItem& it : items) {                 // each tensor at a 256-byte aligned arena offset
+                it.dest = arena;
+                arena = (arena + it.bytes + 255) & ~255ull;
+            }
+            CardArena card(std::atoi(dv), arena);
+            std::atomic<uint64_t> host_hash{0};
+            std::vector<TensorCheck> checks(ts.size());
+            const char* th = arg(argc, argv, "--threads");
+            QueuedReader reader(argv[1], th ? std::atoi(th) : 4, 8ull << 20, true);
+            const ReadStats s = reader.run(items, [&](const ReadItem& it, uint64_t at, const uint8_t* p, uint64_t n) {
+                card.put(it.dest + at, p, n);
+                host_hash += upload_host_hash(it.dest + at, p, n);
+            }, checks);
+            uint64_t bad = 0;
+            for (const TensorCheck& k : checks) bad += k.bad;
+            const uint64_t dh = card.device_hash();
+            if (dh == host_hash.load() && bad == 0 && s.bytes == c.trunk_bytes) ms.mark_first_safe();
+            std::printf("trunk on card %s: %llu bytes in %llu requests, arena %llu bytes, non-finite values %llu, "
+                        "hash host %016llx card %016llx: %s\n%s(functional only, not a timing run)\n",
+                        dv, (unsigned long long) s.bytes, (unsigned long long) s.requests, (unsigned long long) arena,
+                        (unsigned long long) bad, (unsigned long long) host_hash.load(), (unsigned long long) dh,
+                        dh == host_hash.load() ? "equal" : "DIFFERENT", ms.report().c_str());
+            close(lock);
+            if (ms.first_safe_s < 0) return 1;
+#else
+            (void) dv;
+            throw std::runtime_error("--upload-trunk needs a build with CUDA");
+#endif
         }
         return 0;
     } catch (const std::exception& e) {

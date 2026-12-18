@@ -6,6 +6,7 @@
 //   nano-unit MODEL SCRATCH_DIR     also the binding refusals (writes sparse files of the model's size, a few MB on disk)
 #include "loader.hpp"
 #include "memory.hpp"
+#include "upload.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -92,6 +93,21 @@ static void test_steady() {
         for (int t = 0; t < 4; ++t) fired += s.token(t == 0 ? uint64_t(hits[w]) * 4 : 0, 4) ? (w + 1) * 10 : 0;
     CHECK(fired == 40);
     CHECK(s.steady());
+}
+
+// The upload hash is a sum over words: chunks at aligned offsets in any order give the whole buffer's hash, and a
+// chunk at the wrong offset or a changed byte gives another.
+static void test_upload_hash() {
+    std::vector<uint8_t> b(3 * 4096 + 13);
+    for (size_t i = 0; i < b.size(); ++i) b[i] = uint8_t(i * 131 + 7);
+    const uint64_t whole = upload_host_hash(256, b.data(), b.size());
+    const uint64_t parts = upload_host_hash(256 + 4096, b.data() + 4096, b.size() - 4096) + upload_host_hash(256, b.data(), 4096);
+    CHECK(whole == parts);
+    CHECK(upload_host_hash(256 + 4096, b.data(), 4096) != upload_host_hash(256, b.data(), 4096));
+    b[5000] ^= 1;
+    CHECK(upload_host_hash(256, b.data(), b.size()) != whole);
+    std::vector<uint8_t> z(64, 0);
+    CHECK(upload_host_hash(0, z.data(), z.size()) == 0);
 }
 
 static void test_checks() {
@@ -209,6 +225,7 @@ int main(int argc, char** argv) {
     test_admission();
     test_guard();
     test_steady();
+    test_upload_hash();
     test_checks();
     const std::string dir = argc > 2 ? argv[2] : ".";
     test_reader(dir);
