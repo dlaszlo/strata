@@ -7038,12 +7038,14 @@ class Service:
                         # when the first reasoning block itself still needs a clean cut.
                         held = (hold_end is not None and budget is not None and
                                 (not self.inkling or not pass_n or (not wraps and parser.reasoning_now)))
+                        pass_hold = 0
                         if held:   # the reasoning tokens left before the budget (at least one: a cut not yet clean)
                             pass_sampling = {k: v for k, v in (sampling or {}).items() if k != HOLD_KEY}   # (a copy: the hold is this pass's own)
                             # Inkling emits message_model first. The parser starts counting
                             # at content_thinking, the following token.
                             prefix = int(self.inkling and not pass_n)
                             pass_sampling[HOLD_KEY] = (max(1, int(budget) - thought) + prefix, int(hold_end))
+                            pass_hold = pass_sampling[HOLD_KEY][0]     # (the engine ends this pass by itself after this many tokens)
                         elif sampling and HOLD_KEY in sampling:   # (never a client's: strip it from a copy)
                             pass_sampling = {k: v for k, v in sampling.items() if k != HOLD_KEY}
                         else:
@@ -7062,6 +7064,7 @@ class Service:
                             else self.engine.generate(prompt, max_new - n, pass_sampling, cancel)
                         recover_prompt = None
                         seg, wrap, leaving = [], False, False   # this pass's tokens; the budget is reached; closed
+                        at_hold = False                 # wrap at the pass's hold: the engine ends the pass itself (no STOP)
                         nonfinite = False               # #879: the engine ended this pass on non-finite logits
                         opens = False                   # the thinking is over: write the forced call's opening
                         try:
@@ -7076,6 +7079,8 @@ class Service:
                                     last_out = time.perf_counter()
                                     yield "ping", None
                                     continue
+                                if at_hold:                 # a token past the hold (an engine that does not end there):
+                                    break                   # STOP it as before; the token is not part of the reply
                                 n += 1
                                 if first_engine_token_s is None:
                                     first_engine_token_s = round(time.perf_counter() - waiting, 3)
@@ -7142,6 +7147,12 @@ class Service:
                                     # at a clean point: no tag held back, no character split across tokens
                                     if thought >= budget and parser.clean and not detok.pending():
                                         wrap = True
+                                        if held and len(seg) >= pass_hold:
+                                            # S1: the engine ends this pass at its hold right after this token.  Read on to its
+                                            # DONE: a STOP sent now can reach the engine before that DONE, which then says
+                                            # "cancel" instead of "hold" (same tokens, but the wrong end reason in every record)
+                                            at_hold = True
+                                            continue
                                         break
                                 if force:
                                     if any(ev.kind in ("tool_start", "tool_call") for ev in evs):
