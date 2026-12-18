@@ -31,8 +31,12 @@ class WindowEngine:
     THOUGHT = "Let me think step by step about two plus two. " * 4
     ANSWER = "The answer is 4."
 
-    def __init__(self, tok, windows=(3, 2, 4), overrun=True, can_hold=True, honours_hold=True, thought=None, can_hold_batch=False):
+    def __init__(self, tok, windows=(3, 2, 4), overrun=True, can_hold=True, honours_hold=True, thought=None, can_hold_batch=False,
+                 stop_wins=False):
         self.tok, self.max_context = tok, 4096
+        # stop_wins: a STOP that arrives before the round's end makes the DONE say "cancel" even at the hold, as the real
+        # engine does (program/generate.cpp: the hold only replaces "length")
+        self.stop_wins = stop_wins
         self.windows, self.overrun = windows, overrun
         self.can_hold, self.honours_hold = can_hold, honours_hold
         self.can_hold_batch = can_hold_batch   # READY says holdb: the --batch slots end at the hold too (P2b)
@@ -70,7 +74,7 @@ class WindowEngine:
                           and ids[:c] == self.live[:c]] or [0])
         self.sampling_objects.append(sampling)
         hold = (sampling or {}).get(HOLD_KEY) if self.honours_hold else None
-        row = {"prompt": len(ids), "reused": reused, "read": len(ids) - reused, "hold": hold}
+        row = {"prompt": len(ids), "reused": reused, "read": len(ids) - reused, "hold": hold, "stopped": False}
         self.passes.append(row)
         last_start = max(i for i, t in enumerate(ids) if t == self.start)
         out = self._model(ids)
@@ -118,7 +122,8 @@ class WindowEngine:
                 if hold_n > 0:   # with the hold the engine never runs past it (its bound ends the request there)
                     more = more[:max(0, hold_n - len(sent))]
                 sent.extend(more)
-            finish = "hold" if hold_n > 0 and len(sent) >= hold_n else "cancel"
+            finish = "hold" if hold_n > 0 and len(sent) >= hold_n and not self.stop_wins else "cancel"
+            row["stopped"] = True
             raise
         finally:
             self.live = ids + sent[:-1] if sent else ids[:-1]
@@ -207,6 +212,18 @@ class ThinkingHold(HoldCase):
         self.assertEqual(got, (WindowEngine.THOUGHT, WindowEngine.ANSWER))
         self.assertEqual(len(passes), 1)
         self.assertEqual(passes[0]["finish"], "stop")
+
+    def test_the_server_reads_to_the_engines_own_end_at_the_hold(self):
+        """S1: at the hold the engine ends the pass itself.  The server reads on to that DONE instead of sending a STOP,
+        which the real engine can see first and then reports "cancel" for a pass that ended at the hold."""
+        for budget in (1, 4, 8, 20):
+            with self.subTest(budget=budget):
+                got, passes = self.reply(budget, stop_wins=True)
+                self.assertEqual(got, self.expected(budget))
+                self.assertEqual(len(passes), 2)
+                self.assertEqual((passes[0]["sent"], passes[0]["finish"], passes[0]["stopped"]), (budget, "hold", False))
+                self.assertEqual(passes[1]["reused"], passes[0]["prompt"] + budget - 1)
+                self.assertEqual(passes[1]["finish"], "stop")
 
     def test_an_engine_that_says_hold_but_ignores_it_gives_the_same_answer(self):
         """A new server with an engine that does not act on the key: the server cuts and STOPs as before."""

@@ -3,13 +3,13 @@
 //   * the architecture guard accepts qwen4exp and qwen35moe and refuses anything else; the engine's guard refuses
 //     qwen35moe with "not ... yet" (no engine path for Qwen3.6 before T1);
 //   * geometry_from_gguf reads Qwen3.6-35B-A3B's real metadata values (hidden 2048, 40 + 1 MTP layers, 32 GDN V
-//     heads, conv 8192, no hyper-connections, no indexer) and Flash-Next's as exactly the compiled defaults;
+//     heads, conv 8192, no hyper-connections, no indexer) and checks the selected qwen4exp metadata against the kernels;
 //   * the layout tables, on tiny files of either family: a complete file passes, a wrong shape, a missing tensor
 //     and (qwen35moe) a tensor the table does not name are refused, naming the tensor.
 //
 // `model_family_test --real SHARD`: the same view of a real model (headers only): family, geometry, the kernels'
 // verdict and the layout check over every shard.
-#include "gguf_fixture.hpp"
+#include "qwen4exp_metadata_fixture.hpp"
 
 #include "strata/core/family_layout.hpp"
 
@@ -49,9 +49,9 @@ struct Dims {
     uint64_t block_count, embd, heads, heads_kv, key_len, experts, used, ff, ff_sh, conv, state, groups, v_heads,
         inner, interval, nextn, hc, hc_lr, idx_heads, idx_key;
 };
-// Qwen3.6-35B-A3B (unsloth/Qwen3.6-35B-A3B-MTP-GGUF, every quant) and Qwen3.8-Flash-Next, as their files say
+// Qwen3.6-35B-A3B (unsloth/Qwen3.6-35B-A3B-MTP-GGUF, every quant), as its files say
 const Dims kQwen36 = {41, 2048, 16, 2, 256, 256, 8, 512, 512, 4, 128, 16, 32, 4096, 4, 1, 0, 0, 0, 0};
-const Dims kFlashNext = {48, 2560, 24, 2, 256, 512, 10, 640, 640, 4, 128, 16, 48, 6144, 4, 0, 4, 320, 4, 128};
+constexpr auto& kCompiled = strata::core::kCompiledGeometry;
 // tiny models of each family for the layout checks (every tensor F32, a few KB)
 const Dims kTiny36 = {5, 64, 2, 1, 16, 4, 2, 32, 32, 4, 8, 2, 4, 32, 4, 1, 0, 0, 0, 0};
 const Dims kTinyFlash = {8, 64, 2, 1, 16, 4, 2, 32, 32, 4, 8, 2, 4, 32, 4, 0, 2, 8, 2, 8};
@@ -75,7 +75,8 @@ std::vector<Kv> metadata(const char* arch, const Dims& d, uint64_t vocab) {
                           fixture::u32(p + "ssm.time_step_rank", d.v_heads),
                           fixture::u32(p + "ssm.inner_size", d.inner),
                           fixture::u32(p + "full_attention_interval", d.interval)};
-    if (std::string(arch) == "qwen35moe") {
+    const bool qwen35 = std::string(arch) == "qwen35moe";
+    if (qwen35) {
         kv.push_back(fixture::u32(p + "nextn_predict_layers", d.nextn));
     } else {
         kv.push_back(fixture::u32(p + "hyper_connection.count", d.hc));
@@ -118,7 +119,7 @@ std::string layout_error(const fs::path& dir, const char* arch, const Dims& d, u
     if (std::string(arch) == "qwen35moe") {
         if (!geometry_of(meta, g, k, err)) return "geometry: " + err;
     } else {
-        // the qwen4exp guard pins Flash-Next's own block count and widths, so the tiny model's geometry is set here
+        // the qwen4exp guard pins the compiled block count and widths, so set the tiny model's geometry here
         g.n_layers = (int64_t) d.block_count;
         g.n_embd = (int64_t) d.embd;
         g.n_head = (int64_t) d.heads;
@@ -191,6 +192,9 @@ int main(int argc, char** argv) {
     if (argc == 3 && std::string(argv[1]) == "--real") return real_model(argv[2]);
     std::printf("model_family_test\n");
     TempDir d;
+    const auto q4 = d.path / "q4.gguf";
+    constexpr size_t q4_vocab = 248320;  // Synthetic tokens in the fixture.
+    fixture::write(q4, fixture::qwen4exp_model_keys(q4_vocab), {});
     {
         // the .strata families by architecture string (a .strata file names its family in the manifest, not in GGUF metadata)
         using strata::ModelFamily;
@@ -212,17 +216,18 @@ int main(int argc, char** argv) {
     }
     {
         // the guards
-        const fs::path q36 = d.path / "q36.gguf", fn = d.path / "fn.gguf", other = d.path / "other.gguf";
+        const fs::path q36 = d.path / "q36.gguf", other = d.path / "other.gguf";
         fixture::write(q36, metadata("qwen35moe", kQwen36, 8), {});
-        fixture::write(fn, metadata("qwen4exp", kFlashNext, 8), {});
         fixture::write(other, {fixture::str("general.architecture", "llama")}, {});
-        const strata::GgufFile a(q36.string()), b(fn.string()), c(other.string());
+        const strata::GgufFile a(q36.string()), b(q4.string()), c(other.string());
         check(strata::model_family(a) == strata::ModelFamily::Qwen35Moe &&
                   strata::model_family(b) == strata::ModelFamily::Qwen4Exp &&
                   strata::model_family(c) == strata::ModelFamily::Unknown,
               "model_family: qwen35moe, qwen4exp, unknown");
         check(strata::check_architecture(a).empty(), "the architecture guard accepts qwen35moe");
-        check(strata::check_architecture(b).empty(), "the architecture guard accepts qwen4exp");
+        const std::string q4_error = strata::check_architecture(b);
+        check(q4_error.empty(), "the architecture guard accepts the qwen4exp metadata fixture" +
+                                   (q4_error.empty() ? "" : ": " + q4_error));
         check(strata::check_architecture(c).find("'llama'") != std::string::npos, "and refuses llama, naming it");
         const std::string e = strata::check_engine_architecture(a);
         check(e.find("Qwen3.6-35B-A3B") != std::string::npos && e.find("does not run it yet") != std::string::npos,
@@ -248,9 +253,8 @@ int main(int argc, char** argv) {
     }
     {
         // the geometry of the real models, from their metadata values
-        const fs::path q36 = d.path / "q36g.gguf", fn = d.path / "fng.gguf";
+        const fs::path q36 = d.path / "q36g.gguf";
         fixture::write(q36, metadata("qwen35moe", kQwen36, 248320), {});
-        fixture::write(fn, metadata("qwen4exp", kFlashNext, 248320), {});
         strata::core::ModelGeometry g;
         int64_t k = 0;
         std::string err;
@@ -269,17 +273,22 @@ int main(int argc, char** argv) {
               "Qwen3.6 MoE: 256 experts top-8, FF 512, shared 512; vocab 248320");
         check(!strata::core::compiled_geometry_mismatch(g).empty(), "Qwen3.6 does not match the compiled kernels");
         strata::core::ModelGeometry f;
-        const bool okf = geometry_of(fn, f, k, err);
-        const strata::core::ModelGeometry c;
-        check(okf && strata::core::compiled_geometry_mismatch(f).empty() && k == 10 && f.n_expert == c.n_expert &&
-                  f.ssm_conv_channels == c.ssm_conv_channels && f.n_vocab == c.n_vocab && f.hc_dim() == c.hc_dim(),
-              "Flash-Next's metadata gives exactly the compiled geometry");
-        Dims coder = kFlashNext;
-        coder.experts = 256;
-        const fs::path cp = d.path / "coder.gguf";
-        fixture::write(cp, metadata("qwen4exp", coder, 8), {});
-        check(geometry_of(cp, f, k, err) && f.n_expert == 256 && strata::core::compiled_geometry_mismatch(f).empty(),
-              "the Coder's 256 experts are a run-time size, not a kernel mismatch");
+        const bool okf = geometry_of(q4, f, k, err);
+        const auto mismatch = okf ? strata::core::compiled_geometry_mismatch(f) : err;
+        check(okf && mismatch.empty() && k == kCompiled.n_expert_used &&
+                  f.n_expert == kCompiled.n_expert && f.ssm_conv_channels == kCompiled.ssm_conv_channels &&
+                  f.n_vocab == q4_vocab && f.hc_dim() == kCompiled.hc_dim() &&
+                  f.n_mtp_layers == kCompiled.n_mtp_layers,
+              "qwen4exp metadata gives the compiled geometry and the declared MTP tail" +
+                  (mismatch.empty() ? "" : ": " + mismatch));
+
+        auto pruned = kCompiled;
+        pruned.n_expert /= 2;
+        const fs::path cp = d.path / "pruned.gguf";
+        fixture::write(cp, fixture::qwen4exp_full_keys(pruned, 8), {});
+        check(geometry_of(cp, f, k, err) && f.n_expert == pruned.n_expert &&
+                  strata::core::compiled_geometry_mismatch(f).empty(),
+              "a pruned qwen4exp expert count is a run-time size");
         Dims wrong = kQwen36;
         wrong.inner = 4000;
         const fs::path wp = d.path / "wrong.gguf";

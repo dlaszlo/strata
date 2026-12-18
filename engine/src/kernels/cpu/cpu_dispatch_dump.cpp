@@ -25,7 +25,7 @@ namespace cpu = strata::kernels::cpu;
 
 namespace {
 
-constexpr int64_t kH = 2560, kFF = 640;
+constexpr int64_t kH = cpu::H, kFF = cpu::FF;
 constexpr int kMaxT = 8;
 
 int type_of(const std::string& s) {

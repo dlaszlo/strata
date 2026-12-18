@@ -117,7 +117,7 @@ void cpu_require_expert_support();
 void expert_set_oracle_q8_0(bool enabled);
 
 /// `x` -> `a` in the configured contract. The function name is historical;
-/// `n` must be a multiple of QKA and at most H. No allocation occurs.
+/// Aborts unless `n` is a multiple of QKA in [0, H]. No allocation occurs.
 void act_quant_q8_1(const float* x, int n, ActQ& a);
 
 /// One expert: `out(H) = down( swiglu( gate(x), up(x) ) )`, all three projections Q2_0,

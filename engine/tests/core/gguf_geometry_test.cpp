@@ -2,17 +2,16 @@
 // check against the shape the kernels are compiled for (strata::geometry_unsupported, check_architecture), on
 // synthetic GGUFs: no model, no GPU.
 //
-// The full key set is the one Unsloth's Qwen3.8-Flash-Next UD-IQ4_XS carries (read from its first shard).  Then
-// the cases: a file with only the six keys the guard has always required, a pruned expert count, keys that
-// describe one thing twice and disagree, and a shape the kernels are not compiled for.
+// The full metadata checks the published qwen4exp shape where one is available. The derived fixtures cover
+// a file with only the required keys, a pruned expert count, conflicting keys and incompatible shapes.
 //
 // `gguf_geometry_test --real SHARD1`: the geometry a real model's metadata shard declares, and the verdict.
-#include "gguf_fixture.hpp"
+#include "qwen4exp_metadata_fixture.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
-#include <functional>
 #include <string>
 #include <vector>
 
@@ -39,49 +38,11 @@ struct TempDir {
     }
 };
 
-std::vector<uint64_t> ratios(int64_t layers, int64_t interval, uint64_t block) {
-    std::vector<uint64_t> r((size_t) layers, 0);
-    for (int64_t l = 0; l < layers; ++l)
-        if (l % interval == interval - 1) r[(size_t) l] = block;
-    return r;
-}
+using fixture::ratios;
+constexpr auto& kCompiled = strata::core::kCompiledGeometry;
 
-/// Qwen3.8-Flash-Next's metadata as its GGUF carries it (the PLE and rope-section keys the reader does not use
-/// are left out), with a vocabulary of `vocab` tokens.
 std::vector<fixture::Kv> full_keys(size_t vocab = 1000) {
-    using namespace fixture;
-    const std::string p = "qwen4exp.";
-    std::vector<std::string> tokens(vocab);
-    for (size_t i = 0; i < vocab; ++i) tokens[i] = "t" + std::to_string(i);
-    return {str("general.architecture", "qwen4exp"),
-            u32(p + "block_count", 48),
-            u32(p + "context_length", 262144),
-            u32(p + "embedding_length", 2560),
-            u32(p + "attention.head_count", 24),
-            u32(p + "attention.head_count_kv", 2),
-            f32(p + "rope.freq_base", 1e7f),
-            f32(p + "attention.layer_norm_rms_epsilon", 1e-6f),
-            u32(p + "expert_count", 512),
-            u32(p + "expert_used_count", 10),
-            u32(p + "attention.key_length", 256),
-            u32(p + "attention.value_length", 256),
-            u32(p + "expert_feed_forward_length", 640),
-            u32(p + "expert_shared_feed_forward_length", 640),
-            u32(p + "ssm.conv_kernel", 4),
-            u32(p + "ssm.state_size", 128),
-            u32(p + "ssm.group_count", 16),
-            u32(p + "ssm.time_step_rank", 48),
-            u32(p + "ssm.inner_size", 6144),
-            u32(p + "full_attention_interval", 4),
-            u32(p + "rope.dimension_count", 64),
-            u32(p + "hyper_connection.count", 4),
-            u32(p + "hyper_connection.low_rank", 320),
-            u32(p + "attention.indexer.head_count", 4),
-            u32(p + "attention.indexer.key_length", 128),
-            u32(p + "attention.indexer.top_k", 2048),
-            u32s(p + "attention.compress_ratios", ratios(48, 4, 4)),
-            str("tokenizer.ggml.model", "gpt2"),
-            strs("tokenizer.ggml.tokens", tokens)};
+    return fixture::qwen4exp_full_keys(kCompiled, vocab);
 }
 
 /// `kv` with `key` replaced by `v` (or removed, when `v` is null).
@@ -111,17 +72,18 @@ Result run(const fs::path& dir, const std::vector<fixture::Kv>& kv) {
     r.guard = strata::check_architecture(f);
     return r;
 }
-bool has(const std::string& s, const char* part) { return s.find(part) != std::string::npos; }
+bool has(const std::string& s, const std::string& part) { return s.find(part) != std::string::npos; }
 
 bool same_shape(const ModelGeometry& a, const ModelGeometry& b) {
-    return a.n_embd == b.n_embd && a.n_layers == b.n_layers && a.qsa_interval == b.qsa_interval &&
-           a.n_vocab == b.n_vocab && a.ssm_state_size == b.ssm_state_size && a.ssm_k_heads == b.ssm_k_heads &&
+    return a.n_embd == b.n_embd && a.n_layers == b.n_layers && a.n_mtp_layers == b.n_mtp_layers &&
+           a.qsa_interval == b.qsa_interval && a.n_vocab == b.n_vocab && a.ssm_state_size == b.ssm_state_size &&
+           a.ssm_k_heads == b.ssm_k_heads &&
            a.ssm_v_heads == b.ssm_v_heads && a.ssm_d_conv == b.ssm_d_conv &&
            a.ssm_conv_channels == b.ssm_conv_channels && a.ssm_value_dim == b.ssm_value_dim && a.n_head == b.n_head &&
            a.n_head_kv == b.n_head_kv && a.head_dim == b.head_dim && a.n_rot == b.n_rot &&
            a.idx_q_heads == b.idx_q_heads && a.idx_key_dim == b.idx_key_dim && a.idx_block == b.idx_block &&
            a.idx_top_k == b.idx_top_k && a.hc == b.hc && a.hc_lr == b.hc_lr && a.n_expert == b.n_expert &&
-           a.n_expert_used == b.n_expert_used && a.n_ff == b.n_ff;
+           a.n_expert_used == b.n_expert_used && a.n_ff == b.n_ff && a.n_ff_shexp == b.n_ff_shexp;
 }
 
 int real_model(const std::string& shard) {
@@ -159,25 +121,28 @@ int main(int argc, char** argv) {
     std::printf("gguf_geometry_test\n");
     TempDir d;
     const std::string p = "qwen4exp.";
+    const auto& c = kCompiled;
+    const auto layers = c.n_layers;
+    const auto interval = c.qsa_interval;
+    const auto block = c.idx_block;
     {
-        const Result r = run(d.path, full_keys());
-        ModelGeometry want = strata::core::kCompiledGeometry;
+        const Result r = run(d.path, fixture::qwen4exp_model_keys(1000));
+        ModelGeometry want = c;
         want.n_vocab = 1000;
         check(r.read_err.empty(), "the full key set reads" + (r.read_err.empty() ? "" : ": " + r.read_err));
         check(same_shape(r.g, want), "  and gives the compiled shape (vocabulary from tokenizer.ggml.tokens)");
-        check(r.g.ssm_conv_channels == 10240, "  conv channels derived: 2 x 128 x 16 + 6144 = 10240");
-        check(r.unsupported.empty() && r.guard.empty(), "  which the kernels run, and the guard passes");
+        check(r.g.ssm_conv_channels == 2 * c.ssm_state_size * c.ssm_k_heads + c.ssm_value_dim,
+              "  conv channels derived from the K groups and the GDN inner width");
+        check(r.unsupported.empty() && r.guard.empty(),
+              "  the kernels and guard accept the metadata fixture" + (r.guard.empty() ? "" : ": " + r.guard));
     }
     {
-        // the six keys tests/core/native_dense_ple_key_test.cpp writes: everything else is the compiled value
-        const std::vector<fixture::Kv> six = {
-            fixture::str("general.architecture", "qwen4exp"), fixture::u32(p + "block_count", 48),
-            fixture::u32(p + "embedding_length", 2560),       fixture::u32(p + "expert_count", 512),
-            fixture::u32(p + "expert_used_count", 10),        fixture::u32(p + "attention.head_count", 24),
-            fixture::u32(p + "attention.head_count_kv", 2)};
+        const auto six = fixture::qwen4exp_required_keys(c, layers);
         const Result r = run(d.path, six);
-        check(r.read_err.empty() && same_shape(r.g, strata::core::kCompiledGeometry) && r.guard.empty(),
-              "only the six required keys: the rest keeps the compiled values");
+        ModelGeometry want = c;
+        want.n_mtp_layers = 0;
+        check(r.read_err.empty() && same_shape(r.g, want) && r.guard.empty(),
+              "only the six required keys: compiled defaults and no in-file MTP tail");
         for (const char* key : {"block_count", "embedding_length", "expert_count", "expert_used_count",
                                 "attention.head_count", "attention.head_count_kv"}) {
             const Result m = run(d.path, with(six, p + key, nullptr));
@@ -186,11 +151,14 @@ int main(int argc, char** argv) {
         }
     }
     {
-        // GSQ-RCO Coder: fewer experts, read from the file and run by the same kernels
-        const fixture::Kv e = fixture::u32(p + "expert_count", 384), k = fixture::u32(p + "expert_used_count", 8);
+        // A pruned model: the same kernels accept a different number of experts and a different top-k.
+        const auto pruned_experts = c.n_expert / 2;
+        const auto pruned_top_k = c.n_expert_used == 1 ? 2 : c.n_expert_used - 1;
+        const fixture::Kv e = fixture::u32(p + "expert_count", pruned_experts);
+        const fixture::Kv k = fixture::u32(p + "expert_used_count", pruned_top_k);
         const Result r = run(d.path, with(with(full_keys(), e.key, &e), k.key, &k));
-        check(r.read_err.empty() && r.g.n_expert == 384 && r.g.n_expert_used == 8 && r.guard.empty(),
-              "a pruned variant: 384 experts, 8 per token, read and accepted");
+        check(r.read_err.empty() && r.g.n_expert == pruned_experts && r.g.n_expert_used == pruned_top_k && r.guard.empty(),
+              "a pruned variant with a different top-k reads and is accepted");
         const fixture::Kv k65 = fixture::u32(p + "expert_used_count", 65);
         check(has(run(d.path, with(full_keys(), k65.key, &k65)).read_err, "expert_used_count = 65"),
               "65 experts per token is refused (the router takes 1..64)");
@@ -203,62 +171,82 @@ int main(int argc, char** argv) {
         const fixture::Kv vl = fixture::u32(p + "attention.value_length", 128);
         check(has(run(d.path, with(full_keys(), vl.key, &vl)).read_err, "attention.value_length = 128"),
               "a value head width other than the key head width is refused");
-        const fixture::Kv sh = fixture::u32(p + "expert_shared_feed_forward_length", 1280);
-        check(has(run(d.path, with(full_keys(), sh.key, &sh)).read_err, "expert_shared_feed_forward_length = 1280"),
+        const auto shared_width = 2 * c.n_ff;
+        const fixture::Kv sh = fixture::u32(p + "expert_shared_feed_forward_length", shared_width);
+        check(has(run(d.path, with(full_keys(), sh.key, &sh)).read_err,
+                  "expert_shared_feed_forward_length = " + std::to_string(shared_width)),
               "a shared expert wider than the routed ones is refused");
-        const fixture::Kv in = fixture::u32(p + "ssm.inner_size", 4096);
+        const fixture::Kv in = fixture::u32(p + "ssm.inner_size", c.ssm_value_dim - c.ssm_state_size);
         check(has(run(d.path, with(full_keys(), in.key, &in)).read_err, "square heads"),
               "ssm.inner_size other than state_size x time_step_rank is refused");
-        std::vector<uint64_t> shifted = ratios(48, 4, 4);
-        shifted[3] = 0;
-        shifted[2] = 4;
+        std::vector<uint64_t> shifted = ratios(layers, interval, block);
+        shifted[interval - 1] = 0;
+        shifted[interval - 2] = block;
         const fixture::Kv cr = fixture::u32s(p + "attention.compress_ratios", shifted);
-        check(has(run(d.path, with(full_keys(), cr.key, &cr)).read_err, "compress_ratios[2] = 4"),
+        check(has(run(d.path, with(full_keys(), cr.key, &cr)).read_err,
+                  "compress_ratios[" + std::to_string(interval - 2) + "] = " + std::to_string(block)),
               "compress_ratios that disagree with full_attention_interval are refused at the first layer");
-        const fixture::Kv short_cr = fixture::u32s(p + "attention.compress_ratios", ratios(40, 4, 4));
-        check(has(run(d.path, with(full_keys(), short_cr.key, &short_cr)).read_err, "one entry for each of the 48"),
+        const std::string ratio_count_error = "one entry for each of the " + std::to_string(layers);
+        const fixture::Kv short_cr = fixture::u32s(p + "attention.compress_ratios", ratios(layers - 1, interval, block));
+        check(has(run(d.path, with(full_keys(), short_cr.key, &short_cr)).read_err, ratio_count_error),
               "compress_ratios of another length are refused");
-        std::vector<uint64_t> mixed = ratios(48, 4, 4);
-        mixed[7] = 8;
+        // A custom geometry can have only one full-attention layer. These two fixtures need two.
+        const auto two_attention_layers = std::max(layers, 2 * interval);
+        const auto second_attention = 2 * interval - 1;
+        const fixture::Kv ratio_blocks = fixture::u32(p + "block_count", two_attention_layers + c.n_mtp_layers);
+        const auto ratio_keys = with(full_keys(), ratio_blocks.key, &ratio_blocks);
+        const std::string second_ratio = "compress_ratios[" + std::to_string(second_attention) + "] = ";
+        std::vector<uint64_t> mixed = ratios(two_attention_layers, interval, block);
+        mixed[second_attention] = 2 * block;
         const fixture::Kv mx = fixture::u32s(p + "attention.compress_ratios", mixed);
-        check(has(run(d.path, with(full_keys(), mx.key, &mx)).read_err, "compress_ratios[7] = 8"),
+        check(has(run(d.path, with(ratio_keys, mx.key, &mx)).read_err, second_ratio + std::to_string(2 * block)),
               "two pooling blocks in one model are refused");
-        // #2396: 48 zeros are a converter's placeholder (orcarouter's Uncensored GGUFs): read as absent, the compiled block stays
-        const fixture::Kv zeros = fixture::u32s(p + "attention.compress_ratios", std::vector<uint64_t>(48, 0));
+        // #2396: an all-zero list is a converter placeholder. It leaves the compiled pooling block in place.
+        const fixture::Kv zeros = fixture::u32s(p + "attention.compress_ratios", std::vector<uint64_t>(layers, 0));
         const Result z = run(d.path, with(full_keys(), zeros.key, &zeros));
-        check(z.read_err.empty() && z.guard.empty() && z.g.idx_block == 4, "an all-zero compress_ratios list is treated as absent");
-        const fixture::Kv zshort = fixture::u32s(p + "attention.compress_ratios", std::vector<uint64_t>(40, 0));
-        check(has(run(d.path, with(full_keys(), zshort.key, &zshort)).read_err, "one entry for each of the 48"),
+        check(z.read_err.empty() && z.guard.empty() && z.g.idx_block == block, "an all-zero compress_ratios list is treated as absent");
+        const fixture::Kv zshort = fixture::u32s(p + "attention.compress_ratios", std::vector<uint64_t>(layers - 1, 0));
+        check(has(run(d.path, with(full_keys(), zshort.key, &zshort)).read_err, ratio_count_error),
               "an all-zero list of another length is still refused");
-        std::vector<uint64_t> one_set(48, 0);
-        one_set[3] = 4;                      // a real (but partial) list: layer 7 would be full attention with a 0
+        std::vector<uint64_t> one_set(two_attention_layers, 0);
+        one_set[interval - 1] = block;      // The second full-attention layer is missing its ratio.
         const fixture::Kv partial = fixture::u32s(p + "attention.compress_ratios", one_set);
-        check(has(run(d.path, with(full_keys(), partial.key, &partial)).read_err, "compress_ratios[7] = 0"),
+        check(has(run(d.path, with(ratio_keys, partial.key, &partial)).read_err, second_ratio + "0"),
               "a list with one non-zero entry is checked in full");
-        const fixture::Kv fl = fixture::f32(p + "block_count", 48.0f);
+        const fixture::Kv fl = fixture::f32(p + "block_count", layers + c.n_mtp_layers);
         check(has(run(d.path, with(full_keys(), fl.key, &fl)).read_err, "is not an integer"),
               "a float where a count belongs is refused");
     }
     {
         // a consistent file of another shape reads, and the kernels refuse it naming the key
-        const fixture::Kv bc = fixture::u32(p + "block_count", 40);
-        const fixture::Kv cr = fixture::u32s(p + "attention.compress_ratios", ratios(40, 4, 4));
+        const auto other_layers = layers + interval;
+        const fixture::Kv bc = fixture::u32(p + "block_count", other_layers + c.n_mtp_layers);
+        const fixture::Kv cr = fixture::u32s(p + "attention.compress_ratios", ratios(other_layers, interval, block));
         const Result r = run(d.path, with(with(full_keys(), bc.key, &bc), cr.key, &cr));
-        check(r.read_err.empty() && r.g.n_layers == 40 && r.g.n_qsa_layers() == 10, "40 layers read: 10 QSA, 30 GDN");
-        check(r.unsupported == "qwen4exp.block_count = 40, the kernels are compiled for 48" && r.guard == r.unsupported,
+        check(r.read_err.empty() && r.g.n_layers == other_layers && r.g.n_qsa_layers() == other_layers / interval &&
+                  r.g.n_gdn_layers() == other_layers - other_layers / interval,
+              "a different trunk layer count reads with its full-attention split");
+        const std::string layer_mismatch = p + "block_count = " + std::to_string(other_layers) +
+                                           ", the kernels are compiled for " + std::to_string(layers);
+        check(r.unsupported == layer_mismatch && r.guard == layer_mismatch,
               "  and refused: " + r.unsupported);
         const fixture::Kv hd = fixture::u32(p + "attention.key_length", 128), vd = fixture::u32(p + "attention.value_length", 128);
         const Result h = run(d.path, with(with(full_keys(), hd.key, &hd), vd.key, &vd));
         check(h.read_err.empty() && h.g.head_dim == 128 && has(h.guard, "attention.key_length = 128"),
               "head width 128 reads and is refused: " + h.guard);
-        const fixture::Kv tk = fixture::u32(p + "attention.indexer.top_k", 1024);
-        check(has(run(d.path, with(full_keys(), tk.key, &tk)).guard, "attention.indexer.top_k = 1024"),
-              "an indexer budget of 1024 is refused");
-        const fixture::Kv eps = fixture::f32(p + "attention.layer_norm_rms_epsilon", 1e-5f);
-        check(has(run(d.path, with(full_keys(), eps.key, &eps)).guard, "layer_norm_rms_epsilon = 1e-05"),
-              "an rms epsilon of 1e-5 is refused");
-        const fixture::Kv vocab = fixture::u32(p + "embedding_length", 2560);
-        check(run(d.path, with(full_keys(151936), vocab.key, &vocab)).guard.empty(),
+        const auto other_top_k = c.idx_top_k == 1024 ? 2048 : 1024;
+        const fixture::Kv tk = fixture::u32(p + "attention.indexer.top_k", other_top_k);
+        check(has(run(d.path, with(full_keys(), tk.key, &tk)).guard,
+                  "attention.indexer.top_k = " + std::to_string(other_top_k)),
+              "a different indexer budget is refused");
+        const float other_eps = c.rms_eps < 5e-6 ? 1e-5f : 1e-6f;
+        const fixture::Kv eps = fixture::f32(p + "attention.layer_norm_rms_epsilon", other_eps);
+        const std::string epsilon_mismatch = p + "attention.layer_norm_rms_epsilon = " +
+                                             (other_eps == 1e-5f ? "1e-05" : "1e-06");
+        check(has(run(d.path, with(full_keys(), eps.key, &eps)).guard, epsilon_mismatch),
+              "a different rms epsilon is refused");
+        const Result vocab = run(d.path, full_keys(151936));
+        check(vocab.g.n_vocab == 151936 && vocab.guard.empty(),
               "another vocabulary size is accepted (the head and embedding take their tensors' shapes)");
         const fixture::Kv arch = fixture::str("general.architecture", "glm5next");
         const Result a = run(d.path, with(full_keys(), arch.key, &arch));

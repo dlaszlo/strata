@@ -5,6 +5,7 @@
 // include/strata/kernels/cpu/expert.hpp.  Read that header first; it says why each piece is shaped this way.
 #include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
+#include "act_quant_width.hpp"
 #include "expert_oracle_parts.hpp"   // quantize_oracle_q8_0, chunk_dot_oracle, row_dot_oracle (the oracle path's helpers)
 
 #include <immintrin.h>
@@ -299,6 +300,7 @@ bool q2_rows_512_ok() {
 // CpuFeatures::reason, cpu_features, cpu_require_expert_support and the oracle flag live in expert_layout.cpp: this
 // file is compiled for AVX-512, and the code that finds out whether the CPU has AVX-512 must not be in it (#795).
 void act_quant_q8_1(const float* x, int n, ActQ& a) {
+    check_act_quant_width(n);
     if (expert_oracle_q8_0_enabled()) {
         quantize_oracle_q8_0(x, n, a);
         return;

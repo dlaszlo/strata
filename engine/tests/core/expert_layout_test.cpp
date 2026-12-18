@@ -7,7 +7,7 @@
 //      field, and the totals with the header's.
 //   2. The v4 shard column `gate,up,down` (an empty field = the --native shard); v5, four names, two names and a
 //      trailing column are refused.
-//   3. check_experts_gguf + load_experts_gguf on a synthetic arena at the real dimensions 2560/640 with Unsloth's
+//   3. check_experts_gguf + load_experts_gguf on a synthetic arena at the compiled dimensions with Unsloth's
 //      format pairs (Q4_K/Q5_1, Q5_K/Q8_0): layer 1's gate/up in another file than its down.  Every byte of the
 //      arena is compared with the source tensors.  Then the refusals: an offset that is not the tensor's, a
 //      truncated file, a role named in the wrong file, a type or a shape the pack does not say, a missing file.
@@ -30,7 +30,8 @@
 #include <vector>
 
 namespace fs = std::filesystem;
-using strata::kernels::cpu::ExpertLayout;
+namespace cpu = strata::kernels::cpu;
+using cpu::ExpertLayout;
 
 namespace {
 int g_fail = 0;
@@ -59,13 +60,19 @@ bool load(const fs::path& dir, int64_t n_layers, int64_t n_expert, std::string& 
     return strata::kernels::cpu::expert_layout_load(dir.string(), n_layers, n_expert, err);
 }
 
-// ---- 1. the real packs' files
+// ---- 1. the real Flash-Next packs' files
 void real_packs(const fs::path& data) {
+    constexpr bool flash_next_widths = cpu::H == 2560 && cpu::FF == 640;
     for (const char* pack : {"q2_0", "iq2_xs", "iq3_xxs", "iq3_s", "coder-iq1_m", "swift-iq2_xs"}) {
         TempDir d;
         fs::copy_file(data / (std::string(pack) + ".txt"), d.path / "native_experts.txt");
         std::string err;
         const bool ok = load(d.path, 48, 512, err);
+        if (!flash_next_widths) {
+            check(!ok && err.find("native_experts.txt: layer 0 blob is ") == 0,
+                  std::string(pack) + ": compiled expert widths refuse the Flash-Next blob size: " + err);
+            continue;
+        }
         check(ok, std::string(pack) + ": loads" + (ok ? "" : ": " + err));
         if (!ok) continue;
         const ExpertLayout& L = strata::kernels::cpu::expert_layout();
@@ -120,38 +127,40 @@ std::string manifest(int version, const std::string& col1, int64_t blob, int n_e
 void columns() {
     strata::kernels::cpu::NativeFmt f;
     std::string err;
-    if (!strata::kernels::cpu::native_fmt(12, 7, 2560, 640, f, err)) {
+    if (!strata::kernels::cpu::native_fmt(12, 7, cpu::H, cpu::FF, f, err)) {
         check(false, "Q4_K/Q5_1 native format: " + err);
         return;
     }
     const int64_t blob = (int64_t) f.bytes;
     TempDir d;
     write_text(d.path / "native_experts.txt", manifest(4, "B.gguf,B.gguf,", blob));
-    bool ok = load(d.path, 2, 512, err);
+    bool ok = load(d.path, 2, cpu::NE, err);
     const ExpertLayout& L = strata::kernels::cpu::expert_layout();
     check(ok && L.version == 4 && L.gguf_file.size() == 6 && L.gguf_file[0].empty() && L.gguf_file[2].empty() &&
               L.gguf_file[3] == "B.gguf" && L.gguf_file[4] == "B.gguf" && L.gguf_file[5].empty() &&
               L.gguf_off[5] == 600,
           "v4: `B.gguf,B.gguf,` = gate and up in B.gguf, down in the --native shard" + (ok ? "" : ": " + err));
     write_text(d.path / "native_experts.txt", manifest(3, "A.gguf", blob));
-    ok = load(d.path, 2, 512, err);
+    ok = load(d.path, 2, cpu::NE, err);
     check(ok && L.gguf_file[3] == "A.gguf" && L.gguf_file[4] == "A.gguf" && L.gguf_file[5] == "A.gguf",
           "v3: one name covers the three roles");
     write_text(d.path / "native_experts.txt", manifest(5, "", blob));
-    ok = load(d.path, 2, 512, err);
+    ok = load(d.path, 2, cpu::NE, err);
     check(!ok && err.find("v5") != std::string::npos, "v5 is refused (\"" + err.substr(0, 40) + "...\")");
     write_text(d.path / "native_experts.txt", manifest(4, "a,b,c,d", blob));
-    check(!load(d.path, 2, 512, err) && err.find("gate,up,down") != std::string::npos, "four names are refused");
+    check(!load(d.path, 2, cpu::NE, err) && err.find("gate,up,down") != std::string::npos, "four names are refused");
     write_text(d.path / "native_experts.txt", manifest(4, "a,b", blob));
-    check(!load(d.path, 2, 512, err), "two names are refused");
+    check(!load(d.path, 2, cpu::NE, err) && err.find("the shard column is one name or gate,up,down") != std::string::npos,
+          "two names are refused by the shard column parser");
     write_text(d.path / "native_experts.txt", manifest(4, "a extra", blob));
-    check(!load(d.path, 2, 512, err), "a column after the shard column is refused");
+    check(!load(d.path, 2, cpu::NE, err) && err.find("the shard column is one name or gate,up,down") != std::string::npos,
+          "a column after the shard column is refused by the shard column parser");
 }
 
 // ---- 3. the arena from synthetic shards
 void arena() {
     using fixture::Tensor;
-    constexpr int64_t H = 2560, FF = 640, NE = 2;
+    constexpr int64_t H = cpu::H, FF = cpu::FF, NE = 2;
     const uint32_t Q4_K = 12, Q5_1 = 7, Q5_K = 13, Q8_0 = 8, Q3_K = 11, IQ3_S = 21;
     strata::kernels::cpu::NativeFmt f0, f1;
     std::string err;
@@ -183,7 +192,7 @@ void arena() {
     const fs::path pack = d.path / "pack";
     fs::create_directories(pack);
     write_text(pack / "native_experts.txt", text(at(wa, 3), B.filename().string() + "," + B.filename().string() + ","));
-    bool ok = load(pack, 2, 512, err);
+    bool ok = load(pack, 2, cpu::NE, err);
     check(ok, "the v4 manifest of the split layer loads" + (ok ? "" : ": " + err));
     if (!ok) return;
     const ExpertLayout& L = strata::kernels::cpu::expert_layout();
@@ -348,7 +357,7 @@ void arena() {
 
     auto refused = [&](const std::string& what, const std::string& needle) {
         std::string e2;
-        const bool bad = load(pack, 2, 512, e2) && !strata::core::check_experts_gguf(A.string(),
+        const bool bad = load(pack, 2, cpu::NE, e2) && !strata::core::check_experts_gguf(A.string(),
                                                                                     strata::kernels::cpu::expert_layout(), e2);
         check(bad && e2.find(needle) != std::string::npos, what + " (\"..." + needle + "...\")");
     };
@@ -359,7 +368,7 @@ void arena() {
     refused("layer 1's gate named in the file that does not hold it is refused", "is not in it");
     write_text(pack / "native_experts.txt", text(at(wa, 3), both + ",x"));
     std::string e3;
-    check(!load(pack, 2, 512, e3), "a malformed column is refused at load");
+    check(!load(pack, 2, cpu::NE, e3), "a malformed column is refused at load");
     write_text(pack / "native_experts.txt", text(at(wa, 3), "missing.gguf,missing.gguf,"));
     refused("a shard that is not there is refused", "cannot open");
     fixture::write(B, {}, tb, /*cut=*/100);
@@ -382,16 +391,18 @@ void arena() {
                "# strata native experts v3: (n_expert 2, total " + std::to_string(f2.bytes * NE) + ")\n0 11 7 0 " +
                    std::to_string(f2.bytes) + " " + std::to_string(wc.data_start + wc.offsets[0]) + " " +
                    std::to_string(wc.data_start + wc.offsets[1]) + " " + std::to_string(wc.data_start + wc.offsets[2]) + "\n");
-    ok = load(d2.path / "pack", 1, 512, err) && !strata::core::check_experts_gguf(C.string(),
+    ok = load(d2.path / "pack", 1, cpu::NE, err) && !strata::core::check_experts_gguf(C.string(),
                                                                                   strata::kernels::cpu::expert_layout(), err);
     check(ok && err.find("is IQ3_S") != std::string::npos, "a gate of another type than the pack's is refused");
     // the same bytes with the pack's types, but a down tensor of three experts where the pack says two
     fixture::write(C, {}, {{"blk.0.ffn_gate_exps.weight", {H, FF, NE}, Q3_K, 31},
                            {"blk.0.ffn_up_exps.weight", {H, FF, NE}, Q3_K, 32},
                            {"blk.0.ffn_down_exps.weight", {FF, H, NE + 1}, Q5_1, 33}});
-    ok = load(d2.path / "pack", 1, 512, err) && !strata::core::check_experts_gguf(C.string(),
+    ok = load(d2.path / "pack", 1, cpu::NE, err) && !strata::core::check_experts_gguf(C.string(),
                                                                                   strata::kernels::cpu::expert_layout(), err);
-    check(ok && err.find("is not [640, 2560, 2]") != std::string::npos, "a down tensor of another shape is refused");
+    const std::string expected_shape =
+        "is not [" + std::to_string(FF) + ", " + std::to_string(H) + ", " + std::to_string(NE) + "]";
+    check(ok && err.find(expected_shape) != std::string::npos, "a down tensor of another shape is refused");
 }
 }  // namespace
 
@@ -400,7 +411,10 @@ int main(int argc, char** argv) {
     // (headers only - check_experts_gguf reads no expert byte)
     if (argc == 4 && std::string(argv[1]) == "--real") {
         std::string err;
-        if (!load(argv[2], 48, 512, err)) { std::printf("layout refused: %s\n", err.c_str()); return 1; }
+        if (!load(argv[2], strata::core::kCompiledGeometry.n_layers, cpu::NE, err)) {
+            std::printf("layout refused: %s\n", err.c_str());
+            return 1;
+        }
         const ExpertLayout& L = strata::kernels::cpu::expert_layout();
         const bool ok = strata::core::check_experts_gguf(argv[3], L, err);
         size_t split = 0;

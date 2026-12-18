@@ -195,16 +195,14 @@ void test_native_variable_layout() {
     using namespace strata::kernels::cpu;
     constexpr int64_t layers = 2;
     constexpr int64_t experts = 3;
-    constexpr int64_t embedding = 2560;
-    constexpr int64_t feed_forward = 640;
     TempDirectory dir;
 
     NativeFmt first_fmt, second_fmt;
     std::string err;
-    const bool first_ok = native_fmt((int) strata::quant::Type::IQ3_XXS, (int) strata::quant::Type::IQ4_NL, embedding, feed_forward, first_fmt, err);
+    const bool first_ok = native_fmt((int) strata::quant::Type::IQ3_XXS, (int) strata::quant::Type::IQ4_NL, H, FF, first_fmt, err);
     require(first_ok, "IQ3_XXS/IQ4_NL synthetic format is unavailable: " + err);
     err.clear();
-    const bool second_ok = native_fmt((int) strata::quant::Type::IQ2_XS, (int) strata::quant::Type::IQ4_NL, embedding, feed_forward, second_fmt, err);
+    const bool second_ok = native_fmt((int) strata::quant::Type::IQ2_XS, (int) strata::quant::Type::IQ4_NL, H, FF, second_fmt, err);
     require(second_ok, "IQ2_XS/IQ4_NL synthetic format is unavailable: " + err);
     require(first_fmt.bytes != second_fmt.bytes, "chosen native formats do not exercise variable layer sizes");
 
