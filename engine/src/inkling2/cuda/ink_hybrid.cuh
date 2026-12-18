@@ -3023,6 +3023,7 @@ inline void launch_ink_moe_hybrid(
     }
     k_ink_router_select_topk8<<<M, 32, 0, st>>>(ws.r_logits, gate_b, ws.topk_idx, ws.topk_w, route_scale, M, ink_tail_args_now(ws.y_pair, experts));   // opt-in tail skip: a dropped slot has id < 0
     ink_heat_launch(st, ws.topk_idx, M);
+    ink_moe_mark(0);   // STRATA_INK_PROF: the router ends here (as in launch_ink_moe_router), so it is not billed to the next marker ("bin")
 
     if (M == 1 && hyb.exact_mode && hyb.exact_graph) {
         // exact mode: the card copies the cold experts in and computes them itself (see k_ink_stage_plan)
@@ -3276,6 +3277,7 @@ inline void launch_ink_moe_hybrid(
                 issue_dma(ci + 1, 1 - buf);
             }
             INK_CK(cudaStreamWaitEvent(st, hyb.pf_ev_dma[buf], 0));
+            ink_moe_mark(6);   // STRATA_INK_PROF: the card waited for this chunk's copy (exposed host-to-card transfer), not billed to "bin"
             launch_ink_moe_dispatch_only(st, hyb.d_pf_stage[buf], hyb.d_pf_exp_tmp[buf], info, x_f32, M, ws, force_exact_dec, true);
             INK_CK(cudaEventRecord(hyb.pf_ev_done[buf], st));
             hyb.pf_buf_busy[buf] = true;
