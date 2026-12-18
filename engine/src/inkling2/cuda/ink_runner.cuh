@@ -14,6 +14,7 @@
 #include "ink_hybrid.cuh"
 #include "../ink_elastic_sec4.hpp"
 #include "../ink_expert_profile.h"
+#include "strata/core/ink_swa_ring.hpp"
 #include "ink_elastic_kv_ssd.cuh"
 #include "ink_rtx5060ti_opt.cuh"
 #include "ink_5060ti_fp8.cuh"
@@ -3938,6 +3939,7 @@ struct InkCudaRunner {
         kv_req_ctx = max_ctx;
         kv_offload_mode = kv_offload;
         max_batch = std::max(chunk, std::max(16, max_slots));
+        if (max_slots >= 16) ls_pf_pipe = 0;   // STRATA_INK_LS_PF_PIPE: its passes need the one-slot ring (16+ slots have a window + 32 ring)
         swa_ring = (max_slots >= 16) ? (kInkSwaWin + 32) : (kInkSwaWin + std::max(ring_batch(), 64));
         kv_dtype = kvd;
         cur_stage = 0;
@@ -8080,6 +8082,12 @@ struct InkCudaRunner {
     // B(j) runs while stage 0 computes A(j + 1). The data and kernels of each micro-chunk are the ones a forward_seq call of n tokens at p0 + r0 uses.
     // The window visits' K/V ring holds the window plus the most tokens one pass writes: with STRATA_INK_LS_PF_PIPE=N every prompt chunk runs as
     // passes of at most N tokens (forward_seq), so the ring is the one of --chunk N and the window keys sit where they sit there.
+    // the most tokens the backend may hand forward_seq for one slot: what the window ring takes per pass (strata/core/ink_swa_ring.hpp), or max_batch
+    // when forward_seq splits a longer chunk into passes the ring takes itself (STRATA_INK_LS_PF_PIPE)
+    int prompt_pass_rows() const {
+        if (ls_pf_pipe > 0 && m.ls_active) return max_batch;
+        return strata::core::ink_swa_pass_rows(swa_ring, kInkSwaWin, max_batch);
+    }
     int ring_batch() const { return (ls_pf_pipe > 0 && m.ls_active) ? std::min(max_batch, ls_pf_pipe) : max_batch; }
     bool ls_pipe_ok(int M) const {
         if (ls_pf_pipe <= 0 || !m.ls_active || m.n_stages != 2 || M <= ls_pf_pipe) return false;

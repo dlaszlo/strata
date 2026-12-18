@@ -19,6 +19,7 @@
 #include "strata/core/ink_chunk.hpp"
 #include "strata/core/ink_draft_rule.hpp"
 #include "strata/core/ink_kv_rule.hpp"
+#include "strata/core/ink_swa_ring.hpp"
 #include "strata/core/volta_forever.hpp"
 
 #include <algorithm>
@@ -1871,6 +1872,7 @@ public:
             const int total_m = (int)idxs.size();
             // Opt-in RTX 5060 Ti Visit-Major Macro-Prefill (All-VRAM W=4096 or Layer-Major Coda) for long prompts (M >= 1024)!
             if (total_m >= 1024 && !snap_active_[slot] && taps_out == nullptr &&
+                runner_->swa_ring - strata::ink::kInkSwaWin >= runner_->max_batch &&   // their micro-chunks are up to max_batch tokens (strata/core/ink_swa_ring.hpp)
                 (runner_->can_allvram_macro_prefill() || runner_->can_layer_major_prefill())) {
                 bool any_img_all = false;
                 int first_want = total_m;
@@ -1917,8 +1919,11 @@ public:
                 }
             }
             int off = 0;
+            // a pass writes all its K/V before its attention: no more tokens than the window ring takes without overwriting a key the pass still reads
+            // (16+ slots have a window + 32 ring; one slot's ring holds max_batch, so its chunking is unchanged; strata/core/ink_swa_ring.hpp)
+            const int pass_rows = runner_->prompt_pass_rows();
             while (off < total_m) {
-                const int M = std::min(total_m - off, runner_->max_batch);
+                const int M = std::min(total_m - off, pass_rows);
                 const int p0 = batch.pos[idxs[off]];
                 std::vector<int32_t> toks(M);
                 std::vector<uint8_t> is_img(M, 0);
