@@ -211,6 +211,9 @@ DevBlock TrunkCard::upload(const Model& m, int index, const Fetch& fetch) {
     check(cudaSetDevice(dev_), "cudaSetDevice");
     const Block& blk = m.blocks().at(index);
     DevBlock b;
+    b.allocations.reserve(32);
+    void* tmp_live = nullptr;   // a transpose's temporary copy while it exists
+    try {   // a failed upload frees everything it took
     b.index = index;
     b.mixer = int(blk.mixer);
     b.ffn = int(blk.ffn);
@@ -226,7 +229,7 @@ DevBlock TrunkCard::upload(const Model& m, int index, const Fetch& fetch) {
     // a down matrix (3072 rows of n_in) stored by column: n_in rows of 3072
     auto by_column = [&](const Tensor* t) -> const uint16_t* {
         const int n_in = int(t->shape[0]), rows = int(t->shape[1]);
-        void* tmp = alloc(t->bytes);
+        void* tmp = tmp_live = alloc(t->bytes);
         put(tmp, fetch(t->name, t->bytes), t->bytes);
         void* p = alloc(t->bytes);
         b.allocations.push_back(p);
@@ -234,6 +237,7 @@ DevBlock TrunkCard::upload(const Model& m, int index, const Fetch& fetch) {
                                                                         static_cast<uint16_t*>(p), rows, n_in);
         sync();
         free(tmp);
+        tmp_live = nullptr;
         return static_cast<const uint16_t*>(p);
     };
     b.attn_read = f32(blk.hc_attn_read);
@@ -270,6 +274,11 @@ DevBlock TrunkCard::upload(const Model& m, int index, const Fetch& fetch) {
             b.latent_up = b16(blk.latent_up);
             b.routed_norm = f32(blk.routed_norm);
         }
+    }
+    } catch (...) {
+        free(tmp_live);
+        release(b);
+        throw;
     }
     return b;
 }
