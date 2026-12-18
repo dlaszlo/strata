@@ -11,9 +11,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent / "packaging"))
 import keep_symbols as ks  # noqa: E402
 
 
-def first_existing(*names):
+def first_existing(*names, distinct_from=None):
     for n in names:
-        if os.path.isfile(n):
+        if os.path.isfile(n) and (distinct_from is None or not os.path.samefile(n, distinct_from)):
             return Path(n)
     return None
 
@@ -48,7 +48,8 @@ class ParserTests(unittest.TestCase):
     def test_check_detects_different_code(self):
         with tempfile.TemporaryDirectory() as d:
             exe = first_existing("/bin/ls", "/usr/bin/ls", "/bin/sh")
-            other = first_existing("/bin/cat", "/usr/bin/cat", "/bin/echo")
+            # Several coreutils commands can point to the same multicall executable.
+            other = first_existing("/bin/cat", "/usr/bin/cat", "/bin/echo", sys.executable, distinct_from=exe)
             if exe is None or other is None or ks.elf_sections(exe) is None or ks.elf_sections(other) is None:
                 self.skipTest("no two ELF files here")
             args = type("A", (), {"a": str(exe), "b": str(other)})()
