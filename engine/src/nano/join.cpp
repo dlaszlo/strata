@@ -1275,6 +1275,7 @@ Parts Session::parts() {
     p.router_w = s.router_w.data();
     p.router_b = s.router_b.data();
     p.w_out = s.w_out;
+    p.out_rows = Dims::vocab;   // the whole output matrix is on card 0 (a split output must set its rows here)
     p.head_read = s.head_read;
     p.out_norm = s.out_norm;
     p.home = s.home;
