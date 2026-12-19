@@ -2,7 +2,7 @@
 // hash, so that the paths and tile sizes can also be checked against each other (they must give the same bytes).
 //
 //   nano-prompt-bench --model GGUF --tokens FILE [--n N] [--path auto|short|medium|long] [--tile N] [--span N]
-//                     [--attn-rows N] [--short-max N] [--blocksum] [--capacity N] [--device 0] [--cache-gib 16]
+//                     [--attn-rows N] [--short-max N] [--blocksum] [--scalar-experts] [--capacity N] [--device 0] [--cache-gib 16]
 //                     [--minutes 10] [--wait-minutes 120]
 //
 // FILE: a fixture's .tok.json (its "prompt_tokens" list) or whitespace-separated token IDs; the first N are read
@@ -100,6 +100,7 @@ int main(int argc, char** argv) {
         else if (a == "--attn-rows") popt.attn_rows = std::stoi(next());
         else if (a == "--short-max") popt.short_max = std::stoi(next());
         else if (a == "--blocksum") blocksum = true;
+        else if (a == "--scalar-experts") popt.expert_tensor_cores = false;
         else if (a == "--capacity") capacity = std::stoi(next());
         else if (a == "--device") device = std::stoi(next());
         else if (a == "--cache-gib") cache_gib = std::stod(next());
@@ -153,8 +154,10 @@ int main(int argc, char** argv) {
         for (int i = 1; i < Dims::vocab; ++i)
             if (logits[size_t(i)] > logits[size_t(best)]) best = i;
         const prompt::Reader::Stats st = reader.stats();
-        std::printf("nano-prompt-bench: %zu tokens, path %s, tile %d, span %d, attn-rows %d, %s experts\n", tokens.size(),
-                    path_name(reader.last_path()), popt.tile, popt.span, popt.attn_rows, blocksum ? "block-sum" : "plain");
+        std::printf("nano-prompt-bench: %zu tokens, path %s, layout tile %d span %d attn-rows %d slots %d, %s experts%s\n",
+                    tokens.size(), path_name(reader.last_path()), st.tile, st.span, st.attn_rows, st.arena_slots,
+                    blocksum ? "block-sum" : "plain",
+                    blocksum ? (popt.expert_tensor_cores ? " (tensor cores)" : " (scalar card kernels)") : "");
         std::printf("  load %.1f s, reading %.2f s (%.1f tokens/s)\n", load, read, double(tokens.size()) / read);
         std::printf("  spans %" PRIu64 ", tiles %" PRIu64 ", host expert pairs %" PRIu64 ", card expert pairs %" PRIu64
                     ", staged experts %" PRIu64 " (%" PRIu64 " bytes), launches %" PRIu64 "\n",
