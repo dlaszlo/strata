@@ -25,6 +25,13 @@
 // (no reference, no recorded row or nothing compared: no PASS).
 // Not covered (not implemented in this engine): the reference's other samplers (penalties, DRY, XTC, typical, top-n-sigma,
 // dynamic temperature, grammar, logit bias) and backend (graph) sampling.
+#ifdef NANO_FILTER_T9
+#include "card_filter.hpp"
+#include "locks.hpp"
+#include "memory.hpp"
+#include <cuda_runtime.h>
+#include <thread>
+#endif
 #include "sampler.hpp"
 #include "trunk_rows.hpp"
 
@@ -366,6 +373,9 @@ void selections(const Ref& ref, const std::vector<std::vector<float>>& data) {
 
 }  // namespace
 
+#ifdef NANO_FILTER_T9
+#include "filter_cases.hpp"
+#endif
 int main(int argc, char** argv) {
     try {
         std::string lib;
@@ -385,6 +395,33 @@ int main(int argc, char** argv) {
             std::printf("T9 INCOMPLETE: needs --reference and at least one --rows recording\n");
             return 4;
         }
+#ifdef NANO_FILTER_T9
+        strata::nano::locks::Pair pair;
+        if (!pair.take(30)) return 76;
+        using Clock = std::chrono::steady_clock;
+        const auto limit = Clock::now() + std::chrono::seconds(450);
+        auto untouched = []() -> int64_t {
+            std::ifstream in("/proc/self/status");
+            std::string line;
+            while (std::getline(in, line))
+                if (line.starts_with("RssFile:"))
+                    return int64_t(strata::nano::read_meminfo().available) - std::stoll(line.substr(8)) * 1024;
+            throw std::runtime_error("T9: cannot measure resident mappings");
+        };
+        if (untouched() < (16ll << 30))
+            throw std::runtime_error("T9 admission: need 4 GiB plus 12 GiB free");
+        std::jthread guard([=](std::stop_token stop) {
+            while (!stop.stop_requested()) {
+                try {
+                    if (Clock::now() >= limit || untouched() < (8ll << 30)) {
+                        std::fprintf(stderr, "T9 card INCOMPLETE: memory floor or segment limit\n");
+                        std::_Exit(77);
+                    }
+                } catch (...) { std::_Exit(77); }
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
+        });
+#endif
         const Ref ref(lib);
         std::vector<std::vector<float>> data = recorded(dirs);
         const size_t nrecorded = data.size();
@@ -394,6 +431,11 @@ int main(int argc, char** argv) {
         }
         for (auto& r : synthetic(nsynthetic)) data.push_back(std::move(r));
         std::printf("rows: %zu recorded result_output, %d synthetic\n", nrecorded, nsynthetic);
+#ifdef NANO_FILTER_T9
+        filter_cases(ref, data);
+        std::puts(failures ? "T9 card FAIL" : "T9 card PASS");
+        return failures ? 1 : 0;
+#endif
         fixed_cases(ref);
         filters(ref, data);
         std::printf("filters: %ld compared\n", filters_compared);

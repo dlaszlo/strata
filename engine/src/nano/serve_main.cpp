@@ -3,7 +3,7 @@
 // host in the oracle's plain arithmetic).
 //
 //   strata-nano --serve --model M.gguf --ctx N --conversation-key HEX [--device 0] [--cache-gib 16]
-//               [--lock-wait-minutes 60] [--schedule control|fused] [--l2-preload] [--draft N]
+//               [--lock-wait-minutes 60] [--schedule control|fused] [--card-filter] [--l2-preload] [--draft N]
 //
 // --schedule: the joined token's unfused control path (the default) or the fused schedule, one CUDA graph per token
 // (join.hpp; the same bytes, checked by nano-join-t2 --schedule fused). --l2-preload: the fused schedule's L2
@@ -34,6 +34,7 @@
 #include "locks.hpp"
 #include "memory.hpp"
 #include "sampler.hpp"
+#include "card_filter.hpp"
 #include "serve.hpp"
 #include "verify.hpp"
 
@@ -55,9 +56,15 @@ namespace {
 
 class Sampler {
 public:
-    explicit Sampler(const serve::Sampling& s) : chain_(settings(s)) {}
+    Sampler(const serve::Sampling& s, sampling::CardFilter* filter) : chain_(settings(s)), filter_(filter) {
+        if (filter_) filter_->begin(settings(s));
+    }
 
     int select(const float* logits) {
+        if (filter_) {
+            auto c = filter_->take();
+            if (c.size) return chain_.select_survivors(c);
+        }
         for (int i = 0; i < serve::vocabulary; ++i)
             if (!std::isfinite(logits[i])) return -1;
         return chain_.select(logits, serve::vocabulary);
@@ -75,6 +82,7 @@ private:
         return o;
     }
     sampling::Chain chain_;
+    sampling::CardFilter* filter_;
 };
 
 // draft.hpp's Core on the session (single steps) and its verify rows (passes)
@@ -115,7 +123,7 @@ struct Proposer {
 // serve.hpp's Session interface on join::Session.
 class Engine {
 public:
-    explicit Engine(join::Session& s) : s_(s), logits_(size_t(serve::vocabulary)) {}
+    Engine(join::Session& s, sampling::CardFilter* filter) : s_(s), filter_(filter), logits_(size_t(serve::vocabulary)) {}
     // drafting at a fixed depth (1..7) from the next request on
     void enable_drafting(int depth, int capacity) {
         rows_ = std::make_unique<verify::Rows>(s_, depth + 1);
@@ -147,7 +155,7 @@ public:
     }
     const float* advance(int token, int left) {
         if (win_) return win_->advance(token, left);
-        s_.step(token, logits_.data());
+        s_.step(token, logits_.data(), {}, filter_);
         return logits_.data();
     }
     void checkpoint_at(std::size_t position) {
@@ -175,6 +183,7 @@ public:
 
 private:
     join::Session& s_;
+    sampling::CardFilter* filter_;
     std::vector<float> logits_;
     std::map<std::size_t, std::vector<uint8_t>> snaps_;
     bool broken_ = false;
@@ -195,7 +204,7 @@ int main(int argc, char** argv) {
     std::string model_path, key;
     int ctx = 0, device = 0;
     double cache_gib = 16.0, wait = 60.0;
-    bool serve_mode = false, l2_preload = false;
+    bool serve_mode = false, l2_preload = false, card_filter = false;
     int model_fd = -1, gpu_fd = -1, schedule = join::kControl, draft_depth = 0;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -209,6 +218,7 @@ int main(int argc, char** argv) {
         else if (a == "--lock-wait-minutes") wait = std::stod(next());
         else if (a == "--model-lock-fd") model_fd = std::stoi(next());
         else if (a == "--lock-fd") gpu_fd = std::stoi(next());
+        else if (a == "--card-filter") card_filter = true;
         else if (a == "--l2-preload") l2_preload = true;
         else if (a == "--draft") draft_depth = std::stoi(next());
         else if (a == "--schedule") {
@@ -219,6 +229,7 @@ int main(int argc, char** argv) {
         }
         else usage("unknown argument " + a);
     }
+    if (draft_depth && card_filter) usage("--card-filter cannot be used with --draft");
     if (!serve_mode) usage("only --serve is supported");
     if (model_path.empty() || ctx < 1 || ctx > 262144) usage("needs --model and --ctx in 1..262144");
     if (key.empty()) usage("needs --conversation-key");
@@ -241,13 +252,17 @@ int main(int argc, char** argv) {
         opt.expert_cache_bytes = cache;
         opt.schedule = schedule;
         opt.l2_preload = l2_preload;
+        opt.defer_logits = card_filter;
         std::fprintf(stderr, "strata-nano: uploading the trunk\n");
         auto fetch = join::pread_fetch(m);
         join::Session session(m, fetch, opt);
         fetch = {};
-        Engine engine(session);
+        sampling::CardFilter filter;
+        auto* active = card_filter ? &filter : nullptr;
+        Engine engine(session, active);
         if (draft_depth > 0) engine.enable_drafting(draft_depth, ctx);
-        serve::serve(engine, [](const serve::Sampling& s) { return Sampler(s); }, ctx, key, std::cin, std::cout);
+        serve::serve(engine, [active](const serve::Sampling& s) { return Sampler(s, active); }, ctx, key, std::cin, std::cout);
+        if (active) std::fprintf(stderr, "strata-nano: card-filter rows %llu\n", (unsigned long long)filter.rows());
         std::fprintf(stderr, "strata-nano: %s\n", engine.draft_summary().c_str());
         return 0;
     } catch (const std::exception& e) {

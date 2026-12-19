@@ -3,8 +3,12 @@
 # Included from CMakeLists.txt after the trunk, the attention mixer and the experts. join_dev.cu owns the kernel
 # definitions of experts_cuda.cuh for this target (nano-experts-card is not linked with it).
 if(STRATA_ENABLE_CUDA)
+  add_library(nano-filter STATIC card_filter.cu)
+  target_link_libraries(nano-filter PUBLIC CUDA::cudart)
+  target_include_directories(nano-filter PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+  target_compile_options(nano-filter PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-fmad=false>)
   add_library(nano-join STATIC join.cpp join_dev.cu)
-  target_link_libraries(nano-join PUBLIC nano-trunk nano-attn nano-experts CUDA::cudart)
+  target_link_libraries(nano-join PUBLIC nano-trunk nano-attn nano-experts nano-filter CUDA::cudart)
   target_compile_options(nano-join PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-fmad=false>)
   # the engine program of the server kind (terminal/serve/nano_kind.py)
   add_executable(strata-nano serve_main.cpp)
@@ -49,4 +53,11 @@ if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA)
     target_link_options(nano-accept-cuda PRIVATE "-Wl,-rpath-link,${STRATA_NANO_REFERENCE_BUILD}/bin"
                         "-Wl,-rpath-link,${CUDAToolkit_LIBRARY_DIR}")
   endif()
+endif()
+
+if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA)
+  add_executable(nano-filter-t9 ../../tests/nano/sampler_t9.cpp)
+  target_compile_definitions(nano-filter-t9 PRIVATE NANO_FILTER_T9)
+  target_compile_options(nano-filter-t9 PRIVATE -ffp-contract=off -fno-fast-math)
+  target_link_libraries(nano-filter-t9 PRIVATE nano-filter nano-host ${CMAKE_DL_LIBS})
 endif()
