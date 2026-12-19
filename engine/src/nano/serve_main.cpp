@@ -40,6 +40,7 @@
 #include "serve.hpp"
 
 #include <algorithm>
+#include <cinttypes>
 #include <cmath>
 #include <cstdio>
 #include <iostream>
@@ -212,6 +213,16 @@ int main(int argc, char** argv) {
         Engine engine(session);
         serve::serve(engine, [](const serve::Sampling& s) { return Sampler(s); }, ctx, key, std::cin, std::cout);
         if (!save_profile.empty()) session.save_profile(save_profile);
+        {   // the session's expert counters at QUIT (plan M8 reads them)
+            const join::Session::Stats st = session.stats();
+            const auto& q = st.pools;
+            std::fprintf(stderr, "strata-nano: experts: host cache %" PRIu64 " hits, %" PRIu64 " misses, %" PRIu64
+                         " bytes read; card 0 %" PRIu64 " hits, card 1 %" PRIu64 ", half %" PRIu64 ", host %" PRIu64
+                         "; promotions %" PRIu64 ", uploads %" PRIu64 ", file reads %" PRIu64 ", loans taken back %" PRIu64
+                         " (%" PRIu64 " lent now), promotions skipped by the memory guard %" PRIu64 "\n",
+                         st.expert_hits, st.expert_misses, st.expert_bytes_read, q.hits0, q.hits1, q.half_hits, q.misses,
+                         q.promotions, q.uploads, q.file_reads, q.loans_taken_back, q.loans_active, q.skipped_by_guard);
+        }
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "strata-nano: %s\n", e.what());
