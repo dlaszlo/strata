@@ -14,8 +14,7 @@
 // nothing committed and the next one starts from position 0.
 //
 // Sampling (Sampler below): the reference's chain, ported in sampler.hpp (top_k, top_p, min_p, temperature, then dist,
-// or greedy at temperature 0.0f), checked against the reference library by nano-sampler-t9. Until T9 has passed, a
-// request with temperature > 0 is refused (ERR) unless the engine starts with --unverified-sampling.
+// or greedy at temperature 0.0f), checked against the reference library by nano-sampler-t9 (every selection equal).
 //
 // Locks: --model-lock-fd FD --lock-fd FD adopt descriptors a launcher already holds (both, model lock first, each
 // checked to hold its lock); without them the engine takes the pair itself.
@@ -40,11 +39,7 @@ namespace {
 
 class Sampler {
 public:
-    Sampler(const serve::Sampling& s, bool allowed) : chain_(settings(s)) {
-        if (!chain_.greedy() && !allowed)
-            throw std::invalid_argument("sampling with temperature > 0 is not verified yet (T9); this engine answers "
-                                        "temperature=0 only unless started with --unverified-sampling");
-    }
+    explicit Sampler(const serve::Sampling& s) : chain_(settings(s)) {}
 
     int select(const float* logits) {
         for (int i = 0; i < serve::vocabulary; ++i)
@@ -121,7 +116,7 @@ int main(int argc, char** argv) {
     std::string model_path, key;
     int ctx = 0, device = 0;
     double cache_gib = 16.0, wait = 60.0;
-    bool serve_mode = false, sampling = false;
+    bool serve_mode = false;
     int model_fd = -1, gpu_fd = -1;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -133,7 +128,6 @@ int main(int argc, char** argv) {
         else if (a == "--device") device = std::stoi(next());
         else if (a == "--cache-gib") cache_gib = std::stod(next());
         else if (a == "--lock-wait-minutes") wait = std::stod(next());
-        else if (a == "--unverified-sampling") sampling = true;
         else if (a == "--model-lock-fd") model_fd = std::stoi(next());
         else if (a == "--lock-fd") gpu_fd = std::stoi(next());
         else usage("unknown argument " + a);
@@ -161,7 +155,7 @@ int main(int argc, char** argv) {
         join::Session session(m, fetch, opt);
         fetch = {};
         Engine engine(session);
-        serve::serve(engine, [sampling](const serve::Sampling& s) { return Sampler(s, sampling); }, ctx, key, std::cin, std::cout);
+        serve::serve(engine, [](const serve::Sampling& s) { return Sampler(s); }, ctx, key, std::cin, std::cout);
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "strata-nano: %s\n", e.what());
