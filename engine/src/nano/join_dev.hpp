@@ -33,6 +33,17 @@ struct Card1Packet {
 void publish1(const float* out, Card1Packet* pkt, uint32_t gen, void* stream);
 
 // ----------------------------------------------------------------------------------- the fused schedule (graph)
+
+struct Desc;
+// The output step split over both cards (plan item 8): card 0 publishes the output's normalised input (3,072 F32,
+// device memory `x`) into a mapped packet stamped with the running token's generation (read from `desc`; a graph
+// node), and card 1 computes its rows from it.
+struct XPacket {
+    volatile uint32_t stamp;
+    int32_t pad_[3];
+    float x[3072];
+};
+void publish_x(const float* x, XPacket* pkt, const Desc* desc, void* stream);
 // Mapped host memory shared by the card and the host coordinator (plan item 5: the card waits on flags in mapped
 // host memory, the host makes no blocking call per block). Every packet carries the token's generation as its
 // stamp; a reader accepts a packet only with the current generation, so a late or stale one is never consumed.

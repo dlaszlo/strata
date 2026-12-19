@@ -256,6 +256,18 @@ struct Session::Impl {
     const xp::Placement& pl() const { return pools ? pools->placement() : placement; }
     bool x_on() const { return pools && (pools->options().slots0 > 0 || pools->options().lend); }
     void x_control(int r, const int32_t* pk, float* all, int32_t* src);
+    // the output step split over both cards (plan item 8): card 1 (pools.device1) computes the last out1 rows of the
+    // output matrix from card 0's normalised input
+    int out1 = 0;
+    std::unique_ptr<TrunkCard> card1;
+    uint16_t* w_out1 = nullptr;         // card 1: the last out1 rows of the output matrix
+    float *x0 = nullptr, *x1 = nullptr, *lg1 = nullptr;   // card 0: the input; card 1: the input, its logits
+    cudaStream_t stream1 = nullptr;     // card 1's output stream
+    dev::XPacket* xpkt = nullptr;       // mapped (fused): the input, stamped
+    std::vector<float> x_h;
+    int first_rows() const { return Dims::vocab - out1; }
+    void out1_launch(const float* x_host, float* logits_tail);   // card 1's rows into logits_tail (pinned host)
+    void out1_wait();
     std::vector<float> out_h, probs_h, sel_h;
     std::vector<xp::BlockQ8> codes_h;
     int pos = 0;
@@ -326,6 +338,11 @@ struct Session::Impl {
     // Everything this session took on the card, also after a constructor that failed half way.
     ~Impl() {
         try { card.sync(); } catch (...) {}
+        if (card1) {
+            if (stream1) { cudaSetDevice(card1->device()); cudaStreamSynchronize(stream1); cudaStreamDestroy(stream1); }
+            for (void* p : {static_cast<void*>(w_out1), static_cast<void*>(x1), static_cast<void*>(lg1)}) card1->free(p);
+            cudaSetDevice(opt.device);
+        }
         destroy_graphs();
         if (stream) cudaStreamDestroy(stream);
         for (void* p : pinned) cudaFreeHost(p);
@@ -353,7 +370,7 @@ struct Session::Impl {
     void capture(Graph& G, bool indexed, bool with_logits, int p);
     void count_and_instantiate(Graph& G, bool indexed, int p);
     void step_fused(int token, float* logits, const Probe& probe);
-    void coordinate(int nr);
+    void coordinate(int nr, bool logits);
 
     // what a checkpoint is valid for: the model file's tensor table, and every option that could change arithmetic
     // the file (device, inode, size, modification time), 16 samples of 64 KiB of its content, and its tensor table
@@ -473,7 +490,30 @@ Session::Session(const Model& m, const Fetch& fetch, const Options& o) : impl_(n
     }
     if (s.rec.size() != 32 || s.aw.size() != 8 || routed.size() != 28)
         throw std::runtime_error("join: the model's block kinds are not 32 recurrent, 8 attention, 28 routed");
-    s.w_out = s.upload<uint16_t>(fetch, &m.output(), kBF16);
+    if (o.pools.device1 >= 0 && o.trunk.out_rows_second > 0) {   // the output step split over both cards
+        if (o.pools.device1 == o.device) throw std::runtime_error("join: card 1 must be another device");
+        const Tensor& t = m.output();
+        if (t.type != kBF16 || t.bytes != uint64_t(Dims::vocab) * kW * 2) throw std::runtime_error("join: output matrix shape");
+        s.out1 = o.trunk.out_rows_second;
+        const uint8_t* w = fetch(t.name, t.bytes);
+        const uint64_t b0 = uint64_t(s.first_rows()) * kW * 2, b1 = uint64_t(s.out1) * kW * 2;
+        void* p0 = s.card.alloc(b0);
+        s.own.push_back(p0);
+        s.card.put(p0, w, b0);
+        s.w_out = static_cast<const uint16_t*>(p0);
+        s.card1.reset(new TrunkCard(o.pools.device1, o.trunk, 1));
+        s.w_out1 = static_cast<uint16_t*>(s.card1->alloc(b1));
+        s.card1->put(s.w_out1, w + b0, b1);
+        s.x1 = static_cast<float*>(s.card1->alloc(uint64_t(kW) * 4));
+        s.lg1 = static_cast<float*>(s.card1->alloc(uint64_t(s.out1) * 4));
+        Impl::cuda_ok_(cudaSetDevice(o.pools.device1), "cudaSetDevice");
+        Impl::cuda_ok_(cudaStreamCreateWithFlags(&s.stream1, cudaStreamNonBlocking), "card 1 output stream");
+        Impl::cuda_ok_(cudaSetDevice(o.device), "cudaSetDevice");
+        s.x0 = s.buf<float>(kW);
+        s.x_h.assign(size_t(kW), 0.f);
+    } else {
+        s.w_out = s.upload<uint16_t>(fetch, &m.output(), kBF16);
+    }
     s.head_read = s.upload<float>(fetch, &m.hc_head_read(), kF32);
     s.out_norm = s.upload<float>(fetch, &m.output_norm(), kF32);
     // attention scratch (256-byte aligned base)
@@ -578,6 +618,10 @@ void Session::Impl::fused_init(const Options& o) {
     status_h = static_cast<dev::Status*>(host(sizeof(dev::Status), true));
     status_d = static_cast<dev::Status*>(devp(status_h));
     logits_h = static_cast<float*>(host(size_t(Dims::vocab) * 4, false));
+    if (out1) {
+        xpkt = static_cast<dev::XPacket*>(host(sizeof(dev::XPacket), true));
+        if (devp(xpkt) != xpkt) throw std::runtime_error("join: mapped host memory without unified addressing");
+    }
     desc = buf<dev::Desc>(1);
     bar = buf<unsigned>(2);
     rdone = buf<unsigned>(1);
@@ -754,7 +798,14 @@ void Session::Impl::capture(Graph& G, bool indexed, bool with_logits, int p) {
             }
             I.per_block[size_t(b)] = int(card.launches() - before) + own_k;
         }
-        if (with_logits) {
+        if (with_logits && out1) {
+            // split: the input alone first (the product's prologue, no rows), published for card 1, then card 0's rows
+            card.output_from_streams(head_read, out_norm, S[Dims::blocks], w_out, 0, logits, Dims::vocab, 1, x0);
+            dev::publish_x(x0, xpkt, desc, stream);
+            card.output_from_x(x0, w_out, first_rows(), logits, Dims::vocab, 1);
+            I.output = 3;
+            cuda_ok(cudaMemcpyAsync(logits_h, logits, size_t(first_rows()) * 4, cudaMemcpyDeviceToHost, stream), "logits copy");
+        } else if (with_logits) {
             card.output_from_streams(head_read, out_norm, S[Dims::blocks], w_out, Dims::vocab, logits, Dims::vocab, 1, nullptr);
             I.output = 1;
             cuda_ok(cudaMemcpyAsync(logits_h, logits, size_t(Dims::vocab) * 4, cudaMemcpyDeviceToHost, stream), "logits copy");
@@ -817,7 +868,7 @@ void Session::Impl::count_and_instantiate(Graph& G, bool indexed, int p) {
 // The host coordinator of one fused token: each routed block's route as soon as the card publishes it (stamp = this
 // token's generation), a flagged selection replayed, the ten experts on the host, their results published (stamp
 // last). Bounded waits; the card's sticky status and the stream's own errors end the wait at once.
-void Session::Impl::coordinate(int nr) {
+void Session::Impl::coordinate(int nr, bool logits) {
     using clock = std::chrono::steady_clock;
     const auto bound = std::chrono::duration<double>(opt.wait_seconds);
     for (int r = 0; r < nr; ++r) {
@@ -888,12 +939,14 @@ void Session::Impl::coordinate(int nr) {
         out.stamp = gen;
         if (err) throw std::runtime_error("join: injected host error at routed block " + std::to_string(r));
     }
-    if (!pools) return;
+    const bool split = out1 && logits;
+    if (!pools && !split) return;
+    const auto t0 = clock::now();
+    auto running = [&] { return cudaStreamQuery(stream) == cudaErrorNotReady; };
     // The idle window at the token's end (blocks 38, 39, the output step): once card 0 is past its last own experts
     // and card 1 is done, the token's promotions are chosen (victims go home to the host; committed with the next
     // step's home tables) and their uploads begin, as long as the graph still runs.
-    const auto t0 = clock::now();
-    for (unsigned spin = 0; (x_on() && pools->x_done()[nr - 1] != gen) || !pools->card1_idle(); ++spin) {
+    for (unsigned spin = 0; pools && ((x_on() && pools->x_done()[nr - 1] != gen) || !pools->card1_idle()); ++spin) {
         _mm_pause();
         if ((spin & 1023) == 1023) {
             if (status_h->error) throw std::runtime_error("join: the card's wait failed (status " + std::to_string(status_h->error) + ")");
@@ -904,9 +957,43 @@ void Session::Impl::coordinate(int nr) {
             if (clock::now() - t0 > bound) throw std::runtime_error("join: card 1 or card 0's experts not done in time");
         }
     }
-    pools->select();
-    pools->pump([&] { return cudaStreamQuery(stream) == cudaErrorNotReady; });
+    if (pools) pools->select();
+    if (split) {   // card 1's share of the output step, as soon as card 0 has published the input
+        if (pools) pools->pump([&] { return xpkt->stamp != gen && running(); });
+        for (unsigned spin = 0; xpkt->stamp != gen; ++spin) {
+            _mm_pause();
+            if ((spin & 1023) == 1023) {
+                if (status_h->error) throw std::runtime_error("join: the card's wait failed (status " + std::to_string(status_h->error) + ")");
+                const cudaError_t q = cudaStreamQuery(stream);
+                if (q != cudaErrorNotReady && q != cudaSuccess) throw std::runtime_error(std::string("join: graph: ") + cudaGetErrorString(q));
+                if (q == cudaSuccess && xpkt->stamp != gen) throw std::runtime_error("join: the graph ended without the output's input");
+                if (clock::now() - t0 > bound) throw std::runtime_error("join: the output's input not published in time");
+            }
+        }
+        std::atomic_thread_fence(std::memory_order_acquire);
+        out1_launch(xpkt->x, logits_h + first_rows());
+    }
+    if (pools) pools->pump(running);
 }
+
+// Card 1's rows of the output step from the input x_host (host memory) into logits_tail (host), on its own stream.
+void Session::Impl::out1_launch(const float* x_host, float* logits_tail) {
+    cuda_ok(cudaSetDevice(card1->device()), "cudaSetDevice");
+    cuda_ok(cudaMemcpyAsync(x1, x_host, size_t(kW) * 4, cudaMemcpyHostToDevice, stream1), "card 1 input");
+    card1->set_stream(stream1);
+    try {
+        card1->output_from_x(x1, w_out1, out1, lg1, out1, 1);
+    } catch (...) {
+        card1->set_stream(nullptr);
+        cudaSetDevice(opt.device);
+        throw;
+    }
+    card1->set_stream(nullptr);
+    cuda_ok(cudaMemcpyAsync(logits_tail, lg1, size_t(out1) * 4, cudaMemcpyDeviceToHost, stream1), "card 1 logits");
+    cuda_ok(cudaSetDevice(opt.device), "cudaSetDevice");
+}
+
+void Session::Impl::out1_wait() { cuda_ok(cudaStreamSynchronize(stream1), "card 1 output"); }
 
 // The control schedule's experts of routed block r (picks after any tie replay, on the card in `picks` and on the
 // host in pk; codes in `codes` and codes_h): card 0's pairs on the legacy stream into the pools' x_out(r), card 1's
@@ -1001,11 +1088,12 @@ void Session::Impl::step_fused(int token, float* logits_out, const Probe& probe)
     broken = true;   // until the step completes and the position advanced
     cuda_ok(cudaGraphLaunch(G.x, stream), "graph launch");
     try {
-        coordinate(nr);
+        coordinate(nr, logits_out != nullptr);
     } catch (...) {
         in_h->abort = 1;   // every wait of the running graph returns; nothing more is published
         std::atomic_thread_fence(std::memory_order_seq_cst);
         cudaStreamSynchronize(stream);
+        if (stream1) cudaStreamSynchronize(stream1);
         fault = kNoFault;
         throw;
     }
@@ -1015,6 +1103,7 @@ void Session::Impl::step_fused(int token, float* logits_out, const Probe& probe)
         throw std::runtime_error("join: the card's wait failed (status " + std::to_string(status_h->error) + ", block " +
                                  std::to_string(status_h->block) + ")");
     launches = info.kernel_nodes;
+    if (logits_out && out1) out1_wait();
     if (logits_out) std::memcpy(logits_out, logits_h, size_t(Dims::vocab) * 4);
     pos = p + 1;
     broken = false;
@@ -1231,7 +1320,15 @@ void Session::step(int token, float* logits, const Probe& probe) {
         if (probe) probe(v);
         std::swap(s_in, s_out);
     }
-    if (logits) {   // the output step only when the logits are wanted (a prompt row before the last needs none)
+    if (logits && s.out1) {   // split: card 0's rows and the input, then card 1's rows from that input
+        const int first = s.first_rows();
+        s.card.output_from_streams(s.head_read, s.out_norm, s_in, s.w_out, first, s.logits, Dims::vocab, 1, s.x0);
+        s.card.sync();
+        s.card.get(s.x_h.data(), s.x0, uint64_t(kW) * 4);
+        s.out1_launch(s.x_h.data(), logits + first);
+        s.card.get(logits, s.logits, uint64_t(first) * 4);
+        s.out1_wait();
+    } else if (logits) {   // the output step only when the logits are wanted (a prompt row before the last needs none)
         s.card.output_from_streams(s.head_read, s.out_norm, s_in, s.w_out, Dims::vocab, s.logits, Dims::vocab, 1, nullptr);
         s.card.sync();
         s.card.get(logits, s.logits, uint64_t(Dims::vocab) * 4);

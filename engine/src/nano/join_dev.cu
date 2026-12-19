@@ -87,6 +87,23 @@ void publish1(const float* out, Card1Packet* pkt, uint32_t gen, void* stream) {
     check(cudaGetLastError(), "card 1 publish launch");
 }
 
+namespace {
+__global__ void k_publish_x(const float* __restrict__ x, XPacket* pkt, const Desc* desc) {
+    for (int i = threadIdx.x; i < 3072; i += blockDim.x) ((volatile float*) pkt->x)[i] = x[i];
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        pkt->stamp = desc->gen;
+        __threadfence_system();
+    }
+}
+}  // namespace
+
+void publish_x(const float* x, XPacket* pkt, const Desc* desc, void* stream) {
+    k_publish_x<<<1, 256, 0, st(stream)>>>(x, pkt, desc);
+    check(cudaGetLastError(), "output input publish launch");
+}
+
 // ------------------------------------------------------------------------------------------ the fused schedule
 namespace {
 
