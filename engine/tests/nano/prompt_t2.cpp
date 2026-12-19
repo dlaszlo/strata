@@ -267,6 +267,7 @@ int main(int argc, char** argv) {
         usage("--t11-at must be stage, pass, tile or route");
     if (t11 && t11_at == "stage" && !blocksum) usage("--t11-at stage needs --blocksum (the staging of card experts)");
     if (handoff && !t4) usage("--handoff is a T4 setting");
+    if (t11_stop && !t11) usage("--t11-stop needs --t11 N");
     if (state.empty()) usage("needs --state");
     try {
         const std::vector<int> tokens = read_tokens(dir + "/tokens.txt");
@@ -349,7 +350,7 @@ int main(int argc, char** argv) {
         // T4 boundaries inside a call (after each short pass or span): the token step's state hash there
         std::map<int, uint64_t> want_b;
         int call_end = 0;
-        uint64_t boundary_checks = 0, boundary_differ = 0;
+        uint64_t boundary_checks = 0, boundary_differ = 0, boundary_failed = 0;
         if (t4) popt.boundary = [&](int pos) {
             if (pos >= call_end) return;   // the call's end is compared after the call
             const auto it = want_b.find(pos);
@@ -401,7 +402,7 @@ int main(int argc, char** argv) {
                 }
             };
             bool injected = false;
-            uint64_t differ = 0, handoffs = 0;
+            uint64_t differ = 0, handoffs = 0, handoff_wanted = 0;
             int q = from;
             size_t done_calls = 0;
             double last_pair = 0.0;
@@ -468,7 +469,8 @@ int main(int argc, char** argv) {
                             return 1;
                         }
                         poison(q, ends[c]);
-                        b0 = boundary_checks;   // the boundaries of the failed call do not count
+                        boundary_failed += boundary_checks - b0;   // the boundaries of the failed call do not count
+                        b0 = boundary_checks;
                         bd0 = boundary_differ;
                     }
                     if (!thrown) goto compare;
@@ -498,11 +500,13 @@ int main(int argc, char** argv) {
                         if (!keep_going) break;
                     }
                 }
-                if (handoff && ends[c] < int(tokens.size())) {
+                if (handoff) ++handoff_wanted;
+                if (handoff && ends[c] < std::min(capacity, int(tokens.size()))) {
                     // the next token after the prompt path, on the fused schedule and on the control: same logits and
                     // states (then back to the call's end, the step's history row poisoned again)
                     const int e = ends[c];
                     const std::vector<uint8_t> snap2 = s.snapshot();
+                    poison(e, e + 1);
                     s.set_schedule(join::kFused);
                     s.step(tokens[size_t(e)], logits.data());
                     const uint64_t fl = rows::hash_bytes(logits.data(), logits.size() * 4, 1), fs = state_hash(s);
@@ -534,8 +538,13 @@ int main(int argc, char** argv) {
                         rs.tile, rs.span, rs.attn_rows, rs.arena_slots, sum.passes, sum.spans, sum.tiles,
                         sum.staged_experts, double(sum.staged_bytes) / double(1ull << 30), sum.card_expert_pairs,
                         sum.host_expert_pairs);
-            std::printf("  inner boundaries checked %" PRIu64 ", fused hand-offs %" PRIu64 "\n", boundary_checks, handoffs);
+            std::printf("  inner boundaries checked %" PRIu64 " (successful calls only), fused hand-offs %" PRIu64 " of %" PRIu64
+                        " calls\n", boundary_checks - boundary_failed, handoffs, handoff_wanted);
             if (differ) { std::printf("  FAIL: %" PRIu64 " calls differ\n", differ); return 1; }
+            if (handoff && handoffs == 0) {
+                std::printf("  FAIL: --handoff, but no call had a next token inside the capacity and the recording\n");
+                return 1;
+            }
             if (t11 && !injected) {
                 std::printf("  FAIL: T11 fault point %d never reached\n", t11);
                 return 1;
