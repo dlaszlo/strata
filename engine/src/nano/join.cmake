@@ -25,6 +25,10 @@ if(STRATA_ENABLE_CUDA)
     target_link_libraries(nano-pools-unit PRIVATE nano-join)
     add_executable(nano-place-bench ../../tests/nano/place_bench.cpp)
     target_link_libraries(nano-place-bench PRIVATE nano-join)
+    # T11 on whole tokens: the session faults (short read, failed transfers, stale packets, loan take-back) against a
+    # fresh engine; needs the model, both cards and the lock pair (not a CTest)
+    add_executable(nano-join-t11 ../../tests/nano/join_t11.cpp)
+    target_link_libraries(nano-join-t11 PRIVATE nano-join)
   endif()
 endif()
 # T9: the sampler (sampler.hpp, header only, CPU) against the reference library, loaded at run time from a path argument,

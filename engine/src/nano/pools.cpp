@@ -166,6 +166,12 @@ struct Pools::Impl {
     std::vector<void*> host_allocs;
     Stats st;
     std::function<bool()> guard;
+    int fault = 0, fault_hit = 0;       // inject(): the armed fault, the one that fired
+    cudaError_t fire() {                // the armed fault fires once: the error its call reports
+        fault_hit = fault;
+        fault = 0;
+        return cudaErrorInvalidValue;
+    }
 
     Impl(int r, const PoolOptions& opt) : o(opt), routed(r), pl(r), crf(r) {}
 
@@ -426,6 +432,7 @@ int Pools::Impl::take_back(int upto) {
         if (!m.lvalid[i] || m.loans[i].first >= upto) continue;
         const int s = m.c[0].arena + int(i);
         m.cancel_slot(0, s);
+        if (m.fault == kTakeBackFail) ck(m.fire(), "upload");   // T11: the loan's transfer failed while taken back
         m.evict(0, s);
         m.c[0].content[size_t(s)] = -1;   // rows will be written over it
         m.lvalid[i] = 0;
@@ -559,7 +566,10 @@ bool Pools::pump(const std::function<bool()>& more) try {
         else { m.read(j.r, j.e, sg->buf); ++m.st.file_reads; }
         Impl::Card& cd = m.c[j.card];
         ck(cudaSetDevice(cd.dev), "cudaSetDevice");
-        ck(cudaMemcpyAsync(const_cast<uint8_t*>(cd.ptr_h[size_t(j.slot)]), sg->buf, kSlot, cudaMemcpyHostToDevice, cd.copy), "upload");
+        ck(m.fault == kUploadFail ? m.fire()   // T11
+                                  : cudaMemcpyAsync(const_cast<uint8_t*>(cd.ptr_h[size_t(j.slot)]), sg->buf, kSlot,
+                                                    cudaMemcpyHostToDevice, cd.copy),
+           "upload");
         ck(cudaEventCreateWithFlags(&j.ev, cudaEventDisableTiming), "event");
         ck(cudaEventRecord(j.ev, cd.copy), "event");
         ck(cudaEventRecord(sg->ev[j.card], cd.copy), "event");
@@ -656,7 +666,8 @@ void Pools::dispatch1(int r, const int32_t* picks, const uint8_t* codes, uint32_
     std::memcpy(d.codes, codes, sizeof d.codes);
     cudaStream_t s = m.c[1].work;
     ck(cudaSetDevice(m.c[1].dev), "cudaSetDevice");
-    ck(cudaMemcpyAsync(m.d1_picks, d.picks, sizeof d.picks, cudaMemcpyHostToDevice, s), "card 1 picks");
+    ck(m.fault == kCard1Fail ? m.fire() : cudaMemcpyAsync(m.d1_picks, d.picks, sizeof d.picks, cudaMemcpyHostToDevice, s),
+       "card 1 picks");   // T11
     ck(cudaMemcpyAsync(m.d1_codes, d.codes, sizeof d.codes, cudaMemcpyHostToDevice, s), "card 1 codes");
     dev::experts(bank(1), homes(1, r), m.d1_picks, 1, m.d1_codes, m.d1_hid, m.d1_half, m.d1_out, s);
     dev::publish1(m.d1_out, m.c1 + r, gen, s);
@@ -688,7 +699,8 @@ void Pools::run1(int r, const int32_t* picks, const uint8_t* codes, float* out, 
     if (m.c[1].dev < 0) throw std::logic_error("pools: no card 1");
     cudaStream_t s = m.c[1].work;
     ck(cudaSetDevice(m.c[1].dev), "cudaSetDevice");
-    ck(cudaMemcpyAsync(m.d1_picks, picks, xp::kUsed * 4, cudaMemcpyHostToDevice, s), "card 1 picks");
+    ck(m.fault == kCard1Fail ? m.fire() : cudaMemcpyAsync(m.d1_picks, picks, xp::kUsed * 4, cudaMemcpyHostToDevice, s),
+       "card 1 picks");   // T11
     ck(cudaMemcpyAsync(m.d1_codes, codes, xp::kInCodeBytes, cudaMemcpyHostToDevice, s), "card 1 codes");
     dev::experts(bank(1), homes(1, r), m.d1_picks, 1, m.d1_codes, m.d1_hid, m.d1_half, m.d1_out, s);
     if (out) ck(cudaMemcpyAsync(out, m.d1_out, size_t(xp::kUsed) * xp::kIn * 4, cudaMemcpyDeviceToHost, s), "card 1 results");
@@ -698,6 +710,13 @@ void Pools::run1(int r, const int32_t* picks, const uint8_t* codes, float* out, 
 } catch (...) {
     card0_rethrow(impl_->o.device0);
 }
+
+void Pools::inject(int fault) {
+    if (fault < kNoFault || fault > kTakeBackFail) throw std::invalid_argument("pools: fault");
+    impl_->fault = fault;
+    impl_->fault_hit = 0;
+}
+int Pools::fault_reached() const { return impl_->fault_hit; }
 
 Pools::Stats Pools::stats() const {
     const Impl& m = *impl_;

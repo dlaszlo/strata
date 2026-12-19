@@ -154,11 +154,18 @@ public:
         std::vector<int> per_block;                     // embedding and the output step apart
     };
     StepInfo step_info() const;
-    // Fault injection for the fused path's tests: the coordinator, for routed block `routed` (ordinal) of the next
-    // step, publishes no result (kMissing), publishes it `late_ms` late (kLate) or marks it as failed (kHostError).
-    enum Fault : int { kNoFault = 0, kMissing = 1, kLate = 2, kHostError = 3 };
+    // Fault injection for the tests (T11). The fused path's coordinator, for routed block `routed` (ordinal) of the
+    // next step: publishes no result (kMissing), publishes it `late_ms` late (kLate), marks it as failed (kHostError),
+    // or first shows the previous generation's route, result and card 1 packets of the block, poisoned, for `late_ms`
+    // (kStale; the step must give its normal result). Either schedule, the next occasion from now on (`routed` unused):
+    // an expert matrix read from the file comes back short (kShortRead), an upload into a card slot (kUploadFail), a
+    // card 1 copy of picks (kCard1Fail) or a loan taken back (kTakeBackFail) reports a failed transfer (the last three
+    // need the pools; Pools::inject). One fault at a time; kNoFault disarms.
+    enum Fault : int { kNoFault = 0, kMissing = 1, kLate = 2, kHostError = 3, kStale = 4, kShortRead = 5,
+                       kUploadFail = 6, kCard1Fail = 7, kTakeBackFail = 8 };
     void inject(int fault, int routed, int late_ms = 0);
-    int fault_reached() const;   // the fault the last step's coordinator reached (kNoFault: none)
+    // the fault that fired: the coordinator's in the last fused step, the others since inject() (kNoFault: none)
+    int fault_reached() const;
     // memory nothing touches: MemAvailable minus the model file's resident pages (memory.hpp Guard::quantity);
     // step() refuses to start below the owner's 8 GiB floor
     int64_t untouched();

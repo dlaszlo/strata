@@ -137,6 +137,12 @@ public:
         read(Model::expert_offset(*blk.down_exps, e), dst + xp::kMatrixBytes);
         read_ = before;
     }
+    // T11 (Session::inject kShortRead; tests only): the next expert matrix read comes back short
+    void arm_short_read(bool on) {
+        short_ = on;
+        short_hit_ = false;
+    }
+    bool short_read_hit() const { return short_hit_; }
     uint64_t hits() const { return hits_; }
     uint64_t misses() const { return misses_; }
     uint64_t bytes_read() const { return read_; }
@@ -148,6 +154,12 @@ private:
         std::list<uint32_t>::iterator pos;
     };
     void read(uint64_t off, uint8_t* dst) {
+        if (short_) {   // T11: half the bytes arrive, then the read stops (the loop below's error)
+            short_ = false;
+            short_hit_ = true;
+            m_.file().pread_at(off, dst, xp::kMatrixBytes / 2);
+            throw std::runtime_error("short read of an expert matrix (injected)");
+        }
         if (!m_.file().pread_at(off, dst, xp::kMatrixBytes)) {
             // the mapping's own descriptor failed: read through ours
             for (size_t got = 0; got < xp::kMatrixBytes;) {
@@ -193,6 +205,7 @@ private:
     std::unordered_map<uint32_t, Entry> map_;
     std::list<uint32_t> lru_;
     uint64_t bytes_ = 0, hits_ = 0, misses_ = 0, read_ = 0;
+    bool short_ = false, short_hit_ = false;
 };
 
 // The host experts' options for an arithmetic (Options::arith).
@@ -380,6 +393,40 @@ struct Session::Impl {
     void count_and_instantiate(Graph& G, bool indexed, int p);
     void step_fused(int token, float* logits, const Probe& probe, sampling::CardFilter* filter);
     void coordinate(int nr, bool logits);
+    // T11 (inject kStale, tests only): the previous generation's packets of routed block r, poisoned, visible while
+    // the card and the host wait for this one's. The route (before the launch): its picks, weights, codes and tie
+    // poisoned under the previous stamp, until the card publishes the real one. The result (by the coordinator, before
+    // the real result): poisoned output, weights, sources and an error flag under the previous stamp, and the same for
+    // card 1's packet of the block, then `fault_ms` of waiting before the real result goes out. Nothing may read them.
+    void stale_route(int r) {
+        dev::RoutePacket& rp = route_h[r];
+        std::memset(rp.picks, 0x7f, sizeof rp.picks);
+        std::memset(rp.weights, 0xff, sizeof rp.weights);
+        std::memset(rp.codes, 0xff, sizeof rp.codes);
+        std::memset(rp.probs, 0xff, sizeof rp.probs);
+        std::memset(rp.sel, 0xff, sizeof rp.sel);
+        rp.tie = 1;
+        std::atomic_thread_fence(std::memory_order_release);
+        rp.stamp = gen - 1;
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+    }
+    void stale_packets(int r, dev::ResultPacket& out) {
+        std::memset(out.picks, 0x7f, sizeof out.picks);
+        std::memset(out.weights, 0xff, sizeof out.weights);
+        std::memset(out.src, 0x7f, sizeof out.src);
+        std::memset(out.out, 0xff, sizeof out.out);
+        out.error = 1;
+        if (pools && pools->card1()) {   // card 1 has not been dispatched for this block yet
+            auto& c = const_cast<dev::Card1Packet&>(*pools->c1_host(r));   // mapped, its host address
+            std::memset(c.out, 0xff, sizeof c.out);
+            std::atomic_thread_fence(std::memory_order_release);
+            c.stamp = gen - 1;
+        }
+        std::atomic_thread_fence(std::memory_order_release);
+        out.stamp = gen - 1;
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        std::this_thread::sleep_for(std::chrono::milliseconds(fault_ms));
+    }
 
     // what a checkpoint is valid for: the model file's tensor table, and every option that could change arithmetic
     // the file (device, inode, size, modification time), 16 samples of 64 KiB of its content, and its tensor table
@@ -915,7 +962,10 @@ void Session::Impl::coordinate(int nr, bool logits) {
         dev::ResultPacket& out = res_h[r];
         float* res = out_r.data() + size_t(r) * xp::kUsed * xp::kIn;
         int32_t err = 0;
-        if (fault != kNoFault && fault_r == r) fault_hit = fault;
+        if (fault != kNoFault && fault_r == r) {
+            fault_hit = fault;
+            if (fault == kStale) stale_packets(r, out);
+        }
         auto& src = src_r[size_t(r)];
         src.fill(0);
         if (fault == kHostError && fault_r == r) err = 1;
@@ -1090,8 +1140,9 @@ void Session::Impl::step_fused(int token, float* logits_out, const Probe& probe,
     fault_hit = 0;
     status_h->error = 0;
     status_h->block = -1;
-    std::atomic_thread_fence(std::memory_order_seq_cst);
     const int nr = int(m.routed_blocks().size());
+    if (fault == kStale && fault_r >= 0 && fault_r < nr) stale_route(fault_r);   // T11
+    std::atomic_thread_fence(std::memory_order_seq_cst);
     if (pools) pools->commit(p, stream);   // the token boundary: loans, finished uploads, home tables (on the stream)
     info = G.info;   // (allocates: before the launch, so nothing between launch and drain can throw but the wait)
     info.graph_launches = 1;
@@ -1188,12 +1239,31 @@ void Session::set_schedule(int schedule) {
     impl_->schedule = schedule;
 }
 Session::StepInfo Session::step_info() const { return impl_->info; }
-int Session::fault_reached() const { return impl_->fault_hit; }
+int Session::fault_reached() const {
+    const Impl& s = *impl_;
+    if (s.fault_hit) return s.fault_hit;
+    if (s.cache.short_read_hit()) return kShortRead;
+    if (s.pools) {
+        const int f = s.pools->fault_reached();
+        if (f) return f == Pools::kUploadFail ? kUploadFail : f == Pools::kCard1Fail ? kCard1Fail : kTakeBackFail;
+    }
+    return kNoFault;
+}
 void Session::inject(int fault, int routed, int late_ms) {
-    if (fault < kNoFault || fault > kHostError || late_ms < 0) throw std::invalid_argument("join: fault");
-    impl_->fault = fault;
-    impl_->fault_r = routed;
-    impl_->fault_ms = late_ms;
+    Impl& s = *impl_;
+    if (fault < kNoFault || fault > kTakeBackFail || late_ms < 0) throw std::invalid_argument("join: fault");
+    const bool pooled = fault == kUploadFail || fault == kCard1Fail || fault == kTakeBackFail;
+    if (pooled && (!s.pools || (fault == kCard1Fail && !s.pools->card1())))
+        throw std::invalid_argument("join: this fault needs the pools (and card 1 for a card 1 transfer)");
+    s.cache.arm_short_read(fault == kShortRead);
+    if (s.pools)
+        s.pools->inject(fault == kUploadFail ? Pools::kUploadFail : fault == kCard1Fail ? Pools::kCard1Fail
+                        : fault == kTakeBackFail ? Pools::kTakeBackFail : Pools::kNoFault);
+    s.fault_hit = 0;
+    const bool coord = fault != kShortRead && !pooled;   // the coordinator's faults (kNoFault disarms them)
+    s.fault = coord ? fault : kNoFault;
+    s.fault_r = coord ? routed : -1;
+    s.fault_ms = coord ? late_ms : 0;
 }
 int64_t Session::untouched() { return impl_->cache.untouched(); }
 void Session::get(void* host, const void* dev, uint64_t bytes) { impl_->card.sync(); impl_->card.get(host, dev, bytes); }

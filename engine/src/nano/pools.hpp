@@ -163,6 +163,14 @@ public:
         uint64_t skipped_by_guard = 0;
     };
     Stats stats() const;
+    // Fault injection for T11 (tests only; one switch, zero unless a test sets it): the next upload into a slot
+    // (kUploadFail), the next card 1 copy of picks (kCard1Fail: dispatch1 or run1) or the next loan taken back
+    // (kTakeBackFail: after the loan's upload was dropped, before its resident goes home) reports a failed transfer,
+    // as an error of the call that would have made it. inject(kNoFault) disarms; fault_reached() names the fault that
+    // fired since the last inject().
+    enum Fault : int { kNoFault = 0, kUploadFail = 1, kCard1Fail = 2, kTakeBackFail = 3 };
+    void inject(int fault);
+    int fault_reached() const;
     // promotion stops while this returns false (the memory guard's 12 GiB line)
     void set_guard(std::function<bool()> ok);
     // run-time switches (T3 arms): promotions per token and card; lending (off: every loan taken back and kept back)
