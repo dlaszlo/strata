@@ -176,6 +176,9 @@ int main(int argc, char** argv) {
         else usage("unknown argument " + a);
     }
     if (pool_flags && arith != join::kBlockSum) usage("experts on the cards and profiles need --arith blocksum");
+    if (!save_profile.empty() && !pools.slots0 && !pools.slots1 && !pools.lend && !pools.promote0 && !pools.promote1 &&
+        pools.profile.empty())
+        usage("--save-profile needs the expert pools (--slots0, --slots1, --lend, --promote0/1 or --profile)");
     if (pools.slots0 < 0 || pools.slots1 < 0 || pools.promote0 < 0 || pools.promote1 < 0 || pools.lend_margin < 0)
         usage("slot, promotion and margin counts must not be negative");
     if (pools.slots1 > 0 && pools.device1 < 0) usage("--slots1 needs --device1");
