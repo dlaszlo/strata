@@ -3113,7 +3113,7 @@ class StrataEngine:
         if getattr(self, "comet_engine", False):
             if embeddings or prefill_only:
                 raise ValueError("Comet serves text generation only")
-            keys = (nano_kind if self.nano_engine else comet_kind).sampling_keys(sampling or {})   # each pipe kind its own GEN keys
+            keys = (nano_kind if getattr(self, "nano_engine", False) else comet_kind).sampling_keys(sampling or {})   # each pipe kind its own GEN keys
             hold = (sampling or {}).get(HOLD_KEY)
             if (getattr(self, "can_hold", False) and isinstance(hold, tuple) and len(hold) == 2
                     and all(type(x) is int for x in hold) and hold[0] > 0 and hold[1] >= 0):

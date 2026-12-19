@@ -336,6 +336,10 @@ class NanoHistory(AssistantHistory):
     def __init__(self, tok, capacity):
         self.tok = tok
         self.capacity = capacity
+        # The template preserves whitespace and opens calls with separate
+        # control tokens. Each recorded part is plain text, including arguments.
+        self.trim = False
+        self.markup = False
         self.entries = OrderedDict()
         self.lock = threading.Lock()
         st = tok.special_tokens
