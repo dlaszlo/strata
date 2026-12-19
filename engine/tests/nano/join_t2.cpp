@@ -37,7 +37,8 @@
 // one graph launch, kernel nodes counted in the graph itself, at most 8 kernels in every block) and the kernel count
 // of the ledger: control 350 + 8 I, fused 230 + 8 I. --twin A..B (fused only): rows A..B also run the control path
 // from the same state (snapshot, fused step, restore, control step) and every block's streams, attention read and
-// output, experts' sum, picks, weights, expert results and all logits must be byte-equal between the two. The state
+// output, experts' sum, picks, weights, expert results, recurrent state and convolution history, this token's history
+// row of all three planes (poisoned after each restore) and all logits must be byte-equal between the two. The state
 // goes on from the control's step (so a restore is followed by a replay on every twin row). --fault-check (fused
 // only): before the first row, from a snapshot, a missing result packet, a result packet with a host error and a
 // late one (300 ms) are injected; the first two steps must fail (the card's waits bounded by 20 s) and the third
@@ -55,6 +56,7 @@
 #include "locks.hpp"
 #include "trunk_common.hpp"
 
+#include <cuda_runtime.h>
 #include <fcntl.h>
 #include <sys/file.h>
 #include <unistd.h>
@@ -411,7 +413,15 @@ int main(int argc, char** argv) {
                     o.insert(o.end(), b, b + n);
                 };
                 dev(v.streams, 9216 * 4);
-                if (v.x_att) { dev(v.x_att, 3072 * 4); dev(v.att, 4096 * 4); }
+                if (v.state) { dev(v.state, 24 * 64 * 128 * 4); dev(v.conv, 16896 * 3 * 4); }
+                if (v.x_att) {
+                    dev(v.x_att, 3072 * 4);
+                    dev(v.att, 4096 * 4);
+                    const size_t q = size_t(v.position);   // this token's history row in all three planes
+                    dev(v.hist_k + q * 256, 256 * 2);
+                    dev(v.hist_v + q * 256, 256 * 2);
+                    dev(v.hist_ik + q * 128, 128 * 2);
+                }
                 if (v.routed >= 0) {
                     dev(v.moe_sum, 768 * 4);
                     host(v.picks, 40);
@@ -422,6 +432,19 @@ int main(int argc, char** argv) {
             }
         };
         std::vector<float> logits_c(Dims::vocab);
+        // twin rows: restore() brings back the recurrent states and the position only, so the first pass's history
+        // row would stay and a replay that failed to write it would pass; it is poisoned (all bits set) in all three
+        // planes of every attention block after each restore (rows before it stay)
+        std::vector<const uint16_t*> planes;
+        auto poison_row = [&](int q) {
+            for (size_t i = 0; i < planes.size(); i += 3)
+                for (int k = 0; k < 3; ++k) {
+                    const size_t w = k == 2 ? 128 : 256;
+                    if (cudaMemset(const_cast<uint16_t*>(planes[i + size_t(k)]) + size_t(q) * w, 0xff, w * 2) != cudaSuccess)
+                        throw std::runtime_error("cannot poison a history row");
+                }
+            if (cudaDeviceSynchronize() != cudaSuccess) throw std::runtime_error("cannot poison a history row");
+        };
         int fulls_done = 0;
         for (; p < to; ++p) {
             if (std::chrono::steady_clock::now() > deadline) break;
@@ -523,6 +546,7 @@ int main(int argc, char** argv) {
             s.step(tokens[size_t(p)], logits.data(), [&](const join::BlockView& v) {
                 probe(v);
                 if (twin) tf.take(s, v);
+                if (twin && v.x_att && planes.size() < 8 * 3) { planes.push_back(v.hist_k); planes.push_back(v.hist_v); planes.push_back(v.hist_ik); }
             });
             if (fault_check && p == from && s.fault_reached() != join::Session::kLate)
                 note("fault check: the late result was not injected in the first row");
@@ -595,6 +619,7 @@ int main(int argc, char** argv) {
             if (twin) {   // the same row again on the control path, from the same state, byte for byte
                 ++twin_rows;
                 s.restore(snap, p);
+                poison_row(p);
                 s.set_schedule(join::kControl);
                 s.step(tokens[size_t(p)], logits_c.data(), [&](const join::BlockView& v) { tc.take(s, v); });
                 s.set_schedule(join::kFused);
@@ -610,6 +635,7 @@ int main(int argc, char** argv) {
                 if (diff.empty()) {
                     Twin tn;
                     s.restore(snap, p);
+                    poison_row(p);
                     s.step(tokens[size_t(p)], nullptr, [&](const join::BlockView& v) { tn.take(s, v); });
                     if (s.step_info().schedule != join::kFused || s.step_info().output != 0 || s.step_info().memcpy_nodes != 0)
                         diff = "no-logits pass not the fused graph without output";
