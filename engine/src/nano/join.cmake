@@ -16,10 +16,11 @@ if(STRATA_ENABLE_CUDA)
     target_include_directories(nano-join-t2 PRIVATE ../../tests/nano)
   endif()
 endif()
-# T9: the sampler (sampler.hpp, header only, CPU) against the reference library, loaded at run time from a path argument
+# T9: the sampler (sampler.hpp, header only, CPU) against the reference library, loaded at run time from a path argument,
+# on recorded result_output rows (read with trunk_rows.hpp, which runs the zstd program)
 if(STRATA_BUILD_TESTS)
   add_executable(nano-sampler-t9 ../../tests/nano/sampler_t9.cpp)
-  target_include_directories(nano-sampler-t9 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  target_include_directories(nano-sampler-t9 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ../../tests/nano)
   target_compile_options(nano-sampler-t9 PRIVATE -ffp-contract=off -fno-fast-math)
   target_link_libraries(nano-sampler-t9 PRIVATE ${CMAKE_DL_LIBS})
 endif()

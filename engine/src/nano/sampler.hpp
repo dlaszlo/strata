@@ -14,6 +14,10 @@
 // the reference stores them: temperature, top_p and min_p to float (a positive temperature below the smallest float
 // becomes 0.0f, which the reference treats as greedy), top_k to int32, the seed to its low 32 bits.
 //
+// One deliberate difference: when the draw's mass is not finite (for example a positive temperature so small that a scaled
+// logit overflows, 1e-40 with logits above 1), dist selects nothing (-1, the engine ends the reply as nonfinite) where the
+// reference would compute NaN and take its last candidate.
+//
 // Pinned (where the reference has a choice this engine does not offer): min_keep = 0 (the reference default); the seed
 // is used as given, also 0xFFFFFFFF, which the reference would replace by a random seed; one std::mt19937 per request,
 // seeded once, drawn once per generated token (also when one candidate is left, as the reference does).
@@ -251,6 +255,12 @@ inline void dist(Candidates* cur_p, std::mt19937& rng) {
         cur_p->data[i].p = p;
         sum_cum += p;
     }
+    // Not in the reference: a mass that is not a finite positive number (a temperature so small that the scaled logits
+    // overflow to inf, then inf - inf) selects nothing instead of falling through to the last candidate.
+    if (!std::isfinite(sum_cum) || !(sum_cum > 0)) {
+        cur_p->selected = -1;
+        return;
+    }
     const double rnd = d(rng);
     double sum_run = 0.0f;
     const double sum_tgt = sum_cum * rnd;
@@ -275,10 +285,8 @@ class Chain {
 public:
     explicit Chain(const Settings& s) : s_(s) { rng_.seed(s.seed); }
 
-    bool greedy() const { return s_.temperature == 0.0f; }   // common_sampler_init's greedy rule (no dynamic temperature)
-
-    // The chosen token id, or -1 when no candidate is left.
-    std::int32_t select(const float* logits, std::int32_t n) {
+    // The stages before the draw, for the operator checks of T9: the candidates left after top_k, top_p, min_p and temperature.
+    Candidates filter(const float* logits, std::int32_t n) {
         cur_.resize(std::size_t(n));
         for (std::int32_t t = 0; t < n; ++t) cur_[std::size_t(t)] = TokenData{t, logits[t], 0.0f};
         Candidates c{cur_.data(), cur_.size(), -1, false};
@@ -286,6 +294,14 @@ public:
         detail::top_p(&c, s_.top_p, s_.min_keep, buf_sort_);
         detail::min_p(&c, s_.min_p, s_.min_keep);
         detail::temp(&c, s_.temperature);
+        return c;
+    }
+
+    bool greedy() const { return s_.temperature == 0.0f; }   // common_sampler_init's greedy rule (no dynamic temperature)
+
+    // The chosen token id, or -1 when no candidate is left.
+    std::int32_t select(const float* logits, std::int32_t n) {
+        Candidates c = filter(logits, n);
         if (greedy()) detail::greedy(&c);
         else detail::dist(&c, rng_);
         return c.selected < 0 ? -1 : c.data[c.selected].id;
