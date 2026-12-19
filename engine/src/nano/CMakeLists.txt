@@ -137,6 +137,13 @@ if(STRATA_BUILD_TESTS)
     target_link_libraries(nano-experts-t1 PRIVATE nano-experts-card)
     add_executable(nano-experts-t3 ../../tests/nano/experts_t3.cpp)
     target_link_libraries(nano-experts-t3 PRIVATE nano-experts nano-experts-card)
+    # The plain card experts (experts_plain.cuh) against the CPU control's plain AVX2 dot. It needs a card and takes
+    # gpu.lock, so it is not a ctest: run it by hand (--device D, --lock-fd FD).
+    add_executable(nano-experts-plain ../../tests/nano/experts_plain_t.cpp ../../tests/nano/experts_plain_card.cu)
+    target_include_directories(nano-experts-plain PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_compile_features(nano-experts-plain PRIVATE cxx_std_20)
+    target_compile_options(nano-experts-plain PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-fmad=false>)
+    target_link_libraries(nano-experts-plain PRIVATE nano-experts CUDA::cudart)
   endif()
   find_library(STRATA_NANO_ZSTD_LIBRARY NAMES zstd)
   find_path(STRATA_NANO_ZSTD_INCLUDE_DIR zstd.h)
