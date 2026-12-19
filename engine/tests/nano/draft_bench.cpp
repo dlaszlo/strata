@@ -14,7 +14,7 @@
 // session), summed over the run.
 //
 //   nano-draft-bench --model GGUF --tokens FILE.tok.json [--gen 256] [--draft 0..7] [--schedule control|fused]
-//                    [--temp 1] [--seed 1] [--top-k 0] [--top-p 1] [--min-p 0.005] [--count] [--minutes 10]
+//                    [--temp 1] [--seed 1] [--top-k 0] [--top-p 1] [--min-p 0.005] [--count] [--minutes 8]
 //                    [--wait-minutes 120] [--device 0] [--cache-gib 16] [--capacity 8192]
 //
 // Locks: the pair (nano-model.lock, then gpu.lock), held to the end; a watchdog ends the run --minutes after the
@@ -127,7 +127,7 @@ struct Suffix {
 int main(int argc, char** argv) {
     std::string model_path, tok_path;
     int gen = 256, depth = 0, schedule = join::kControl, device = 0, capacity = 8192;
-    double minutes = 10.0, wait_minutes = 120.0, cache_gib = 16.0;
+    double minutes = 8.0, wait_minutes = 120.0, cache_gib = 16.0;
     bool count = false;
     sampling::Settings ss;
     ss.temperature = 1.0f;
@@ -163,7 +163,7 @@ int main(int argc, char** argv) {
     if (gen < 1 || depth < 0 || depth > 7) usage("--gen must be positive and --draft in 0..7");
     if (count && depth == 0) usage("--count needs --draft");
     if (capacity < 1 || capacity > 262144) usage("--capacity must be in 1..262144");
-    if (!std::isfinite(minutes) || minutes < 1.0 || minutes > 60.0) usage("--minutes must be in 1..60");
+    if (!std::isfinite(minutes) || minutes < 1.0 || minutes > 10.0) usage("--minutes must be in 1..10 (the model lock is shared)");
     if (!std::isfinite(wait_minutes) || wait_minutes < 0.0 || wait_minutes > 24 * 60) usage("--wait-minutes must be in 0..1440");
     if (!std::isfinite(cache_gib) || cache_gib < 1.0 || cache_gib > 64.0) usage("--cache-gib must be in 1..64");
     try {
