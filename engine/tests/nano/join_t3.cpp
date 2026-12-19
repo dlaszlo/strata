@@ -26,6 +26,11 @@
 //                [--promote0 N] [--promote1 N] [--lend] [--lend-margin M] [--seed S] [--save-profile FILE]
 //                [--out-rows1 N] [--digests FILE] [--minutes 8] [--wait-minutes 120] [--cache-gib 16]
 //
+// --spec-rows N (default 2): on each arm's first N rows every rank's result, from whichever device computed it, is
+// also compared with the scalar specification of the expert arithmetic (experts.hpp expert_ref, which step 5's T1
+// showed equal to the reference library's block-sum answer on the oracle recordings), from the session's own latent
+// and the expert's bytes read from the file: a check of every placement against the oracle's arithmetic that does not
+// lean on the reference arm.
 // --out-rows1 N: the last N rows of the output matrix on card 1 (--device1; plan item 8; default 0, all on card 0).
 // --digests FILE: if FILE exists, it is the reference (every arm, the first included, is compared with it; written by
 // an earlier run over the same tokens and rows, e.g. without the output split); otherwise the first arm's digests
@@ -136,7 +141,7 @@ int main(int argc, char** argv) {
     int from = 0, to = -1, capacity = 4096, seed = 7;
     double minutes = 8.0, wait_minutes = 120.0, cache_gib = 16.0;
     join::PoolOptions po;
-    int promote0 = -1, promote1 = -1, out_rows1 = 0;
+    int promote0 = -1, promote1 = -1, out_rows1 = 0, spec_rows = 2;
     std::string digests;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -160,6 +165,7 @@ int main(int argc, char** argv) {
         else if (a == "--lend-margin") po.lend_margin = std::stoi(next());
         else if (a == "--seed") seed = std::stoi(next());
         else if (a == "--out-rows1") out_rows1 = std::stoi(next());
+        else if (a == "--spec-rows") spec_rows = std::stoi(next());
         else if (a == "--digests") digests = next();
         else if (a == "--save-profile") save_prof = next();
         else if (a == "--minutes") minutes = std::stod(next());
@@ -256,7 +262,7 @@ int main(int argc, char** argv) {
             }
         }
         std::vector<float> logits(Dims::vocab);
-        std::vector<uint8_t> buf;
+        std::vector<uint8_t> buf, wbuf(xp::kExpertBytes);
         int failures = 0;
         for (size_t ai = 0; ai < arms.size(); ++ai) {
             const Arm& arm = arms[ai];
@@ -278,6 +284,7 @@ int main(int argc, char** argv) {
             const join::Pools::Stats before = s.stats().pools;
             uint64_t ranks[4] = {0, 0, 0, 0};   // host, card 0, card 1, half (down on the host from a card's codes)
             uint64_t lent_ranks = 0;            // card 0 ranks from a slot lent by the history
+            uint64_t spec_checked[3] = {0, 0, 0}, spec_bad = 0;   // ranks against expert_ref, by source
             int first_bad = -1;
             std::string where;
             const auto ta = std::chrono::steady_clock::now();
@@ -321,6 +328,30 @@ int main(int argc, char** argv) {
                             const xp::Home h = pl.at(v.routed, v.picks[k]);
                             if (sk == 1 && xp::home_place(h) == xp::Place::Card0 && xp::home_slot(h) >= po.slots0) ++lent_ranks;
                         }
+                        if (p < from + spec_rows) {   // every rank against the scalar specification
+                            std::vector<float> lat(xp::kIn), want(xp::kIn);
+                            s.get(lat.data(), v.latent, lat.size() * 4);
+                            std::vector<xp::BlockQ8> codes(xp::kInBlocks);
+                            xp::quantize_q8_0_ref(lat.data(), codes.data(), xp::kInBlocks);
+                            const Block& blk = m.blocks()[size_t(v.block)];
+                            for (int k = 0; k < xp::kUsed; ++k) {
+                                for (int mtx = 0; mtx < 2; ++mtx) {
+                                    const Tensor& t = mtx == 0 ? *blk.up_exps : *blk.down_exps;
+                                    if (!m.file().pread_at(Model::expert_offset(t, v.picks[k]), wbuf.data() + size_t(mtx) * xp::kMatrixBytes,
+                                                           xp::kMatrixBytes))
+                                        throw std::runtime_error("short read of an expert matrix");
+                                }
+                                xp::expert_ref(wbuf.data(), wbuf.data() + xp::kMatrixBytes, codes.data(), want.data());
+                                const int sk = v.src ? v.src[k] : 0;
+                                ++spec_checked[sk];
+                                if (std::memcmp(want.data(), v.expert_out + size_t(k) * xp::kIn, xp::kIn * 4) != 0) {
+                                    if (!spec_bad)
+                                        std::printf("  row %d block %d rank %d (expert %d, source %d) differs from the specification\n", p,
+                                                    v.block, k, v.picks[k], sk);
+                                    ++spec_bad;
+                                }
+                            }
+                        }
                     }
                 });
                 d[kSlots - 1] = digest(logits.data(), logits.size() * 4);
@@ -348,6 +379,10 @@ int main(int argc, char** argv) {
                         st.loans_taken_back - before.loans_taken_back, st.file_reads - before.file_reads, lent_ranks, secs,
                         ai == 0 && !ref_file ? "REFERENCE" : first_bad < 0 ? "EQUAL" : ("DIFFER at row " + std::to_string(first_bad) + ", " + where).c_str());
             if ((ai > 0 || ref_file) && first_bad >= 0) ++failures;
+            std::printf("  ranks against the specification (rows %d..%d): host %" PRIu64 ", card 0 %" PRIu64 ", card 1 %" PRIu64
+                        ", %" PRIu64 " differ\n", from, std::min(to, from + spec_rows) - 1, spec_checked[0], spec_checked[1],
+                        spec_checked[2], spec_bad);
+            if (spec_bad) ++failures;
             if (ai == 0 && !ref_file && !digests.empty()) {
                 std::ofstream o(digests, std::ios::binary);
                 const uint64_t h[4] = {uint64_t(from), uint64_t(to), uint64_t(kSlots), tok_digest};
