@@ -7,6 +7,11 @@
 // take the distinct picks of all rows at once. Every row's logits are the bytes join::Session::step gives for the same
 // token at the same position (plan 4.1; the multi-row kernels keep the per-row orders, T4).
 //
+// Schedules: a pass is always this control-style multi-row pass (separate launches on the legacy stream, host syncs at
+// the routed blocks), whatever schedule the session's single steps use; there is no multi-row graph yet. On a session
+// with the fused schedule the steps between windows stay fused graphs, and the passes and rollbacks are ordered before
+// them (the fused stream is blocking). nano-verify-t4 --schedule fused checks this mix.
+//
 // Rollback (keep): the recurrent kernel also writes the conv history and the state after every row but the last into
 // buffers of this class (RecState::conv_rows / state_rows). keep(k) with k < n copies row k - 1's back into the 32 live
 // states and sets the position to p + k: the state then equals k single steps bit for bit, without a replay. keep(n),
