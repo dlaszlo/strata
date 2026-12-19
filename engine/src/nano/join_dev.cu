@@ -144,6 +144,11 @@ __global__ void __launch_bounds__(256) k_route(RouteArgs a) {
         // W: the host's results of this block (every CTA waits for the stamp itself; bounded; a failed wait sets the
         // sticky status and the CTA goes on through every later barrier, so no peer is stranded)
         const ResultPacket* rp = a.res + a.r_this;
+        for (int k = 0; k < 3; ++k)   // L2 pre-load (item 15): fire and forget, while the host still works
+            if (a.preload[k])
+                for (unsigned long long off = (unsigned long long) (cta * blockDim.x + threadIdx.x) * 128; off < a.preload_bytes[k];
+                     off += (unsigned long long) ncta * blockDim.x * 128)
+                    asm volatile("prefetch.global.L2 [%0];" ::"l"(static_cast<const char*>(a.preload[k]) + off));
         if (threadIdx.x == 0) {
             const unsigned long long t0 = now_ns();
             unsigned ns = 32;

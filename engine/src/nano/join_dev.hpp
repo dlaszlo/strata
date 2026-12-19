@@ -115,6 +115,11 @@ struct RouteArgs {
     unsigned long long* norm_redo = nullptr;
     int force_seq_norm = 0;
     long long timeout_ns = 0;
+    // Plan item 15 (a switch, off by default until timed): before the wait for the host's results, every CTA
+    // prefetches its share of these weights into the card's L2 (this block's latent up, the next block's router and
+    // latent down: the weights the kernel reads right after the wait). No arithmetic changes.
+    const void* preload[3] = {nullptr, nullptr, nullptr};
+    unsigned long long preload_bytes[3] = {0, 0, 0};
 };
 // grid: the CTAs to launch (route_grid gives the most that are resident at once); unroll 2, 4 or 8 (the trunk's
 // form 0). The launch is cooperative; returns false and fills err when it is refused.

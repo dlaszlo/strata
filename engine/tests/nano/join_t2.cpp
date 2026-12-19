@@ -20,7 +20,7 @@
 //
 //   nano-join-t2 --model GGUF --rows DIR (--from A | --resume) --to B --state FILE [--minutes 9] [--wait-minutes 120]
 //                [--device 0] [--cache-gib 16] [--capacity 4096] [--keep-going]
-//                [--schedule control|fused] [--twin A..B] [--fault-check]
+//                [--schedule control|fused] [--twin A..B] [--fault-check] [--l2-preload]
 //
 // --schedule: the joined token's schedule (join.hpp); the run checks per row that this schedule ran (fused: exactly
 // one graph launch, kernel nodes counted in the graph itself, at most 8 kernels in every block) and the kernel count
@@ -185,7 +185,7 @@ int main(int argc, char** argv) {
     std::string model_path, dir, state;
     int from = -1, to = -1, device = 0, capacity = 4096;
     double minutes = 9.0, cache_gib = 16.0, wait_minutes = 120.0;
-    bool keep_going = false, resume = false, fault_check = false;
+    bool keep_going = false, resume = false, fault_check = false, l2_preload = false;
     int schedule = join::kControl, twin_a = -1, twin_b = -1;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -203,6 +203,7 @@ int main(int argc, char** argv) {
         else if (a == "--keep-going") keep_going = true;
         else if (a == "--resume") resume = true;
         else if (a == "--fault-check") fault_check = true;
+        else if (a == "--l2-preload") l2_preload = true;
         else if (a == "--schedule") {
             const std::string v = next();
             if (v == "control") schedule = join::kControl;
@@ -269,6 +270,7 @@ int main(int argc, char** argv) {
         opt.capacity = capacity;
         opt.expert_cache_bytes = cache_bytes;
         opt.schedule = schedule;
+        opt.l2_preload = l2_preload;
         if (fault_check) opt.wait_seconds = 20.0;
         join::Session s(m, fetch, opt);
         fetch = {};   // frees the reader's buffer (up to the output matrix, 1.5 GiB)

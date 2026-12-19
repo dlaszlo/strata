@@ -614,6 +614,17 @@ void Session::Impl::capture(Graph& G, bool indexed, bool with_logits, int p) {
                 ra.tie = rtie;
                 ra.codes = rcodes;
                 if (blk.ffn == Ffn::Routed) {
+                    if (opt.l2_preload) {
+                        ra.preload[0] = db.latent_up;
+                        ra.preload_bytes[0] = uint64_t(kW) * xp::kIn * 2;
+                        if (routed(nb)) {
+                            const int rn = routed_of[size_t(nb)];
+                            ra.preload[1] = router_w[size_t(rn)];
+                            ra.preload_bytes[1] = uint64_t(kW) * xp::kExperts * 4;
+                            ra.preload[2] = blocks[size_t(nb)].latent_down;
+                            ra.preload_bytes[2] = uint64_t(kW) * xp::kIn * 2;
+                        }
+                    }
                     ra.r_this = r;
                     ra.moe_sum = ms_r[size_t(r)];
                     ra.latent_up = db.latent_up;

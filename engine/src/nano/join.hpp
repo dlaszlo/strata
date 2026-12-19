@@ -58,6 +58,7 @@ struct Options {
     int device = 0;                     // card 0 (the 4070)
     int schedule = kControl;            // kControl: the unfused control path; kFused: one graph per token
     double wait_seconds = 120.0;        // fused: the bound of every wait on a flag (card and host)
+    bool l2_preload = false;            // fused: plan item 15, the boundary pre-loads the next weights into L2
     int capacity = 4096;                // positions the attention history holds
     TrunkConfig trunk;                  // the trunk's kernel forms (T3 choices; all give the same bytes)
     int expert_workers = 5;             // host expert workers besides the calling thread
