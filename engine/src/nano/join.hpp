@@ -21,6 +21,21 @@
 // embedding expansion and the whole output product. P and X are host steps here (no P/W kernels); the spec's 404
 // counts X as two card kernels per routed block. launches() counts enqueues of the last step.
 //
+// The fused schedule (Options::schedule = kFused; plan items 1, 5, 6; spec section 1, "A concrete fusion target"):
+// the whole token is one CUDA graph on card 0, replayed with the token's position and generation read on the card.
+// Each block ends in at most one fused kernel of the join's own: a recurrent-only block before an attention block
+// with a "seed" (the attention block's normalised read, its routed input, router, latent down product, selection,
+// coding and the route's publication in mapped host memory), a routed block with a "boundary" (wait for the host's
+// expert results on a flag in mapped host memory, combination in rank order, the routed tail with the FFN stream
+// write, and the next routed block's route as in the seed). The attention mixer's output projection ends in the
+// stream write. The host coordinator takes each route as soon as it is published (early expert start: the experts
+// run while the card does the block's mixer and shared expert), replays a flagged selection, runs the ten experts
+// and publishes their results; no host stream synchronisation inside the token. Kernel nodes per token on card 0:
+// recurrent only 4, recurrent dense 5, recurrent routed 6, attention routed 7 + I; 228 + 8 I over the 40 blocks,
+// 230 + 8 I with the embedding and the output step (one copy node more for the logits). Every output is the
+// control's, byte for byte (each fused phase is the same device body on the same inputs). A failed wait (time
+// out, host error, abort) makes the step fail and the session refuse further steps until reset() or load().
+//
 // State: the recurrent state and convolution history of the 32 recurrent blocks and the K/V/index-key history of the
 // 8 attention blocks live on the card; step() advances them in place for the input token (the control path keeps no
 // trial image: a failed step leaves the session unusable until reset() or load()).
@@ -37,8 +52,12 @@
 
 namespace strata::nano::join {
 
+enum Schedule : int { kControl = 0, kFused = 1 };
+
 struct Options {
     int device = 0;                     // card 0 (the 4070)
+    int schedule = kControl;            // kControl: the unfused control path; kFused: one graph per token
+    double wait_seconds = 120.0;        // fused: the bound of every wait on a flag (card and host)
     int capacity = 4096;                // positions the attention history holds
     TrunkConfig trunk;                  // the trunk's kernel forms (T3 choices; all give the same bytes)
     int expert_workers = 5;             // host expert workers besides the calling thread
@@ -102,7 +121,25 @@ public:
     void restore(const std::vector<uint8_t>& snap, int position);
 
     void get(void* host, const void* dev, uint64_t bytes);   // device to host (synchronous)
-    unsigned long long launches() const;                       // card-0 kernel launches of the last step
+    // card-0 kernels of the last step: the control's launches, or the kernel nodes of the graph the fused step ran
+    // (counted in the instantiated graph itself, not by the enqueue calls)
+    unsigned long long launches() const;
+    // The schedule of the next steps (the state is shared: a session can alternate, as the twin test does).
+    void set_schedule(int schedule);
+    struct StepInfo {
+        int schedule = -1;                          // the schedule the last step ran
+        unsigned long long graph_launches = 0;      // graph launches of the last step (fused: 1)
+        unsigned long long kernel_nodes = 0, memcpy_nodes = 0, memset_nodes = 0, other_nodes = 0;
+        int per_block_max = 0, per_block_argmax = -1;   // the most kernels of one of the 40 blocks (the capture's
+        int entry = 0, output = 0;                      // ledger, its sum checked against kernel_nodes); the
+        std::vector<int> per_block;                     // embedding and the output step apart
+    };
+    StepInfo step_info() const;
+    // Fault injection for the fused path's tests: the coordinator, for routed block `routed` (ordinal) of the next
+    // step, publishes no result (kMissing), publishes it `late_ms` late (kLate) or marks it as failed (kHostError).
+    enum Fault : int { kNoFault = 0, kMissing = 1, kLate = 2, kHostError = 3 };
+    void inject(int fault, int routed, int late_ms = 0);
+    int fault_reached() const;   // the fault the last step's coordinator reached (kNoFault: none)
     // memory nothing touches: MemAvailable minus the model file's resident pages (memory.hpp Guard::quantity);
     // step() refuses to start below the owner's 8 GiB floor
     int64_t untouched();
