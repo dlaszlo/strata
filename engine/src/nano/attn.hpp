@@ -97,6 +97,14 @@ void scratch_clear(const DevScratch& s, void* stream);
 bool forward(const DevWeights& w, const DevHistory& h, const DevScratch& s, const float* x, float* y, int pos0,
              int rows, const Options& opt, void* stream, const char** err);
 
+// The middle of forward() for a prompt tile (prompt.hpp, plan step 9): K2 (for rows that see more than 2,048
+// positions), K3 and K4 for `rows` rows at pos0 .. pos0+rows-1 whose query, index query and head weights are already
+// in s.q, s.iq and s.hw, and whose key, value and index-key rows are already in the history; the attention output goes
+// to s.att. The same kernels and per-row orders as forward(), for any row count up to s.max_rows (the prompt paths
+// make the input and output projections with wide products of their own). Launches only.
+bool mix_rows(const DevHistory& h, const DevScratch& s, int pos0, int rows, const Options& opt, void* stream,
+              const char** err);
+
 // Card replay of the oracle's indexer selection (libstdc++ std::partial_sort's heap selection, first two outputs
 // swapped) on n scores: membership bytes. For the tie fixtures; runs one block.
 bool replay_partial_sort(const float* scores, int n, int k, uint8_t* member, void* stream, const char** err);
