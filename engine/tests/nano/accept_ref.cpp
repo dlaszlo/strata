@@ -88,6 +88,7 @@ int run(const Args& a) {
             b.seq_id[j][0] = 0;
             b.logits[j] = j == n - 1;
         }
+        b.n_tokens = n;  // llama_batch_init reserves capacity but starts with zero live tokens.
         const int rc = llama_decode(c.get(), b);
         llama_batch_free(b);
         check(rc == 0, "reference decode failed at " + std::to_string(p));
