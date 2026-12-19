@@ -157,3 +157,9 @@ include(trunk.cmake)
 
 # Step 6: the joined token.
 include(join.cmake)
+
+# Step 9: the prompt paths.
+include(prompt.cmake)
+
+# Step 8: verify rows and drafting from the context.
+include(draft.cmake)
