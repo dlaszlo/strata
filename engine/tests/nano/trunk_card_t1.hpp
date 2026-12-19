@@ -1,4 +1,4 @@
-// The card half of nano-trunk-t1: every step-3 kernel on the oracle's recorded inputs of one row and block, on the
+// The card half of nano-trunk-t1: every step-3 kernel on the oracle's recorded inputs of one block and R rows, on the
 // first card, and the output step split over the first and the second card.
 #pragma once
 
@@ -21,9 +21,9 @@ using Cmp = std::function<void(int block, const char* stage, const char* what, c
 class Trunk {
 public:
     // dev: the first card (trunk); dev2 < 0: the whole output matrix on the first card
-    Trunk(int dev, int dev2, const Model& m, t3::Weights& wt, const TrunkConfig& cfg)
-        : m_(m), wt_(wt), cfg_(cfg), c_(dev, cfg, 1) {
-        if (dev2 >= 0 && cfg.out_rows_second > 0) c2_ = std::make_unique<TrunkCard>(dev2, cfg, 1);
+    Trunk(int dev, int dev2, const Model& m, t3::Weights& wt, const TrunkConfig& cfg, int rows = 1)
+        : m_(m), wt_(wt), cfg_(cfg), R(rows), c_(dev, cfg, rows) {
+        if (dev2 >= 0 && cfg.out_rows_second > 0) c2_ = std::make_unique<TrunkCard>(dev2, cfg, rows);
     }
     ~Trunk() {
         if (have_) c_.release(cur_);
@@ -34,27 +34,38 @@ public:
     }
 
     void t1_block(const rows::Row& r, const Block& b, const t3::Taps& t, const Cmp& cmp) {
+        if (R > 1 && c2_) throw std::invalid_argument("span T1 uses whole output on each device");
         use(b.index);
         const int i = b.index;
-        Buf s_in(c_, 9216), mid(c_, 9216), s_out(c_, 9216), proj(c_, kern_proj), y(c_, 1536);
-        Buf a(c_, 3072), x(c_, 3072), conv(c_, 16896), silu(c_, 16896), attn(c_, 1536), gated(c_, 1536);
-        Buf out(c_, 3072), mixed(c_, 9216), written(c_, 9216);
+        Buf s_in(c_, R * 9216), mid(c_, R * 9216), s_out(c_, R * 9216), proj(c_, R * kern_proj), y(c_, R * 1536);
+        Buf a(c_, R * 3072), x(c_, R * 3072), conv(c_, R * 16896), silu(c_, R * 16896), attn(c_, R * 1536), gated(c_, R * 1536);
+        Buf out(c_, R * 3072), mixed(c_, R * 9216), written(c_, R * 9216);
         BlockDebug dbg;
         dbg.a = a.p; dbg.x = x.p; dbg.conv = conv.p; dbg.silu = silu.p; dbg.attn = attn.p; dbg.gated = gated.p;
         dbg.out = out.p; dbg.mixed = mixed.p; dbg.written = written.p;
         s_in.put(r.f32(*t.s_in));
         if (b.mixer == Mixer::Recurrent) {
-            c_.proj(cur_, s_in.p, proj.p, 1, &dbg);
+            c_.proj(cur_, s_in.p, proj.p, R, &dbg);
             cmp(i, "read", "a", a.get().data(), *t.a_read, 0);
             cmp(i, "read", "x", x.get().data(), *t.a_x, 0);
             const auto pv = proj.get();
             const rows::Node* pn[6] = {t.q, t.k, t.v, t.gate, t.beta, t.alpha};
             const char* names[6] = {"attn_q", "attn_k", "attn_v", "attn_gate", "ssm_beta", "ssm_alpha"};
             const int offs[6] = {0, 3072, 12288, 16896, 18432, 18504};
-            for (int k = 0; k < 6; ++k) cmp(i, "proj", names[k], pv.data() + offs[k], *pn[k], 0);
+
             // the mixer from the recorded projections, conv history and state
-            std::vector<float> rp(kern_proj);
-            for (int k = 0; k < 6; ++k) std::memcpy(rp.data() + offs[k], r.f32(*pn[k]), pn[k]->bytes);
+            std::vector<float> rp(R * kern_proj);
+            for (int k = 0; k < 6; ++k) {
+                int width = (k == 5 ? kern_proj : offs[k + 1]) - offs[k];
+                if (pn[k]->bytes != size_t(R * width) * 4) throw std::runtime_error("projection shape");
+                std::vector<float> column(R * width);
+                for (int j = 0; j < R; ++j) {
+                    const int start = j * kern_proj + offs[k];
+                    std::copy_n(pv.data() + start, width, column.data() + j * width);
+                    std::copy_n(r.f32(*pn[k]) + j * width, width, rp.data() + start);
+                }
+                cmp(i, "proj", names[k], column.data(), *pn[k], column.size());
+            }
             proj.put(rp.data());
             RecState st = c_.new_state();
             c_.put(st.conv, r.f32(*t.conv_hist), t.conv_hist->bytes);
@@ -70,39 +81,42 @@ public:
                     }
             if (!upper_zero) throw std::runtime_error("recorded state has non-zero padded rows");
             c_.put(st.state, s0.data(), s0.size() * 4);
-            c_.recurrent(cur_, st, proj.p, y.p, 1, &dbg);
+            c_.recurrent(cur_, st, proj.p, y.p, R, &dbg);
             cmp(i, "rec", "conv", conv.get().data(), *t.conv_out, 0);
             cmp(i, "rec", "silu", silu.get().data(), *t.silu, 0);
-            // read-out after the last update: the GATED_DELTA_NET node's token 2, rows j < 64 of each head
+            // Read-out at the third update of each row. The final state follows all R read-outs.
             {
                 const auto got = attn.get();
-                std::vector<float> want(1536);
+                std::vector<float> want(R * 1536);
                 const float* g = r.f32(*t.gdn);
-                for (int h = 0; h < 24; ++h)
-                    for (int j = 0; j < 64; ++j) want[h * 64 + j] = g[6144 + h * 128 + j];
+                for (int row = 0; row < R; ++row)
+                    for (int h = 0; h < 24; ++h)
+                        std::copy_n(g + row * 9216 + 6144 + h * 128, 64, want.data() + row * 1536 + h * 64);
                 plain_cmp(i, "rec", "attn", got, want);
                 std::vector<float> st_got(s0.size()), st_want(s0.size());
                 c_.get(st_got.data(), st.state, st_got.size() * 4);
                 for (int h = 0; h < 24; ++h)
                     for (int j = 0; j < 64; ++j)
-                        for (int q = 0; q < 128; ++q) st_want[(h * 64 + j) * 128 + q] = g[9216 + (h * 128 + j) * 128 + q];
+                        for (int q = 0; q < 128; ++q) st_want[(h * 64 + j) * 128 + q] = g[R * 9216 + (h * 128 + j) * 128 + q];
                 plain_cmp(i, "rec", "state", st_got, st_want);
                 std::vector<float> cv(16896 * 3), cw(16896 * 3);
                 c_.get(cv.data(), st.conv, cv.size() * 4);
                 const float* ci = r.f32(*t.conv_in);
                 for (int c = 0; c < 16896; ++c)
-                    for (int k = 0; k < 3; ++k) cw[c * 3 + k] = ci[c * 4 + 1 + k];
+                    for (int k = 0; k < 3; ++k) cw[c * 3 + k] = ci[c * (R + 3) + R + k];
                 plain_cmp(i, "rec", "conv-history", cv, cw);
             }
             cmp(i, "rec", "gated", gated.get().data(), *t.gated, 0);
             cmp(i, "rec", "y", y.get().data(), *t.y, 0);
             c_.release(st);
             y.put(r.f32(*t.y));
-            c_.out_write(cur_, y.p, s_in.p, mid.p, 1, &dbg);
+            c_.out_write(cur_, y.p, s_in.p, mid.p, R, &dbg);
             cmp(i, "write", "out", out.get().data(), *t.out, 0);
         } else {
+            c_.read_norm(cur_, s_in.p, x.p, R);
+            cmp(i, "read", "x", x.get().data(), *t.a_x, 0);
             out.put(r.f32(*t.out));
-            c_.stream_write(cur_, out.p, s_in.p, mid.p, 1, &dbg);
+            c_.stream_write(cur_, out.p, s_in.p, mid.p, R, &dbg);
         }
         cmp(i, "write", "mixed", mixed.get().data(), *t.mix, 0);
         cmp(i, "write", "written", written.get().data(), *t.written, 0);
@@ -110,37 +124,37 @@ public:
         if (b.ffn != Ffn::None) {
             const bool dense = b.ffn == Ffn::Dense;
             const int hidden = dense ? Dims::dense_hidden : Dims::shared_hidden;
-            Buf fa(c_, 3072), fx(c_, 3072), up(c_, hidden), act(c_, hidden), down(c_, 3072), f(c_, 3072);
-            Buf fm(c_, 9216), fw(c_, 9216), rx(c_, 768), lu(c_, 3072), moe(c_, 768), d(c_, 3072);
+            Buf fa(c_, R * 3072), fx(c_, R * 3072), up(c_, R * hidden), act(c_, R * hidden), down(c_, R * 3072), f(c_, R * 3072);
+            Buf fm(c_, R * 9216), fw(c_, R * 9216), rx(c_, R * 768), lu(c_, R * 3072), moe(c_, R * 768), d(c_, R * 3072);
             BlockDebug fd;
             fd.f_a = fa.p; fd.f_x = fx.p; fd.up = up.p; fd.act = act.p; fd.down = down.p; fd.f = f.p;
             fd.f_mixed = fm.p; fd.f_written = fw.p; fd.r_x = rx.p; fd.lat_up = lu.p;
             mid.put(r.f32(*t.mid));
-            c_.ffn_up(cur_, mid.p, 1, &fd);
+            c_.ffn_up(cur_, mid.p, R, &fd);
             cmp(i, "ffn", "a", fa.get().data(), *t.f_read, 0);
             cmp(i, "ffn", "x", fx.get().data(), *t.f_x, 0);
             cmp(i, "ffn", "up", up.get().data(), *t.up, 0);
             cmp(i, "ffn", "act", act.get().data(), *t.act, 0);
             // the down product from the recorded activation
-            std::vector<uint16_t> ab(hidden);
-            for (int k = 0; k < hidden; ++k) ab[k] = ref::to_bf16(r.f32(*t.act)[k]);
+            std::vector<uint16_t> ab(R * hidden);
+            for (int k = 0; k < R * hidden; ++k) ab[k] = ref::to_bf16(r.f32(*t.act)[k]);
             c_.put(c_.act_bf16(), ab.data(), ab.size() * 2);
             if (dense) {
-                c_.ffn_down(cur_, mid.p, s_out.p, nullptr, 1, &fd);
+                c_.ffn_down(cur_, mid.p, s_out.p, nullptr, R, &fd);
                 cmp(i, "ffn", "down", down.get().data(), *t.down, 0);
             } else {
-                c_.ffn_down(cur_, mid.p, nullptr, d.p, 1, &fd);
+                c_.ffn_down(cur_, mid.p, nullptr, d.p, R, &fd);
                 cmp(i, "ffn", "down", d.get().data(), *t.down, 0);
                 d.put(r.f32(*t.down));
                 moe.put(r.f32(*t.moe_out));
-                c_.routed_tail(cur_, moe.p, d.p, mid.p, s_out.p, 1, &fd);
+                c_.routed_tail(cur_, moe.p, d.p, mid.p, s_out.p, R, &fd);
                 cmp(i, "routed", "norm", rx.get().data(), *t.r_x, 0);
                 cmp(i, "routed", "latent_up", lu.get().data(), *t.lat_up, 0);
                 cmp(i, "routed", "sum", f.get().data(), *t.f_sum, 0);
-                Buf ma(c_, 3072), mx(c_, 3072), lat(c_, 768);
+                Buf ma(c_, R * 3072), mx(c_, R * 3072), lat(c_, R * 768);
                 BlockDebug md;
                 md.m_a = ma.p; md.m_x = mx.p;
-                c_.moe_in(cur_, s_in.p, lat.p, 1, &md);
+                c_.moe_in(cur_, s_in.p, lat.p, R, &md);
                 cmp(i, "moe", "a", ma.get().data(), *t.moe_read, 0);
                 cmp(i, "moe", "x", mx.get().data(), *t.moe_x, 0);
                 cmp(i, "moe", "latent", lat.get().data(), *t.latent, 0);
@@ -205,9 +219,9 @@ private:
             c_.put(hr_, wt_.f32("hc_head_read.weight"), 12);
             c_.put(on_, wt_.f32("output_norm.weight"), 3072 * 4);
         }
-        Buf l(c_, 9216), x(c_, 3072), lg(c_, size_t(V));
+        Buf l(c_, R * 9216), x(c_, R * 3072), lg(c_, R * size_t(V));
         l.put(r.f32(*t.l_out));
-        c_.output_from_streams(hr_, on_, l.p, w_out_, first, lg.p, V, 1, x.p);
+        c_.output_from_streams(hr_, on_, l.p, w_out_, first, lg.p, V, R, x.p);
         std::vector<float> logits = lg.get();
         const std::vector<float> xv = x.get();
         cmp(Dims::blocks - 1, "output", "x", xv.data(), *t.h_x, 0);
@@ -231,6 +245,7 @@ private:
     const Model& m_;
     t3::Weights& wt_;
     TrunkConfig cfg_;
+    int R;
     TrunkCard c_;
     std::unique_ptr<TrunkCard> c2_;
     DevBlock cur_;
