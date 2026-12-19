@@ -20,6 +20,17 @@
 //
 //   nano-join-t2 --model GGUF --rows DIR (--from A | --resume) --to B --state FILE [--minutes 9] [--wait-minutes 120]
 //                [--device 0] [--cache-gib 16] [--capacity 4096] [--keep-going]
+//                [--schedule control|fused] [--twin A..B] [--fault-check] [--l2-preload]
+//
+// --schedule: the joined token's schedule (join.hpp); the run checks per row that this schedule ran (fused: exactly
+// one graph launch, kernel nodes counted in the graph itself, at most 8 kernels in every block) and the kernel count
+// of the ledger: control 350 + 8 I, fused 230 + 8 I. --twin A..B (fused only): rows A..B also run the control path
+// from the same state (snapshot, fused step, restore, control step) and every block's streams, attention read and
+// output, experts' sum, picks, weights, expert results and all logits must be byte-equal between the two. The state
+// goes on from the control's step (so a restore is followed by a replay on every twin row). --fault-check (fused
+// only): before the first row, from a snapshot, a missing result packet, a result packet with a host error and a
+// late one (300 ms) are injected; the first two steps must fail (the card's waits bounded by 20 s) and the third
+// must give the row's normal result, each after a restore of the snapshot.
 //
 // Locks: nano-model.lock and gpu.lock as a pair, both taken without blocking (on a busy GPU lock the model lock is
 // released again and the pair retried every 5 s, at most --wait-minutes). Memory: admission needs the planned
@@ -174,7 +185,8 @@ int main(int argc, char** argv) {
     std::string model_path, dir, state;
     int from = -1, to = -1, device = 0, capacity = 4096;
     double minutes = 9.0, cache_gib = 16.0, wait_minutes = 120.0;
-    bool keep_going = false, resume = false;
+    bool keep_going = false, resume = false, fault_check = false, l2_preload = false;
+    int schedule = join::kControl, twin_a = -1, twin_b = -1;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string { if (i + 1 >= argc) usage("missing value after " + a); return argv[++i]; };
@@ -190,6 +202,17 @@ int main(int argc, char** argv) {
         else if (a == "--capacity") capacity = std::stoi(next());
         else if (a == "--keep-going") keep_going = true;
         else if (a == "--resume") resume = true;
+        else if (a == "--fault-check") fault_check = true;
+        else if (a == "--l2-preload") l2_preload = true;
+        else if (a == "--schedule") {
+            const std::string v = next();
+            if (v == "control") schedule = join::kControl;
+            else if (v == "fused") schedule = join::kFused;
+            else usage("--schedule is control or fused");
+        } else if (a == "--twin") {
+            const std::string v = next();
+            if (std::sscanf(v.c_str(), "%d..%d", &twin_a, &twin_b) != 2 || twin_a < 0 || twin_b < twin_a) usage("--twin A..B");
+        }
         else usage("unknown argument " + a);
     }
     if (resume) {   // the position comes from the checkpoint itself (its header; load() validates the rest)
@@ -203,6 +226,7 @@ int main(int argc, char** argv) {
     if (!std::isfinite(wait_minutes) || wait_minutes < 0.0 || wait_minutes > 24 * 60) usage("--wait-minutes must be in 0..1440");
     if (!std::isfinite(cache_gib) || cache_gib < 1.0 || cache_gib > 64.0) usage("--cache-gib must be in 1..64");
     if (state.empty()) usage("needs --state (the checkpoint a later segment resumes from)");
+    if ((twin_a >= 0 || fault_check) && schedule != join::kFused) usage("--twin and --fault-check need --schedule fused");
     try {
         const std::vector<int> tokens = read_tokens(dir + "/tokens.txt");
         const std::vector<LogitRow> lg = read_logits(dir + "/logits.tsv");
@@ -245,6 +269,9 @@ int main(int argc, char** argv) {
         opt.device = device;
         opt.capacity = capacity;
         opt.expert_cache_bytes = cache_bytes;
+        opt.schedule = schedule;
+        opt.l2_preload = l2_preload;
+        if (fault_check) opt.wait_seconds = 20.0;
         join::Session s(m, fetch, opt);
         fetch = {};   // frees the reader's buffer (up to the output matrix, 1.5 GiB)
         const auto t_up = std::chrono::steady_clock::now();
@@ -263,7 +290,71 @@ int main(int argc, char** argv) {
         std::vector<float> logits(Dims::vocab);
         std::vector<uint8_t> hbuf;
         int p = from;
-        unsigned long long launch_bad = 0, count_bad = 0;
+        unsigned long long launch_bad = 0, count_bad = 0, path_bad = 0, twin_rows = 0, twin_bad = 0;
+        // the fused path's fault check: each injected step must fail, a restore must make the session usable again
+        if (fault_check) {
+            if (from >= to) usage("--fault-check needs a row");
+            const std::vector<uint8_t> snap = s.snapshot();
+            // the reason each fault must give: a missing result ends in the card's timed-out wait (status 1) or the
+            // host's own bound on the next route; a host error in the card's error status 4 or the host's report
+            struct F { int fault, routed; const char* why[2]; };
+            const F faults[2] = {{join::Session::kMissing, 3, {"(status 1,", "no route of routed block 4 in time"}},
+                                 {join::Session::kHostError, 5, {"(status 4,", "injected host error at routed block 5"}}};
+            for (const F& f : faults) {
+                s.inject(f.fault, f.routed);
+                std::string why;
+                try {
+                    s.step(tokens[size_t(from)], logits.data());
+                } catch (const std::exception& e) {
+                    why = e.what();
+                }
+                const bool reached = s.fault_reached() == f.fault;
+                const bool expected = why.find(f.why[0]) != std::string::npos || why.find(f.why[1]) != std::string::npos;
+                std::fprintf(stderr, "fault check: fault %d at routed block %d: reached %d, step failed with: %s\n", f.fault,
+                             f.routed, int(reached), why.empty() ? "(no failure)" : why.c_str());
+                if (!reached || !expected) {
+                    note("fault check: fault " + std::to_string(f.fault) + " not reached or failed for another reason");
+                    continue;
+                }
+                std::string refusal;
+                try { s.step(tokens[size_t(from)], logits.data()); } catch (const std::exception& e) { refusal = e.what(); }
+                if (refusal.find("a step failed; reset(), load() or restore() first") == std::string::npos)
+                    note("fault check: a session whose step failed was not refused (" + refusal + ")");
+                s.restore(snap, from);
+            }
+            s.inject(join::Session::kLate, 0, 300);   // the first row below runs with a late result of routed block 0
+            std::fprintf(stderr, "fault check: the first row runs with routed block 0's result 300 ms late\n");
+        }
+        // twin rows this segment must run: the requested range within the rows it evaluates (checked at the end)
+        if (twin_a >= 0 && !resume && (twin_b < from || twin_a >= to)) usage("--twin outside --from .. --to");
+        // twin rows: every block's tensors of one schedule, to compare byte for byte with the other's
+        struct Twin {
+            std::vector<std::vector<uint8_t>> block;
+            void take(join::Session& ss, const join::BlockView& v) {
+                if (block.empty()) block.resize(Dims::blocks);
+                std::vector<uint8_t>& o = block[size_t(v.block)];
+                o.clear();
+                auto dev = [&](const void* p, size_t n) {
+                    const size_t at = o.size();
+                    o.resize(at + n);
+                    ss.get(o.data() + at, p, n);
+                };
+                auto host = [&](const void* p, size_t n) {
+                    const auto* b = static_cast<const uint8_t*>(p);
+                    o.insert(o.end(), b, b + n);
+                };
+                dev(v.streams, 9216 * 4);
+                if (v.x_att) { dev(v.x_att, 3072 * 4); dev(v.att, 4096 * 4); }
+                if (v.routed >= 0) {
+                    dev(v.moe_sum, 768 * 4);
+                    host(v.picks, 40);
+                    host(v.weights, 40);
+                    host(&v.tie, sizeof v.tie);
+                    host(v.expert_out, 10 * 768 * 4);
+                }
+            }
+        };
+        std::vector<float> logits_c(Dims::vocab);
         int fulls_done = 0;
         for (; p < to; ++p) {
             if (std::chrono::steady_clock::now() > deadline) break;
@@ -358,7 +449,44 @@ int main(int argc, char** argv) {
             };
             uint64_t before[kStages + 2], fb[kStages + 2];
             for (int k = 0; k < kStages + 2; ++k) { before[k] = tally[k].compared; fb[k] = tally[k].bytes_compared; }
-            s.step(tokens[size_t(p)], logits.data(), probe);
+            const bool twin = p >= twin_a && p <= twin_b;
+            std::vector<uint8_t> snap;
+            Twin tf, tc;
+            if (twin) snap = s.snapshot();
+            s.step(tokens[size_t(p)], logits.data(), [&](const join::BlockView& v) {
+                probe(v);
+                if (twin) tf.take(s, v);
+            });
+            if (fault_check && p == from && s.fault_reached() != join::Session::kLate)
+                note("fault check: the late result was not injected in the first row");
+            {   // the schedule that ran, and its graph
+                const join::Session::StepInfo si = s.step_info();
+                const bool fused = schedule == join::kFused;
+                bool ok = si.schedule == schedule;
+                if (fused) ok = ok && si.graph_launches == 1 && si.kernel_nodes == s.launches() && si.per_block_max <= 8 &&
+                                si.memcpy_nodes == 1 && si.memset_nodes == 0 && si.other_nodes == 0;
+                else ok = ok && si.graph_launches == 0;
+                if (!ok) {
+                    ++path_bad;
+                    char buf[256];
+                    std::snprintf(buf, sizeof buf, "row %d: schedule %d ran (asked %d), %llu graph launches, %llu kernel nodes "
+                                  "(%llu launches), most in a block %d (block %d), copy %llu, memset %llu, other %llu", p,
+                                  si.schedule, schedule, si.graph_launches, si.kernel_nodes, s.launches(), si.per_block_max,
+                                  si.per_block_argmax, si.memcpy_nodes, si.memset_nodes, si.other_nodes);
+                    note(buf);
+                }
+                static int shown[2] = {0, 0};
+                const int fam = p + 1 > Dims::idx_top_k ? 1 : 0;
+                if (fused && !shown[fam]) {
+                    shown[fam] = 1;
+                    std::string pb;
+                    for (int b = 0; b < Dims::blocks; ++b) pb += (b ? "," : "") + std::to_string(si.per_block[size_t(b)]);
+                    std::fprintf(stderr, "graph (%s): %llu kernel nodes (entry %d, output %d, blocks %s; most %d in block %d), "
+                                 "%llu copy, %llu memset, %llu other nodes\n", fam ? "v > 2048" : "v <= 2048", si.kernel_nodes,
+                                 si.entry, si.output, pb.c_str(), si.per_block_max, si.per_block_argmax, si.memcpy_nodes,
+                                 si.memset_nodes, si.other_nodes);
+                }
+            }
             cmp(kStages, Dims::blocks - 1, logits.data(), logits.size() * 4, 0);
             Tally& tl = tally[kStages + 1];
             if (size_t(p) < lg.size() && lg[size_t(p)].have) {
@@ -391,18 +519,56 @@ int main(int argc, char** argv) {
                 }
                 if (full) ++fulls_done;
             }
-            const unsigned long long want_launches = 350ull + (p + 1 > Dims::idx_top_k ? 8 : 0);
+            const unsigned long long want_launches =
+                (schedule == join::kFused ? 230ull : 350ull) + (p + 1 > Dims::idx_top_k ? 8 : 0);
             if (s.launches() != want_launches) {
                 ++launch_bad;
                 std::fprintf(stderr, "row %d: %llu card launches, the ledger says %llu\n", p, s.launches(), want_launches);
             }
+            if (twin) {   // the same row again on the control path, from the same state, byte for byte
+                ++twin_rows;
+                s.restore(snap, p);
+                s.set_schedule(join::kControl);
+                s.step(tokens[size_t(p)], logits_c.data(), [&](const join::BlockView& v) { tc.take(s, v); });
+                s.set_schedule(join::kFused);
+                std::string diff;
+                if (s.step_info().schedule != join::kControl || s.step_info().graph_launches != 0) diff = "second pass not control";
+                if (std::memcmp(logits.data(), logits_c.data(), logits.size() * 4) != 0) diff = "logits";
+                for (int b = 0; b < Dims::blocks && diff.empty(); ++b)
+                    if (tf.block.size() != size_t(Dims::blocks) || tc.block.size() != size_t(Dims::blocks) ||
+                        tf.block[size_t(b)] != tc.block[size_t(b)])
+                        diff = "block " + std::to_string(b);
+                // and the fused graph without the output step (its own graph family), from the same state again;
+                // the state then goes on from it, so the next row's logits check it too
+                if (diff.empty()) {
+                    Twin tn;
+                    s.restore(snap, p);
+                    s.step(tokens[size_t(p)], nullptr, [&](const join::BlockView& v) { tn.take(s, v); });
+                    if (s.step_info().schedule != join::kFused || s.step_info().output != 0 || s.step_info().memcpy_nodes != 0)
+                        diff = "no-logits pass not the fused graph without output";
+                    for (int b = 0; b < Dims::blocks && diff.empty(); ++b)
+                        if (tn.block.size() != size_t(Dims::blocks) || tn.block[size_t(b)] != tc.block[size_t(b)])
+                            diff = "no-logits fused block " + std::to_string(b);
+                }
+                if (!diff.empty()) {
+                    ++twin_bad;
+                    note("row " + std::to_string(p) + ": fused and control differ (" + diff + ")");
+                }
+            }
             if (p % 64 == 0 || full)
                 std::fprintf(stderr, "row %d done (%.1f s)%s\n", p,
                              std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), full ? " full" : "");
-            if ((first_reported || launch_bad) && !keep_going) { ++p; break; }
+            if ((first_reported || launch_bad || path_bad) && !keep_going) { ++p; break; }
         }
         const int evaluated = p - from;
-        const bool clean = !first_reported && !launch_bad && !count_bad;
+        if (twin_a >= 0) {   // every requested twin row among the evaluated ones ran
+            const long long want = std::max(0, std::min(twin_b, p - 1) - std::max(twin_a, from) + 1);
+            if ((long long) twin_rows != want) {
+                ++twin_bad;
+                note("twin rows run " + std::to_string(twin_rows) + ", requested within the evaluated rows " + std::to_string(want));
+            }
+        }
+        const bool clean = !first_reported && !launch_bad && !count_bad && !path_bad && !twin_bad;
         // the checkpoint only ever advances over rows that were all equal
         if (clean && evaluated > 0) s.save(state, tokens.data());   // checks the floor for its buffer itself
         const join::Session::Stats st = s.stats();
@@ -412,7 +578,10 @@ int main(int argc, char** argv) {
             std::printf("  %-24s compared %8" PRIu64 "  differ %6" PRIu64 "  missing %6" PRIu64 "  full-row words %10" PRIu64 " differ %" PRIu64 "\n",
                         nm, tally[k].compared, tally[k].differ, tally[k].missing, tally[k].bytes_compared / 4, tally[k].bytes_differ);
         }
-        std::printf("  launches per row: 350 + 8 I as the ledger says, %llu rows otherwise\n", launch_bad);
+        std::printf("  schedule %s; launches per row: %s + 8 I as the ledger says, %llu rows otherwise; rows with another "
+                    "path or graph shape %llu\n", schedule == join::kFused ? "fused" : "control",
+                    schedule == join::kFused ? "230" : "350", launch_bad, path_bad);
+        if (twin_a >= 0) std::printf("  twin rows (fused against control, byte for byte) %llu, differing %llu\n", twin_rows, twin_bad);
         std::printf("  router ties replayed %" PRIu64 "; experts: %" PRIu64 " hits, %" PRIu64 " misses, %.2f GiB read, %.2f GiB cached\n",
                     st.ties, st.expert_hits, st.expert_misses, double(st.expert_bytes_read) / double(1ull << 30),
                     double(st.expert_cached_bytes) / double(1ull << 30));

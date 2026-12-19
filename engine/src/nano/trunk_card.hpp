@@ -89,6 +89,13 @@ public:
         cfg_ = c;
     }
 
+    // The stream every launch of this class goes to (a cudaStream_t; nullptr, the default: the legacy stream). The
+    // joined token's graph is captured from a stream of its own. sync() still waits for the whole device.
+    void set_stream(void* s) { stream_ = s; }
+    void* stream() const { return stream_; }
+    int sms() const { return sms_; }
+    unsigned long long* norm_counter() const { return counters_; }   // device: the norms' sequential redos
+
     // counters: kernel launches since the last reset; norm sums redone in the oracle's order; down outputs that
     // came out +-0 and were computed again densely
     unsigned long long launches() const { return launches_; }
@@ -102,6 +109,7 @@ private:
     int max_rows_;
     int sms_ = 0;
     unsigned long long launches_ = 0;
+    void* stream_ = nullptr;
     float *proj_ = nullptr, *y_ = nullptr, *mid_ = nullptr, *d_ = nullptr, *part_ = nullptr;
     uint16_t* actb_ = nullptr;
     unsigned* tickets_ = nullptr;

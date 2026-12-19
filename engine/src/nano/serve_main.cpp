@@ -3,7 +3,11 @@
 // host in the oracle's plain arithmetic).
 //
 //   strata-nano --serve --model M.gguf --ctx N --conversation-key HEX [--device 0] [--cache-gib 16]
-//               [--lock-wait-minutes 60]
+//               [--lock-wait-minutes 60] [--schedule control|fused] [--l2-preload]
+//
+// --schedule: the joined token's unfused control path (the default) or the fused schedule, one CUDA graph per token
+// (join.hpp; the same bytes, checked by nano-join-t2 --schedule fused). --l2-preload: the fused schedule's L2
+// pre-load (plan item 15; off until timed).
 //
 // The process holds nano-model.lock and gpu.lock (taken as a pair, locks.hpp) from start to QUIT: a running server
 // owns the model and both cards.
@@ -116,8 +120,8 @@ int main(int argc, char** argv) {
     std::string model_path, key;
     int ctx = 0, device = 0;
     double cache_gib = 16.0, wait = 60.0;
-    bool serve_mode = false;
-    int model_fd = -1, gpu_fd = -1;
+    bool serve_mode = false, l2_preload = false;
+    int model_fd = -1, gpu_fd = -1, schedule = join::kControl;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string { if (i + 1 >= argc) usage("missing value after " + a); return argv[++i]; };
@@ -130,6 +134,13 @@ int main(int argc, char** argv) {
         else if (a == "--lock-wait-minutes") wait = std::stod(next());
         else if (a == "--model-lock-fd") model_fd = std::stoi(next());
         else if (a == "--lock-fd") gpu_fd = std::stoi(next());
+        else if (a == "--l2-preload") l2_preload = true;
+        else if (a == "--schedule") {
+            const std::string v = next();
+            if (v == "control") schedule = join::kControl;
+            else if (v == "fused") schedule = join::kFused;
+            else usage("--schedule is control or fused");
+        }
         else usage("unknown argument " + a);
     }
     if (!serve_mode) usage("only --serve is supported");
@@ -150,6 +161,9 @@ int main(int argc, char** argv) {
         opt.device = device;
         opt.capacity = ctx;
         opt.expert_cache_bytes = cache;
+        opt.schedule = schedule;
+        opt.l2_preload = l2_preload;
+        if (l2_preload && schedule != join::kFused) usage("--l2-preload needs --schedule fused");
         std::fprintf(stderr, "strata-nano: uploading the trunk\n");
         auto fetch = join::pread_fetch(m);
         join::Session session(m, fetch, opt);

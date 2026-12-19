@@ -241,6 +241,20 @@ __global__ void __launch_bounds__(256) k_down(Bank bank, const uint16_t* __restr
     if (lane == 0) out[(size_t) p * kIn + r] = acc;
 }
 
+// one output of the combination: rank 0's weighted result, then the nine others added in rank order
+__device__ __forceinline__ float combine_vals(const float* v, const float* w) {
+    float acc = __fmul_rn(v[0], w[0]);
+#pragma unroll
+    for (int k = 1; k < kUsed; ++k) acc = __fadd_rn(acc, __fmul_rn(v[k], w[k]));
+    return acc;
+}
+__device__ __forceinline__ float combine_one(const float* const* src, const float* w, int i) {
+    float v[kUsed];
+#pragma unroll
+    for (int k = 0; k < kUsed; ++k) v[k] = src[k][i];
+    return combine_vals(v, w);
+}
+
 // grid rows, 256 threads: out[row][i] = ((y0 w0 + y1 w1) + y2 w2) + ..., y_k from the buffer of the device that
 // computed pair (row, k): this card (card0), the other card (card1) or the host (host experts and half-residents).
 // weights: rows x 10. All result buffers are rows x 10 x 768.
@@ -258,12 +272,7 @@ __global__ void k_combine(const uint16_t* __restrict__ home, const int32_t* __re
         w[threadIdx.x] = weights[p];
     }
     __syncthreads();
-    for (int i = threadIdx.x; i < kIn; i += blockDim.x) {
-        float acc = __fmul_rn(src[0][i], w[0]);
-#pragma unroll
-        for (int k = 1; k < kUsed; ++k) acc = __fadd_rn(acc, __fmul_rn(src[k][i], w[k]));
-        out[(size_t) row * kIn + i] = acc;
-    }
+    for (int i = threadIdx.x; i < kIn; i += blockDim.x) out[(size_t) row * kIn + i] = combine_one(src, w, i);
 }
 
 // ---------------------------------------------------------------- router
@@ -311,6 +320,26 @@ __device__ __forceinline__ void router_select_row(int row, const float* probs, c
     }
 }
 
+// Expert e's router logit by one warp (x: the 3,072 F32 inputs, in shared memory), then its probability and score
+// (the logit too if `logits`); row pointers.
+__device__ __forceinline__ void router_expert(const float* __restrict__ W, const float* __restrict__ bias, const float* xs,
+                                              int e, int lane, float* logits, float* probs, float* sel) {
+    const float* w = W + (size_t) e * kRouterWidth;
+    float s = 0.f;
+    for (int t = 0; t < kRouterWidth; t += 32) s = __fmaf_rn(__ldg(w + t + lane), xs[t + lane], s);
+    s = __fadd_rn(s, __shfl_down_sync(kFull, s, 16));
+    s = __fadd_rn(s, __shfl_down_sync(kFull, s, 8));
+    s = __fadd_rn(s, __shfl_down_sync(kFull, s, 4));
+    s = __fadd_rn(s, __shfl_down_sync(kFull, s, 1));
+    s = __fadd_rn(s, __shfl_down_sync(kFull, s, 2));
+    if (lane == 0) {
+        if (logits) logits[e] = s;
+        const float pr = fn_cuda::sigmoid(s);
+        probs[e] = pr;
+        sel[e] = __fadd_rn(pr, bias[e]);
+    }
+}
+
 // One kernel for the whole router. grid (64, rows), 256 threads: warp w of CTA g computes expert 8g + w. Lane L holds
 // the partial sum of positions 32t + L (L = 8j + l: the vector code's accumulator j, lane l), then the reduction of
 // GGML_F32x8_REDUCE: lanes L += L+16 (x0+=x2, x1+=x3), L += L+8 (x0+=x1), l += l+4 (the 128-bit halves), then
@@ -329,21 +358,8 @@ __global__ void __launch_bounds__(256) k_router(const float* __restrict__ W, con
     __syncthreads();
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int e = blockIdx.x * 8 + warp;
-    const float* w = W + (size_t) e * kRouterWidth;
-    float s = 0.f;
-    for (int t = 0; t < kRouterWidth; t += 32) s = __fmaf_rn(__ldg(w + t + lane), xs[t + lane], s);
-    s = __fadd_rn(s, __shfl_down_sync(kFull, s, 16));
-    s = __fadd_rn(s, __shfl_down_sync(kFull, s, 8));
-    s = __fadd_rn(s, __shfl_down_sync(kFull, s, 4));
-    s = __fadd_rn(s, __shfl_down_sync(kFull, s, 1));
-    s = __fadd_rn(s, __shfl_down_sync(kFull, s, 2));
-    if (lane == 0) {
-        const size_t o = (size_t) row * kExperts + e;
-        if (logits) logits[o] = s;
-        const float pr = fn_cuda::sigmoid(s);
-        probs[o] = pr;
-        sel[o] = __fadd_rn(pr, bias[e]);
-    }
+    router_expert(W, bias, xs, e, lane, logits ? logits + (size_t) row * kExperts : nullptr,
+                  probs + (size_t) row * kExperts, sel + (size_t) row * kExperts);
     __threadfence();
     __syncthreads();
     if (threadIdx.x == 0) {

@@ -1,5 +1,6 @@
-// The joined Nano token, unfused control path (join.hpp). Host scheduler; the kernels are the trunk's
-// (trunk_card.cu), the attention mixer's (attn.cu) and join_dev.cu's.
+// The joined Nano token (join.hpp): the unfused control path and the fused schedule (one graph per token). Host
+// scheduler and coordinator; the kernels are the trunk's (trunk_card.cu), the attention mixer's (attn.cu) and
+// join_dev.cu's.
 #include "join.hpp"
 
 #include "attn.hpp"
@@ -11,13 +12,17 @@
 #include "router.hpp"
 #include "trunk_card.hpp"
 
+#include <cuda_runtime_api.h>
 #include <fcntl.h>
+#include <immintrin.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <tuple>
 #include <array>
+#include <atomic>
+#include <thread>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -213,13 +218,59 @@ struct Session::Impl {
     unsigned long long launches = 0;
     uint64_t ties = 0;
 
+    // ---------------------------------------------------------------------------------------- fused schedule
+    int schedule = kControl;
+    cudaStream_t stream = nullptr;   // blocking: ordered after every legacy-stream upload (reset, load, restore)
+    std::vector<void*> pinned;       // cudaHostAlloc'ed (mapped) host memory of this session
+    dev::HostIn *in_h = nullptr, *in_d = nullptr;
+    dev::RoutePacket *route_h = nullptr, *route_d = nullptr;
+    dev::ResultPacket *res_h = nullptr, *res_d = nullptr;
+    dev::Status *status_h = nullptr, *status_d = nullptr;
+    float* logits_h = nullptr;       // pinned (not mapped): the graph's copy node writes it
+    dev::Desc* desc = nullptr;
+    unsigned *bar = nullptr, *rdone = nullptr;
+    float *rprobs = nullptr, *rsel = nullptr, *rweights = nullptr;
+    int32_t *rpicks = nullptr, *rtie = nullptr;
+    uint8_t* rcodes = nullptr;
+    std::vector<float*> S;           // 41 stream buffers: S[b] is block b's input, S[b + 1] its output
+    std::vector<float*> xm_r, lat_r, ms_r;   // per routed ordinal: x_moe, latent, the experts' sum
+    std::vector<float*> xatt_a;      // per attention block: its normalised read
+    std::vector<attn::DevScratch> scr_a;     // per attention block: its own scratch (kqv_out stays readable)
+    struct Graph {
+        cudaGraph_t g = nullptr;
+        cudaGraphExec_t x = nullptr;
+        std::vector<cudaGraphNode_t> index_nodes;
+        std::vector<cudaKernelNodeParams> index_params;
+        unsigned index_grid = 0;
+        Session::StepInfo info;
+    };
+    Graph graphs[2][2];              // [indexed][with logits]
+    uint32_t gen = 0;
+    int route_ctas = 0;
+    bool broken = false;
+    std::vector<std::array<int32_t, xp::kUsed>> picks_r;
+    std::vector<std::array<float, xp::kUsed>> weights_r;
+    std::vector<int> tie_r;
+    std::vector<float> out_r;        // 28 x 10 x 768
+    Session::StepInfo info;          // of the last step
+    int fault = 0, fault_r = -1, fault_ms = 0;
+
+    void destroy_graphs() {
+        for (auto& f : graphs)
+            for (Graph& g : f) {
+                if (g.x) cudaGraphExecDestroy(g.x);
+                if (g.g) cudaGraphDestroy(g.g);
+                g = Graph{};
+            }
+    }
+
     Impl(const Model& model, const Options& o)
         : m(model), opt(o), card(o.device, o.trunk, 1), cache(model, o.expert_cache_bytes),
           cpu(o.expert_workers, true), xopt(expert_options(o)),
           placement(xp::Placement::all_host(int(model.routed_blocks().size()))),
           tier(int(model.routed_blocks().size())), out_h(size_t(xp::kUsed) * xp::kIn),
           probs_h(xp::kExperts), sel_h(xp::kExperts), codes_h(xp::kInBlocks) {
-        own.reserve(128);   // push_back after an allocation never throws
+        own.reserve(512);   // push_back after an allocation never throws (about 330 with the fused buffers)
         rec.reserve(Dims::blocks);
         aw.reserve(Dims::blocks);
         hist.reserve(Dims::blocks);
@@ -231,12 +282,34 @@ struct Session::Impl {
     // Everything this session took on the card, also after a constructor that failed half way.
     ~Impl() {
         try { card.sync(); } catch (...) {}
+        destroy_graphs();
+        if (stream) cudaStreamDestroy(stream);
+        for (void* p : pinned) cudaFreeHost(p);
         for (auto& b : blocks) card.release(b);
         for (auto& r : rec) card.release(r);
         for (void* p : own) card.free(p);
     }
     Impl(const Impl&) = delete;
     Impl& operator=(const Impl&) = delete;
+    void fused_init(const Options& o);
+    // after a failed step: the route kernel's barrier and ticket words back to zero (reset, load and restore call
+    // it first; each marks the session usable only when its own copies have all succeeded)
+    void clear_sync_words() {
+        broken = true;
+        if (stream) cuda_ok_(cudaStreamSynchronize(stream), "stream");
+        if (bar) cuda_ok_(cudaMemset(bar, 0, 2 * sizeof(unsigned)), "cudaMemset");
+        if (rdone) cuda_ok_(cudaMemset(rdone, 0, sizeof(unsigned)), "cudaMemset");
+        card.sync();
+    }
+    int fault_hit = 0;   // the injected fault was reached in the last step
+    bool fused_ready = false, fused_failed = false;
+    static void cuda_ok_(cudaError_t e, const char* what) {
+        if (e != cudaSuccess) throw std::runtime_error(std::string("join: ") + what + ": " + cudaGetErrorString(e));
+    }
+    void capture(Graph& G, bool indexed, bool with_logits, int p);
+    void count_and_instantiate(Graph& G, bool indexed, int p);
+    void step_fused(int token, float* logits, const Probe& probe);
+    void coordinate(int nr);
 
     // what a checkpoint is valid for: the model file's tensor table, and every option that could change arithmetic
     // the file (device, inode, size, modification time), 16 samples of 64 KiB of its content, and its tensor table
@@ -263,6 +336,7 @@ struct Session::Impl {
         return h;
     }
     static uint64_t arithmetic_of(const Options& o) {
+        // (the schedule is not part of it: both give the same bytes, which T2 checks, and the executable is bound)
         const std::string a = std::string("join-control-1 ") + (o.expert_blocksum ? "blocksum_rmskip" : "plain_avx2") +
                               " all_host lower_index_ties=0 form=" + std::to_string(o.trunk.form) +
                               " unroll=" + std::to_string(o.trunk.unroll) + " zero_skip=" + std::to_string(o.trunk.zero_skip) +
@@ -400,7 +474,421 @@ Session::Session(const Model& m, const Fetch& fetch, const Options& o) : impl_(n
     s.card.put(s.home, home0.data(), home0.size() * 2);
     const unsigned zero = 0;
     s.card.put(s.done, &zero, sizeof zero);
+    set_schedule(o.schedule);   // the fused schedule's buffers only when it is chosen
     reset();
+}
+
+namespace {
+void cuda_ok(cudaError_t e, const char* what) {
+    if (e != cudaSuccess) throw std::runtime_error(std::string("join: ") + what + ": " + cudaGetErrorString(e));
+}
+}  // namespace
+
+// The fused schedule's buffers: per-block streams and per-block intermediate buffers (no buffer is shared by two
+// blocks of one token, so every block's results stay readable after the graph), the mapped packets, the stream.
+void Session::Impl::fused_init(const Options& o) {
+    if (fused_ready) return;
+    if (fused_failed) throw std::runtime_error("join: the fused schedule's buffers failed earlier in this session");
+    fused_failed = true;   // until the last allocation below succeeded (a partial set is never used)
+    cuda_ok(cudaSetDevice(o.device), "cudaSetDevice");
+    cuda_ok(cudaStreamCreate(&stream), "stream");
+    auto host = [&](size_t bytes, bool mapped) -> void* {
+        void* p = nullptr;
+        cuda_ok(cudaHostAlloc(&p, bytes, mapped ? cudaHostAllocMapped : cudaHostAllocDefault), "cudaHostAlloc");
+        pinned.push_back(p);
+        std::memset(p, 0, bytes);
+        return p;
+    };
+    auto devp = [](void* h) {
+        void* d = nullptr;
+        cuda_ok(cudaHostGetDevicePointer(&d, h, 0), "cudaHostGetDevicePointer");
+        return d;
+    };
+    const int nr = int(m.routed_blocks().size());
+    in_h = static_cast<dev::HostIn*>(host(sizeof(dev::HostIn), true));
+    in_d = static_cast<dev::HostIn*>(devp(in_h));
+    route_h = static_cast<dev::RoutePacket*>(host(sizeof(dev::RoutePacket) * size_t(nr), true));
+    route_d = static_cast<dev::RoutePacket*>(devp(route_h));
+    res_h = static_cast<dev::ResultPacket*>(host(sizeof(dev::ResultPacket) * size_t(nr), true));
+    res_d = static_cast<dev::ResultPacket*>(devp(res_h));
+    status_h = static_cast<dev::Status*>(host(sizeof(dev::Status), true));
+    status_d = static_cast<dev::Status*>(devp(status_h));
+    logits_h = static_cast<float*>(host(size_t(Dims::vocab) * 4, false));
+    desc = buf<dev::Desc>(1);
+    bar = buf<unsigned>(2);
+    rdone = buf<unsigned>(1);
+    cuda_ok(cudaMemset(bar, 0, 2 * sizeof(unsigned)), "cudaMemset");
+    cuda_ok(cudaMemset(rdone, 0, sizeof(unsigned)), "cudaMemset");
+    rprobs = buf<float>(xp::kExperts);
+    rsel = buf<float>(xp::kExperts);
+    rweights = buf<float>(xp::kUsed);
+    rpicks = buf<int32_t>(xp::kUsed);
+    rtie = buf<int32_t>(1);
+    rcodes = buf<uint8_t>(xp::kInCodeBytes);
+    for (int b = 0; b <= Dims::blocks; ++b) S.push_back(buf<float>(kS));
+    for (int r = 0; r < nr; ++r) {
+        xm_r.push_back(buf<float>(kW));
+        lat_r.push_back(buf<float>(xp::kIn));
+        ms_r.push_back(buf<float>(xp::kIn));
+    }
+    const size_t sb = attn::scratch_bytes(1, o.capacity);
+    for (size_t a = 0; a < aw.size(); ++a) {
+        xatt_a.push_back(buf<float>(kW));
+        void* raw = card.alloc(sb + 256);
+        own.push_back(raw);
+        void* base = reinterpret_cast<void*>((reinterpret_cast<uintptr_t>(raw) + 255) & ~uintptr_t(255));
+        scr_a.push_back(attn::scratch_layout(base, 1, o.capacity));
+        attn::scratch_clear(scr_a.back(), nullptr);
+    }
+    picks_r.resize(size_t(nr));
+    weights_r.resize(size_t(nr));
+    tie_r.resize(size_t(nr));
+    out_r.resize(size_t(nr) * xp::kUsed * xp::kIn);
+    card.sync();
+    fused_failed = false;
+    fused_ready = true;
+}
+
+// Captures the fused token for the family (indexed: the rows see more than 2,048 positions) and the logits choice.
+// p: a position of the family (the index kernels' first grid). The ledger counts the kernels each block enqueues;
+// the graph's own kernel nodes are counted after the capture and must equal the ledger's sum.
+void Session::Impl::capture(Graph& G, bool indexed, bool with_logits, int p) {
+    if (opt.trunk.form != 0) throw std::runtime_error("join: the fused schedule runs the trunk's form 0 only");
+    if (!route_ctas) route_ctas = dev::route_grid(opt.trunk.unroll, opt.trunk.grid_per_sm * card.sms());
+    if (G.x) cudaGraphExecDestroy(G.x);
+    if (G.g) cudaGraphDestroy(G.g);
+    G = Graph{};
+    Session::StepInfo& I = G.info;
+    I.schedule = kFused;
+    I.per_block.assign(Dims::blocks, 0);
+    const auto& blks = m.blocks();
+    auto routed = [&](int b) { return b >= 0 && b < Dims::blocks && routed_of[size_t(b)] >= 0; };
+    auto attention = [&](int b) { return b >= 0 && b < Dims::blocks && blks[size_t(b)].mixer == Mixer::Attention; };
+    // the geometry this schedule is written for: a routed block's route comes from its predecessor's boundary (a
+    // routed predecessor) or from a seed after it (any other predecessor), and so does an attention block's read
+    for (int b = 0; b < Dims::blocks; ++b)
+        if ((routed(b) || attention(b)) && b == 0) throw std::runtime_error("join: block 0 routed or attention");
+    card.reset_launches();
+    cuda_ok(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "begin capture");
+    card.set_stream(stream);
+    try {
+        dev::embed_live(in_d, S[0], desc, stream);
+        I.entry = 1;
+        for (const Block& blk : blks) {
+            const int b = blk.index;
+            const DevBlock& db = blocks[size_t(b)];
+            const int r = routed_of[size_t(b)];
+            const unsigned long long before = card.launches();
+            int own_k = 0;
+            float* s_in = S[size_t(b)];
+            float* s_out = S[size_t(b) + 1];
+            float* dst = blk.ffn == Ffn::None ? s_out : s_mid;
+            if (blk.mixer == Mixer::Recurrent) {
+                const RecState& st = rec[size_t(rec_of[size_t(b)])];
+                card.proj(db, s_in, proj, 1, nullptr);
+                card.recurrent(db, const_cast<RecState&>(st), proj, y, 1, nullptr);
+                card.out_write(db, y, s_in, dst, 1, nullptr);
+            } else {
+                const int a = att_of[size_t(b)];
+                attn::Live lv;
+                lv.pos = &desc->pos;
+                lv.write = attn::StreamWrite{s_in, db.attn_mix, db.attn_write, dst};
+                const char* err = nullptr;
+                if (!attn::forward_live(aw[size_t(a)], hist[size_t(a)], scr_a[size_t(a)], xatt_a[size_t(a)], nullptr, p, 1,
+                                        aopt, lv, stream, &err))
+                    throw std::runtime_error(std::string("join: ") + (err ? err : "attention launch failed"));
+                own_k += indexed ? 5 : 4;
+            }
+            if (blk.ffn == Ffn::Dense) {
+                card.ffn_up(db, s_mid, 1, nullptr);
+                card.ffn_down(db, s_mid, s_out, nullptr, 1, nullptr);
+            } else if (blk.ffn == Ffn::Routed) {
+                card.ffn_up(db, s_mid, 1, nullptr);
+                card.ffn_down(db, s_mid, nullptr, d, 1, nullptr);
+            }
+            // the kernel that ends the block: a boundary (routed), or a seed for a following routed or attention
+            // block; a boundary looks ahead only into a routed successor
+            const int nb = b + 1;
+            const bool look = routed(nb) || attention(nb);
+            if (blk.ffn == Ffn::Routed || look) {
+                dev::RouteArgs ra;
+                ra.block = b;
+                ra.res = res_d;
+                ra.route = route_d;
+                ra.in = in_d;
+                ra.status = status_d;
+                ra.desc = desc;
+                ra.bar = bar;
+                ra.done = rdone;
+                ra.norm_redo = card.norm_counter();
+                ra.force_seq_norm = opt.trunk.force_seq_norm;
+                ra.timeout_ns = (long long) (opt.wait_seconds * 1e9);
+                ra.probs = rprobs;
+                ra.sel = rsel;
+                ra.picks = rpicks;
+                ra.weights = rweights;
+                ra.tie = rtie;
+                ra.codes = rcodes;
+                if (blk.ffn == Ffn::Routed) {
+                    if (opt.l2_preload) {
+                        ra.preload[0] = db.latent_up;
+                        ra.preload_bytes[0] = uint64_t(kW) * xp::kIn * 2;
+                        if (routed(nb)) {
+                            const int rn = routed_of[size_t(nb)];
+                            ra.preload[1] = router_w[size_t(rn)];
+                            ra.preload_bytes[1] = uint64_t(kW) * xp::kExperts * 4;
+                            ra.preload[2] = blocks[size_t(nb)].latent_down;
+                            ra.preload_bytes[2] = uint64_t(kW) * xp::kIn * 2;
+                        }
+                    }
+                    ra.r_this = r;
+                    ra.moe_sum = ms_r[size_t(r)];
+                    ra.latent_up = db.latent_up;
+                    ra.routed_norm = db.routed_norm;
+                    ra.d = d;
+                    ra.s_mid = s_mid;
+                    ra.ffn_mix = db.ffn_mix;
+                    ra.ffn_write = db.ffn_write;
+                    ra.s_out = s_out;
+                }
+                if (look) {
+                    ra.e_streams = s_out;
+                    if (routed(nb)) {
+                        const int rn = routed_of[size_t(nb)];
+                        const DevBlock& dn = blocks[size_t(nb)];
+                        ra.r_next = rn;
+                        ra.moe_read = dn.moe_read;
+                        ra.pre_exp_norm = dn.pre_exp_norm;
+                        ra.latent_down = dn.latent_down;
+                        ra.router_w = router_w[size_t(rn)];
+                        ra.router_b = router_b[size_t(rn)];
+                        ra.x_moe = xm_r[size_t(rn)];
+                        ra.latent = lat_r[size_t(rn)];
+                    }
+                    if (attention(nb)) {
+                        const DevBlock& dn = blocks[size_t(nb)];
+                        ra.att_read = dn.attn_read;
+                        ra.att_norm = dn.attn_norm;
+                        ra.x_att = xatt_a[size_t(att_of[size_t(nb)])];
+                    }
+                }
+                const char* err = nullptr;
+                if (!dev::route(ra, opt.trunk.unroll, route_ctas, stream, &err))
+                    throw std::runtime_error(std::string("join: the fused route kernel was refused (cooperative launch in a "
+                                                         "graph): ") + (err ? err : "?"));
+                ++own_k;
+            }
+            I.per_block[size_t(b)] = int(card.launches() - before) + own_k;
+        }
+        if (with_logits) {
+            card.output_from_streams(head_read, out_norm, S[Dims::blocks], w_out, Dims::vocab, logits, Dims::vocab, 1, nullptr);
+            I.output = 1;
+            cuda_ok(cudaMemcpyAsync(logits_h, logits, size_t(Dims::vocab) * 4, cudaMemcpyDeviceToHost, stream), "logits copy");
+        }
+    } catch (...) {
+        cudaGraph_t g = nullptr;
+        cudaStreamEndCapture(stream, &g);
+        if (g) cudaGraphDestroy(g);
+        (void) cudaGetLastError();
+        card.set_stream(nullptr);
+        throw;
+    }
+    card.set_stream(nullptr);
+    cuda_ok(cudaStreamEndCapture(stream, &G.g), "end capture");
+    try {
+        count_and_instantiate(G, indexed, p);
+    } catch (...) {   // no half-made graph stays (a retry captures afresh)
+        if (G.x) cudaGraphExecDestroy(G.x);
+        if (G.g) cudaGraphDestroy(G.g);
+        G = Graph{};
+        throw;
+    }
+}
+
+void Session::Impl::count_and_instantiate(Graph& G, bool indexed, int p) {
+    Session::StepInfo& I = G.info;
+    // the graph's own nodes
+    size_t n = 0;
+    cuda_ok(cudaGraphGetNodes(G.g, nullptr, &n), "graph nodes");
+    std::vector<cudaGraphNode_t> nodes(n);
+    cuda_ok(cudaGraphGetNodes(G.g, nodes.data(), &n), "graph nodes");
+    for (cudaGraphNode_t nd : nodes) {
+        cudaGraphNodeType t;
+        cuda_ok(cudaGraphNodeGetType(nd, &t), "node type");
+        if (t == cudaGraphNodeTypeKernel) {
+            ++I.kernel_nodes;
+            cudaKernelNodeParams kp{};
+            cuda_ok(cudaGraphKernelNodeGetParams(nd, &kp), "kernel node");
+            if (kp.func == attn::index_kernel()) {
+                G.index_nodes.push_back(nd);
+                G.index_params.push_back(kp);
+            }
+        } else if (t == cudaGraphNodeTypeMemcpy) ++I.memcpy_nodes;
+        else if (t == cudaGraphNodeTypeMemset) ++I.memset_nodes;
+        else ++I.other_nodes;
+    }
+    unsigned long long sum = I.entry + I.output;
+    for (int b = 0; b < Dims::blocks; ++b) {
+        sum += unsigned(I.per_block[size_t(b)]);
+        if (I.per_block[size_t(b)] > I.per_block_max) { I.per_block_max = I.per_block[size_t(b)]; I.per_block_argmax = b; }
+    }
+    if (sum != I.kernel_nodes)
+        throw std::runtime_error("join: the graph has " + std::to_string(I.kernel_nodes) + " kernel nodes, the ledger " +
+                                 std::to_string(sum));
+    if (G.index_nodes.size() != (indexed ? aw.size() : 0)) throw std::runtime_error("join: index kernel nodes miscounted");
+    cuda_ok(cudaGraphInstantiate(&G.x, G.g, 0), "graph instantiate");
+    G.index_grid = indexed ? attn::index_grid(p + 1) : 0;
+}
+
+// The host coordinator of one fused token: each routed block's route as soon as the card publishes it (stamp = this
+// token's generation), a flagged selection replayed, the ten experts on the host, their results published (stamp
+// last). Bounded waits; the card's sticky status and the stream's own errors end the wait at once.
+void Session::Impl::coordinate(int nr) {
+    using clock = std::chrono::steady_clock;
+    const auto bound = std::chrono::duration<double>(opt.wait_seconds);
+    for (int r = 0; r < nr; ++r) {
+        const dev::RoutePacket& rp = route_h[r];
+        const auto t0 = clock::now();
+        for (unsigned spin = 0;; ++spin) {
+            if (rp.stamp == gen) break;
+            _mm_pause();
+            if ((spin & 1023) == 1023) {
+                if (status_h->error) throw std::runtime_error("join: the card's wait failed (status " + std::to_string(status_h->error) +
+                                                              ", block " + std::to_string(status_h->block) + ")");
+                const cudaError_t q = cudaStreamQuery(stream);
+                if (q == cudaSuccess) throw std::runtime_error("join: the graph ended without the route of routed block " + std::to_string(r));
+                if (q != cudaErrorNotReady) throw std::runtime_error(std::string("join: graph: ") + cudaGetErrorString(q));
+                if (clock::now() - t0 > bound) throw std::runtime_error("join: no route of routed block " + std::to_string(r) + " in time");
+            }
+        }
+        std::atomic_thread_fence(std::memory_order_acquire);
+        auto& pk = picks_r[size_t(r)];
+        auto& wt = weights_r[size_t(r)];
+        std::memcpy(pk.data(), const_cast<const int32_t*>(rp.picks), sizeof pk);
+        std::memcpy(wt.data(), const_cast<const float*>(rp.weights), sizeof wt);
+        std::memcpy(codes_h.data(), const_cast<const uint8_t*>(rp.codes), xp::kInCodeBytes);
+        int32_t tie = rp.tie;
+        tie_r[size_t(r)] = tie;
+        if (tie) {
+            std::memcpy(probs_h.data(), const_cast<const float*>(rp.probs), xp::kExperts * 4);
+            std::memcpy(sel_h.data(), const_cast<const float*>(rp.sel), xp::kExperts * 4);
+            router::replay_ties(1, probs_h.data(), sel_h.data(), pk.data(), wt.data(), &tie);
+            ++ties;
+        }
+        dev::ResultPacket& out = res_h[r];
+        float* res = out_r.data() + size_t(r) * xp::kUsed * xp::kIn;
+        int32_t err = 0;
+        if (fault != kNoFault && fault_r == r) fault_hit = fault;
+        if (fault == kHostError && fault_r == r) err = 1;
+        else {
+            const xp::Work work = xp::assign(placement, r, pk.data(), 1);
+            cache.need(r, pk.data(), xp::kUsed, tier);
+            cpu.run(work, tier, r, 1, codes_h.data(), nullptr, res, nullptr, xopt);
+            cache.forget_tier(r, pk.data(), xp::kUsed, tier);
+        }
+        std::memcpy(out.picks, pk.data(), sizeof pk);
+        std::memcpy(out.weights, wt.data(), sizeof wt);
+        std::memcpy(out.out, res, size_t(xp::kUsed) * xp::kIn * 4);
+        out.error = err;
+        if (fault == kMissing && fault_r == r) continue;   // the injected fault: this result never comes
+        if (fault == kLate && fault_r == r) std::this_thread::sleep_for(std::chrono::milliseconds(fault_ms));
+        std::atomic_thread_fence(std::memory_order_release);
+        out.stamp = gen;
+        if (err) throw std::runtime_error("join: injected host error at routed block " + std::to_string(r));
+    }
+}
+
+void Session::Impl::step_fused(int token, float* logits_out, const Probe& probe) {
+    const int p = pos;
+    const bool indexed = p + 1 > Dims::idx_top_k;
+    Graph& G = graphs[indexed ? 1 : 0][logits_out ? 1 : 0];
+    if (!G.x) capture(G, indexed, logits_out != nullptr, p);
+    if (indexed && G.index_grid != attn::index_grid(p + 1)) {   // the index kernels' grid follows the history length
+        const unsigned want = attn::index_grid(p + 1);
+        for (size_t k = 0; k < G.index_nodes.size(); ++k) {
+            cudaKernelNodeParams kp = G.index_params[k];
+            kp.gridDim.x = want;
+            const cudaError_t e = cudaGraphExecKernelNodeSetParams(G.x, G.index_nodes[k], &kp);
+            if (e != cudaSuccess) {   // a partly updated graph is never replayed: captured again next time
+                cudaGraphExecDestroy(G.x);
+                cudaGraphDestroy(G.g);
+                G = Graph{};
+                cuda_ok(e, "index grid update");
+            }
+        }
+        G.index_grid = want;
+    }
+    // the token's input: embedding row, position, generation (mapped; the graph's first kernel reads them)
+    const Tensor& e = m.embedding();
+    if (!m.file().pread_at(e.offset + uint64_t(token) * kW * 2, in_h->emb, size_t(kW) * 2))
+        throw std::runtime_error("join: short read of the embedding row");
+    ++gen;
+    if (gen == 0) ++gen;   // 0 is the packets' initial stamp
+    in_h->pos = p;
+    in_h->gen = gen;
+    in_h->token = token;
+    in_h->abort = 0;
+    fault_hit = 0;
+    status_h->error = 0;
+    status_h->block = -1;
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    const int nr = int(m.routed_blocks().size());
+    info = G.info;   // (allocates: before the launch, so nothing between launch and drain can throw but the wait)
+    info.graph_launches = 1;
+    broken = true;   // until the step completes and the position advanced
+    cuda_ok(cudaGraphLaunch(G.x, stream), "graph launch");
+    try {
+        coordinate(nr);
+    } catch (...) {
+        in_h->abort = 1;   // every wait of the running graph returns; nothing more is published
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        cudaStreamSynchronize(stream);
+        fault = kNoFault;
+        throw;
+    }
+    fault = kNoFault;
+    cuda_ok(cudaStreamSynchronize(stream), "graph");
+    if (status_h->error)
+        throw std::runtime_error("join: the card's wait failed (status " + std::to_string(status_h->error) + ", block " +
+                                 std::to_string(status_h->block) + ")");
+    launches = info.kernel_nodes;
+    if (logits_out) std::memcpy(logits_out, logits_h, size_t(Dims::vocab) * 4);
+    pos = p + 1;
+    broken = false;
+    if (probe) {   // after the commit: the probe reads this token's per-block buffers (a probe error is the caller's)
+        for (const Block& blk : m.blocks()) {
+            const int b = blk.index;
+            const int r = routed_of[size_t(b)];
+            BlockView v;
+            v.block = b;
+            v.routed = r;
+            v.position = p;
+            v.streams = S[size_t(b) + 1];
+            if (blk.mixer == Mixer::Recurrent) {
+                const RecState& st = rec[size_t(rec_of[size_t(b)])];
+                v.conv = st.conv;
+                v.state = st.state;
+            } else {
+                const int a = att_of[size_t(b)];
+                v.x_att = xatt_a[size_t(a)];
+                v.hist_k = hist[size_t(a)].k;
+                v.hist_v = hist[size_t(a)].v;
+                v.hist_ik = hist[size_t(a)].ik;
+                v.hist_capacity = hist[size_t(a)].capacity;
+                v.att = scr_a[size_t(a)].att;
+            }
+            if (r >= 0) {
+                v.x_moe = xm_r[size_t(r)];
+                v.latent = lat_r[size_t(r)];
+                v.moe_sum = ms_r[size_t(r)];
+                v.picks = picks_r[size_t(r)].data();
+                v.weights = weights_r[size_t(r)].data();
+                v.tie = tie_r[size_t(r)];
+                v.expert_out = out_r.data() + size_t(r) * xp::kUsed * xp::kIn;
+            }
+            probe(v);
+        }
+    }
 }
 
 Session::~Session() = default;
@@ -408,12 +896,26 @@ Session::~Session() = default;
 int Session::position() const { return impl_->pos; }
 int Session::capacity() const { return impl_->opt.capacity; }
 unsigned long long Session::launches() const { return impl_->launches; }
+void Session::set_schedule(int schedule) {
+    if (schedule != kControl && schedule != kFused) throw std::invalid_argument("join: schedule must be control or fused");
+    if (schedule == kFused) impl_->fused_init(impl_->opt);   // its own buffers (about 25 MiB of card memory at 262,144)
+    impl_->schedule = schedule;
+}
+Session::StepInfo Session::step_info() const { return impl_->info; }
+int Session::fault_reached() const { return impl_->fault_hit; }
+void Session::inject(int fault, int routed, int late_ms) {
+    if (fault < kNoFault || fault > kHostError || late_ms < 0) throw std::invalid_argument("join: fault");
+    impl_->fault = fault;
+    impl_->fault_r = routed;
+    impl_->fault_ms = late_ms;
+}
 int64_t Session::untouched() { return impl_->cache.untouched(); }
 void Session::get(void* host, const void* dev, uint64_t bytes) { impl_->card.sync(); impl_->card.get(host, dev, bytes); }
 
 void Session::reset() {
     Impl& s = *impl_;
     s.card.sync();
+    s.clear_sync_words();
     const std::vector<uint8_t> z(std::max<uint64_t>(24ull * 64 * 128 * 4, uint64_t(s.opt.capacity) * Dims::att_head * 2), 0);
     for (auto& r : s.rec) {
         s.card.put(r.conv, z.data(), 16896ull * 3 * 4);
@@ -424,7 +926,9 @@ void Session::reset() {
         s.card.put(h.v, z.data(), uint64_t(h.capacity) * Dims::att_head * 2);
         s.card.put(h.ik, z.data(), uint64_t(h.capacity) * Dims::idx_head * 2);
     }
+    s.card.sync();
     s.pos = 0;
+    s.broken = false;
 }
 
 void Session::step(int token, float* logits, const Probe& probe) {
@@ -433,6 +937,12 @@ void Session::step(int token, float* logits, const Probe& probe) {
     const int p = s.pos;
     if (p >= s.opt.capacity) throw std::runtime_error("join: the history is full");
     if (s.cache.untouched() < int64_t(8 * kGiB)) throw std::runtime_error("join: below the owner's 8 GiB memory floor");
+    if (s.broken) throw std::runtime_error("join: a step failed; reset(), load() or restore() first");
+    if (s.schedule == kFused) {
+        s.step_fused(token, logits, probe);
+        return;
+    }
+    s.broken = true;   // until the control step completes (a throwing probe included)
     s.card.reset_launches();
     unsigned long long own = 0;
     // token entry: the embedding row (BF16) widened and repeated into the three streams
@@ -541,7 +1051,10 @@ void Session::step(int token, float* logits, const Probe& probe) {
         s.card.sync();
     }
     s.launches = s.card.launches() + own;
+    s.info = Session::StepInfo{};
+    s.info.schedule = kControl;
     s.pos = p + 1;
+    s.broken = false;
 }
 
 Session::Stats Session::stats() {
@@ -598,6 +1111,7 @@ Session::Fetch pread_fetch(const Model& m) {
 
 std::vector<uint8_t> Session::snapshot() {
     Impl& s = *impl_;
+    if (s.broken) throw std::runtime_error("join: no snapshot of a session whose step failed");
     if (s.cache.untouched() - int64_t(32 * kRecBytes) < int64_t(8 * kGiB))
         throw std::runtime_error("memory floor: no room for a state snapshot");
     s.card.sync();
@@ -617,6 +1131,7 @@ void Session::restore(const std::vector<uint8_t>& snap, int position) {
     if (snap.size() != 32 * ((16896ull * 3 + 24ull * 64 * 128) * 4)) throw std::invalid_argument("join: not a state snapshot");
     if (position < 0 || position > s.pos) throw std::invalid_argument("join: a snapshot restores only a position already evaluated");
     s.card.sync();
+    s.clear_sync_words();
     const uint8_t* r = snap.data();
     for (auto& st : s.rec) {
         s.card.put(st.conv, r, 16896ull * 3 * 4);
@@ -624,7 +1139,9 @@ void Session::restore(const std::vector<uint8_t>& snap, int position) {
         s.card.put(st.state, r, 24ull * 64 * 128 * 4);
         r += 24ull * 64 * 128 * 4;
     }
+    s.card.sync();
     s.pos = position;   // history rows past it are cut: the next step overwrites them, nothing reads them before
+    s.broken = false;
 }
 
 // Checkpoint layout (little endian): magic, version, position, capacity (u32 each), model identity, arithmetic
@@ -642,6 +1159,7 @@ static_assert(sizeof(CkptHead) == 48, "checkpoint header layout");
 
 void Session::save(const std::string& path, const int* tokens) {
     Impl& s = *impl_;
+    if (s.broken) throw std::runtime_error("join: no checkpoint of a session whose step failed");
     s.card.sync();
     const uint64_t pos = uint64_t(s.pos);
     if (s.cache.untouched() - int64_t(payload_bytes(pos)) < int64_t(8 * kGiB))
@@ -715,6 +1233,7 @@ int Session::load(const std::string& path, const int* tokens, int count) {
     for (uint64_t i = 0; i < pos; ++i)
         if (tok[i] != tokens[i]) throw std::runtime_error("checkpoint of another token prefix (position " + std::to_string(i) + "): " + path);
     reset();
+    s.broken = true;   // until every copy below succeeded
     const uint8_t* r = pay.data();
     for (auto& st : s.rec) {
         s.card.put(st.conv, r, 16896ull * 3 * 4);
@@ -727,7 +1246,9 @@ int Session::load(const std::string& path, const int* tokens, int count) {
         if (kv) { s.card.put(a.k, r, kv); r += kv; s.card.put(a.v, r, kv); r += kv; }
         if (ik) { s.card.put(a.ik, r, ik); r += ik; }
     }
+    s.card.sync();
     s.pos = int(pos);
+    s.broken = false;
     return s.pos;
 }
 

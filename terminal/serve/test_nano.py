@@ -355,9 +355,14 @@ class Formats(unittest.TestCase):
 
     def test_json_schema_goes_into_the_settings(self):
         schema = {"type": "object", "properties": {"a": {"type": "integer"}}, "required": ["a"]}
-        out, validator, got = nano_kind.prepare_format({"type": "json_schema", "json_schema": {"name": "x", "schema": schema}}, [])
+        msgs = [{"role": "user", "content": "q"}]
+        out, validator, got = nano_kind.prepare_format({"type": "json_schema", "json_schema": {"name": "x", "schema": schema}}, msgs)
         self.assertEqual(got, schema)
-        self.assertTrue(list(validator.iter_errors({})))
+        self.assertIs(out, msgs)                                  # no instruction text added to the messages
+        self.assertTrue(list(validator.iter_errors([])))          # not one object: rejected with or without jsonschema
+        from serve import structured
+        if structured.jsonschema_modules():                        # the schema itself is checked only with jsonschema installed
+            self.assertTrue(list(validator.iter_errors({})))
 
     def test_no_format(self):
         self.assertEqual(nano_kind.prepare_format(None, ["m"]), (["m"], None, None))
