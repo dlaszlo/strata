@@ -251,6 +251,8 @@ private:
 //   const float* advance(int token, int left)               commit one generated token, logits of the next
 //   void finish(bool ok)                                    end of the request; false: the state and every checkpoint are
 //                                                           unusable (the next request starts from position 0)
+//   drafts() (optional)                                     the request's drafting counts, `.accepted` and `.offered`, for
+//                                                           DONE (a session without it reports 0 0)
 // Any of them may throw: run_request then drops the committed state first, calls finish(false) (whose own failure is
 // swallowed), and lets the error through (ERR).
 //
@@ -344,8 +346,13 @@ void run_request(Session& session, Sampler& sampler, Committed& committed, const
         try { session.finish(false); } catch (...) {}       // cleanup never replaces the first error
         throw;
     }
+    std::uint64_t accepted = 0, offered = 0;   // drafting (plan step 8): a session that drafts reports its counts
+    if constexpr (requires { session.drafts().accepted; session.drafts().offered; }) {
+        accepted = session.drafts().accepted;
+        offered = session.drafts().offered;
+    }
     out << "DONE " << generated.size() << ' ' << request.prompt.size() << ' ' << prompt_ms << ' ' << elapsed_ms(t1) << ' '
-        << finish << " 0 0 " << reused << '\n' << std::flush;
+        << finish << ' ' << accepted << ' ' << offered << ' ' << reused << '\n' << std::flush;
 }
 
 // The pipe: INFO and READY, then one request at a time. The input is read on its own thread, so a STOP that comes while a request
