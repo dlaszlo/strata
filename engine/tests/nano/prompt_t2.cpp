@@ -14,10 +14,14 @@
 // T4 (--t4): the same rows twice from the same start: first through join::Session::step one at a time, keeping at
 // every call boundary the logits and a hash of every recurrent state and history plane; then, after reset or load,
 // through the prompt path; both must be equal at every boundary. --blocksum runs the session in production
-// block-sum arithmetic (T4 only).
+// block-sum arithmetic (T4 only); the medium and long paths then compute the tiles' experts on card 0.
+//
+// T11 (--t11 N, with --t4 --blocksum and a medium or long path): before pass 2, one pass of the same calls whose N-th
+// fault point (the N-th expert read of a tile's staging) throws; that request must fail, and pass 2, from the same
+// start through the same reader, must still equal pass 1 everywhere.
 //
 //   nano-prompt-t2 --model GGUF --rows DIR (--from A | --resume) --to B --state FILE [--path P] [--batch N]
-//                  [--tile N] [--span N] [--attn-rows N] [--t4] [--blocksum] [--minutes 8] [--wait-minutes 120]
+//                  [--tile N] [--span N] [--attn-rows N] [--t4] [--blocksum] [--t11 N] [--minutes 8] [--wait-minutes 120]
 //                  [--device 0] [--cache-gib 16] [--capacity 4096] [--keep-going]
 //
 // Locks and segments as nano-join-t2: the pair (nano-model.lock, then gpu.lock) without blocking, retried; at most
@@ -203,7 +207,7 @@ uint64_t state_hash(join::Session& s) {
 
 int main(int argc, char** argv) {
     std::string model_path, dir, state;
-    int from = -1, to = -1, device = 0, capacity = 4096, batch = 64;
+    int from = -1, to = -1, device = 0, capacity = 4096, batch = 64, t11 = 0;
     double minutes = 8.0, cache_gib = 16.0, wait_minutes = 120.0;
     bool keep_going = false, resume = false, t4 = false, blocksum = false;
     prompt::Options popt;
@@ -222,6 +226,7 @@ int main(int argc, char** argv) {
         else if (a == "--capacity") capacity = std::stoi(next());
         else if (a == "--batch") batch = std::stoi(next());
         else if (a == "--path") popt.path = parse_path(next());
+        else if (a == "--t11") t11 = std::stoi(next());
         else if (a == "--tile") popt.tile = std::stoi(next());
         else if (a == "--span") popt.span = std::stoi(next());
         else if (a == "--attn-rows") popt.attn_rows = std::stoi(next());
@@ -244,6 +249,7 @@ int main(int argc, char** argv) {
     if (!std::isfinite(cache_gib) || cache_gib < 1.0 || cache_gib > 64.0) usage("--cache-gib must be in 1..64");
     if (batch < 1) usage("--batch must be positive");
     if (blocksum && !t4) usage("--blocksum is a T4 setting (the oracle's experts are plain)");
+    if (t11 < 0 || (t11 && !(t4 && blocksum))) usage("--t11 N needs --t4 --blocksum (the staging of card experts)");
     if (state.empty()) usage("needs --state");
     try {
         const std::vector<int> tokens = read_tokens(dir + "/tokens.txt");
@@ -305,6 +311,12 @@ int main(int argc, char** argv) {
             s.load(state, tokens.data(), from);
             if (s.position() != from) usage("the checkpoint is at position " + std::to_string(s.position()));
         }
+        // T11: the reader's N-th fault point throws (armed only for the injected pass)
+        bool armed = false;
+        int fault_n = 0;
+        if (t11) popt.fault = [&](const char* where) {
+            if (armed && ++fault_n == t11) throw std::runtime_error(std::string("T11 injected fault at ") + where);
+        };
         prompt::Reader reader(s, popt);
         std::vector<float> logits(Dims::vocab);
 
@@ -327,6 +339,27 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "T4: token step done for %zu calls (%.1f s)\n", calls,
                          std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
             // pass 2: the prompt path from the same start
+            if (t11) {   // a request that fails at the injected point, then the same rows again must equal pass 1
+                if (from > 0) s.load(state, tokens.data(), from);
+                else s.reset();
+                armed = true;
+                bool thrown = false;
+                int q1 = from;
+                for (size_t c = 0; c < calls && !thrown; ++c) {
+                    try {
+                        reader.read(tokens.data() + q1, ends[c] - q1, logits.data());
+                    } catch (const std::exception& e) {
+                        thrown = true;
+                        std::fprintf(stderr, "T11: the call of rows %d..%d failed as injected: %s\n", q1, ends[c] - 1, e.what());
+                    }
+                    q1 = ends[c];
+                }
+                armed = false;
+                if (!thrown) {
+                    std::printf("nano-prompt-t2 T11: fault point %d never reached\n", t11);
+                    return 2;
+                }
+            }
             if (from > 0) s.load(state, tokens.data(), from);
             else s.reset();
             uint64_t differ = 0;
