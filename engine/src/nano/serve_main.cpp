@@ -9,6 +9,17 @@
 // (join.hpp; the same bytes, checked by nano-join-t2 --schedule fused). --l2-preload: the fused schedule's L2
 // pre-load (plan item 15; off until timed).
 //
+// The experts' places (plan step 7; every option off by default, all experts then on the host):
+//   [--arith plain|blocksum] [--slots0 N] [--slots1 N --device1 D] [--lend [--lend-margin M]] [--profile FILE]
+//   [--promote0 N] [--promote1 N] [--save-profile FILE] [--device1 D [--out-rows1 N]]
+// --device1 alone (any arithmetic) splits the output step: card 1 computes the last N rows of the output matrix
+// (default 62,976, the plan's 24 %; 0: none) from card 0's normalised input (plan item 8).
+// --arith blocksum: the block-sum arithmetic, the same bytes on the host and both cards (nano-join-t3; plain is the
+// oracle's, host only). Slots: card 0's and card 1's expert arenas; --lend: also the attention history's free tail,
+// taken back before the context reaches it (M positions ahead). --profile: a recorded pick count (--save-profile
+// writes one at QUIT) fills the slots at start; --promote0/1: experts moved to card 0 or 1 per token. None of them
+// changes an output byte (nano-join-t3).
+//
 // The process holds nano-model.lock and gpu.lock (taken as a pair, locks.hpp) from start to QUIT: a running server
 // owns the model and both cards.
 //
@@ -121,7 +132,11 @@ int main(int argc, char** argv) {
     int ctx = 0, device = 0;
     double cache_gib = 16.0, wait = 60.0;
     bool serve_mode = false, l2_preload = false;
-    int model_fd = -1, gpu_fd = -1, schedule = join::kControl;
+    int model_fd = -1, gpu_fd = -1, schedule = join::kControl, arith = join::kPlain;
+    join::PoolOptions pools;   // step 7: the experts' places (all off: every expert on the host)
+    std::string save_profile;
+    bool pool_flags = false;
+    int out_rows1 = -1;   // output rows on card 1; -1: the trunk's default share (62,976) when --device1 is given
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string { if (i + 1 >= argc) usage("missing value after " + a); return argv[++i]; };
@@ -141,8 +156,31 @@ int main(int argc, char** argv) {
             else if (v == "fused") schedule = join::kFused;
             else usage("--schedule is control or fused");
         }
+        else if (a == "--arith") {
+            const std::string v = next();
+            if (v == "plain") arith = join::kPlain;
+            else if (v == "blocksum") arith = join::kBlockSum;
+            else usage("--arith is plain or blocksum");
+        }
+        else if (a == "--slots0") { pools.slots0 = std::stoi(next()); pool_flags = true; }
+        else if (a == "--slots1") { pools.slots1 = std::stoi(next()); pool_flags = true; }
+        else if (a == "--device1") pools.device1 = std::stoi(next());
+        else if (a == "--out-rows1") out_rows1 = std::stoi(next());
+        else if (a == "--promote0") { pools.promote0 = std::stoi(next()); pool_flags = true; }
+        else if (a == "--promote1") { pools.promote1 = std::stoi(next()); pool_flags = true; }
+        else if (a == "--lend") { pools.lend = true; pool_flags = true; }
+        else if (a == "--lend-margin") { pools.lend_margin = std::stoi(next()); pool_flags = true; }
+        else if (a == "--profile") { pools.profile = next(); pool_flags = true; }
+        else if (a == "--save-profile") { save_profile = next(); pool_flags = true; }
         else usage("unknown argument " + a);
     }
+    if (pool_flags && arith != join::kBlockSum) usage("experts on the cards and profiles need --arith blocksum");
+    if (pools.slots0 < 0 || pools.slots1 < 0 || pools.promote0 < 0 || pools.promote1 < 0 || pools.lend_margin < 0)
+        usage("slot, promotion and margin counts must not be negative");
+    if (pools.slots1 > 0 && pools.device1 < 0) usage("--slots1 needs --device1");
+    if (out_rows1 >= 0 && pools.device1 < 0) usage("--out-rows1 needs --device1");
+    if (out_rows1 >= 262144) usage("--out-rows1 must be below 262,144");
+    if (pools.device1 >= 0 && pools.device1 == device) usage("--device1 must differ from --device");
     if (!serve_mode) usage("only --serve is supported");
     if (model_path.empty() || ctx < 1 || ctx > 262144) usage("needs --model and --ctx in 1..262144");
     if (key.empty()) usage("needs --conversation-key");
@@ -164,12 +202,16 @@ int main(int argc, char** argv) {
         opt.expert_cache_bytes = cache;
         opt.schedule = schedule;
         opt.l2_preload = l2_preload;
+        opt.arith = arith;
+        opt.pools = pools;
+        if (out_rows1 >= 0) opt.trunk.out_rows_second = out_rows1;
         std::fprintf(stderr, "strata-nano: uploading the trunk\n");
         auto fetch = join::pread_fetch(m);
         join::Session session(m, fetch, opt);
         fetch = {};
         Engine engine(session);
         serve::serve(engine, [](const serve::Sampling& s) { return Sampler(s); }, ctx, key, std::cin, std::cout);
+        if (!save_profile.empty()) session.save_profile(save_profile);
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "strata-nano: %s\n", e.what());
