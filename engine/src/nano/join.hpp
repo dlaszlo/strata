@@ -71,6 +71,8 @@ struct Options {
     int chain_split = 4;                // attention chain kernel's value split (1, 2, 4, 8: the same bytes)
     int arith = kPlain;                 // kPlain or kBlockSum (the checkpoint identity names it)
     PoolOptions pools;                  // step 7, kBlockSum only: card slots, profile, promotion, lending
+                                        // (pools.device1 alone, any arithmetic, with trunk.out_rows_second > 0: the
+                                        // output step's last rows on card 1 in step(); card 0 keeps the whole matrix)
 };
 
 // What a probe sees after each block. Device pointers stay valid until the next block starts; host arrays now.
@@ -165,7 +167,10 @@ public:
     const xp::Placement& placement() const;
     // Test hook (T3): another placement from the next step on (residents uploaded now; kBlockSum with pools only).
     void set_placement(const xp::Placement& pl);
-    // A prompt or verify pass that writes history rows up to `upto` - 1 first takes back the slots lent there.
+    // A prompt or verify pass that writes history rows up to `upto` - 1 first takes back the slots lent there. Every
+    // multi-row writer (prompt paths, verify passes) must call reserve_history(position() + n) before it writes n rows
+    // while lending is on (PoolOptions::lend); a single step() does it itself. reset(), restore() and load() release
+    // the reservation.
     void reserve_history(int upto);
     // The picks this session has seen, as a profile for Options::pools.profile.
     void save_profile(const std::string& path) const;

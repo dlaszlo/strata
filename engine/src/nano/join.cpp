@@ -497,9 +497,10 @@ Session::Session(const Model& m, const Fetch& fetch, const Options& o) : impl_(n
         s.out1 = o.trunk.out_rows_second;
         const uint8_t* w = fetch(t.name, t.bytes);
         const uint64_t b0 = uint64_t(s.first_rows()) * kW * 2, b1 = uint64_t(s.out1) * kW * 2;
-        void* p0 = s.card.alloc(b0);
+        // card 0 keeps the whole matrix: the prompt and verify passes (steps 8, 9) compute every row of it there
+        void* p0 = s.card.alloc(t.bytes);
         s.own.push_back(p0);
-        s.card.put(p0, w, b0);
+        s.card.put(p0, w, t.bytes);
         s.w_out = static_cast<const uint16_t*>(p0);
         s.card1.reset(new TrunkCard(o.pools.device1, o.trunk, 1));
         s.w_out1 = static_cast<uint16_t*>(s.card1->alloc(b1));
