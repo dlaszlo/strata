@@ -24,3 +24,29 @@ if(STRATA_BUILD_TESTS)
   target_compile_options(nano-sampler-t9 PRIVATE -ffp-contract=off -fno-fast-math)
   target_link_libraries(nano-sampler-t9 PRIVATE ${CMAKE_DL_LIBS})
 endif()
+
+# Step 11. Keep reference backends in separate processes. The reader and
+# verify targets, when present, are declared after this include.
+if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA)
+  add_executable(nano-accept-session ../../tests/nano/accept_session.cpp)
+  target_link_libraries(nano-accept-session PRIVATE nano-join)
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/verify.hpp")
+    target_link_libraries(nano-accept-session PRIVATE nano-verify)
+  elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/prompt.hpp")
+    target_link_libraries(nano-accept-session PRIVATE nano-prompt)
+  endif()
+  if(TARGET nano-refcpu-llama)
+    add_executable(nano-accept-cpu ../../tests/nano/accept_ref.cpp)
+    target_compile_definitions(nano-accept-cpu PRIVATE NANO_ACCEPT_CPU)
+    target_link_libraries(nano-accept-cpu PRIVATE nano-host nano-refcpu-llama nano-refcpu-ggml
+                          nano-refcpu-ggml-base nano-refcpu-ggml-cpu)
+    target_link_options(nano-accept-cpu PRIVATE "-Wl,-rpath-link,${STRATA_NANO_REFERENCE_CPU_BUILD}/bin")
+  endif()
+  if(TARGET nano-ref-llama)
+    add_executable(nano-accept-cuda ../../tests/nano/accept_ref.cpp)
+    target_link_libraries(nano-accept-cuda PRIVATE nano-host nano-ref-llama nano-ref-ggml-base nano-ref-ggml-cpu
+                          "${STRATA_NANO_REFERENCE_BUILD}/bin/libggml.so")
+    target_link_options(nano-accept-cuda PRIVATE "-Wl,-rpath-link,${STRATA_NANO_REFERENCE_BUILD}/bin"
+                        "-Wl,-rpath-link,${CUDAToolkit_LIBRARY_DIR}")
+  endif()
+endif()

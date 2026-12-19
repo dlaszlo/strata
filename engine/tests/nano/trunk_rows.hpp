@@ -198,6 +198,8 @@ public:
     }
 
 private:
+    // Only the multi-row operator test packs independently verified recordings.
+    friend struct SpanRows;
     int row_;
     std::vector<Node> nodes_;
     std::vector<uint8_t> data_;
