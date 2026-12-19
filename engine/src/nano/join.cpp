@@ -2,6 +2,7 @@
 // scheduler and coordinator; the kernels are the trunk's (trunk_card.cu), the attention mixer's (attn.cu) and
 // join_dev.cu's.
 #include "join.hpp"
+#include "card_filter.hpp"
 
 #include "attn.hpp"
 #include "experts.hpp"
@@ -299,7 +300,7 @@ struct Session::Impl {
     }
     void capture(Graph& G, bool indexed, bool with_logits, int p);
     void count_and_instantiate(Graph& G, bool indexed, int p);
-    void step_fused(int token, float* logits, const Probe& probe);
+    void step_fused(int token, float* logits, const Probe& probe, sampling::CardFilter* filter);
     void coordinate(int nr);
 
     // what a checkpoint is valid for: the model file's tensor table, and every option that could change arithmetic
@@ -667,7 +668,7 @@ void Session::Impl::capture(Graph& G, bool indexed, bool with_logits, int p) {
         if (with_logits) {
             card.output_from_streams(head_read, out_norm, S[Dims::blocks], w_out, Dims::vocab, logits, Dims::vocab, 1, nullptr);
             I.output = 1;
-            cuda_ok(cudaMemcpyAsync(logits_h, logits, size_t(Dims::vocab) * 4, cudaMemcpyDeviceToHost, stream), "logits copy");
+            if (!opt.defer_logits) cuda_ok(cudaMemcpyAsync(logits_h, logits, size_t(Dims::vocab) * 4, cudaMemcpyDeviceToHost, stream), "logits copy");
         }
     } catch (...) {
         cudaGraph_t g = nullptr;
@@ -782,7 +783,7 @@ void Session::Impl::coordinate(int nr) {
     }
 }
 
-void Session::Impl::step_fused(int token, float* logits_out, const Probe& probe) {
+void Session::Impl::step_fused(int token, float* logits_out, const Probe& probe, sampling::CardFilter* filter) {
     const int p = pos;
     const bool indexed = p + 1 > Dims::idx_top_k;
     Graph& G = graphs[indexed ? 1 : 0][logits_out ? 1 : 0];
@@ -836,7 +837,10 @@ void Session::Impl::step_fused(int token, float* logits_out, const Probe& probe)
         throw std::runtime_error("join: the card's wait failed (status " + std::to_string(status_h->error) + ", block " +
                                  std::to_string(status_h->block) + ")");
     launches = info.kernel_nodes;
-    if (logits_out) std::memcpy(logits_out, logits_h, size_t(Dims::vocab) * 4);
+    if (logits_out && !(filter && filter->collect({logits, Dims::vocab, opt.device}))) {
+        if (opt.defer_logits) card.get(logits_out, logits, size_t(Dims::vocab) * 4);
+        else std::memcpy(logits_out, logits_h, size_t(Dims::vocab) * 4);
+    }
     pos = p + 1;
     broken = false;
     if (probe) {   // after the commit: the probe reads this token's per-block buffers (a probe error is the caller's)
@@ -915,7 +919,8 @@ void Session::reset() {
     s.broken = false;
 }
 
-void Session::step(int token, float* logits, const Probe& probe) {
+void Session::step(int token, float* logits, const Probe& probe, sampling::CardFilter* filter) {
+    if (filter && (probe || !logits)) throw std::invalid_argument("card filter needs a sampling row without probe");
     Impl& s = *impl_;
     if (token < 0 || token >= Dims::vocab) throw std::out_of_range("join: token outside the vocabulary");
     const int p = s.pos;
@@ -923,7 +928,7 @@ void Session::step(int token, float* logits, const Probe& probe) {
     if (s.cache.untouched() < int64_t(8 * kGiB)) throw std::runtime_error("join: below the owner's 8 GiB memory floor");
     if (s.broken) throw std::runtime_error("join: a step failed; reset(), load() or restore() first");
     if (s.schedule == kFused) {
-        s.step_fused(token, logits, probe);
+        s.step_fused(token, logits, probe, filter);
         return;
     }
     s.broken = true;   // until the control step completes (a throwing probe included)
@@ -1030,7 +1035,8 @@ void Session::step(int token, float* logits, const Probe& probe) {
     if (logits) {   // the output step only when the logits are wanted (a prompt row before the last needs none)
         s.card.output_from_streams(s.head_read, s.out_norm, s_in, s.w_out, Dims::vocab, s.logits, Dims::vocab, 1, nullptr);
         s.card.sync();
-        s.card.get(logits, s.logits, uint64_t(Dims::vocab) * 4);
+        if (!(filter && filter->collect({s.logits, Dims::vocab, s.opt.device})))
+            s.card.get(logits, s.logits, uint64_t(Dims::vocab) * 4);
     } else {
         s.card.sync();
     }

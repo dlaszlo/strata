@@ -301,13 +301,23 @@ public:
 
     // The chosen token id, or -1 when no candidate is left.
     std::int32_t select(const float* logits, std::int32_t n) {
-        Candidates c = filter(logits, n);
+        return draw(filter(logits, n));
+    }
+
+    // The card returns unsorted min_p survivors in original token order.
+    std::int32_t select_survivors(Candidates c) {
+        if (!c.size) return -1;
+        detail::temp(&c, s_.temperature);
+        return draw(c);
+    }
+
+private:
+    std::int32_t draw(Candidates c) {
         if (greedy()) detail::greedy(&c);
         else detail::dist(&c, rng_);
         return c.selected < 0 ? -1 : c.data[c.selected].id;
     }
 
-private:
     Settings s_;
     std::mt19937 rng_;
     std::vector<TokenData> cur_, buf_sort_;

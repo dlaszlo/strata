@@ -50,11 +50,14 @@
 #include <string>
 #include <vector>
 
+namespace strata::nano::sampling { class CardFilter; }
+
 namespace strata::nano::join {
 
 enum Schedule : int { kControl = 0, kFused = 1 };
 
 struct Options {
+    bool defer_logits = false;           // item 18: copy after the graph only if filtering falls back
     int device = 0;                     // card 0 (the 4070)
     int schedule = kControl;            // kControl: the unfused control path; kFused: one graph per token
     double wait_seconds = 120.0;        // fused: the bound of every wait on a flag (card and host)
@@ -104,7 +107,9 @@ public:
     int capacity() const;
     // Evaluates `token` at the current position and writes the 262,144 logits (host; nullptr: no output step),
     // then advances.
-    void step(int token, float* logits, const Probe& probe = {});
+    // If filter is given, consume filter->take() first. Only an empty
+    // result leaves the full row in logits. A probe always gets normal logits.
+    void step(int token, float* logits, const Probe& probe = {}, sampling::CardFilter* filter = nullptr);
 
     // Checkpoint of the session state (position, recurrent states, attention histories below the position), with
     // the model's and the arithmetic options' identity, the input tokens of the positions and a payload hash.
