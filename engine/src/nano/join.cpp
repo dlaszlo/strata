@@ -259,7 +259,19 @@ struct Session::Impl {
                               " force_seq_norm=" + std::to_string(o.trunk.force_seq_norm) +
                               " threads=" + std::to_string(o.trunk.threads) + " down_threads=" + std::to_string(o.trunk.down_threads) +
                               " grid_per_sm=" + std::to_string(o.trunk.grid_per_sm) + " chain_split=" + std::to_string(o.chain_split);
-        return fnv(0x61726974, a.data(), a.size());
+        // the running program's bytes too: a checkpoint is resumed only by the executable that wrote it
+        return fnv(fnv(0x61726974, a.data(), a.size()) ^ executable_digest(), "", 0);
+    }
+    static uint64_t executable_digest() {
+        std::FILE* f = std::fopen("/proc/self/exe", "rb");
+        if (!f) throw std::runtime_error("cannot read the running executable for the checkpoint identity");
+        uint64_t h = 0x65786521;
+        std::vector<uint8_t> buf(1 << 20);
+        for (size_t n; (n = std::fread(buf.data(), 1, buf.size(), f)) > 0;) h = fnv(h, buf.data(), n);
+        const bool bad = std::ferror(f) != 0;
+        std::fclose(f);
+        if (bad) throw std::runtime_error("cannot read the running executable for the checkpoint identity");
+        return h;
     }
     static uint64_t fnv(uint64_t h, const void* p, size_t n) {
         const auto* b = static_cast<const uint8_t*>(p);
