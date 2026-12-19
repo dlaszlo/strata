@@ -151,8 +151,15 @@ struct Reader::Impl {
         const uint64_t add = extra(picks_h, r * xp::kUsed) + extra(tie_h, r) + extra(weights_h, r * xp::kUsed) +
                              extra(probs_h, r * xp::kExperts) + extra(sel_h, r * xp::kExperts) +
                              extra(out_h, r * xp::kUsed * xp::kIn) + extra(codes_h, r * xp::kInBlocks) + extra(emb_h, r * kW);
+        // the tensor-core experts' pair list and chunks (reserved: stage_tile fills them without reallocating)
+        const size_t np = r * xp::kUsed, nc = (np / 64 + xp::kExperts + 1) * 4;
+        const uint64_t add_tc = (np > plist_h.capacity() ? (np - plist_h.capacity()) * 4 : 0) +
+                                (nc > chunks_h.capacity() ? (nc - chunks_h.capacity()) * 4 : 0);
+        if (!add && !add_tc) return;
+        floor_check(add + add_tc, "the prompt's host arrays");
+        plist_h.reserve(np);
+        chunks_h.reserve(nc);
         if (!add) return;
-        floor_check(add, "the prompt's host arrays");
         auto g = [](auto& v, size_t n) { if (v.size() < n) v.resize(n); };
         g(picks_h, r * xp::kUsed);
         g(tie_h, r);
@@ -612,6 +619,7 @@ struct Reader::Impl {
         put(t_home, home_h.data(), size_t(xp::kExperts) * 2);
         if (opt.expert_tensor_cores) {   // pairs grouped by expert (in pair order), chunks of at most 64 of one expert
             const size_t np = size_t(T) * xp::kUsed;
+            if (np > plist_h.capacity()) throw std::logic_error("prompt: the pair list was not reserved");
             std::vector<int> count(xp::kExperts + 1, 0);
             for (size_t k = 0; k < np; ++k) ++count[size_t(picks_h[k]) + 1];
             for (int e = 0; e < xp::kExperts; ++e) count[size_t(e) + 1] += count[size_t(e)];
