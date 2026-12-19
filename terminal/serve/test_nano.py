@@ -152,8 +152,13 @@ class EngineArgs(Tmp):
                 self.assertEqual(nano_kind.held_lock_fds(args), (m, g))
                 with self.assertRaises(ValueError):          # the pair the wrong way round
                     nano_kind.held_lock_fds(cfg["args"] + ["--model-lock-fd", str(g), "--lock-fd", str(m)])
+                with self.assertRaises(ValueError):          # a GPU lock held without the model lock: refused, never waited under
+                    nano_kind.take_lock_pair(0.05, say=lambda _: None)
                 os.close(m)
                 os.close(g)
+                m2, g2 = nano_kind.take_lock_pair(0.05, say=lambda _: None)   # free: taken in order
+                os.close(m2)
+                os.close(g2)
             finally:
                 if old is None:
                     os.environ.pop("XDG_RUNTIME_DIR", None)

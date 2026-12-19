@@ -135,28 +135,111 @@ def _lock_file(name: str) -> str:
 
 def held_lock_fds(args: list[str]) -> tuple[int, ...]:
     """inherited_fds, and each descriptor checked: it is that lock file (nano-model.lock, gpu.lock under XDG_RUNTIME_DIR) and this
-    process holds its lock (flock on the descriptor succeeds at once, a fresh open of the file cannot get it)."""
-    import fcntl
+    process holds its lock (a fresh open of the file cannot get it, flock on the descriptor itself succeeds at once)."""
     fds = inherited_fds(args)
     for fd, name in zip(fds, ("nano-model.lock", "gpu.lock")):
-        path = _lock_file(name)
-        if not os.path.samestat(os.fstat(fd), os.stat(path)):
-            raise ValueError(f"descriptor {fd} is not {path}")
-        probe = os.open(path, os.O_WRONLY | os.O_APPEND)   # first: a free lock is an error, not taken here
-        try:
-            fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            pass                                         # held by someone: it must be this descriptor (below)
-        else:
-            fcntl.flock(probe, fcntl.LOCK_UN)
-            raise ValueError(f"descriptor {fd} does not hold {path} (the lock is free)")
-        finally:
-            os.close(probe)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise ValueError(f"descriptor {fd} does not hold {path} (another process does)") from None
+        held_lock_fds_one(fd, _lock_file(name))
     return fds
+
+
+#: how long a server with no handed pair waits for it at start
+LOCK_WAIT_MINUTES = 120
+
+
+def _held_inherited(path: str) -> int | None:
+    """A descriptor this process inherited that already holds the lock at `path` (a launcher that keeps gpu.lock for the server's
+    lifetime and passes its descriptor on, as interactive/strata-pi does today), or None."""
+    try:
+        names = os.listdir("/proc/self/fd")
+    except OSError:
+        return None
+    try:
+        want = os.stat(path)
+    except OSError:
+        return None
+    for name in names:
+        fd = int(name)
+        try:
+            if not os.path.samestat(os.fstat(fd), want):
+                continue
+            held_lock_fds_one(fd, path)
+            return fd
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def held_lock_fds_one(fd: int, path: str) -> None:
+    """`fd` is `path` and this process holds its lock: a fresh open cannot take it, the descriptor itself can."""
+    import fcntl
+    if not os.path.samestat(os.fstat(fd), os.stat(path)):
+        raise ValueError(f"descriptor {fd} is not {path}")
+    probe = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+    try:
+        fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        pass
+    else:
+        fcntl.flock(probe, fcntl.LOCK_UN)
+        raise ValueError(f"descriptor {fd} does not hold {path} (the lock is free)")
+    finally:
+        os.close(probe)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise ValueError(f"descriptor {fd} does not hold {path} (another process does)") from None
+
+
+def take_lock_pair(minutes: float, say=print) -> tuple[int, int]:
+    """nano-model.lock, then gpu.lock, for a server started with neither: the model lock is waited for in the kernel's queue (bounded
+    by an alarm), the GPU lock only tried; when it is busy the model lock is released again and the pair queued for again after 2 s.
+    A gpu.lock this process already holds through an inherited descriptor (with no model lock handed) is refused: waiting for the
+    model lock under the GPU lock would invert the order. Both descriptors stay open (the server
+    keeps the pair for its lifetime and hands it to each engine start). Main thread only (SIGALRM)."""
+    import fcntl
+    import signal
+    import time
+    if _held_inherited(_lock_file("nano-model.lock")) is not None:
+        raise ValueError("this server holds nano-model.lock through an inherited descriptor that was not handed on (an outer flock?): "
+                         "waiting for it would wait on itself. A launcher hands both locks on with " + " and ".join(LOCK_FD_ARGS))
+    if _held_inherited(_lock_file("gpu.lock")) is not None:
+        raise ValueError("this server holds gpu.lock without nano-model.lock (an inherited descriptor): it never waits for the model "
+                         "lock under the GPU lock. A launcher takes nano-model.lock first, then gpu.lock, and hands both on with "
+                         + " and ".join(LOCK_FD_ARGS))
+    model = os.open(_lock_file("nano-model.lock"), os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_CLOEXEC, 0o644)
+    gpu = os.open(_lock_file("gpu.lock"), os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_CLOEXEC, 0o644)
+    until = time.monotonic() + minutes * 60
+    def expire(*_):
+        raise TimeoutError                               # (a handler that returns would let Python restart the flock, PEP 475)
+    previous = signal.signal(signal.SIGALRM, expire)
+    say(f"waiting for nano-model.lock and gpu.lock (at most {minutes:g} min)")
+    try:
+        while True:
+            left = until - time.monotonic()
+            if left <= 0:
+                raise ValueError("the lock pair (nano-model.lock, gpu.lock) was not free in time")
+            signal.setitimer(signal.ITIMER_REAL, left)
+            try:
+                fcntl.flock(model, fcntl.LOCK_EX)
+                got = True
+            except TimeoutError:
+                got = False
+            finally:
+                signal.setitimer(signal.ITIMER_REAL, 0)
+            if got:
+                try:
+                    fcntl.flock(gpu, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    say("holding nano-model.lock and gpu.lock")
+                    return model, gpu
+                except BlockingIOError:
+                    fcntl.flock(model, fcntl.LOCK_UN)
+            time.sleep(2)
+    except BaseException:
+        os.close(model)
+        os.close(gpu)
+        raise
+    finally:
+        signal.signal(signal.SIGALRM, previous)
 
 
 def model_path(cfg: dict) -> Path:

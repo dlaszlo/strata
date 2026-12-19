@@ -14,6 +14,7 @@ with Nano's real chat template on a small Nano-shaped GGUF (serve/test_nano.py w
 """
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import subprocess
@@ -71,6 +72,7 @@ class Harness:
         env = os.environ.copy()
         env["PYTHONPATH"] = str(TERMINAL)
         env["STRATA_DATA_DIR"] = str(self.tmp / "data")
+        env["XDG_RUNTIME_DIR"] = str(self.tmp)          # the server takes Nano's lock pair: test locks, never the machine's real ones
         env.update(self.env)
         self.proc = subprocess.Popen([sys.executable, str(TERMINAL / "serve" / "server.py"), "--engine", "strata", "--config",
                                       str(self.cfg_path), "--host", "127.0.0.1", "--port", str(self.port), "--no-api-key", *extra],
@@ -135,6 +137,35 @@ class Serve(unittest.TestCase):
         self.assertIn("temperature=1.0", words)
         self.assertIn("min_p=0.005", words)
         self.assertFalse(any(w.startswith("hold=") for w in words))
+
+    def test_the_gen_line_and_the_lock_pair(self):
+        """The real GEN line for explicit sampling (Nano's own keys, in the engine's order), and the pair the server took and keeps."""
+        h = self.harness(["ok</s>"])
+        chat(h, [{"role": "user", "content": "hi"}], temperature=0.7, top_p=0.9, min_p=0.05, top_k=40, seed=7)
+        line = h.record_path.read_text(encoding="utf-8").splitlines()[0].split()
+        self.assertEqual(line[:2], ["GEN", "64"])
+        self.assertEqual(line[2:-1], ["temperature=0.7", "top_p=0.9", "min_p=0.05", "top_k=40", "seed=7"])
+        # mixed values on the real pipe: a number written as text is read as that number (the server's general rule); a
+        # fractional top_k, a boolean top_p and a fractional seed are refused before anything reaches the engine
+        sent = lambda **bad: post_json(h.base + "/v1/chat/completions", {"model": "mistral-5-nano", "max_tokens": 8,
+                                                                           "messages": [{"role": "user", "content": "hi"}], **bad})
+        last = lambda: h.record_path.read_text(encoding="utf-8").splitlines()[-1].split()[2:-1]
+        sent(seed="7")
+        self.assertEqual(last(), ["temperature=1.0", "top_p=1.0", "min_p=0.005", "seed=7"])
+        sent(min_p="0.1")
+        self.assertEqual(last(), ["temperature=1.0", "top_p=1.0", "min_p=0.1"])
+        for bad in ({"top_k": 3.5}, {"top_p": True}, {"temperature": 0.2, "top_k": 40, "seed": -1.5}):
+            code, _ = post_error(h.base + "/v1/chat/completions", {"model": "mistral-5-nano", "max_tokens": 8,
+                                                                   "messages": [{"role": "user", "content": "hi"}], **bad})
+            self.assertEqual(code, 400, bad)
+        self.assertEqual(len(h.record_path.read_text(encoding="utf-8").splitlines()), 3)
+        for name in ("nano-model.lock", "gpu.lock"):     # held by the server for its lifetime (test locks under the harness's runtime folder)
+            fd = os.open(h.tmp / name, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+            try:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                os.close(fd)
 
     def test_a_call(self):
         h = self.harness(["[THINK]t[/THINK][TOOL_CALLS]get_time[ARGS]{\"zone\": \"UTC\"}</s>"])

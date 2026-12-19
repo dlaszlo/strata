@@ -10204,6 +10204,15 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
                 os.close(lease)
             except OSError:
                 pass
+        while _OWN_LOCK_FDS:                             # Nano's lock pair, when this server took it itself (never a handed one)
+            try:
+                os.close(_OWN_LOCK_FDS.pop())
+            except OSError:
+                pass
+
+
+#: descriptors of the Nano lock pair this server opened itself (no pair handed on); main() closes them when _main ends, also on failure
+_OWN_LOCK_FDS: list[int] = []
 
 
 def _autocorrect_shape_config(cfg: dict) -> None:
@@ -10496,9 +10505,14 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         print(retired.server_line(_ds), flush=True)
         return 2
     native_nano = a.engine == "strata" and nano_kind.is_nano(cfg)
-    if native_nano and cfg.get("args"):                 # a launcher's lock pair: held before the tokenizer or anything else reads the model file
+    if native_nano and isinstance(cfg.get("args"), list):   # the lock pair, held before the tokenizer or anything else reads the model file
         try:
-            nano_kind.held_lock_fds(list(cfg["args"]))
+            if any(f in cfg["args"] for f in nano_kind.LOCK_FD_ARGS):
+                nano_kind.held_lock_fds(list(cfg["args"]))      # a launcher's pair, handed on
+            else:                                               # none handed: this server takes the pair, keeps it and hands it to the engine
+                fds = nano_kind.take_lock_pair(nano_kind.LOCK_WAIT_MINUTES, say=lambda m: print(f"[strata] {m}", flush=True))
+                _OWN_LOCK_FDS.extend(fds)
+                cfg = {**cfg, "args": list(cfg["args"]) + [nano_kind.LOCK_FD_ARGS[0], str(fds[0]), nano_kind.LOCK_FD_ARGS[1], str(fds[1])]}
         except (OSError, ValueError) as e:
             print(f"[strata] Nano lock pair: {e}", flush=True)
             return 2
