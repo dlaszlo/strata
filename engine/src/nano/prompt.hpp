@@ -42,8 +42,13 @@ struct Options {
     int attn_rows = 256;         // rows of one indexer selection call at most (its scores are rows x history); halved
                                  // down to 32 when even a 64-row tile does not fit
     bool card_experts = true;    // block-sum sessions: medium and long tiles compute their experts on card 0
-    // Tests only (T11): called at the fault points ("stage": before each expert read of a tile's staging); may throw.
+    // Tests only (T11): called at the fault points, which may throw: "pass" before each short pass or span, "tile"
+    // before each block of a tile (medium and long), "route" after a routed block's router results reached the host,
+    // "stage" before each expert read of a tile's staging.
     std::function<void(const char*)> fault;
+    // Tests only (T4): called with the session's position after each short pass or span completed (all blocks), the
+    // points inside a call where the whole state must equal the token step's.
+    std::function<void(int)> boundary;
 };
 
 // What a test sees of a pass: one block for `rows` consecutive positions from `pos0`. Device pointers are row-major
