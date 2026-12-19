@@ -13,6 +13,25 @@ void code_q8(const float* x, int n, int rows, uint8_t* out, void* stream);
 void combine(const uint16_t* home, const int32_t* picks, const float* weights, int rows, const float* r_card0,
              const float* r_card1, const float* r_host, float* out, void* stream);
 
+// Step 7: the card experts of step 5 (k_up then k_down) on any card, for one routed block of `rows` rows. The bank
+// names the card's slots by a table of addresses on that card (experts_cuda.cuh Bank); home: the block's 512 homes on
+// that card; picks rows x 10 and latent rows x 816 bytes on that card. The current device must be the stream's.
+struct ExpertBank {
+    const uint8_t* const* full_ptr = nullptr;   // device table: slot -> 3,342,336 bytes (up, then down)
+    const uint8_t* const* half_ptr = nullptr;   // device table: half slot -> 1,671,168 bytes (up)
+    int card = 0;                               // 0: the 4070 (Place Card0), 1: the 4060 (Place Card1)
+};
+void experts(const ExpertBank& bank, const uint16_t* home, const int32_t* picks, int rows, const uint8_t* latent,
+             uint8_t* hid, uint8_t* half_out, float* out, void* stream);
+// Card 1's result of one routed block for the fused schedule: copies the ten rows `out` (10 x 768, card memory) into
+// the mapped packet, then (after a system-wide fence) its stamp `gen`.
+struct Card1Packet {
+    volatile uint32_t stamp;
+    int32_t pad_[3];
+    float out[10 * 768];
+};
+void publish1(const float* out, Card1Packet* pkt, uint32_t gen, void* stream);
+
 // ----------------------------------------------------------------------------------- the fused schedule (graph)
 // Mapped host memory shared by the card and the host coordinator (plan item 5: the card waits on flags in mapped
 // host memory, the host makes no blocking call per block). Every packet carries the token's generation as its
@@ -41,11 +60,15 @@ struct RoutePacket {
 };
 // Host to card, one per routed block: the final picks and weights (after any tie replay) and the ten unweighted
 // expert results in rank order; the stamp is written last (release).
+// src (step 7): who computed each rank's result: 0 the host (out[rank]), 1 card 0 (the boundary's own local experts,
+// computed before its wait), 2 card 1 (its Card1Packet of the block, waited for by stamp).
 struct ResultPacket {
     volatile uint32_t stamp;
     int32_t error;
     int32_t picks[10];
     float weights[10];
+    int32_t src[10];
+    int32_t pad_[2];
     float out[10 * 768];
 };
 // The card's descriptor of the running token (device memory), written by the embedding kernel.
@@ -120,6 +143,19 @@ struct RouteArgs {
     // latent down: the weights the kernel reads right after the wait). No arithmetic changes.
     const void* preload[3] = {nullptr, nullptr, nullptr};
     unsigned long long preload_bytes[3] = {0, 0, 0};
+    // Step 7, card 0's own experts of this block (r_this >= 0, block-sum arithmetic): before the wait, every pair
+    // whose home is on card 0 runs k_up's and k_down's bodies over the whole grid (from the route this block was
+    // given: picks, tie and codes in the scratch above), into x_out (10 x 768); then x_done[r_this] gets the stamp
+    // (mapped: the host may then overwrite card 0's slots). Skipped when the route is flagged (the host computes
+    // every rank then). The combination takes each rank from the source the result packet names.
+    int x_on = 0;
+    ExpertBank x_bank;
+    const uint16_t* x_home = nullptr;           // this block's 512 homes (card 0)
+    uint8_t* x_hid = nullptr;                   // 10 x 4,352 scratch
+    uint8_t* x_half = nullptr;                  // 10 x 4,352 scratch (half codes; the fused schedule has no halves)
+    float* x_out = nullptr;                     // 10 x 768
+    volatile uint32_t* x_done = nullptr;        // mapped, [28]
+    const Card1Packet* c1 = nullptr;            // mapped, [28]: card 1's results
 };
 // grid: the CTAs to launch (route_grid gives the most that are resident at once); unroll 2, 4 or 8 (the trunk's
 // form 0). The launch is cooperative; returns false and fills err when it is refused.
