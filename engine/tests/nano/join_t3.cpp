@@ -300,6 +300,7 @@ int main(int argc, char** argv) {
             const join::Pools::Stats before = s.stats().pools;
             uint64_t ranks[4] = {0, 0, 0, 0};   // host, card 0, card 1, half (down on the host from a card's codes)
             uint64_t lent_ranks = 0;            // card 0 ranks from a slot lent by the history
+            uint64_t not_captured = 0;          // attn_out digests one side did not capture (fused: none)
             uint64_t spec_checked[3] = {0, 0, 0}, spec_bad = 0;   // ranks against expert_ref, by source
             int first_bad = -1;
             std::string where;
@@ -376,14 +377,21 @@ int main(int argc, char** argv) {
                     continue;
                 }
                 const auto& r = ref[size_t(p - from)];
-                if (first_bad < 0)
-                    for (int k = 0; k < kSlots; ++k)
-                        if (d[size_t(k)] != r[size_t(k)]) {
-                            first_bad = p;
-                            where = k == kSlots - 1 ? std::string("logits")
-                                                    : std::string("block ") + std::to_string(k % Dims::blocks) + " " + kName[k / Dims::blocks];
-                            break;
-                        }
+                // a digest of 0: the stage was not captured. The fused schedule writes the attention projection
+                // straight into the streams (no separate attn_out buffer; its effect is in the streams digest): that
+                // one absence is counted, every other one is a failure ("missing")
+                for (int k = 0; k < kSlots; ++k) {
+                    const bool a = d[size_t(k)] != 0, b = r[size_t(k)] != 0;
+                    if (a && b && d[size_t(k)] == r[size_t(k)]) continue;
+                    if (!a && !b) continue;
+                    if (a != b && k < kSlots - 1 && k / Dims::blocks == kAttY) { ++not_captured; continue; }
+                    if (first_bad < 0) {
+                        first_bad = p;
+                        where = (k == kSlots - 1 ? std::string("logits")
+                                                 : std::string("block ") + std::to_string(k % Dims::blocks) + " " + kName[k / Dims::blocks]) +
+                                (a == b ? "" : a ? " (missing in the reference)" : " (missing)");
+                    }
+                }
             }
             const join::Pools::Stats st = s.stats().pools;
             const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - ta).count();
@@ -395,6 +403,9 @@ int main(int argc, char** argv) {
                         st.loans_taken_back - before.loans_taken_back, st.file_reads - before.file_reads, lent_ranks, secs,
                         ai == 0 && !ref_file ? "REFERENCE" : first_bad < 0 ? "EQUAL" : ("DIFFER at row " + std::to_string(first_bad) + ", " + where).c_str());
             if ((ai > 0 || ref_file) && first_bad >= 0) ++failures;
+            if (not_captured)
+                std::printf("  attn_out not compared on %" PRIu64 " block rows (captured on one schedule only; the streams carry it)\n",
+                            not_captured);
             std::printf("  ranks against the specification (rows %d..%d): host %" PRIu64 ", card 0 %" PRIu64 ", card 1 %" PRIu64
                         ", %" PRIu64 " differ\n", from, std::min(to, from + spec_rows) - 1, spec_checked[0], spec_checked[1],
                         spec_checked[2], spec_bad);
