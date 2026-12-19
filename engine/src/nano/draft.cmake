@@ -5,6 +5,13 @@ if(STRATA_ENABLE_CUDA)
   add_library(nano-verify STATIC verify.cpp)
   target_link_libraries(nano-verify PUBLIC nano-prompt)
   target_link_libraries(strata-nano PRIVATE nano-verify strata_spec)
+  if(STRATA_BUILD_TESTS)
+    # T4 of the verify rows against the token step, and T9 with drafting on the real session
+    add_executable(nano-verify-t4 ../../tests/nano/verify_t4.cpp)
+    target_link_libraries(nano-verify-t4 PRIVATE nano-verify strata_spec)
+    target_include_directories(nano-verify-t4 PRIVATE ../../tests/nano)
+    target_compile_options(nano-verify-t4 PRIVATE -ffp-contract=off -fno-fast-math)   # the sampler's arithmetic
+  endif()
 endif()
 # T9 with drafting on a fake forward pass (host only): plain and drafted generation through serve.hpp give the same tokens
 if(STRATA_BUILD_TESTS)
