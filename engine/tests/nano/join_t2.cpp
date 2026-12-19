@@ -21,20 +21,25 @@
 //   nano-join-t2 --model GGUF --rows DIR (--from A | --resume) --to B --state FILE [--minutes 9] [--wait-minutes 120]
 //                [--device 0] [--cache-gib 16] [--capacity 4096] [--keep-going]
 //                [--schedule control|fused] [--twin A..B] [--fault-check] [--l2-preload]
-//   nano-join-t2 ... --bench [--warm W]   (timing, not a test: see below)
+//   nano-join-t2 ... --schedule control|fused [--l2-preload] --bench --warm W   (timing, not a test: see below)
 //
-// --bench (for a quiet machine): no probe and no comparison with the recording. Rows from .. from+W-1 run untimed on
-// the fused schedule (warm expert cache, graphs captured); then every later row runs on both schedules from the same
-// state (snapshot, step, restore, step; the restore untimed), in the order control-fused on even rows and
-// fused-control on odd rows, so neither arm always finds the experts the other just read; the state goes on from the
-// second. Each step is timed alone (Session::step with the logits, as a server samples them), and the two arms' logits
-// must be byte-equal. Prints per arm the median, 10th and 90th percentile and mean milliseconds per token.
+// --bench (for a quiet machine): no probe and no comparison with the recording. One arm per process run: the given
+// schedule (and L2 pre-load setting) runs rows from .. from+W-1 untimed (expert cache warmed, the graphs of this
+// range captured), then rows from+W .. to-1 each timed alone (Session::step with the logits, as a server samples
+// them). Prints the median, 10th/90th percentile and mean milliseconds per token, the expert cache's hits, misses and
+// bytes over the timed rows only, and a digest of the timed rows' logits: two arms run on the same rows must print the
+// same digest. Compare arms by separate runs with the same --from/--warm/--to and --cache-gib. The timed rows must not
+// cross the visible length 2048 (a graph capture would fall into the timing); --warm must be at least 1.
+// Compare only complete runs with the same rows, --cache-gib and logits digest. A run the --minutes deadline cuts short
+// prints no timing, prints INCOMPLETE and exits 1. --state is only read (with --from > 0 or
+// --resume), never written. Not with --twin, --fault-check or --keep-going.
 //
 // --schedule: the joined token's schedule (join.hpp); the run checks per row that this schedule ran (fused: exactly
 // one graph launch, kernel nodes counted in the graph itself, at most 8 kernels in every block) and the kernel count
 // of the ledger: control 350 + 8 I, fused 230 + 8 I. --twin A..B (fused only): rows A..B also run the control path
 // from the same state (snapshot, fused step, restore, control step) and every block's streams, attention read and
-// output, experts' sum, picks, weights, expert results and all logits must be byte-equal between the two. The state
+// output, experts' sum, picks, weights, expert results, recurrent state and convolution history, this token's history
+// row of all three planes (poisoned after each restore) and all logits must be byte-equal between the two. The state
 // goes on from the control's step (so a restore is followed by a replay on every twin row). --fault-check (fused
 // only): before the first row, from a snapshot, a missing result packet, a result packet with a host error and a
 // late one (300 ms) are injected; the first two steps must fail (the card's waits bounded by 20 s) and the third
@@ -52,6 +57,7 @@
 #include "locks.hpp"
 #include "trunk_common.hpp"
 
+#include <cuda_runtime.h>
 #include <fcntl.h>
 #include <sys/file.h>
 #include <unistd.h>
@@ -193,7 +199,7 @@ int main(int argc, char** argv) {
     std::string model_path, dir, state;
     int from = -1, to = -1, device = 0, capacity = 4096;
     double minutes = 9.0, cache_gib = 16.0, wait_minutes = 120.0;
-    bool keep_going = false, resume = false, fault_check = false, l2_preload = false, bench = false;
+    bool keep_going = false, resume = false, fault_check = false, l2_preload = false, bench = false, schedule_given = false;
     int warm = 64;
     int schedule = join::kControl, twin_a = -1, twin_b = -1;
     for (int i = 1; i < argc; ++i) {
@@ -216,6 +222,7 @@ int main(int argc, char** argv) {
         else if (a == "--bench") bench = true;
         else if (a == "--warm") warm = std::stoi(next());
         else if (a == "--schedule") {
+            schedule_given = true;
             const std::string v = next();
             if (v == "control") schedule = join::kControl;
             else if (v == "fused") schedule = join::kFused;
@@ -238,6 +245,17 @@ int main(int argc, char** argv) {
     if (!std::isfinite(cache_gib) || cache_gib < 1.0 || cache_gib > 64.0) usage("--cache-gib must be in 1..64");
     if (state.empty()) usage("needs --state (the checkpoint a later segment resumes from)");
     if ((twin_a >= 0 || fault_check) && schedule != join::kFused) usage("--twin and --fault-check need --schedule fused");
+    if (l2_preload && schedule != join::kFused) usage("--l2-preload needs --schedule fused");
+    if (bench && (!schedule_given || twin_a >= 0 || fault_check || keep_going))
+        usage("--bench times one arm: needs --schedule, not with --twin, --fault-check or --keep-going");
+    if (bench && (warm < 1 || warm >= to - from)) usage("--bench needs 1 <= --warm < --to - --from (rows left to time)");
+    if (bench) {   // row p sees p + 1 rows: graph family 1 from p >= 2048; the last warm-up row must share the family
+        const auto fam = [](int p) { return p >= Dims::idx_top_k; };
+        const int f = from + warm;
+        if (fam(f - 1) != fam(f) || fam(f) != fam(to - 1))
+            usage("--bench: the warm-up's last row and all timed rows must be on one side of row 2048 (else a graph "
+                  "capture is timed)");
+    }
     try {
         const std::vector<int> tokens = read_tokens(dir + "/tokens.txt");
         const std::vector<LogitRow> lg = read_logits(dir + "/logits.tsv");
@@ -291,44 +309,46 @@ int main(int argc, char** argv) {
             s.load(state, tokens.data(), from);
             if (s.position() != from) usage("the checkpoint is at position " + std::to_string(s.position()));
         }
-        if (bench) {   // timing of probe-free steps, both schedules from the same state (see the header)
-            if (warm < 0 || from + warm >= to) usage("--bench needs rows after --warm");
-            std::vector<float> la(Dims::vocab), lb(Dims::vocab);
-            std::vector<double> ms[2];
-            unsigned long long differ = 0;
-            s.set_schedule(join::kFused);
+        if (bench) {   // timing of probe-free steps on one schedule (see the header)
+            std::vector<float> logits(Dims::vocab);
+            std::vector<double> ms;
             int p = from;
-            for (; p < from + warm && std::chrono::steady_clock::now() < deadline; ++p) s.step(tokens[size_t(p)], la.data());
-            for (; p < to && std::chrono::steady_clock::now() < deadline; ++p) {
-                const std::vector<uint8_t> snap = s.snapshot();
-                const int first = (p & 1) ? join::kFused : join::kControl;
-                for (int k = 0; k < 2; ++k) {
-                    const int arm = k == 0 ? first : 1 - first;
-                    if (k == 1) s.restore(snap, p);
-                    s.set_schedule(arm);
-                    const auto t1 = std::chrono::steady_clock::now();
-                    s.step(tokens[size_t(p)], arm == join::kControl ? la.data() : lb.data());
-                    ms[arm].push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count());
-                }
-                differ += std::memcmp(la.data(), lb.data(), la.size() * 4) != 0;
+            for (; p < from + warm && std::chrono::steady_clock::now() < deadline; ++p) s.step(tokens[size_t(p)], logits.data());
+            const int warmed = p - from;
+            const join::Session::Stats s0 = s.stats();
+            uint64_t digest = 0x6c6f67;   // all timed rows' logits, chained: equal digests = equal logits
+            for (; p < to && warmed == warm && std::chrono::steady_clock::now() < deadline; ++p) {
+                const auto t1 = std::chrono::steady_clock::now();
+                s.step(tokens[size_t(p)], logits.data());
+                ms.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count());
+                const join::Session::StepInfo si = s.step_info();
+                if (si.schedule != schedule || (schedule == join::kFused && si.graph_launches != 1))
+                    throw std::runtime_error("row " + std::to_string(p) + " did not run the requested schedule");
+                digest = rows::hash_bytes(logits.data(), logits.size() * 4, digest);
             }
-            const join::Session::Stats st = s.stats();
-            std::printf("nano-join-t2 --bench rows %d..%d of %s (warm-up %d rows, fused); timed rows %zu\n", from, p - 1,
-                        dir.c_str(), warm, ms[0].size());
-            for (int arm = 0; arm < 2; ++arm) {
-                std::vector<double> v = ms[arm];
-                if (v.empty()) continue;
+            const join::Session::Stats s1 = s.stats();
+            const size_t want = size_t(to - from - warm);
+            const bool complete = warmed == warm && ms.size() == want;
+            std::printf("nano-join-t2 --bench rows %d..%d of %s, schedule %s, L2 pre-load %s: warm-up %d of %d rows, "
+                        "timed %zu of %zu rows\n", from, p - 1, dir.c_str(), schedule == join::kFused ? "fused" : "control",
+                        l2_preload ? "on" : "off", warmed, warm, ms.size(), want);
+            if (complete) {   // an incomplete run prints no throughput
+                std::vector<double> v = ms;
                 std::sort(v.begin(), v.end());
                 double sum = 0;
                 for (double x : v) sum += x;
-                std::printf("  %-7s ms/token: median %.3f  p10 %.3f  p90 %.3f  mean %.3f  (%.2f tok/s at the median)\n",
-                            arm == join::kControl ? "control" : "fused", v[v.size() / 2], v[v.size() / 10],
-                            v[v.size() * 9 / 10], sum / double(v.size()), 1000.0 / v[v.size() / 2]);
+                std::printf("  ms/token: median %.3f  p10 %.3f  p90 %.3f  mean %.3f  (%.2f tok/s at the median)\n",
+                            v[v.size() / 2], v[v.size() / 10], v[v.size() * 9 / 10], sum / double(v.size()),
+                            1000.0 / v[v.size() / 2]);
             }
-            std::printf("  rows whose two arms' logits differ: %llu\n", differ);
-            std::printf("  experts: %" PRIu64 " hits, %" PRIu64 " misses, %.2f GiB read; router ties %" PRIu64 "\n",
-                        st.expert_hits, st.expert_misses, double(st.expert_bytes_read) / double(1ull << 30), st.ties);
-            return differ ? 1 : 0;
+            std::printf("  timed rows only: experts %" PRIu64 " hits, %" PRIu64 " misses, %.2f GiB read; router ties %" PRIu64 "\n",
+                        s1.expert_hits - s0.expert_hits, s1.expert_misses - s0.expert_misses,
+                        double(s1.expert_bytes_read - s0.expert_bytes_read) / double(1ull << 30), s1.ties - s0.ties);
+            std::printf("  logits digest of the timed rows %016" PRIx64 "\n", digest);
+            // nothing is saved: --state is only read here, so a T2 checkpoint is never overwritten by a timing run
+            if (!complete) std::printf("  INCOMPLETE: the deadline came first; no timing result (raise --minutes or lower --to)\n");
+            else std::printf("  BENCH COMPLETE\n");
+            return complete ? 0 : 1;
         }
 
         Tally tally[kStages + 2];   // + result_output, + logits.tsv
@@ -394,7 +414,15 @@ int main(int argc, char** argv) {
                     o.insert(o.end(), b, b + n);
                 };
                 dev(v.streams, 9216 * 4);
-                if (v.x_att) { dev(v.x_att, 3072 * 4); dev(v.att, 4096 * 4); }
+                if (v.state) { dev(v.state, 24 * 64 * 128 * 4); dev(v.conv, 16896 * 3 * 4); }
+                if (v.x_att) {
+                    dev(v.x_att, 3072 * 4);
+                    dev(v.att, 4096 * 4);
+                    const size_t q = size_t(v.position);   // this token's history row in all three planes
+                    dev(v.hist_k + q * 256, 256 * 2);
+                    dev(v.hist_v + q * 256, 256 * 2);
+                    dev(v.hist_ik + q * 128, 128 * 2);
+                }
                 if (v.routed >= 0) {
                     dev(v.moe_sum, 768 * 4);
                     host(v.picks, 40);
@@ -405,6 +433,19 @@ int main(int argc, char** argv) {
             }
         };
         std::vector<float> logits_c(Dims::vocab);
+        // twin rows: restore() brings back the recurrent states and the position only, so the first pass's history
+        // row would stay and a replay that failed to write it would pass; it is poisoned (all bits set) in all three
+        // planes of every attention block after each restore (rows before it stay)
+        std::vector<const uint16_t*> planes;
+        auto poison_row = [&](int q) {
+            for (size_t i = 0; i < planes.size(); i += 3)
+                for (int k = 0; k < 3; ++k) {
+                    const size_t w = k == 2 ? 128 : 256;
+                    if (cudaMemset(const_cast<uint16_t*>(planes[i + size_t(k)]) + size_t(q) * w, 0xff, w * 2) != cudaSuccess)
+                        throw std::runtime_error("cannot poison a history row");
+                }
+            if (cudaDeviceSynchronize() != cudaSuccess) throw std::runtime_error("cannot poison a history row");
+        };
         int fulls_done = 0;
         for (; p < to; ++p) {
             if (std::chrono::steady_clock::now() > deadline) break;
@@ -506,6 +547,7 @@ int main(int argc, char** argv) {
             s.step(tokens[size_t(p)], logits.data(), [&](const join::BlockView& v) {
                 probe(v);
                 if (twin) tf.take(s, v);
+                if (twin && v.x_att && planes.size() < 8 * 3) { planes.push_back(v.hist_k); planes.push_back(v.hist_v); planes.push_back(v.hist_ik); }
             });
             if (fault_check && p == from && s.fault_reached() != join::Session::kLate)
                 note("fault check: the late result was not injected in the first row");
@@ -578,6 +620,7 @@ int main(int argc, char** argv) {
             if (twin) {   // the same row again on the control path, from the same state, byte for byte
                 ++twin_rows;
                 s.restore(snap, p);
+                poison_row(p);
                 s.set_schedule(join::kControl);
                 s.step(tokens[size_t(p)], logits_c.data(), [&](const join::BlockView& v) { tc.take(s, v); });
                 s.set_schedule(join::kFused);
@@ -593,6 +636,7 @@ int main(int argc, char** argv) {
                 if (diff.empty()) {
                     Twin tn;
                     s.restore(snap, p);
+                    poison_row(p);
                     s.step(tokens[size_t(p)], nullptr, [&](const join::BlockView& v) { tn.take(s, v); });
                     if (s.step_info().schedule != join::kFused || s.step_info().output != 0 || s.step_info().memcpy_nodes != 0)
                         diff = "no-logits pass not the fused graph without output";
@@ -628,6 +672,7 @@ int main(int argc, char** argv) {
             std::printf("  %-24s compared %8" PRIu64 "  differ %6" PRIu64 "  missing %6" PRIu64 "  full-row words %10" PRIu64 " differ %" PRIu64 "\n",
                         nm, tally[k].compared, tally[k].differ, tally[k].missing, tally[k].bytes_compared / 4, tally[k].bytes_differ);
         }
+        std::printf("  L2 pre-load %s\n", l2_preload ? "on" : "off");
         std::printf("  schedule %s; launches per row: %s + 8 I as the ledger says, %llu rows otherwise; rows with another "
                     "path or graph shape %llu\n", schedule == join::kFused ? "fused" : "control",
                     schedule == join::kFused ? "230" : "350", launch_bad, path_bad);

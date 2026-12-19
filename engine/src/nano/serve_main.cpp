@@ -148,6 +148,7 @@ int main(int argc, char** argv) {
     if (key.empty()) usage("needs --conversation-key");
     if (!std::isfinite(cache_gib) || cache_gib < 1 || cache_gib > 64) usage("--cache-gib must be in 1..64");
     if (!std::isfinite(wait) || wait < 0 || wait > 24 * 60) usage("--lock-wait-minutes must be in 0..1440");
+    if (l2_preload && schedule != join::kFused) usage("--l2-preload needs --schedule fused");
     try {
         locks::Pair locks;
         if ((model_fd >= 0) != (gpu_fd >= 0)) usage("--model-lock-fd and --lock-fd go together");
@@ -163,7 +164,6 @@ int main(int argc, char** argv) {
         opt.expert_cache_bytes = cache;
         opt.schedule = schedule;
         opt.l2_preload = l2_preload;
-        if (l2_preload && schedule != join::kFused) usage("--l2-preload needs --schedule fused");
         std::fprintf(stderr, "strata-nano: uploading the trunk\n");
         auto fetch = join::pread_fetch(m);
         join::Session session(m, fetch, opt);
