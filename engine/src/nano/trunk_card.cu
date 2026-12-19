@@ -98,7 +98,8 @@ struct TrunkLaunch {
             const int tiles = (gs.total + per_block - 1) / per_block;
             const int grid = std::max(1, std::min(tiles, c.cfg_.grid_per_sm * c.sms_));
             void* args[] = {&gs, &n_in, &p, &e};
-            check(cudaLaunchKernel(f, dim3(grid), dim3(threads), args, smem, 0), "product launch");
+            check(cudaLaunchKernel(f, dim3(grid), dim3(threads), args, smem, static_cast<cudaStream_t>(c.stream_)),
+                  "product launch");
             ++c.launches_;
             r0 += n;
         }
@@ -133,7 +134,8 @@ struct TrunkLaunch {
                                    : pick_down<1, EPI>(c.cfg_.unroll);
             const size_t smem = size_t(d.n_in / 32) * 2;
             void* args[] = {&dd, &e};
-            check(cudaLaunchKernel(f, dim3(d.n_out / (8 * threads), 32), dim3(threads), args, smem, 0), "down launch");
+            check(cudaLaunchKernel(f, dim3(d.n_out / (8 * threads), 32), dim3(threads), args, smem,
+                                   static_cast<cudaStream_t>(c.stream_)), "down launch");
             ++c.launches_;
             r0 += n;
         }
@@ -345,7 +347,7 @@ void TrunkCard::recurrent(const DevBlock& b, RecState& st, const float* proj, fl
         a.dbg_gated = dbg->gated;
     }
     check(cudaSetDevice(dev_), "cudaSetDevice");
-    k_rec<<<24, 256>>>(a, R);
+    k_rec<<<24, 256, 0, static_cast<cudaStream_t>(stream_)>>>(a, R);
     check(cudaGetLastError(), "recurrent launch");
     ++launches_;
 }
@@ -378,7 +380,7 @@ void TrunkCard::stream_write(const DevBlock& b, const float* f, const float* s_i
     ea.dbg_mixed = dbg ? dbg->mixed : nullptr;
     ea.dbg_written = dbg ? dbg->written : nullptr;
     check(cudaSetDevice(dev_), "cudaSetDevice");
-    k_write<<<std::max(1, std::min(sms_ * 4, (R * kW + 255) / 256)), 256>>>(ea, f, R);
+    k_write<<<std::max(1, std::min(sms_ * 4, (R * kW + 255) / 256)), 256, 0, static_cast<cudaStream_t>(stream_)>>>(ea, f, R);
     check(cudaGetLastError(), "write launch");
     ++launches_;
 }
@@ -511,7 +513,9 @@ void TrunkCard::block(const DevBlock& b, RecState* st, const float* s_in, float*
     }
     if (!moe_sum) throw std::runtime_error("a routed block needs the experts' sum");
     ffn_down(b, mid_, nullptr, d_, R, dbg);
-    if (dbg && dbg->down) check(cudaMemcpyAsync(dbg->down, d_, size_t(R) * kern::kW * 4, cudaMemcpyDeviceToDevice), "copy");
+    if (dbg && dbg->down)
+        check(cudaMemcpyAsync(dbg->down, d_, size_t(R) * kern::kW * 4, cudaMemcpyDeviceToDevice, static_cast<cudaStream_t>(stream_)),
+              "copy");
     routed_tail(b, moe_sum, d_, mid_, s_out, R, dbg);
 }
 

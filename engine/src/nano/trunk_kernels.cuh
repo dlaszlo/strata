@@ -9,6 +9,7 @@
 #pragma once
 
 #include "fn_cuda.cuh"
+#include "stream_write.cuh"
 
 #include <cstdint>
 
@@ -45,7 +46,7 @@ __device__ __forceinline__ float mean_of(double s, int n) { return __double2floa
 
 // Block-wide: v[0..n) in shared memory (already the values to square). All threads of the block call it; returns the
 // oracle's scale 1 / sqrtf(mean + eps) to every thread. `red` is shared scratch of 33 doubles.
-__device__ float block_norm_scale(const float* v, int n, float eps, double* red, NormStats st) {
+static __device__ float block_norm_scale(const float* v, int n, float eps, double* red, NormStats st) {
     double p = 0.0;
     int steps = 0;
     for (int i = threadIdx.x; i < n; i += blockDim.x, ++steps) p = __dadd_rn(p, double(__fmul_rn(v[i], v[i])));
@@ -77,7 +78,7 @@ __device__ float block_norm_scale(const float* v, int n, float eps, double* red,
 }
 
 // Warp-wide version for short rows (the recurrent mixer's 128- and 64-wide norms): v in shared memory, lane-strided.
-__device__ float warp_norm_scale(const float* v, int n, float eps, NormStats st) {
+static __device__ float warp_norm_scale(const float* v, int n, float eps, NormStats st) {
     const int lane = threadIdx.x & 31;
     double p = 0.0;
     int steps = 0;
@@ -120,11 +121,18 @@ struct ProArgs {
 };
 
 // Fills xsm[r * n_in + i] (BF16) for r < R; tmp is shared scratch of n_in floats; red of 33 doubles.
+// `cta` is the logical block that stores the optional debug outputs (block 0); `xf`, if given, receives the
+// normalised F32 rows too (R x n_in, shared memory: the joined token's fused router reads them).
 template <int PRO>
-__device__ void prologue(const ProArgs& p, int R, int n_in, uint16_t* xsm, float* tmp, double* red) {
+__device__ void prologue(const ProArgs& p, int R, int n_in, uint16_t* xsm, float* tmp, double* red, int cta = -1,
+                         float* xf = nullptr) {
+    if (cta < 0) cta = int(blockIdx.x);
     for (int r = 0; r < R; ++r) {
         if constexpr (PRO == kProVec) {
-            for (int i = threadIdx.x; i < n_in; i += blockDim.x) xsm[r * n_in + i] = to_bf16(p.x[r * p.xs + i]);
+            for (int i = threadIdx.x; i < n_in; i += blockDim.x) {
+                xsm[r * n_in + i] = to_bf16(p.x[r * p.xs + i]);
+                if (xf) xf[r * n_in + i] = p.x[r * p.xs + i];
+            }
         } else {
             if constexpr (PRO == kProStream) {
                 const float* s = p.streams + (long long) r * 3 * n_in;
@@ -144,8 +152,9 @@ __device__ void prologue(const ProArgs& p, int R, int n_in, uint16_t* xsm, float
             for (int j = threadIdx.x; j < n_in; j += blockDim.x) {
                 const float xv = __fmul_rn(__fmul_rn(tmp[j], scale), p.norm_w[j]);
                 xsm[r * n_in + j] = to_bf16(xv);
-                if (blockIdx.x == 0 && p.dbg_x) p.dbg_x[(long long) r * n_in + j] = xv;
-                if (blockIdx.x == 0 && p.dbg_a && PRO == kProStream) p.dbg_a[(long long) r * n_in + j] = tmp[j];
+                if (xf) xf[r * n_in + j] = xv;
+                if (cta == 0 && p.dbg_x) p.dbg_x[(long long) r * n_in + j] = xv;
+                if (cta == 0 && p.dbg_a && PRO == kProStream) p.dbg_a[(long long) r * n_in + j] = tmp[j];
             }
             __syncthreads();
         }
@@ -179,20 +188,9 @@ __device__ __forceinline__ float relu2(float x) { return fn_cuda::relu2(x); }
 __device__ __forceinline__ void epi_write(const EpiArgs& e, int r, int o, float f) {
     if (e.add) f = __fadd_rn(f, e.add[r * e.adds + o]);
     if (e.dbg_f) e.dbg_f[(long long) r * kW + o] = f;
-    const float* s = e.s_in + (long long) r * 3 * kW + o * 3;
-    const float s0 = s[0], s1 = s[1], s2 = s[2];
-#pragma unroll
-    for (int q = 0; q < 3; ++q) {
-        float m = 0.0f;
-        m = __fmaf_rn(e.mix[q * 3 + 0], s0, m);
-        m = __fmaf_rn(e.mix[q * 3 + 1], s1, m);
-        m = __fmaf_rn(e.mix[q * 3 + 2], s2, m);
-        const float w = __fmaf_rn(e.write_w[q], f, 0.0f);
-        const long long k = (long long) r * 3 * kW + o * 3 + q;
-        if (e.dbg_mixed) e.dbg_mixed[k] = m;
-        if (e.dbg_written) e.dbg_written[k] = w;
-        e.s_out[k] = __fadd_rn(m, w);
-    }
+    const long long k = (long long) r * 3 * kW + o * 3;
+    stream_write_one(e.s_in + k, e.mix, e.write_w, f, e.s_out + k, e.dbg_mixed ? e.dbg_mixed + k : nullptr,
+                     e.dbg_written ? e.dbg_written + k : nullptr);
 }
 
 template <int EPI>
@@ -212,10 +210,14 @@ __device__ __forceinline__ void epilogue(const EpiArgs& e, float* y, long long y
 
 // The stream write alone, for a mixer output computed elsewhere (the attention mixer's projection is step 4's):
 // grid-stride over R x 3072 outputs.
+// (The non-template kernels are defined only where the trunk's launchers are: another translation unit that wants
+// the device bodies alone defines STRATA_NANO_TRUNK_BODIES_ONLY before including this header.)
+#ifndef STRATA_NANO_TRUNK_BODIES_ONLY
 __global__ void k_write(EpiArgs e, const float* f, int R) {
     for (int k = blockIdx.x * blockDim.x + threadIdx.x; k < R * kW; k += gridDim.x * blockDim.x)
         epi_write(e, k / kW, k % kW, f[k]);
 }
+#endif
 
 // ------------------------------------------------------------------------------------------------- BF16 products
 // Up to 6 row-major matrices with the same input, one kernel ("segments"; the recurrent mixer's six projections).
@@ -292,19 +294,18 @@ enum Form : int { kForm16 = 0, kFormWarp = 1 };
 // y = W x for R rows, outputs spread over the grid (grid-stride over output tiles). Dynamic shared memory:
 // R * n_in BF16 for the inputs, plus n_in floats of scratch for the prologue's norm. n_in a multiple of 32 (16 bytes
 // x 4 threads x 8 for kForm16: a multiple of 32 also suffices since each thread loads one 16-byte piece per 32).
-template <int R, int U, int FORM, int PRO, int EPI>
-__global__ void __launch_bounds__(256) k_prod(Segs g, int n_in, ProArgs pa, EpiArgs ea) {
-    extern __shared__ __align__(16) unsigned char smem[];
-    uint16_t* xsm = reinterpret_cast<uint16_t*>(smem);
-    float* tmp = reinterpret_cast<float*>(smem + ((size_t(R) * n_in * 2 + 15) & ~size_t(15)));
-    __shared__ double red[33];
-    prologue<PRO>(pa, R, n_in, xsm, tmp, red);
+// The weight loop of k_prod after its prologue, for logical block `cta` of `ncta` (grid-stride over the output
+// tiles; a fused kernel of the joined token calls it with its own block numbering). Every output is computed by one
+// thread group alone, so the bytes do not depend on the grid.
+template <int R, int U, int FORM, int EPI>
+__device__ __forceinline__ void prod_tiles(const Segs& g, int n_in, const uint16_t* xsm, const EpiArgs& ea, int cta,
+                                           int ncta) {
     if constexpr (FORM == kForm16) {
         const int per_block = int(blockDim.x >> 2);
         const int t = threadIdx.x & 3;
         const int K = n_in / 32;
         const uint4* xv = reinterpret_cast<const uint4*>(xsm);
-        for (int base = blockIdx.x * per_block; base < g.total; base += gridDim.x * per_block) {
+        for (int base = cta * per_block; base < g.total; base += ncta * per_block) {
             int o = base + int(threadIdx.x >> 2);
             const bool valid = o < g.total;
             int oo = valid ? o : 0;
@@ -341,7 +342,7 @@ __global__ void __launch_bounds__(256) k_prod(Segs g, int n_in, ProArgs pa, EpiA
     } else {
         const int per_block = int(blockDim.x >> 5);
         const int lane = threadIdx.x & 31;
-        for (int base = blockIdx.x * per_block; base < g.total; base += gridDim.x * per_block) {
+        for (int base = cta * per_block; base < g.total; base += ncta * per_block) {
             const int o = base + int(threadIdx.x >> 5);
             if (o >= g.total) continue;   // whole warps only
             int oo = o;
@@ -375,6 +376,16 @@ __global__ void __launch_bounds__(256) k_prod(Segs g, int n_in, ProArgs pa, EpiA
     }
 }
 
+template <int R, int U, int FORM, int PRO, int EPI>
+__global__ void __launch_bounds__(256) k_prod(Segs g, int n_in, ProArgs pa, EpiArgs ea) {
+    extern __shared__ __align__(16) unsigned char smem[];
+    uint16_t* xsm = reinterpret_cast<uint16_t*>(smem);
+    float* tmp = reinterpret_cast<float*>(smem + ((size_t(R) * n_in * 2 + 15) & ~size_t(15)));
+    __shared__ double red[33];
+    prologue<PRO>(pa, R, n_in, xsm, tmp, red);
+    prod_tiles<R, U, FORM, EPI>(g, n_in, xsm, ea, int(blockIdx.x), int(gridDim.x));
+}
+
 // --------------------------------------------------------------------------- sparse column-major down product
 // y[r][o] = sum over i of act[r][i] * W[o][i] with W stored by column (wt[i * n_out + o]). The oracle's 32 sums by
 // position mod 32 are kept: block (tile, l) adds, in increasing i, the rows i = l (mod 32) where any row of the span
@@ -398,7 +409,7 @@ struct DownArgs {
 };
 
 // Dense recompute of one output in the oracle's order (rare: only outputs that came out as +-0).
-__device__ float down_dense_one(const DownArgs& d, int r, int o) {
+static __device__ float down_dense_one(const DownArgs& d, int r, int o) {
     float s[32];
     for (int l = 0; l < 32; ++l) {
         float a = 0.0f;
@@ -531,6 +542,7 @@ __global__ void __launch_bounds__(128) k_down(DownArgs d, EpiArgs ea) {
     if (threadIdx.x == 0) d.tickets[blockIdx.x] = 0u;
 }
 
+#ifndef STRATA_NANO_TRUNK_BODIES_ONLY
 // column-major copy of a row-major BF16 matrix (rows x cols) for the down products
 __global__ void k_transpose(const uint16_t* __restrict__ w, uint16_t* __restrict__ wt, int rows, int cols) {
     __shared__ uint16_t tile[32][33];
@@ -545,6 +557,7 @@ __global__ void k_transpose(const uint16_t* __restrict__ w, uint16_t* __restrict
         if (c < cols && r < rows) wt[(size_t) c * rows + r] = tile[threadIdx.x][k];
     }
 }
+#endif
 
 // ------------------------------------------------------------------------------------------------- recurrent mixer
 // One block per head (24), 256 threads; the rows of the span one after another, the head's state in registers:
@@ -575,6 +588,7 @@ constexpr int kQ0 = 0, kK0 = 3072, kV0 = 12288, kG0 = 16896, kB0 = 18432, kA0 = 
 __device__ __forceinline__ float rec_scale() { return __fdiv_rn(1.0f, __fsqrt_rn(128.0f)); }
 __device__ __forceinline__ float rec_eps() { return __fdiv_rn(1e-6f, 128.0f); }
 
+#ifndef STRATA_NANO_TRUNK_BODIES_ONLY
 __global__ void __launch_bounds__(256) k_rec(RecArgs a, int R) {
     const int h = blockIdx.x;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -681,5 +695,6 @@ __global__ void __launch_bounds__(256) k_rec(RecArgs a, int R) {
 #pragma unroll
         for (int m = 0; m < 4; ++m) gS[(warp * 8 + jj) * 128 + lane + 32 * m] = S[jj][m];
 }
+#endif
 
 }  // namespace strata::nano::kern
