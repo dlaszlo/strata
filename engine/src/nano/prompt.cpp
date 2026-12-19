@@ -317,6 +317,8 @@ struct Reader::Impl {
     void read(const int* tokens, int n, float* logits_out, const Probe& probe) {
         if (n < 1) throw std::invalid_argument("prompt: nothing to read");
         if (*P.broken) throw std::runtime_error("prompt: a step or prompt pass failed; reset(), load() or restore() first");
+        if (P.out_rows != Dims::vocab)   // the output step reads all rows of w_out on card 0
+            throw std::runtime_error("prompt: the output matrix is split across the cards; the prompt paths need it whole");
         const int p0 = *P.pos;
         if (int64_t(p0) + n > P.capacity) throw std::runtime_error("prompt: the history is full");
         floor_check(0, "before the prompt");
@@ -336,6 +338,7 @@ struct Reader::Impl {
             need_tiled(span);
             grow_host(cur.T);
         }
+        if (P.reserve_history) P.reserve_history(p0 + n);   // before any multi-row history write
         *P.broken = true;
         try {
             if (path == Path::Short) {

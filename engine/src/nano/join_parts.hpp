@@ -27,7 +27,8 @@ struct Parts {
     const attn::DevHistory* hist = nullptr;    // 8
     const float* const* router_w = nullptr;    // 28: ffn_gate_inp (512 x 3072 F32), by routed ordinal
     const float* const* router_b = nullptr;    // 28: the selection bias (512)
-    const uint16_t* w_out = nullptr;           // the output matrix (262,144 x 3072 BF16)
+    const uint16_t* w_out = nullptr;           // the output matrix on card 0: its first out_rows rows (BF16 x 3072)
+    int out_rows = 0;                          // rows of w_out on card 0 (the prompt paths need all 262,144)
     const float *head_read = nullptr, *out_norm = nullptr;
     const uint16_t* home = nullptr;            // the 512 homes of the session's placement (on the card)
     attn::Options aopt;
@@ -43,6 +44,9 @@ struct Parts {
     std::function<void(int r, const int32_t* picks, int rows, const xp::BlockQ8* codes, float* out)> host_experts;
     std::function<int64_t()> untouched;        // the memory nothing touches (join::Session::untouched)
     std::function<void(uint64_t)> count_ties;  // router rows the host replayed
+    // Makes the history hold positions up to the given one before a multi-row write (slot lending can shrink it);
+    // empty: the history always holds the session's capacity.
+    std::function<void(int)> reserve_history;
 };
 
 }  // namespace strata::nano::join
