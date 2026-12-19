@@ -6,6 +6,7 @@
 #include "experts.hpp"
 #include "experts_cpu.hpp"
 #include "join_dev.hpp"
+#include "join_parts.hpp"
 #include "memory.hpp"
 #include "router.hpp"
 #include "trunk_card.hpp"
@@ -14,6 +15,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cmath>
@@ -206,7 +208,7 @@ struct Session::Impl {
 
     Impl(const Model& model, const Options& o)
         : m(model), opt(o), card(o.device, o.trunk, 1), cache(model, o.expert_cache_bytes),
-          cpu(o.expert_workers, true), xopt(xp::cpu::Options::plain_avx2()),
+          cpu(o.expert_workers, true), xopt(expert_options(o)),
           placement(xp::Placement::all_host(int(model.routed_blocks().size()))),
           tier(int(model.routed_blocks().size())), out_h(size_t(xp::kUsed) * xp::kIn),
           probs_h(xp::kExperts), sel_h(xp::kExperts), codes_h(xp::kInBlocks) {
@@ -254,7 +256,8 @@ struct Session::Impl {
         return h;
     }
     static uint64_t arithmetic_of(const Options& o) {
-        const std::string a = "join-control-1 plain_avx2 all_host lower_index_ties=0 form=" + std::to_string(o.trunk.form) +
+        const std::string a = std::string("join-control-1 ") + (o.expert_blocksum ? "blocksum_rmskip" : "plain_avx2") +
+                              " all_host lower_index_ties=0 form=" + std::to_string(o.trunk.form) +
                               " unroll=" + std::to_string(o.trunk.unroll) + " zero_skip=" + std::to_string(o.trunk.zero_skip) +
                               " force_seq_norm=" + std::to_string(o.trunk.force_seq_norm) +
                               " threads=" + std::to_string(o.trunk.threads) + " down_threads=" + std::to_string(o.trunk.down_threads) +
@@ -272,6 +275,12 @@ struct Session::Impl {
         std::fclose(f);
         if (bad) throw std::runtime_error("cannot read the running executable for the checkpoint identity");
         return h;
+    }
+    static xp::cpu::Options expert_options(const Options& o) {
+        if (!o.expert_blocksum) return xp::cpu::Options::plain_avx2();
+        xp::cpu::Options x;   // block-sum on the cache's row-major copies (no column-major form on the host yet)
+        x.down = xp::cpu::Down::RmSkip;
+        return x;
     }
     static uint64_t fnv(uint64_t h, const void* p, size_t n) {
         const auto* b = static_cast<const uint8_t*>(p);
@@ -713,6 +722,52 @@ int Session::load(const std::string& path, const int* tokens, int count) {
     }
     s.pos = int(pos);
     return s.pos;
+}
+
+
+// The parts the prompt paths drive (join_parts.hpp). The host experts take the distinct picks of all rows at once, so
+// the cache sees each expert once however many rows picked it.
+Parts Session::parts() {
+    Impl& s = *impl_;
+    Parts p;
+    p.m = &s.m;
+    p.card = &s.card;
+    p.blocks = s.blocks.data();
+    p.rec_of = s.rec_of.data();
+    p.att_of = s.att_of.data();
+    p.routed_of = s.routed_of.data();
+    p.rec = s.rec.data();
+    p.aw = s.aw.data();
+    p.hist = s.hist.data();
+    p.router_w = s.router_w.data();
+    p.router_b = s.router_b.data();
+    p.w_out = s.w_out;
+    p.head_read = s.head_read;
+    p.out_norm = s.out_norm;
+    p.home = s.home;
+    p.aopt = s.aopt;
+    p.pos = &s.pos;
+    p.capacity = s.opt.capacity;
+    p.device = s.opt.device;
+    p.blocksum = s.opt.expert_blocksum;
+    p.trunk = s.opt.trunk;
+    p.host_experts = [&s](int r, const int32_t* picks, int rows, const xp::BlockQ8* codes, float* out) {
+        const xp::Work work = xp::assign(s.placement, r, picks, rows);
+        std::vector<int32_t> distinct(picks, picks + size_t(rows) * xp::kUsed);
+        std::sort(distinct.begin(), distinct.end());
+        distinct.erase(std::unique(distinct.begin(), distinct.end()), distinct.end());
+        s.cache.need(r, distinct.data(), int(distinct.size()), s.tier);
+        try {
+            s.cpu.run(work, s.tier, r, rows, codes, nullptr, out, nullptr, s.xopt);
+        } catch (...) {
+            s.cache.forget_tier(r, distinct.data(), int(distinct.size()), s.tier);
+            throw;
+        }
+        s.cache.forget_tier(r, distinct.data(), int(distinct.size()), s.tier);
+    };
+    p.untouched = [&s] { return s.cache.untouched(); };
+    p.count_ties = [&s](uint64_t n) { s.ties += n; };
+    return p;
 }
 
 }  // namespace strata::nano::join

@@ -44,7 +44,13 @@ struct Options {
     int expert_workers = 5;             // host expert workers besides the calling thread
     uint64_t expert_cache_bytes = 16ull << 30;   // host copies of expert matrices kept (least recently used out)
     int chain_split = 4;                // attention chain kernel's value split (1, 2, 4, 8: the same bytes)
+    // the host experts' arithmetic: false = the oracle's plain AVX2 dot (the test mode of plan 4.2, T2); true = the
+    // production block-sum kernels (plan item 3; row-major down with zero skipping, the same bytes as every block-sum
+    // form). Part of the checkpoint identity.
+    bool expert_blocksum = false;
 };
+
+struct Parts;   // join_parts.hpp
 
 // What a probe sees after each block. Device pointers stay valid until the next block starts; host arrays now.
 struct BlockView {
@@ -112,6 +118,9 @@ public:
         uint64_t ties = 0, trunk_norm_redos = 0, trunk_down_redos = 0;
     };
     Stats stats();
+
+    // The session's weights, states and executors for the prompt paths (prompt.hpp, plan step 9).
+    Parts parts();
 
 private:
     struct Impl;
