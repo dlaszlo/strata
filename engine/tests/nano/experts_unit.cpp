@@ -9,7 +9,7 @@
 //   executor    CpuExperts over a three-row span with shared experts, host and half-resident pairs, every option,
 //               against expert_ref, result rows and hidden codes byte for byte
 //   plain       AVX2 against an independent scalar sum, including split ownership and shared experts
-#include "experts.hpp"
+#include "expert_plain_ref.hpp"
 #include "experts_cpu.hpp"
 #include "router.hpp"
 
@@ -303,24 +303,6 @@ void test_executor() {
                     }
                     ++arm;
                 }
-}
-
-// One group of four products per lane. Combine alternating blocks before the horizontal reduction.
-float plain_ref(const uint8_t* w, const BlockQ8* x, int blocks) {
-    float acc[2][8]{};
-    for (int i = 0; i < blocks; ++i, w += kMxBlock) {
-        const float scale = e8m0_half_ref(*w) * f16_to_f32_ref(x[i].d);
-        for (int lane = 0; lane < 8; ++lane) {
-            int sum = 0;
-            for (int j = 4 * lane; j < 4 * lane + 4; ++j) sum += mx_code(w, j) * x[i].qs[j];
-            float& v = acc[i % 2][lane];
-            v = std::fma(float(sum), scale, v);
-        }
-    }
-    for (int i = 0; i < 8; ++i) acc[0][i] += acc[1][i];
-    for (int n : {4, 2, 1})
-        for (int i = 0; i < n; ++i) acc[0][i] += acc[0][i + n];
-    return acc[0][0];
 }
 
 void test_plain() {

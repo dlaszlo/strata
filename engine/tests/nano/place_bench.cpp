@@ -9,7 +9,7 @@
 // the same rows, --cache-gib and --capacity, in alternating order (A B B A).
 //
 //   nano-place-bench --model GGUF --rows DIR --to B [--from A --state FILE] --warm W [--capacity 4096]
-//                    [--schedule control|fused] [--arith plain|blocksum] [--slots0 N] [--slots1 N] [--device1 D]
+//                    [--schedule control|fused] [--arith plain|blocksum|plain-card] [--slots0 N] [--slots1 N] [--device1 D]
 //                    [--out-rows1 N] [--promote0 N] [--promote1 N] [--lend] [--lend-margin M] [--profile FILE]
 //                    [--cache-gib 16] [--minutes 8] [--wait-minutes 120]   (--minutes at most 10, from the lock take)
 //
@@ -73,8 +73,9 @@ int main(int argc, char** argv) {
             if (schedule < 0) usage("--schedule is control or fused");
         } else if (a == "--arith") {
             const std::string v = next();
-            arith = v == "plain" ? join::kPlain : v == "blocksum" ? join::kBlockSum : -1;
-            if (arith < 0) usage("--arith is plain or blocksum");
+            arith = v == "plain" ? join::kPlain : v == "blocksum" ? join::kBlockSum :
+                    v == "plain-card" ? join::kPlainCard : -1;
+            if (arith < 0) usage("--arith is plain, plain-card or blocksum");
         }
         else if (a == "--slots0") po.slots0 = std::stoi(next());
         else if (a == "--slots1") po.slots1 = std::stoi(next());
@@ -93,6 +94,7 @@ int main(int argc, char** argv) {
     if (model_path.empty() || dir.empty() || from < 0 || warm < 1 || to <= from || warm >= to - from)
         usage("needs --model, --rows, --to, and --warm W with 1 <= W < to - from");
     if (from > 0 && state.empty()) usage("--from needs --state");
+    if (arith == join::kPlainCard && schedule != join::kControl) usage("plain-card needs --schedule control");
     if (to > capacity) usage("--to beyond --capacity");
     if ((po.slots1 || out_rows1) && po.device1 < 0) usage("card 1 slots and output rows need --device1");
     if (out_rows1 < 0 || out_rows1 >= Dims::vocab) usage("--out-rows1 must be in 0..262143");
@@ -149,7 +151,8 @@ int main(int argc, char** argv) {
         }
         std::printf("arm: schedule %s, arith %s, slots %d + %d (device1 %d), out rows on card 1 %d, promote %d/%d, "
                     "lend %d (margin %d), profile %s, capacity %d, cache %.1f GiB; rows %d..%d, timed from %d\n",
-                    schedule == join::kFused ? "fused" : "control", arith == join::kPlain ? "plain" : "blocksum", po.slots0,
+                    schedule == join::kFused ? "fused" : "control",
+                    arith == join::kPlain ? "plain" : arith == join::kPlainCard ? "plain-card" : "blocksum", po.slots0,
                     po.slots1, po.device1, out_rows1, po.promote0, po.promote1, int(po.lend), po.lend_margin,
                     po.profile.empty() ? "-" : po.profile.c_str(), capacity, double(cache) / double(1ull << 30), from, to - 1, t0row);
         join::Session::Stats s0{};

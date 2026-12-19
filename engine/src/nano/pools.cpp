@@ -251,6 +251,7 @@ Pools::Pools(int routed, const PoolOptions& o, Bytes bytes, Read read) : impl_(n
     Impl& m = *impl_;
     m.bytes = std::move(bytes);
     m.read = std::move(read);
+    if (o.plain && (o.half0 || o.half1)) throw std::invalid_argument("pools: plain-card requires full slots");
     if (o.slots0 < 0 || o.slots1 < 0 || o.half0 < 0 || o.half1 < 0 || o.slots0 > xp::kSlotLimit || o.slots1 > xp::kSlotLimit ||
         o.half0 > xp::kSlotLimit || o.half1 > xp::kSlotLimit || o.promote0 < 0 || o.promote1 < 0 || o.staging < 1 || o.lend_margin < 1)
         throw std::invalid_argument("pools: options out of range");
@@ -660,6 +661,7 @@ const dev::Card1Packet* Pools::c1_host(int r) const { return impl_->c1 ? impl_->
 
 void Pools::dispatch1(int r, const int32_t* picks, const uint8_t* codes, uint32_t gen) try {
     Impl& m = *impl_;
+    if (m.o.plain) throw std::logic_error("pools: plain-card requires control");
     if (m.c[1].dev < 0) throw std::logic_error("pools: no card 1");
     Impl::Disp& d = m.disp[r];
     std::memcpy(d.picks, picks, sizeof d.picks);
@@ -691,7 +693,7 @@ void Pools::card1_wait() {
 
 void Pools::run0(int r, const int32_t* picks_d, const uint8_t* codes_d, void* stream0) {
     Impl& m = *impl_;
-    dev::experts(bank(0), homes(0, r), picks_d, 1, codes_d, m.x_hid, m.x_half, x_out(r), stream0);
+    dev::experts(bank(0), homes(0, r), picks_d, 1, codes_d, m.x_hid, m.x_half, x_out(r), stream0, m.o.plain);
 }
 
 void Pools::run1(int r, const int32_t* picks, const uint8_t* codes, float* out, uint8_t* half) try {
@@ -702,7 +704,7 @@ void Pools::run1(int r, const int32_t* picks, const uint8_t* codes, float* out, 
     ck(m.fault == kCard1Fail ? m.fire() : cudaMemcpyAsync(m.d1_picks, picks, xp::kUsed * 4, cudaMemcpyHostToDevice, s),
        "card 1 picks");   // T11
     ck(cudaMemcpyAsync(m.d1_codes, codes, xp::kInCodeBytes, cudaMemcpyHostToDevice, s), "card 1 codes");
-    dev::experts(bank(1), homes(1, r), m.d1_picks, 1, m.d1_codes, m.d1_hid, m.d1_half, m.d1_out, s);
+    dev::experts(bank(1), homes(1, r), m.d1_picks, 1, m.d1_codes, m.d1_hid, m.d1_half, m.d1_out, s, m.o.plain);
     if (out) ck(cudaMemcpyAsync(out, m.d1_out, size_t(xp::kUsed) * xp::kIn * 4, cudaMemcpyDeviceToHost, s), "card 1 results");
     if (half) ck(cudaMemcpyAsync(half, m.d1_half, size_t(xp::kUsed) * xp::kHidCodeBytes, cudaMemcpyDeviceToHost, s), "card 1 half codes");
     ck(cudaStreamSynchronize(s), "card 1");

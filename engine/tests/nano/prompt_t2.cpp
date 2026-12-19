@@ -29,7 +29,7 @@
 // refuse a prompt call, a step, a checkpoint and a snapshot; after restore() the same call must equal the token step.
 //
 //   nano-prompt-t2 --model GGUF --rows DIR (--from A | --resume) --to B --state FILE [--path P] [--batch N]
-//                  [--tile N] [--span N] [--attn-rows N] [--t4] [--blocksum] [--t11 N] [--t11-at P] [--t11-stop] [--handoff] [--minutes 8] [--wait-minutes 120]
+//                  [--tile N] [--span N] [--attn-rows N] [--t4] [--blocksum|--plain-card] [--t11 N] [--t11-at P] [--t11-stop] [--handoff] [--minutes 8] [--wait-minutes 120]
 //                  [--device 0] [--cache-gib 16] [--capacity 4096] [--keep-going]
 //
 // Locks and segments as nano-join-t2: the pair (nano-model.lock, then gpu.lock) without blocking, retried; at most
@@ -219,7 +219,7 @@ int main(int argc, char** argv) {
     std::string t11_at = "stage";
     bool handoff = false, t11_stop = false;
     double minutes = 8.0, cache_gib = 16.0, wait_minutes = 120.0;
-    bool keep_going = false, resume = false, t4 = false, blocksum = false;
+    bool keep_going = false, resume = false, t4 = false, blocksum = false, plain_card = false;
     prompt::Options popt;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -246,6 +246,7 @@ int main(int argc, char** argv) {
         else if (a == "--short-max") popt.short_max = std::stoi(next());
         else if (a == "--t4") t4 = true;
         else if (a == "--blocksum") blocksum = true;
+        else if (a == "--plain-card") plain_card = true;
         else if (a == "--keep-going") keep_going = true;
         else if (a == "--resume") resume = true;
         else usage("unknown argument " + a);
@@ -261,11 +262,13 @@ int main(int argc, char** argv) {
     if (!std::isfinite(wait_minutes) || wait_minutes < 0.0 || wait_minutes > 24 * 60) usage("--wait-minutes must be in 0..1440");
     if (!std::isfinite(cache_gib) || cache_gib < 1.0 || cache_gib > 64.0) usage("--cache-gib must be in 1..64");
     if (batch < 1) usage("--batch must be positive");
+    if (blocksum && plain_card) usage("choose one arithmetic");
     if (blocksum && !t4) usage("--blocksum is a T4 setting (the oracle's experts are plain)");
     if (t11 < 0 || (t11 && !t4)) usage("--t11 N needs --t4");
     if (t11_at != "stage" && t11_at != "pass" && t11_at != "tile" && t11_at != "route")
         usage("--t11-at must be stage, pass, tile or route");
-    if (t11 && t11_at == "stage" && !blocksum) usage("--t11-at stage needs --blocksum (the staging of card experts)");
+    if (t11 && t11_at == "stage" && !blocksum && !plain_card) usage("--t11-at stage needs --blocksum or --plain-card");
+    if (plain_card && handoff) usage("--handoff needs a fused schedule, unavailable in plain-card");
     if (handoff && !t4) usage("--handoff is a T4 setting");
     if (t11_stop && !t11) usage("--t11-stop needs --t11 N");
     if (state.empty()) usage("needs --state");
@@ -320,7 +323,8 @@ int main(int argc, char** argv) {
         opt.device = device;
         opt.capacity = capacity;
         opt.expert_cache_bytes = cache_bytes;
-        opt.arith = blocksum ? join::kBlockSum : join::kPlain;
+        opt.arith = plain_card ? join::kPlainCard : blocksum ? join::kBlockSum : join::kPlain;
+        if (plain_card) std::puts("nano-prompt-t2 plain-card");
         join::Session s(m, fetch, opt);
         fetch = {};
         std::fprintf(stderr, "trunk on card %d after %.1f s\n", device,
@@ -550,7 +554,7 @@ int main(int argc, char** argv) {
                 return 1;
             }
             // the arm claimed must be the arm that ran: a block-sum medium or long run computes every expert on card 0
-            const bool card_arm = blocksum && popt.card_experts &&
+            const bool card_arm = (blocksum || plain_card) && popt.card_experts &&
                                   (popt.path == prompt::Path::Medium || popt.path == prompt::Path::Long);
             if (card_arm && done_calls && (sum.card_expert_pairs == 0 || sum.host_expert_pairs != 0)) {
                 std::printf("  FAIL: the card-expert arm did not run alone (card pairs %" PRIu64 ", host pairs %" PRIu64 ")\n",

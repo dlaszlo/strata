@@ -22,7 +22,9 @@ struct ExpertBank {
     int card = 0;                               // 0: the 4070 (Place Card0), 1: the 4060 (Place Card1)
 };
 void experts(const ExpertBank& bank, const uint16_t* home, const int32_t* picks, int rows, const uint8_t* latent,
-             uint8_t* hid, uint8_t* half_out, float* out, void* stream);
+             uint8_t* hid, uint8_t* half_out, float* out, void* stream, bool plain = false);
+int plain_prompt_experts(const uint8_t* arena, const uint16_t* home, const int32_t* picks, int rows,
+                         const uint8_t* latent, uint8_t* hid, float* out);
 // Card 1's result of one routed block for the fused schedule: copies the ten rows `out` (10 x 768, card memory) into
 // the mapped packet, then (after a system-wide fence) its stamp `gen`.
 struct Card1Packet {

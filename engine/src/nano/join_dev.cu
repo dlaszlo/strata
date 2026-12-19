@@ -5,7 +5,7 @@
 // of the trunk's and step 5's device bodies. Compiled with -fmad=false, without fast math.
 #include "join_dev.hpp"
 
-#include "experts_cuda.cuh"
+#include "experts_plain.cuh"
 #define STRATA_NANO_TRUNK_BODIES_ONLY
 #include "trunk_kernels.cuh"
 
@@ -76,10 +76,21 @@ __global__ void k_publish1(const float* __restrict__ out, Card1Packet* pkt, uint
 }  // namespace
 
 void experts(const ExpertBank& bank, const uint16_t* home, const int32_t* picks, int rows, const uint8_t* latent,
-             uint8_t* hid, uint8_t* half_out, float* out, void* stream) {
+             uint8_t* hid, uint8_t* half_out, float* out, void* stream, bool plain) {
     if (!bank.full_ptr || !bank.half_ptr) throw std::invalid_argument("experts: the bank needs both slot tables");
-    xp::cuda::launch_experts(bank_of(bank), home, picks, rows, latent, hid, half_out, out, nullptr, st(stream));
+    if (plain)
+        xp::cuda::launch_plain_experts(bank_of(bank), home, picks, rows, latent, hid, nullptr, out, nullptr, st(stream));
+    else
+        xp::cuda::launch_experts(bank_of(bank), home, picks, rows, latent, hid, half_out, out, nullptr, st(stream));
     check(cudaGetLastError(), "experts launch");
+}
+
+int plain_prompt_experts(const uint8_t* arena, const uint16_t* home, const int32_t* picks, int rows,
+                         const uint8_t* latent, uint8_t* hid, float* out) {
+    if (rows < 1 || rows > 65535 / xp::cuda::kUsed) throw std::invalid_argument("plain prompt: invalid tile size");
+    xp::cuda::launch_plain_experts({arena, nullptr, 0}, home, picks, rows, latent, hid, nullptr, out, nullptr, nullptr);
+    check(cudaGetLastError(), "plain prompt experts launch");
+    return 2;
 }
 
 void publish1(const float* out, Card1Packet* pkt, uint32_t gen, void* stream) {

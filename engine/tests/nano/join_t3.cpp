@@ -65,6 +65,7 @@
 // Exit 0: every arm equal to the reference on every row; 1: a difference or an arm that missed its cards;
 // 3: a reference written, nothing compared;
 // 2: usage or run error; 75: the start checkpoint was written; 76: the locks were not obtained; 77: the watchdog.
+#include "expert_plain_ref.hpp"
 #include "join.hpp"
 #include "join_parts.hpp"
 #include "locks.hpp"
@@ -196,7 +197,7 @@ int main(int argc, char** argv) {
     join::PoolOptions po;
     int promote0 = -1, promote1 = -1, out_rows1 = 0, spec_rows = 2;
     std::string digests, trunk_s;
-    bool check_slots = false;
+    bool check_slots = false, plain_card = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string { if (i + 1 >= argc) usage("missing value after " + a); return argv[++i]; };
@@ -222,6 +223,7 @@ int main(int argc, char** argv) {
         else if (a == "--spec-rows") spec_rows = std::stoi(next());
         else if (a == "--digests") digests = next();
         else if (a == "--trunk") trunk_s = next();
+        else if (a == "--plain-card") plain_card = true;
         else if (a == "--check-slots") check_slots = true;
         else if (a == "--save-profile") save_prof = next();
         else if (a == "--minutes") minutes = std::stod(next());
@@ -248,6 +250,7 @@ int main(int argc, char** argv) {
             if (a.kind != "host" && a.kind != "profile" && a.kind != "mixed" && a.kind != "half" && a.kind != "promote" &&
                 a.kind != "lend")
                 usage("unknown arm " + t);
+            if (plain_card && (po.half0 || po.half1 || a.fused)) usage("--plain-card requires control and full slots");
             if (a.kind == "half" && a.fused) usage("the fused schedule has no half-resident experts");
             if (a.kind == "half" && !po.half0 && !po.half1) usage("the half arm needs --half0 or --half1");
             if (a.kind == "profile" && po.profile.empty()) usage("the profile arm needs --profile");
@@ -306,7 +309,8 @@ int main(int argc, char** argv) {
         join::Options opt;
         opt.capacity = capacity;
         opt.expert_cache_bytes = cache_bytes;
-        opt.arith = join::kBlockSum;
+        opt.arith = plain_card ? join::kPlainCard : join::kBlockSum;
+        if (plain_card) std::puts("T3 arithmetic plain-card");
         opt.pools = po;
         opt.trunk = trunk;
         join::Session s(m, fetch, opt);
@@ -328,7 +332,7 @@ int main(int argc, char** argv) {
         const bool pools = po.slots0 || po.slots1 || po.half0 || po.half1 || po.lend || !po.profile.empty();
         if (from > 0 && !std::ifstream(state)) {   // the start checkpoint, written by this executable
             if (pools) s.set_placement(xp::Placement::all_host(routed));
-            s.set_schedule(trunk.form ? join::kControl : join::kFused);   // (the fused trunk is form 0)
+            s.set_schedule((trunk.form || plain_card) ? join::kControl : join::kFused);   // (the fused trunk is form 0)
             std::vector<float> lg(Dims::vocab);
             for (int p = 0; p < from; ++p) {
                 if (std::chrono::steady_clock::now() > deadline) usage("the bound ran out before the start checkpoint");
@@ -464,7 +468,10 @@ int main(int argc, char** argv) {
                                                            xp::kMatrixBytes))
                                         throw std::runtime_error("short read of an expert matrix");
                                 }
-                                xp::expert_ref(wbuf.data(), wbuf.data() + xp::kMatrixBytes, codes.data(), want.data());
+                                if (plain_card)
+                                    xp::expert_plain_ref(wbuf.data(), wbuf.data() + xp::kMatrixBytes, codes.data(), want.data());
+                                else
+                                    xp::expert_ref(wbuf.data(), wbuf.data() + xp::kMatrixBytes, codes.data(), want.data());
                                 const int sk = v.src ? v.src[k] : 0;
                                 ++spec_checked[sk];
                                 if (std::memcmp(want.data(), v.expert_out + size_t(k) * xp::kIn, xp::kIn * 4) != 0) {

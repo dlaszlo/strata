@@ -10,10 +10,11 @@
 // pre-load (plan item 15; off until timed).
 //
 // The experts' places (plan step 7; every option off by default, all experts then on the host):
-//   [--arith plain|blocksum] [--slots0 N] [--slots1 N --device1 D] [--lend [--lend-margin M]] [--profile FILE]
+//   [--arith plain|blocksum|plain-card] [--slots0 N] [--slots1 N --device1 D] [--lend [--lend-margin M]] [--profile FILE]
 //   [--promote0 N] [--promote1 N] [--save-profile FILE] [--device1 D [--out-rows1 N]]
 // --device1 alone (any arithmetic) splits the output step: card 1 computes the last N rows of the output matrix
 // (default 62,976, the plan's 24 %; 0: none) from card 0's normalised input (plan item 8).
+// --arith plain-card: reproduce the host plain arithmetic on either card (control schedule only).
 // --arith blocksum: the block-sum arithmetic, the same bytes on the host and both cards (nano-join-t3; plain is the
 // oracle's, host only). Slots: card 0's and card 1's expert arenas; --lend: also the attention history's free tail,
 // taken back before the context reaches it (M positions ahead). --profile: a recorded pick count (--save-profile
@@ -91,7 +92,8 @@ int main(int argc, char** argv) {
             const std::string v = next();
             if (v == "plain") arith = join::kPlain;
             else if (v == "blocksum") arith = join::kBlockSum;
-            else usage("--arith is plain or blocksum");
+            else if (v == "plain-card") arith = join::kPlainCard;
+            else usage("--arith is plain, plain-card or blocksum");
         }
         else if (a == "--slots0") { pools.slots0 = std::stoi(next()); pool_flags = true; }
         else if (a == "--slots1") { pools.slots1 = std::stoi(next()); pool_flags = true; }
@@ -106,7 +108,8 @@ int main(int argc, char** argv) {
         else usage("unknown argument " + a);
     }
     if (draft_depth && card_filter) usage("--card-filter cannot be used with --draft");
-    if (pool_flags && arith != join::kBlockSum) usage("experts on the cards and profiles need --arith blocksum");
+    if (pool_flags && arith == join::kPlain) usage("experts on the cards and profiles need --arith blocksum or plain-card");
+    if (arith == join::kPlainCard && schedule != join::kControl) usage("plain-card needs --schedule control");
     if (!save_profile.empty() && !pools.slots0 && !pools.slots1 && !pools.lend && !pools.promote0 && !pools.promote1 &&
         pools.profile.empty())
         usage("--save-profile needs the expert pools (--slots0, --slots1, --lend, --promote0/1 or --profile)");

@@ -36,7 +36,8 @@ struct Parts {
     bool* broken = nullptr;                    // the session's validity flag (join.cpp Session::Impl::broken): a prompt
                                                // pass refuses a broken session and keeps it broken until it completes
     int capacity = 0, device = 0;
-    bool blocksum = false;                     // the experts' arithmetic: block-sum (production) or plain (test mode)
+    bool blocksum = false;
+    bool plain_card = false;                   // exact AVX2 order for staged experts
     TrunkConfig trunk;
     // The session's host expert executor for routed block r (ordinal) and `rows` rows: picks rows x 10 (after any tie
     // replay), codes rows x 24 coded latent blocks; out gets rows x 10 x 768 unweighted results in rank order. Reads

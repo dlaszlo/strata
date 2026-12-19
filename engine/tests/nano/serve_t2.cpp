@@ -134,8 +134,10 @@ void test(join::Session& session, const std::vector<int>& ids, bool split) {
 } // namespace
 
 int main(int argc, char** argv) try {
-    check(argc == 5, "usage: nano-serve-t2 MODEL TOKENS control|fused plain|split");
-    bool split = std::string(argv[4]) == "split", fused = std::string(argv[3]) == "fused";
+    check(argc == 5, "usage: nano-serve-t2 MODEL TOKENS control|fused plain|split|plain-card");
+    const bool plain_card = std::string(argv[4]) == "plain-card";
+    bool split = plain_card || std::string(argv[4]) == "split", fused = std::string(argv[3]) == "fused";
+    check(!plain_card || !fused, "plain-card requires control");
     check((split || std::string(argv[4]) == "plain") && (fused || std::string(argv[3]) == "control"), "bad mode");
     std::ifstream input(argv[2]);
     std::vector<int> ids(145);
@@ -147,7 +149,11 @@ int main(int argc, char** argv) try {
     o.defer_logits = true;
     o.capacity = 4096;
     if (split) {
-        o.arith = join::kBlockSum;
+        o.arith = plain_card ? join::kPlainCard : join::kBlockSum;
+        if (plain_card) {
+            o.pools.promote0 = 8;
+            o.pools.promote1 = 4;
+        }
         o.pools.device1 = 1;
         o.pools.slots0 = o.pools.slots1 = 64;
         o.pools.lend = true;
@@ -157,6 +163,12 @@ int main(int argc, char** argv) try {
     o.expert_cache_bytes = join::admit(m, 16 * kGiB, 6 * kGiB);
     auto fetch = join::pread_fetch(m);
     join::Session session(m, fetch, o);
+    if (plain_card) {
+        bool refused = false;
+        try { session.set_schedule(join::kFused); }
+        catch (const std::invalid_argument&) { refused = true; }
+        check(refused, "plain-card accepted a fused schedule change");
+    }
     test(session, ids, split);
     return 0;
 } catch (const std::exception& e) {

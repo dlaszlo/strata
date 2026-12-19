@@ -15,7 +15,7 @@ void record(const Args& a, join::Session& s) {
     std::ofstream out(a.out + ".tmp", std::ios::binary);
     std::vector<float> logits(vocab);
 #if __has_include("verify.hpp")
-    if (a.mode == "prompt") {
+    if (a.mode == "prompt" || a.mode == "plain-prompt") {
         verify::Rows rows(s, 4);
         logits.resize(4 * vocab);
         for (int p = 0; p < sample; p += 4) {
@@ -31,7 +31,7 @@ void record(const Args& a, join::Session& s) {
     } else
 #endif
     {
-        check(a.mode != "prompt", "multi-row T8 needs verify rows");
+        check(a.mode != "prompt" && a.mode != "plain-prompt", "multi-row T8 needs verify rows");
         for (int id : a.ids) {
             Routes row;
             s.step(id, logits.data(), [&](const join::BlockView& v) {
@@ -42,6 +42,12 @@ void record(const Args& a, join::Session& s) {
     }
     out.close();
     check(bool(out) && s.position() == sample, "T8 incomplete");
+    if (a.mode == "plain-card") {
+        const auto hits = s.stats().pools;
+        check(hits.hits0 && hits.hits1 && hits.misses && !hits.half_hits, "T8 missing mixed placement");
+        std::printf("T8 plain-card ranks %llu %llu host %llu\n", static_cast<unsigned long long>(hits.hits0),
+                    static_cast<unsigned long long>(hits.hits1), static_cast<unsigned long long>(hits.misses));
+    }
     publish(a.out);
     std::printf("T8 %s complete 128\n", a.mode.c_str());
 }
@@ -156,16 +162,20 @@ int growth(const Args& a, join::Session& s, Segment& segment) {
     return 0;
 }
 int run(const Args& a) {
-    check(a.mode == "control" || a.mode == "fused" || a.mode == "prompt" || a.mode == "pools", "bad schedule");
+    const bool plain_card = a.mode == "plain-card" || a.mode == "plain-prompt";
+    const bool plain = a.mode == "plain" || plain_card;
+    check(plain || a.mode == "control" || a.mode == "fused" || a.mode == "prompt" || a.mode == "pools", "bad schedule");
+    check(!a.long_run || (a.mode != "prompt" && a.mode != "plain-prompt"), "verify rows are T8 only");
     Segment segment(6);
     Model m(a.model);
     join::Options o;
-    o.schedule = a.mode == "control" ? join::kControl : join::kFused;
+    o.schedule = plain || a.mode == "control" ? join::kControl : join::kFused;
     o.expert_cache_bytes = join::admit(m, 16 * kGiB, 6 * kGiB);
     o.capacity = a.long_run ? capacity : 4096;
 #if __has_include("pools.hpp")
-    o.arith = join::kBlockSum;
-    if (a.mode == "pools") {
+    o.arith = plain_card ? join::kPlainCard : plain ? join::kPlain : join::kBlockSum;
+    if (a.mode == "pools" || plain_card) {
+        if (plain_card) o.trunk.out_rows_second = 62976;
         o.pools.slots0 = 64;
         o.pools.device1 = 1;
         o.pools.slots1 = 64;
@@ -174,7 +184,7 @@ int run(const Args& a) {
         o.pools.lend = true;
     }
 #else
-    check(a.mode != "pools", "step 7 missing");
+    check(!plain && a.mode != "pools", "step 7 missing");
     [](auto& opt) { if constexpr (requires { opt.expert_blocksum; }) opt.expert_blocksum = true; }(o);
 #endif
     auto fetch = join::pread_fetch(m);

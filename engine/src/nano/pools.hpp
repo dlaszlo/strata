@@ -90,6 +90,7 @@ struct PoolOptions {
     int lend_margin = 4096;         // a loan starts at least this many positions above the current one
     std::string profile;            // initial placement (empty: every expert on the host)
     int staging = 4;                // pinned upload buffers (one expert each)
+    bool plain = false;             // derived from Session arithmetic, full slots only
 };
 
 class Pools {

@@ -222,8 +222,8 @@ private:
 
 // The host experts' options for an arithmetic (Options::arith).
 xp::cpu::Options expert_options(int arith) {
-    if (arith == kPlain) return xp::cpu::Options::plain_avx2();
-    if (arith != kBlockSum) throw std::invalid_argument("join: arith must be plain (0) or blocksum (1)");
+    if (arith == kPlain || arith == kPlainCard) return xp::cpu::Options::plain_avx2();
+    if (arith != kBlockSum) throw std::invalid_argument("join: invalid expert arithmetic");
     xp::cpu::Options o;                 // block-sum (plan item 3): AVX-VNNI where the CPU has it, tanh only above zero
     o.down = xp::cpu::Down::RmSkip;     // the host keeps the file's row-major down matrices (column-major copies wait
     return o;                           // for owner decision 2); every block-sum form gives the same bytes
@@ -281,7 +281,7 @@ struct Session::Impl {
     xp::Placement placement;            // all host (the placement without pools)
     xp::HostTier tier;
     // step 7
-    std::unique_ptr<Pools> pools;       // card slots, profile, promotion, lending (kBlockSum)
+    std::unique_ptr<Pools> pools;       // card slots, profile, promotion, lending
     float* r_c1 = nullptr;              // card 1's results of a block on card 0 (control schedule)
     std::vector<float> out_all;         // 28 x 10 x 768: every rank's result (probes)
     std::vector<std::array<int32_t, xp::kUsed>> src_r;
@@ -466,7 +466,9 @@ struct Session::Impl {
     }
     static uint64_t arithmetic_of(const Options& o) {
         // (the schedule is not part of it: both give the same bytes, which T2 checks, and the executable is bound)
-        const std::string a = std::string(o.arith == kPlain ? "join-control-1 plain_avx2 all_host" : "join-control-1 blocksum") +
+        const std::string a = std::string(o.arith == kPlain ? "join-control-1 plain_avx2 all_host" :
+                                          o.arith == kPlainCard ? "join-control-1 plain_avx2 full_slots" :
+                                                                  "join-control-1 blocksum") +
                               " lower_index_ties=0 form=" + std::to_string(o.trunk.form) +
                               " unroll=" + std::to_string(o.trunk.unroll) + " zero_skip=" + std::to_string(o.trunk.zero_skip) +
                               " force_seq_norm=" + std::to_string(o.trunk.force_seq_norm) +
@@ -512,6 +514,8 @@ struct Session::Impl {
 
 Session::Session(const Model& m, const Fetch& fetch, const Options& o) : impl_(new Impl(m, o)) {
     Impl& s = *impl_;
+    if (o.arith == kPlainCard && (o.schedule != kControl || o.l2_preload || o.pools.half0 || o.pools.half1))
+        throw std::invalid_argument("join: plain-card requires control, full slots and no preload");
     if (o.capacity < 1) throw std::runtime_error("join: capacity must be positive");
     const auto& routed = m.routed_blocks();
     s.rec_of.fill(-1);
@@ -629,8 +633,9 @@ Session::Session(const Model& m, const Fetch& fetch, const Options& o) : impl_(n
     s.half_h.resize(size_t(xp::kUsed) * xp::kHidBlocks);
     const PoolOptions& po = o.pools;
     if (po.slots0 || po.slots1 || po.half0 || po.half1 || po.lend || po.promote0 || po.promote1 || !po.profile.empty()) {
-        if (o.arith != kBlockSum) throw std::runtime_error("join: experts on the cards need the block-sum arithmetic");
+        if (o.arith == kPlain) throw std::runtime_error("join: experts on the cards need blocksum or plain-card");
         PoolOptions p2 = po;
+        p2.plain = o.arith == kPlainCard;
         p2.device0 = o.device;
         Impl* ip = &s;
         s.pools.reset(new Pools(int(routed.size()), p2, [ip](int r, int e) { return ip->cache.peek(r, e); },
@@ -1247,6 +1252,8 @@ int Session::capacity() const { return impl_->opt.capacity; }
 unsigned long long Session::launches() const { return impl_->launches; }
 void Session::set_schedule(int schedule) {
     if (schedule != kControl && schedule != kFused) throw std::invalid_argument("join: schedule must be control or fused");
+    if (schedule == kFused && impl_->opt.arith == kPlainCard)
+        throw std::invalid_argument("join: plain-card requires control");
     if (schedule == kFused) impl_->fused_init(impl_->opt);   // its own buffers (about 25 MiB of card memory at 262,144)
     impl_->schedule = schedule;
 }
@@ -1722,6 +1729,7 @@ Parts Session::parts() {
     p.capacity = s.opt.capacity;
     p.device = s.opt.device;
     p.blocksum = s.opt.arith == kBlockSum;
+    p.plain_card = s.opt.arith == kPlainCard;
     p.reserve_history = [this](int n) { reserve_history(n); };
     p.trunk = s.opt.trunk;
     // Rows go in groups of at most 512 whose distinct experts the cache holds at once; a group that still does not fit

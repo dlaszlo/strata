@@ -57,9 +57,10 @@ namespace strata::nano::join {
 
 enum Schedule : int { kControl = 0, kFused = 1 };
 // The experts' arithmetic. kPlain: the oracle's plain AVX2 dot, every expert on the host (T2 against the whole-model
-// oracle). kBlockSum: production (plan item 3), the same on the host and on both cards, so the experts may live
+// oracle). kBlockSum: alternative grouping (plan item 3), the same on the host and on both cards, so the experts may live
 // anywhere (step 7: Options::pools); T3 compares placements in it, it is not compared with the plain oracle.
-enum Arith : int { kPlain = 0, kBlockSum = 1 };
+// kPlainCard: AVX2 reduction order on both cards and the host. Control schedule and full slots only.
+enum Arith : int { kPlain = 0, kBlockSum = 1, kPlainCard = 2 };
 
 struct Options {
     bool defer_logits = false;           // item 18: copy after the graph only if filtering falls back
@@ -72,8 +73,8 @@ struct Options {
     int expert_workers = 5;             // host expert workers besides the calling thread
     uint64_t expert_cache_bytes = 16ull << 30;   // host copies of expert matrices kept (least recently used out)
     int chain_split = 4;                // attention chain kernel's value split (1, 2, 4, 8: the same bytes)
-    int arith = kPlain;                 // kPlain or kBlockSum (the checkpoint identity names it)
-    PoolOptions pools;                  // step 7, kBlockSum only: card slots, profile, promotion, lending
+    int arith = kPlain;                 // Arith (the checkpoint identity names it)
+    PoolOptions pools;                  // step 7, kBlockSum or kPlainCard: card slots, profile, promotion, lending
                                         // (pools.device1 alone, any arithmetic, with trunk.out_rows_second > 0: the
                                         // output step's last rows on card 1 in step(); card 0 keeps the whole matrix)
 };
@@ -181,7 +182,7 @@ public:
     Parts parts();
     // Step 7. The placement now in force (every expert on the host without pools).
     const xp::Placement& placement() const;
-    // Test hook (T3): another placement from the next step on (residents uploaded now; kBlockSum with pools only).
+    // Test hook (T3): another placement from the next step on (residents uploaded now; requires pools).
     void set_placement(const xp::Placement& pl);
     // A prompt or verify pass that writes history rows up to `upto` - 1 first takes back the slots lent there. Every
     // multi-row writer (prompt paths, verify passes) must call reserve_history(position() + n) before it writes n rows
