@@ -23,6 +23,14 @@ constexpr uint64_t kSlot = xp::kExpertBytes;
 constexpr uint64_t kHalf = xp::kMatrixBytes;
 constexpr uint64_t kMargin = 256ull << 20;     // card memory left free beside the pools
 
+// The catch of a pools entry that may make another card current for its copies (each sets card 0 back on its normal
+// path): an error on the way (a failed transfer) must not leave card 1 current, since the session's later card-0
+// launches after the failed step run on the current device. Called only inside a catch block: normal calls pay nothing.
+[[noreturn]] void card0_rethrow(int dev0) {
+    cudaSetDevice(dev0);
+    throw;
+}
+
 // device memory with a check of the card's free memory first (a clear refusal instead of a failed launch later)
 void* dmalloc(int dev, uint64_t bytes, const char* what) {
     ck(cudaSetDevice(dev), "cudaSetDevice");
@@ -377,7 +385,7 @@ void Pools::add_loans(const std::vector<Loan>& loans, const std::vector<uint8_t*
         ck(cudaMemcpy(cd.ptr_d, cd.ptr_h.data(), cd.ptr_h.size() * sizeof(void*), cudaMemcpyHostToDevice), "slot table");
 }
 
-void Pools::initial(const Profile& p, int pos) {
+void Pools::initial(const Profile& p, int pos) try {
     Impl& m = *impl_;
     if (p.blocks != m.routed) throw std::invalid_argument("pools: the profile's block count");
     for (size_t i = 0; i < m.loans.size(); ++i)
@@ -400,6 +408,8 @@ void Pools::initial(const Profile& p, int pos) {
     m.flush(nullptr);
     m.dev0();
     ck(cudaDeviceSynchronize(), "initial placement");
+} catch (...) {
+    card0_rethrow(impl_->o.device0);
 }
 
 int Pools::reclaim(int upto) {
@@ -435,7 +445,7 @@ int Pools::lent_floor(int att, int plane, int capacity) const {
     return f;
 }
 
-void Pools::commit(int p, void* stream0) {
+void Pools::commit(int p, void* stream0) try {
     Impl& m = *impl_;
     if (m.o.lend) {
         if (m.lend_on) reclaim(p + 1);   // the step at p writes row p
@@ -463,6 +473,8 @@ void Pools::commit(int p, void* stream0) {
         m.inflight.erase(m.inflight.begin() + std::ptrdiff_t(i));
     }
     m.flush(stream0);
+} catch (...) {
+    card0_rethrow(impl_->o.device0);
 }
 
 void Pools::observe(int r, const int32_t* picks, int n) {
@@ -531,7 +543,7 @@ void Pools::select() {
     }
 }
 
-bool Pools::pump(const std::function<bool()>& more) {
+bool Pools::pump(const std::function<bool()>& more) try {
     Impl& m = *impl_;
     while (!m.queue.empty() && more()) {
         Impl::Job j = m.queue.front();
@@ -557,6 +569,8 @@ bool Pools::pump(const std::function<bool()>& more) {
         m.queue.pop_front();
     }
     return m.queue.empty();
+} catch (...) {
+    card0_rethrow(impl_->o.device0);
 }
 
 bool Pools::idle() const { return impl_->queue.empty(); }
@@ -571,7 +585,7 @@ void Pools::drain() {
 
 const xp::Placement& Pools::placement() const { return impl_->pl; }
 
-void Pools::set_placement(const xp::Placement& np) {
+void Pools::set_placement(const xp::Placement& np) try {
     Impl& m = *impl_;
     if (np.blocks() != m.routed) throw std::invalid_argument("pools: placement block count");
     drain();
@@ -613,6 +627,8 @@ void Pools::set_placement(const xp::Placement& np) {
     m.flush(nullptr);
     m.dev0();
     ck(cudaDeviceSynchronize(), "placement");
+} catch (...) {
+    card0_rethrow(impl_->o.device0);
 }
 
 dev::ExpertBank Pools::bank(int card) const {
@@ -632,7 +648,7 @@ volatile uint32_t* Pools::x_done() const { return impl_->xdone_h; }
 const dev::Card1Packet* Pools::c1_packets() const { return impl_->c1; }
 const dev::Card1Packet* Pools::c1_host(int r) const { return impl_->c1 ? impl_->c1 + r : nullptr; }
 
-void Pools::dispatch1(int r, const int32_t* picks, const uint8_t* codes, uint32_t gen) {
+void Pools::dispatch1(int r, const int32_t* picks, const uint8_t* codes, uint32_t gen) try {
     Impl& m = *impl_;
     if (m.c[1].dev < 0) throw std::logic_error("pools: no card 1");
     Impl::Disp& d = m.disp[r];
@@ -645,6 +661,8 @@ void Pools::dispatch1(int r, const int32_t* picks, const uint8_t* codes, uint32_
     dev::experts(bank(1), homes(1, r), m.d1_picks, 1, m.d1_codes, m.d1_hid, m.d1_half, m.d1_out, s);
     dev::publish1(m.d1_out, m.c1 + r, gen, s);
     m.dev0();
+} catch (...) {
+    card0_rethrow(impl_->o.device0);
 }
 
 bool Pools::card1_idle() {
@@ -665,7 +683,7 @@ void Pools::run0(int r, const int32_t* picks_d, const uint8_t* codes_d, void* st
     dev::experts(bank(0), homes(0, r), picks_d, 1, codes_d, m.x_hid, m.x_half, x_out(r), stream0);
 }
 
-void Pools::run1(int r, const int32_t* picks, const uint8_t* codes, float* out, uint8_t* half) {
+void Pools::run1(int r, const int32_t* picks, const uint8_t* codes, float* out, uint8_t* half) try {
     Impl& m = *impl_;
     if (m.c[1].dev < 0) throw std::logic_error("pools: no card 1");
     cudaStream_t s = m.c[1].work;
@@ -677,6 +695,8 @@ void Pools::run1(int r, const int32_t* picks, const uint8_t* codes, float* out, 
     if (half) ck(cudaMemcpyAsync(half, m.d1_half, size_t(xp::kUsed) * xp::kHidCodeBytes, cudaMemcpyDeviceToHost, s), "card 1 half codes");
     ck(cudaStreamSynchronize(s), "card 1");
     m.dev0();
+} catch (...) {
+    card0_rethrow(impl_->o.device0);
 }
 
 Pools::Stats Pools::stats() const {
