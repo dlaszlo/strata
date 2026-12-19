@@ -3,9 +3,11 @@
 //
 // The same token IDs (a recording's tokens.txt, teacher forcing) run twice, each through a newly built session in
 // the block-sum arithmetic with the pools (card 0 and card 1 slots, promotion, history slots lent to experts):
-//   fresh  rows 0..to-1 without faults: per row one digest of the logits, every block's output streams, attention
-//          blocks' new K, V and index-key rows, routed blocks' picks, weights, tie, every rank's result and their
-//          sum; on the last row every history row written so far (a late copy into a lent slot shows there).
+//   fresh  rows 0..to-1 without faults: per row one digest of T3's stages (every block's output streams; recurrent
+//          blocks' convolution history and whole state; attention blocks' normalised read, attention output, its
+//          projection and new K, V and index-key rows; routed blocks' input, latent, picks, weights, tie, every rank's
+//          result and their sum) and the logits; on the last row every history row written so far (a late copy into
+//          a lent slot shows there).
 //   faults a second session over the same rows with the faults below injected (Session::inject); every row that
 //          completes must give the fresh run's digest.
 // A fault case is armed from its first row and stays armed over its range of rows until it fires (fault_reached()).
@@ -197,6 +199,11 @@ int main(int argc, char** argv) {
             };
             s.step(tokens[size_t(p)], logits.data(), [&](const join::BlockView& v) {
                 put(v.streams, size_t(Dims::width) * 3 * 4);
+                if (v.conv) put(v.conv, 16896ull * 3 * 4);          // recurrent blocks: convolution history
+                if (v.state) put(v.state, 24ull * 64 * 128 * 4);    // and the whole state (as T3)
+                if (v.x_att) put(v.x_att, size_t(Dims::width) * 4);
+                if (v.att) put(v.att, 4096ull * 4);
+                if (v.att_y) put(v.att_y, size_t(Dims::width) * 4);
                 if (v.hist_k) {   // the new rows; on the last row every row written so far
                     const size_t lo = p + 1 == to ? 0 : size_t(v.position), n = size_t(v.position) + 1 - lo;
                     put(v.hist_k + lo * Dims::att_head, n * Dims::att_head * 2);
@@ -204,6 +211,8 @@ int main(int argc, char** argv) {
                     put(v.hist_ik + lo * Dims::idx_head, n * Dims::idx_head * 2);
                 }
                 if (v.routed >= 0) {
+                    put(v.x_moe, size_t(Dims::width) * 4);
+                    put(v.latent, size_t(xp::kIn) * 4);
                     put(v.moe_sum, size_t(xp::kIn) * 4);
                     h = digest(v.picks, 40, h);
                     h = digest(v.weights, 40, h);
@@ -228,7 +237,7 @@ int main(int argc, char** argv) {
         };
 
         // ---------------------------------------------------------------------------------------- the fresh run
-        std::vector<uint64_t> ref(size_t(to));
+        std::vector<uint64_t> ref(static_cast<size_t>(to), 0);
         int lent_before = 0;
         uint64_t taken_fresh = 0;
         {
