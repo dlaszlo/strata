@@ -1,0 +1,23 @@
+{
+  "arch": "nano",
+  "backend": "cuda",
+  "model_name": "mistral-5-nano",
+  "exe": "{root}/strata/build-nano/bins/strata-nano",
+  "gpu": [
+    0,
+    1
+  ],
+  "args": [
+    "--model",
+    "{root}/models/NemoChonk-Nano-95B-A7B-Preview/NemoChonk-Nano-95B-A7B-Preview-BF16-MXFP4.gguf",
+    "--ctx",
+    "262144"
+  ],
+  "sampling": {
+    "temperature": 1.0,
+    "top_p": 1.0,
+    "min_p": 0.005
+  },
+  "nano_history": true,
+  "fit_max_tokens": true
+}
