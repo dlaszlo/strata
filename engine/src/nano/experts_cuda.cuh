@@ -58,7 +58,18 @@ struct Bank {
     const uint8_t* full;  // full slots: up matrix, then down matrix
     const uint8_t* half;  // half slots: up matrix
     int card;             // 0: this is the 4070 (Place Card0), 1: the 4060 (Place Card1)
+    // Step 7: the slots' addresses as tables on the card (an arena slot or a slot lent from the attention history), so
+    // a captured graph stays valid when a slot moves. Null: slot s is at full + s * kExpertBytes (half + s *
+    // kMatrixBytes). Each address is 16-byte aligned.
+    const uint8_t* const* full_ptr = nullptr;
+    const uint8_t* const* half_ptr = nullptr;
 };
+__device__ __forceinline__ const uint8_t* full_slot(const Bank& b, int s) {
+    return b.full_ptr ? b.full_ptr[s] : b.full + (unsigned long long) s * kExpertBytes;
+}
+__device__ __forceinline__ const uint8_t* half_slot(const Bank& b, int s) {
+    return b.half_ptr ? b.half_ptr[s] : b.half + (unsigned long long) s * kMatrixBytes;
+}
 
 // ---------------------------------------------------------------- homes (experts.hpp)
 __device__ __forceinline__ int home_place(uint16_t h) { return h >> 14; }  // 0 host, 1 card0, 2 card1, 3 half
@@ -146,33 +157,35 @@ __global__ void k_code_q8(const float* __restrict__ x, int n, int rows, uint8_t*
 
 // ---------------------------------------------------------------- experts
 
-// grid (128, rows * 10), 256 threads: CTA (h, p) computes hidden units 32h .. 32h+31 of pair p = row * 10 + rank, if
-// this card is the pair's up executor. Warp w computes units 32h + 4w .. +3 (its four rows read with 16-byte loads
-// into shared memory), lane b < 24 the integer sum of block b, then 24 float steps in block order. Warp 0 then
-// applies the activation (tanh only above zero) and codes the 32 values as one Q8_0 block.
-//   latent    rows x 816 bytes (coded latent)
-//   hid       rows x 10 x 4,352 bytes: codes of the card's full pairs
-//   half_out  rows x 10 x 4,352 bytes: codes of the card's half-resident pairs (for the host's down product)
-//   dump      optional rows x 10 x 4,096 floats: the up sums before the activation (tests)
-__global__ void __launch_bounds__(256) k_up(Bank bank, const uint16_t* __restrict__ home, const int32_t* __restrict__ picks,
-                                            const uint8_t* __restrict__ latent, uint8_t* __restrict__ hid,
-                                            uint8_t* __restrict__ half_out, float* __restrict__ dump) {
-    const int p = blockIdx.y;
+// Shared memory of one up tile and one down tile (the bodies below take it as raw bytes, 16-byte aligned, so a fused
+// kernel can lend them its own buffers): up: 8 x 1,632 row bytes, 768 codes, 24 scales, 32 sums; down: 8 x 2,176
+// row bytes, 4,096 codes, 128 scales.
+constexpr int kUpSmem = 8 * 4 * kUpRowBytes + kIn + kInBlocks * 4 + 32 * 4;   // 14,048
+constexpr int kDownSmem = 8 * kDownRowBytes + kHid + kHidBlocks * 4;           // 22,016
+
+// One up tile: hidden units 32h .. 32h+31 of pair p = row * 10 + rank, if this card is the pair's up executor (the
+// whole CTA calls it, uniformly). Warp w computes units 32h + 4w .. +3 (its four rows read with 16-byte loads into
+// shared memory), lane b < 24 the integer sum of block b, then 24 float steps in block order. Warp 0 then applies the
+// activation (tanh only above zero) and codes the 32 values as one Q8_0 block. Ends with a CTA barrier, so the
+// caller may reuse `sm` at once.
+__device__ __forceinline__ void up_tile(const Bank& bank, const uint16_t* __restrict__ home, const int32_t* __restrict__ picks,
+                                        const uint8_t* __restrict__ latent, uint8_t* __restrict__ hid,
+                                        uint8_t* __restrict__ half_out, float* __restrict__ dump, int p, int h,
+                                        unsigned char* sm) {
     const int e = picks[p];
     if (e < 0 || e >= kExperts) return;
-    const uint16_t h = home[e];
-    if (up_exec(h) != 1 + bank.card) return;
-    const bool half = home_place(h) == 3;
-    const uint8_t* W = half ? bank.half + (unsigned long long) home_slot(h) * kMatrixBytes
-                            : bank.full + (unsigned long long) home_slot(h) * kExpertBytes;
+    const uint16_t hm = home[e];
+    if (up_exec(hm) != 1 + bank.card) return;
+    const bool half = home_place(hm) == 3;
+    const uint8_t* W = half ? half_slot(bank, home_slot(hm)) : full_slot(bank, home_slot(hm));
 
-    __shared__ __align__(16) int8_t aq[kIn];
-    __shared__ float ad[kInBlocks];
-    __shared__ __align__(16) uint8_t rows_sm[8][4 * kUpRowBytes];
-    __shared__ float y[32];
+    uint8_t(*rows_sm)[4 * kUpRowBytes] = reinterpret_cast<uint8_t(*)[4 * kUpRowBytes]>(sm);
+    int8_t* aq = reinterpret_cast<int8_t*>(sm + 8 * 4 * kUpRowBytes);
+    float* ad = reinterpret_cast<float*>(sm + 8 * 4 * kUpRowBytes + kIn);
+    float* y = ad + kInBlocks;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     stage_codes(latent + (size_t) (p / kUsed) * kInBlocks * kQ8Bytes, kInBlocks, aq, ad);
-    const int r0 = blockIdx.x * 32 + warp * 4;
+    const int r0 = h * 32 + warp * 4;
     const uint4* src = reinterpret_cast<const uint4*>(W + (size_t) r0 * kUpRowBytes);  // 4 rows = 1,632 bytes, 16-aligned
     for (int i = lane; i < 4 * kUpRowBytes / 16; i += 32) reinterpret_cast<uint4*>(rows_sm[warp])[i] = __ldg(src + i);
     __syncthreads();
@@ -194,32 +207,44 @@ __global__ void __launch_bounds__(256) k_up(Bank bank, const uint16_t* __restric
     __syncthreads();
     if (warp == 0) {
         const float v = y[lane];
-        if (dump) dump[(size_t) p * kHid + blockIdx.x * 32 + lane] = v;
+        if (dump) dump[(size_t) p * kHid + h * 32 + lane] = v;
         const float a = v > 0.f ? fn_cuda::relu2(v) : 0.f;
-        uint8_t* dst = (half ? half_out : hid) + (size_t) p * kHidBlocks * kQ8Bytes + (size_t) blockIdx.x * kQ8Bytes;
+        uint8_t* dst = (half ? half_out : hid) + (size_t) p * kHidBlocks * kQ8Bytes + (size_t) h * kQ8Bytes;
         code_block_warp(a, dst, lane);
     }
+    __syncthreads();
 }
 
-// grid (96, rows * 10), 256 threads: CTA (g, p) computes outputs 8g .. 8g+7 of pair p if this card is its down
-// executor; warp w output 8g + w (its row read with 16-byte loads into shared memory), lane l the integer sums of
-// blocks l, l+32, l+64, l+96, then 128 float steps in block order.
-//   hid   rows x 10 x 4,352 bytes of codes; out: rows x 10 x 768 floats
-__global__ void __launch_bounds__(256) k_down(Bank bank, const uint16_t* __restrict__ home, const int32_t* __restrict__ picks,
-                                              const uint8_t* __restrict__ hid, float* __restrict__ out) {
-    const int p = blockIdx.y;
+// grid (128, rows * 10), 256 threads: CTA (h, p) is up_tile(p, h).
+//   latent    rows x 816 bytes (coded latent)
+//   hid       rows x 10 x 4,352 bytes: codes of the card's full pairs
+//   half_out  rows x 10 x 4,352 bytes: codes of the card's half-resident pairs (for the host's down product)
+//   dump      optional rows x 10 x 4,096 floats: the up sums before the activation (tests)
+__global__ void __launch_bounds__(256) k_up(Bank bank, const uint16_t* __restrict__ home, const int32_t* __restrict__ picks,
+                                            const uint8_t* __restrict__ latent, uint8_t* __restrict__ hid,
+                                            uint8_t* __restrict__ half_out, float* __restrict__ dump) {
+    __shared__ __align__(16) unsigned char sm[kUpSmem];
+    up_tile(bank, home, picks, latent, hid, half_out, dump, blockIdx.y, blockIdx.x, sm);
+}
+
+// One down tile: outputs 8g .. 8g+7 of pair p if this card is its down executor (the whole CTA calls it); warp w
+// output 8g + w (its row read with 16-byte loads into shared memory), lane l the integer sums of blocks l, l+32,
+// l+64, l+96, then 128 float steps in block order. Ends with a CTA barrier.
+__device__ __forceinline__ void down_tile(const Bank& bank, const uint16_t* __restrict__ home, const int32_t* __restrict__ picks,
+                                          const uint8_t* __restrict__ hid, float* __restrict__ out, int p, int g,
+                                          unsigned char* sm) {
     const int e = picks[p];
     if (e < 0 || e >= kExperts) return;
-    const uint16_t h = home[e];
-    if (down_exec(h) != 1 + bank.card) return;
-    const uint8_t* W = bank.full + (unsigned long long) home_slot(h) * kExpertBytes + kMatrixBytes;
+    const uint16_t hm = home[e];
+    if (down_exec(hm) != 1 + bank.card) return;
+    const uint8_t* W = full_slot(bank, home_slot(hm)) + kMatrixBytes;
 
-    __shared__ __align__(16) int8_t aq[kHid];
-    __shared__ float ad[kHidBlocks];
-    __shared__ __align__(16) uint8_t row_sm[8][kDownRowBytes];
+    uint8_t(*row_sm)[kDownRowBytes] = reinterpret_cast<uint8_t(*)[kDownRowBytes]>(sm);
+    int8_t* aq = reinterpret_cast<int8_t*>(sm + 8 * kDownRowBytes);
+    float* ad = reinterpret_cast<float*>(sm + 8 * kDownRowBytes + kHid);
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     stage_codes(hid + (size_t) p * kHidBlocks * kQ8Bytes, kHidBlocks, aq, ad);
-    const int r = blockIdx.x * 8 + warp;
+    const int r = g * 8 + warp;
     const uint4* src = reinterpret_cast<const uint4*>(W + (size_t) r * kDownRowBytes);  // 2,176 bytes, 16-aligned
     for (int i = lane; i < kDownRowBytes / 16; i += 32) reinterpret_cast<uint4*>(row_sm[warp])[i] = __ldg(src + i);
     __syncthreads();
@@ -239,6 +264,15 @@ __global__ void __launch_bounds__(256) k_down(Bank bank, const uint16_t* __restr
         for (int j = 0; j < 32; ++j)
             acc = __fmaf_rn(__int2float_rn(__shfl_sync(kFull, isum[k], j)), __shfl_sync(kFull, sc[k], j), acc);
     if (lane == 0) out[(size_t) p * kIn + r] = acc;
+    __syncthreads();
+}
+
+// grid (96, rows * 10), 256 threads: CTA (g, p) is down_tile(p, g).
+//   hid   rows x 10 x 4,352 bytes of codes; out: rows x 10 x 768 floats
+__global__ void __launch_bounds__(256) k_down(Bank bank, const uint16_t* __restrict__ home, const int32_t* __restrict__ picks,
+                                              const uint8_t* __restrict__ hid, float* __restrict__ out) {
+    __shared__ __align__(16) unsigned char sm[kDownSmem];
+    down_tile(bank, home, picks, hid, out, blockIdx.y, blockIdx.x, sm);
 }
 
 // one output of the combination: rank 0's weighted result, then the nine others added in rank order
