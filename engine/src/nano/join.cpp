@@ -17,6 +17,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <thread>
@@ -113,6 +114,20 @@ public:
         }
     }
     int64_t untouched() { return mem_.now(); }
+    // step 7: the host copy of an expert if the cache holds it (no use counted), and a read of one from the file into
+    // dst (3,342,336 bytes: up, then down; counted apart from the misses' reads)
+    const uint8_t* peek(int r, int e) const {
+        auto it = map_.find(uint32_t(r) * xp::kExperts + uint32_t(e));
+        return it == map_.end() ? nullptr : it->second.buf.get();
+    }
+    void read_expert(int r, int e, uint8_t* dst) {
+        if (mem_.now() < int64_t(8 * kGiB)) throw std::runtime_error("expert read: below the owner's 8 GiB memory floor");
+        const Block& blk = m_.blocks()[size_t(m_.routed_blocks().at(size_t(r)))];
+        const uint64_t before = read_;
+        read(Model::expert_offset(*blk.up_exps, e), dst);
+        read(Model::expert_offset(*blk.down_exps, e), dst + xp::kMatrixBytes);
+        read_ = before;
+    }
     uint64_t hits() const { return hits_; }
     uint64_t misses() const { return misses_; }
     uint64_t bytes_read() const { return read_; }
@@ -171,6 +186,34 @@ private:
     uint64_t bytes_ = 0, hits_ = 0, misses_ = 0, read_ = 0;
 };
 
+// The host experts' options for an arithmetic (Options::arith).
+xp::cpu::Options expert_options(int arith) {
+    if (arith == kPlain) return xp::cpu::Options::plain_avx2();
+    if (arith != kBlockSum) throw std::invalid_argument("join: arith must be plain (0) or blocksum (1)");
+    xp::cpu::Options o;                 // block-sum (plan item 3): AVX-VNNI where the CPU has it, tanh only above zero
+    o.down = xp::cpu::Down::RmSkip;     // the host keeps the file's row-major down matrices (column-major copies wait
+    return o;                           // for owner decision 2); every block-sum form gives the same bytes
+}
+
+// A flagged route on the fused schedule: card 0 skipped its experts, so the host computes card 0's pairs too.
+void card0_to_host(xp::Work& w) {
+    for (int m = 0; m < 2; ++m) {
+        auto& from = m == 0 ? w.up[int(xp::Exec::Card0)] : w.down[int(xp::Exec::Card0)];
+        auto& to = m == 0 ? w.up[int(xp::Exec::Host)] : w.down[int(xp::Exec::Host)];
+        to.insert(to.end(), from.begin(), from.end());
+        from.clear();
+    }
+}
+
+// the experts whose host copy a block's host work reads (up or down on the host), each once
+std::vector<int32_t> host_needs(const xp::Work& w) {
+    std::vector<int32_t> v;
+    for (const auto* l : {&w.up[int(xp::Exec::Host)], &w.down[int(xp::Exec::Host)]})
+        for (const auto& it : *l)
+            if (std::find(v.begin(), v.end(), int32_t(it.expert)) == v.end()) v.push_back(int32_t(it.expert));
+    return v;
+}
+
 }  // namespace
 
 struct Session::Impl {
@@ -201,8 +244,18 @@ struct Session::Impl {
     ExpertCache cache;
     xp::cpu::CpuExperts cpu;
     xp::cpu::Options xopt;
-    xp::Placement placement;
+    xp::Placement placement;            // all host (the placement without pools)
     xp::HostTier tier;
+    // step 7
+    std::unique_ptr<Pools> pools;       // card slots, profile, promotion, lending (kBlockSum)
+    float* r_c1 = nullptr;              // card 1's results of a block on card 0 (control schedule)
+    std::vector<float> out_all;         // 28 x 10 x 768: every rank's result (probes)
+    std::vector<std::array<int32_t, xp::kUsed>> src_r;
+    std::vector<float> out1_h;
+    std::vector<xp::BlockQ8> half_h;
+    const xp::Placement& pl() const { return pools ? pools->placement() : placement; }
+    bool x_on() const { return pools && (pools->options().slots0 > 0 || pools->options().lend); }
+    void x_control(int r, const int32_t* pk, float* all, int32_t* src);
     std::vector<float> out_h, probs_h, sel_h;
     std::vector<xp::BlockQ8> codes_h;
     int pos = 0;
@@ -257,7 +310,7 @@ struct Session::Impl {
 
     Impl(const Model& model, const Options& o)
         : m(model), opt(o), card(o.device, o.trunk, 1), cache(model, o.expert_cache_bytes),
-          cpu(o.expert_workers, true), xopt(xp::cpu::Options::plain_avx2()),
+          cpu(o.expert_workers, true), xopt(expert_options(o.arith)),
           placement(xp::Placement::all_host(int(model.routed_blocks().size()))),
           tier(int(model.routed_blocks().size())), out_h(size_t(xp::kUsed) * xp::kIn),
           probs_h(xp::kExperts), sel_h(xp::kExperts), codes_h(xp::kInBlocks) {
@@ -328,7 +381,8 @@ struct Session::Impl {
     }
     static uint64_t arithmetic_of(const Options& o) {
         // (the schedule is not part of it: both give the same bytes, which T2 checks, and the executable is bound)
-        const std::string a = "join-control-1 plain_avx2 all_host lower_index_ties=0 form=" + std::to_string(o.trunk.form) +
+        const std::string a = std::string(o.arith == kPlain ? "join-control-1 plain_avx2 all_host" : "join-control-1 blocksum") +
+                              " lower_index_ties=0 form=" + std::to_string(o.trunk.form) +
                               " unroll=" + std::to_string(o.trunk.unroll) + " zero_skip=" + std::to_string(o.trunk.zero_skip) +
                               " force_seq_norm=" + std::to_string(o.trunk.force_seq_norm) +
                               " threads=" + std::to_string(o.trunk.threads) + " down_threads=" + std::to_string(o.trunk.down_threads) +
@@ -458,6 +512,32 @@ Session::Session(const Model& m, const Fetch& fetch, const Options& o) : impl_(n
     s.card.put(s.home, home0.data(), home0.size() * 2);
     const unsigned zero = 0;
     s.card.put(s.done, &zero, sizeof zero);
+    // step 7: the experts' places
+    s.r_c1 = s.buf<float>(uint64_t(xp::kUsed) * xp::kIn);
+    s.out_all.assign(routed.size() * xp::kUsed * xp::kIn, 0.f);
+    s.src_r.assign(routed.size(), {});
+    s.out1_h.assign(size_t(xp::kUsed) * xp::kIn, 0.f);
+    s.half_h.resize(size_t(xp::kUsed) * xp::kHidBlocks);
+    const PoolOptions& po = o.pools;
+    if (po.slots0 || po.slots1 || po.half0 || po.half1 || po.lend || po.promote0 || po.promote1 || !po.profile.empty()) {
+        if (o.arith != kBlockSum) throw std::runtime_error("join: experts on the cards need the block-sum arithmetic");
+        PoolOptions p2 = po;
+        p2.device0 = o.device;
+        Impl* ip = &s;
+        s.pools.reset(new Pools(int(routed.size()), p2, [ip](int r, int e) { return ip->cache.peek(r, e); },
+                                [ip](int r, int e, uint8_t* d) { ip->cache.read_expert(r, e, d); }));
+        s.pools->set_guard([ip] { return ip->cache.untouched() >= int64_t(12 * kGiB); });
+        if (po.lend) {
+            std::vector<uint8_t*> base;
+            for (auto& h : s.hist) {
+                base.push_back(reinterpret_cast<uint8_t*>(h.k));
+                base.push_back(reinterpret_cast<uint8_t*>(h.v));
+                base.push_back(reinterpret_cast<uint8_t*>(h.ik));
+            }
+            s.pools->add_loans(plan_loans(o.capacity, int(s.hist.size())), base);
+        }
+        if (!po.profile.empty()) s.pools->initial(Profile::load(po.profile, int(routed.size())), 0);
+    }
     set_schedule(o.schedule);   // the fused schedule's buffers only when it is chosen
     reset();
 }
@@ -626,6 +706,16 @@ void Session::Impl::capture(Graph& G, bool indexed, bool with_logits, int p) {
                         }
                     }
                     ra.r_this = r;
+                    if (x_on()) {   // card 0's own experts of this block, inside the boundary (no kernel node more)
+                        ra.x_on = 1;
+                        ra.x_bank = pools->bank(0);
+                        ra.x_home = pools->homes(0, r);
+                        ra.x_hid = pools->x_hid();
+                        ra.x_half = pools->x_half();
+                        ra.x_out = pools->x_out(r);
+                        ra.x_done = pools->x_done();
+                    }
+                    if (pools && pools->card1()) ra.c1 = pools->c1_packets();
                     ra.moe_sum = ms_r[size_t(r)];
                     ra.latent_up = db.latent_up;
                     ra.routed_norm = db.routed_norm;
@@ -735,6 +825,8 @@ void Session::Impl::coordinate(int nr) {
         const auto t0 = clock::now();
         for (unsigned spin = 0;; ++spin) {
             if (rp.stamp == gen) break;
+            // the idle window before the token's first route (blocks 0-2): queued promotions are uploaded
+            if (r == 0 && pools && !pools->idle()) pools->pump([&] { return rp.stamp != gen; });
             _mm_pause();
             if ((spin & 1023) == 1023) {
                 if (status_h->error) throw std::runtime_error("join: the card's wait failed (status " + std::to_string(status_h->error) +
@@ -763,15 +855,31 @@ void Session::Impl::coordinate(int nr) {
         float* res = out_r.data() + size_t(r) * xp::kUsed * xp::kIn;
         int32_t err = 0;
         if (fault != kNoFault && fault_r == r) fault_hit = fault;
+        auto& src = src_r[size_t(r)];
+        src.fill(0);
         if (fault == kHostError && fault_r == r) err = 1;
         else {
-            const xp::Work work = xp::assign(placement, r, pk.data(), 1);
-            cache.need(r, pk.data(), xp::kUsed, tier);
-            cpu.run(work, tier, r, 1, codes_h.data(), nullptr, res, nullptr, xopt);
-            cache.forget_tier(r, pk.data(), xp::kUsed, tier);
+            xp::Work work = xp::assign(pl(), r, pk.data(), 1);
+            if (tie) card0_to_host(work);   // card 0 skipped its experts on a flagged route
+            for (int x = 0; x < 3; ++x)
+                for (const auto& it : work.down[x]) {
+                    if (xp::home_place(it.home) == xp::Place::Half)
+                        throw std::runtime_error("join: the fused schedule has no half-resident experts");
+                    src[it.rank] = x;
+                }
+            if (!work.up[int(xp::Exec::Card1)].empty())   // card 1 first: it runs while the host works
+                pools->dispatch1(r, pk.data(), reinterpret_cast<const uint8_t*>(codes_h.data()), gen);
+            const std::vector<int32_t> need = host_needs(work);
+            if (!need.empty()) {
+                cache.need(r, need.data(), int(need.size()), tier);
+                cpu.run(work, tier, r, 1, codes_h.data(), nullptr, res, nullptr, xopt);
+                cache.forget_tier(r, need.data(), int(need.size()), tier);
+            }
         }
+        if (pools) pools->observe(r, pk.data(), xp::kUsed);
         std::memcpy(out.picks, pk.data(), sizeof pk);
         std::memcpy(out.weights, wt.data(), sizeof wt);
+        std::memcpy(out.src, src.data(), sizeof out.src);
         std::memcpy(out.out, res, size_t(xp::kUsed) * xp::kIn * 4);
         out.error = err;
         if (fault == kMissing && fault_r == r) continue;   // the injected fault: this result never comes
@@ -780,6 +888,76 @@ void Session::Impl::coordinate(int nr) {
         out.stamp = gen;
         if (err) throw std::runtime_error("join: injected host error at routed block " + std::to_string(r));
     }
+    if (!pools) return;
+    // The idle window at the token's end (blocks 38, 39, the output step): once card 0 is past its last own experts
+    // and card 1 is done, the token's promotions are chosen (victims go home to the host; committed with the next
+    // step's home tables) and their uploads begin, as long as the graph still runs.
+    const auto t0 = clock::now();
+    for (unsigned spin = 0; (x_on() && pools->x_done()[nr - 1] != gen) || !pools->card1_idle(); ++spin) {
+        _mm_pause();
+        if ((spin & 1023) == 1023) {
+            if (status_h->error) throw std::runtime_error("join: the card's wait failed (status " + std::to_string(status_h->error) + ")");
+            const cudaError_t q = cudaStreamQuery(stream);
+            if (q != cudaErrorNotReady && q != cudaSuccess) throw std::runtime_error(std::string("join: graph: ") + cudaGetErrorString(q));
+            if (q == cudaSuccess && x_on() && pools->x_done()[nr - 1] != gen)
+                throw std::runtime_error("join: the graph ended without card 0's last experts");
+            if (clock::now() - t0 > bound) throw std::runtime_error("join: card 1 or card 0's experts not done in time");
+        }
+    }
+    pools->select();
+    pools->pump([&] { return cudaStreamQuery(stream) == cudaErrorNotReady; });
+}
+
+// The control schedule's experts of routed block r (picks after any tie replay, on the card in `picks` and on the
+// host in pk; codes in `codes` and codes_h): card 0's pairs on the legacy stream into the pools' x_out(r), card 1's
+// synchronously into r_c1, the host's (and the down products of half-resident pairs, from their card's codes) into
+// r_host. Every rank's result goes to `all` too, and its source to `src`.
+void Session::Impl::x_control(int r, const int32_t* pk, float* all, int32_t* src) {
+    const xp::Work w = xp::assign(pl(), r, pk, 1);
+    const bool on0 = !w.up[int(xp::Exec::Card0)].empty() || !w.down[int(xp::Exec::Card0)].empty();
+    const bool on1 = !w.up[int(xp::Exec::Card1)].empty() || !w.down[int(xp::Exec::Card1)].empty();
+    if (on0) pools->run0(r, picks, codes, nullptr);
+    std::vector<xp::BlockQ8> half1;
+    if (on1) {
+        half1.resize(size_t(xp::kUsed) * xp::kHidBlocks);
+        pools->run1(r, pk, reinterpret_cast<const uint8_t*>(codes_h.data()), out1_h.data(), reinterpret_cast<uint8_t*>(half1.data()));
+        card.put(r_c1, out1_h.data(), out1_h.size() * 4);
+    }
+    bool halves = false;
+    for (const auto& it : w.down[int(xp::Exec::Host)]) halves |= xp::home_place(it.home) == xp::Place::Half;
+    if (halves) {
+        std::vector<xp::BlockQ8> half0(size_t(xp::kUsed) * xp::kHidBlocks);
+        if (on0) {
+            card.sync();
+            card.get(half0.data(), pools->x_half(), half0.size() * sizeof(xp::BlockQ8));
+        }
+        for (const auto& it : w.down[int(xp::Exec::Host)]) {
+            if (xp::home_place(it.home) != xp::Place::Half) continue;
+            const auto& from = xp::home_half_card(it.home) ? half1 : half0;
+            if (from.empty()) throw std::logic_error("join: a half-resident pair without its card's codes");
+            std::memcpy(half_h.data() + size_t(it.rank) * xp::kHidBlocks, from.data() + size_t(it.rank) * xp::kHidBlocks,
+                        xp::kHidCodeBytes);
+        }
+    }
+    const std::vector<int32_t> need = host_needs(w);
+    if (!need.empty()) {
+        cache.need(r, need.data(), int(need.size()), tier);
+        cpu.run(w, tier, r, 1, codes_h.data(), halves ? half_h.data() : nullptr, out_h.data(), nullptr, xopt);
+        cache.forget_tier(r, need.data(), int(need.size()), tier);
+    }
+    card.put(r_host, out_h.data(), out_h.size() * 4);
+    std::vector<float> o0;
+    if (on0) {
+        o0.resize(size_t(xp::kUsed) * xp::kIn);
+        card.sync();
+        card.get(o0.data(), pools->x_out(r), o0.size() * 4);
+    }
+    for (int x = 0; x < 3; ++x)
+        for (const auto& it : w.down[x]) {
+            src[it.rank] = x;
+            const float* from = x == 0 ? out_h.data() : x == 1 ? o0.data() : out1_h.data();
+            std::memcpy(all + size_t(it.rank) * xp::kIn, from + size_t(it.rank) * xp::kIn, xp::kIn * 4);
+        }
 }
 
 void Session::Impl::step_fused(int token, float* logits_out, const Probe& probe) {
@@ -817,6 +995,7 @@ void Session::Impl::step_fused(int token, float* logits_out, const Probe& probe)
     status_h->block = -1;
     std::atomic_thread_fence(std::memory_order_seq_cst);
     const int nr = int(m.routed_blocks().size());
+    if (pools) pools->commit(p, stream);   // the token boundary: loans, finished uploads, home tables (on the stream)
     info = G.info;   // (allocates: before the launch, so nothing between launch and drain can throw but the wait)
     info.graph_launches = 1;
     broken = true;   // until the step completes and the position advanced
@@ -868,7 +1047,25 @@ void Session::Impl::step_fused(int token, float* logits_out, const Probe& probe)
                 v.picks = picks_r[size_t(r)].data();
                 v.weights = weights_r[size_t(r)].data();
                 v.tie = tie_r[size_t(r)];
-                v.expert_out = out_r.data() + size_t(r) * xp::kUsed * xp::kIn;
+                // every rank's result from where it was computed: the host's packet, card 0's own buffer, card 1's packet
+                float* all = out_all.data() + size_t(r) * xp::kUsed * xp::kIn;
+                std::vector<float> o0;
+                for (int k = 0; k < xp::kUsed; ++k) {
+                    const int sk = src_r[size_t(r)][size_t(k)];
+                    const float* from = out_r.data() + size_t(r) * xp::kUsed * xp::kIn;
+                    if (sk == 1) {
+                        if (o0.empty()) {
+                            o0.resize(size_t(xp::kUsed) * xp::kIn);
+                            card.get(o0.data(), pools->x_out(r), o0.size() * 4);
+                        }
+                        from = o0.data();
+                    } else if (sk == 2) {
+                        from = const_cast<const float*>(pools->c1_host(r)->out);
+                    }
+                    std::memcpy(all + size_t(k) * xp::kIn, from + size_t(k) * xp::kIn, xp::kIn * 4);
+                }
+                v.expert_out = all;
+                v.src = src_r[size_t(r)].data();
             }
             probe(v);
         }
@@ -905,11 +1102,15 @@ void Session::reset() {
         s.card.put(r.conv, z.data(), 16896ull * 3 * 4);
         s.card.put(r.state, z.data(), 24ull * 64 * 128 * 4);
     }
-    for (auto& h : s.hist) {   // future rows are never read; zero them anyway so a stale history cannot leak
-        s.card.put(h.k, z.data(), uint64_t(h.capacity) * Dims::att_head * 2);
-        s.card.put(h.v, z.data(), uint64_t(h.capacity) * Dims::att_head * 2);
-        s.card.put(h.ik, z.data(), uint64_t(h.capacity) * Dims::idx_head * 2);
+    // future rows are never read; zero them anyway so a stale history cannot leak (all but the rows lent to experts)
+    for (size_t a = 0; a < s.hist.size(); ++a) {
+        const auto& h = s.hist[a];
+        auto rows = [&](int plane) { return uint64_t(s.pools ? s.pools->lent_floor(int(a), plane, h.capacity) : h.capacity); };
+        s.card.put(h.k, z.data(), rows(0) * Dims::att_head * 2);
+        s.card.put(h.v, z.data(), rows(1) * Dims::att_head * 2);
+        s.card.put(h.ik, z.data(), rows(2) * Dims::idx_head * 2);
     }
+    if (s.pools) s.pools->unreserve();
     s.card.sync();
     s.pos = 0;
     s.broken = false;
@@ -927,6 +1128,7 @@ void Session::step(int token, float* logits, const Probe& probe) {
         return;
     }
     s.broken = true;   // until the control step completes (a throwing probe included)
+    if (s.pools) s.pools->commit(p, nullptr);   // the token boundary: loans, finished uploads, home tables
     s.card.reset_launches();
     unsigned long long own = 0;
     // token entry: the embedding row (BF16) widened and repeated into the three streams
@@ -1005,14 +1207,15 @@ void Session::step(int token, float* logits, const Probe& probe) {
         } else if (blk.ffn == Ffn::Routed) {
             s.card.ffn_up(db, s.s_mid, 1, nullptr);
             s.card.ffn_down(db, s.s_mid, nullptr, s.d, 1, nullptr);
-            // X (host, while the card runs the mixer and the shared expert): the ten experts in plain arithmetic
-            const xp::Work work = xp::assign(s.placement, r, picks_h, 1);
-            s.cache.need(r, picks_h, xp::kUsed, s.tier);
-            s.cpu.run(work, s.tier, r, 1, s.codes_h.data(), nullptr, s.out_h.data(), nullptr, s.xopt);
-            s.cache.forget_tier(r, picks_h, xp::kUsed, s.tier);
-            // J: the host results by rank, then the routed tail with the one FFN stream write
-            s.card.put(s.r_host, s.out_h.data(), s.out_h.size() * 4);
-            dev::combine(s.home, s.picks, s.rw, 1, nullptr, nullptr, s.r_host, s.moe_sum, nullptr);
+            // X (while the card runs the mixer and the shared expert): the ten experts where their homes are (all on
+            // the host in plain arithmetic)
+            float* all = s.out_all.data() + size_t(r) * xp::kUsed * xp::kIn;
+            s.x_control(r, picks_h, all, s.src_r[size_t(r)].data());
+            if (s.pools) s.pools->observe(r, picks_h, xp::kUsed);
+            // J: the results by rank, each from the device that computed it, then the routed tail with the one FFN
+            // stream write
+            dev::combine(s.pools ? s.pools->homes(0, r) : s.home, s.picks, s.rw, 1, s.pools ? s.pools->x_out(r) : nullptr,
+                         s.r_c1, s.r_host, s.moe_sum, nullptr);
             ++own;
             s.card.routed_tail(db, s.moe_sum, s.d, s.s_mid, s_out, 1, nullptr);
             v.x_moe = s.x_moe;
@@ -1021,7 +1224,8 @@ void Session::step(int token, float* logits, const Probe& probe) {
             v.picks = picks_h;
             v.weights = weights_h;
             v.tie = tie_h;
-            v.expert_out = s.out_h.data();
+            v.expert_out = all;
+            v.src = s.src_r[size_t(r)].data();
         }
         v.streams = s_out;
         if (probe) probe(v);
@@ -1035,6 +1239,10 @@ void Session::step(int token, float* logits, const Probe& probe) {
         s.card.sync();
     }
     s.launches = s.card.launches() + own;
+    if (s.pools) {   // promotion: chosen now, uploaded at once (the control schedule has no idle window to use)
+        s.pools->select();
+        s.pools->drain();
+    }
     s.info = Session::StepInfo{};
     s.info.schedule = kControl;
     s.pos = p + 1;
@@ -1051,7 +1259,51 @@ Session::Stats Session::stats() {
     st.ties = s.ties;
     st.trunk_norm_redos = s.card.norm_redos();
     st.trunk_down_redos = s.card.down_redos();
+    if (s.pools) st.pools = s.pools->stats();
     return st;
+}
+
+const xp::Placement& Session::placement() const { return impl_->pl(); }
+
+void Session::set_placement(const xp::Placement& pl) {
+    Impl& s = *impl_;
+    if (!s.pools) throw std::runtime_error("join: set_placement needs pools (block-sum arithmetic with card slots)");
+    s.card.sync();
+    s.pools->card1_wait();
+    if (s.schedule == kFused) {   // a placement with card 0 slots must find them in the captured graphs
+        bool c0 = false;
+        for (xp::Home h : pl.table()) c0 |= xp::home_place(h) == xp::Place::Card0;
+        if (c0 && !s.x_on()) throw std::runtime_error("join: card 0 residents but the graphs have no card 0 experts");
+    }
+    s.pools->commit(s.pos, nullptr);   // the loans of the current position first (a placement may name them)
+    s.pools->set_placement(pl);
+}
+
+void Session::set_promotion(int p0, int p1) {
+    if (!impl_->pools) throw std::runtime_error("join: no pools");
+    impl_->pools->set_promotion(p0, p1);
+}
+void Session::set_lending(bool on) {
+    Impl& s = *impl_;
+    if (!s.pools) throw std::runtime_error("join: no pools");
+    s.card.sync();
+    s.pools->set_lending(on);
+    s.pools->commit(s.pos, nullptr);
+    s.card.sync();
+}
+
+void Session::reserve_history(int upto) {
+    Impl& s = *impl_;
+    if (!s.pools || upto <= s.pos) return;
+    s.card.sync();
+    s.pools->reclaim(upto);
+    s.pools->commit(s.pos, nullptr);
+    s.card.sync();
+}
+
+void Session::save_profile(const std::string& path) const {
+    if (!impl_->pools) throw std::runtime_error("join: no profile without pools");
+    impl_->pools->save_profile(path);
 }
 
 uint64_t admit(const Model& m, uint64_t want, uint64_t fixed) {
@@ -1124,6 +1376,7 @@ void Session::restore(const std::vector<uint8_t>& snap, int position) {
         r += 24ull * 64 * 128 * 4;
     }
     s.card.sync();
+    if (s.pools) s.pools->unreserve();
     s.pos = position;   // history rows past it are cut: the next step overwrites them, nothing reads them before
     s.broken = false;
 }
@@ -1218,6 +1471,7 @@ int Session::load(const std::string& path, const int* tokens, int count) {
         if (tok[i] != tokens[i]) throw std::runtime_error("checkpoint of another token prefix (position " + std::to_string(i) + "): " + path);
     reset();
     s.broken = true;   // until every copy below succeeded
+    if (s.pools) s.pools->commit(int(pos), nullptr);   // rows below pos are written now: their loans come back first
     const uint8_t* r = pay.data();
     for (auto& st : s.rec) {
         s.card.put(st.conv, r, 16896ull * 3 * 4);

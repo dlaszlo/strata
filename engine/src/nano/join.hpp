@@ -42,6 +42,7 @@
 #pragma once
 
 #include "model.hpp"
+#include "pools.hpp"
 #include "trunk.hpp"
 
 #include <cstdint>
@@ -53,6 +54,10 @@
 namespace strata::nano::join {
 
 enum Schedule : int { kControl = 0, kFused = 1 };
+// The experts' arithmetic. kPlain: the oracle's plain AVX2 dot, every expert on the host (T2 against the whole-model
+// oracle). kBlockSum: production (plan item 3), the same on the host and on both cards, so the experts may live
+// anywhere (step 7: Options::pools); T3 compares placements in it, it is not compared with the plain oracle.
+enum Arith : int { kPlain = 0, kBlockSum = 1 };
 
 struct Options {
     int device = 0;                     // card 0 (the 4070)
@@ -64,6 +69,8 @@ struct Options {
     int expert_workers = 5;             // host expert workers besides the calling thread
     uint64_t expert_cache_bytes = 16ull << 30;   // host copies of expert matrices kept (least recently used out)
     int chain_split = 4;                // attention chain kernel's value split (1, 2, 4, 8: the same bytes)
+    int arith = kPlain;                 // kPlain or kBlockSum (the checkpoint identity names it)
+    PoolOptions pools;                  // step 7, kBlockSum only: card slots, profile, promotion, lending
 };
 
 // What a probe sees after each block. Device pointers stay valid until the next block starts; host arrays now.
@@ -79,7 +86,9 @@ struct BlockView {
     const int32_t* picks = nullptr;     // host, 10 (after any tie replay)
     const float* weights = nullptr;     // host, 10
     int tie = 0;                        // the card router flagged the row
-    const float* expert_out = nullptr;  // host, 10 x 768: unweighted expert results in rank order
+    const float* expert_out = nullptr;  // host, 10 x 768: unweighted expert results in rank order (every rank, from
+                                        // the device that computed it)
+    const int32_t* src = nullptr;       // host, 10: who computed each rank (0 host, 1 card 0, 2 card 1)
     const float* conv = nullptr;        // device, 16,896 x 3: recurrent blocks' new convolution history
     const float* state = nullptr;       // device, 24 x 64 x 128: recurrent blocks' new state (value rows j < 64)
     const uint16_t *hist_k = nullptr, *hist_v = nullptr, *hist_ik = nullptr;   // device: attention blocks' whole
@@ -148,8 +157,20 @@ public:
     struct Stats {
         uint64_t expert_hits = 0, expert_misses = 0, expert_bytes_read = 0, expert_cached_bytes = 0;
         uint64_t ties = 0, trunk_norm_redos = 0, trunk_down_redos = 0;
+        Pools::Stats pools;             // step 7 (zero without pools)
     };
     Stats stats();
+
+    // Step 7. The placement now in force (every expert on the host without pools).
+    const xp::Placement& placement() const;
+    // Test hook (T3): another placement from the next step on (residents uploaded now; kBlockSum with pools only).
+    void set_placement(const xp::Placement& pl);
+    // A prompt or verify pass that writes history rows up to `upto` - 1 first takes back the slots lent there.
+    void reserve_history(int upto);
+    // The picks this session has seen, as a profile for Options::pools.profile.
+    void save_profile(const std::string& path) const;
+    void set_promotion(int promote0, int promote1);   // run-time switches of the pools (T3 arms)
+    void set_lending(bool on);
 
 private:
     struct Impl;
