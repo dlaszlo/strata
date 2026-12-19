@@ -87,11 +87,23 @@ public:
     }
     ~ExpertCache() { if (fd_ >= 0) ::close(fd_); }
 
-    // Makes the picked experts of routed block r (ordinal) resident and points the tier at them.
+    // Makes the picked experts of routed block r (ordinal) resident and points the tier at them. A miss is read into
+    // a new buffer that joins the cache only when both matrices were read whole: a failed (short) read leaves the
+    // cache as it was, with no partly read expert, and the tier pointers this call set before it are cleared again
+    // (the caller's forget_tier does not run after an error; nothing may keep pointing at an entry evicted later).
     void need(int r, const int32_t* picks, int n, xp::HostTier& tier) {
         const int b = m_.routed_blocks().at(size_t(r));
         const Block& blk = m_.blocks()[size_t(b)];
-        for (int k = 0; k < n; ++k) {
+        int k = 0;
+        try {
+            need_from(r, picks, n, tier, blk, k);
+        } catch (...) {
+            forget_tier(r, picks, k, tier);
+            throw;
+        }
+    }
+    void need_from(int r, const int32_t* picks, int n, xp::HostTier& tier, const Block& blk, int& k) {
+        for (; k < n; ++k) {
             const int e = picks[k];
             if (e < 0 || e >= xp::kExperts) throw std::out_of_range("expert pick outside 0..511");
             const uint32_t key = uint32_t(r) * xp::kExperts + uint32_t(e);
