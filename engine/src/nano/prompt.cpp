@@ -13,8 +13,11 @@
 #include "trunk_card.hpp"
 
 #include <cuda_runtime.h>
+#include <fcntl.h>
+#include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -60,7 +63,8 @@ struct Reader::Impl {
     std::vector<uint16_t> emb_h;
 
     Impl(join::Session& s, const Options& o) : session(s), P(s.parts()), opt(o) {
-        if (o.short_max < 1 || o.medium_max < o.short_max || o.span < 1 || o.tile < 0 || o.attn_rows < 1)
+        if (o.short_max < 1 || o.medium_max < o.short_max || o.span < 1 || o.tile < 0 || o.tile > kMaxTile ||
+            o.attn_rows < 1)
             throw std::invalid_argument("prompt: options out of range");
     }
     ~Impl() {
@@ -68,6 +72,7 @@ struct Reader::Impl {
         for (void* p : own) cudaFree(p);
         for (void* p : town) cudaFree(p);
         if (pinned) cudaFreeHost(pinned);
+        if (sfd >= 0) ::close(sfd);
     }
 
     void sync() {
@@ -88,6 +93,19 @@ struct Reader::Impl {
     void need_short(int R) {
         if (R <= short_rows) return;
         if (short_rows) throw std::logic_error("prompt: short buffers are sized once");
+        const size_t own0 = own.size();
+        try {
+            alloc_short(R);
+        } catch (...) {   // nothing half-made stays: the next call starts again from no buffers
+            try { sync(); } catch (...) {}
+            for (size_t i = own0; i < own.size(); ++i) cudaFree(own[i]);
+            own.resize(own0);
+            sc.reset();
+            throw;
+        }
+        short_rows = R;
+    }
+    void alloc_short(int R) {
         check(cudaSetDevice(P.device), "cudaSetDevice");
         sc = std::make_unique<TrunkCard>(P.device, P.trunk, R);
         s_a = buf<float>(uint64_t(R) * kS);
@@ -115,19 +133,38 @@ struct Reader::Impl {
         void* base = reinterpret_cast<void*>((reinterpret_cast<uintptr_t>(attn_base) + 255) & ~uintptr_t(255));
         ascratch = attn::scratch_layout(base, kAttnRows, P.capacity);
         attn::scratch_clear(ascratch, nullptr);
-        picks_h.resize(size_t(R) * xp::kUsed);
-        tie_h.resize(size_t(R));
-        weights_h.resize(size_t(R) * xp::kUsed);
-        probs_h.resize(size_t(R) * xp::kExperts);
-        sel_h.resize(size_t(R) * xp::kExperts);
-        out_h.resize(size_t(R) * xp::kUsed * xp::kIn);
-        codes_h.resize(size_t(R) * xp::kInBlocks);
-        emb_h.resize(size_t(R) * kW);
+        grow_host(R);
         mid_ = buf<float>(uint64_t(R) * kS);
         proj_ = buf<float>(uint64_t(R) * 18528);
         y_ = buf<float>(uint64_t(R) * 4096);
         d_ = buf<float>(uint64_t(R) * kW);
-        short_rows = R;
+    }
+
+    // The host arrays both paths share, grown (never shrunk) to R rows; the memory floor is checked before growing.
+    template <typename V>
+    static uint64_t extra(const V& v, size_t n) {
+        return n > v.size() ? uint64_t(n - v.size()) * sizeof(typename V::value_type) : 0;
+    }
+    void grow_host(int R) {
+        const size_t r = size_t(R);
+        const uint64_t add = extra(picks_h, r * xp::kUsed) + extra(tie_h, r) + extra(weights_h, r * xp::kUsed) +
+                             extra(probs_h, r * xp::kExperts) + extra(sel_h, r * xp::kExperts) +
+                             extra(out_h, r * xp::kUsed * xp::kIn) + extra(codes_h, r * xp::kInBlocks) + extra(emb_h, r * kW);
+        if (!add) return;
+        floor_check(add, "the prompt's host arrays");
+        auto g = [](auto& v, size_t n) { if (v.size() < n) v.resize(n); };
+        g(picks_h, r * xp::kUsed);
+        g(tie_h, r);
+        g(weights_h, r * xp::kUsed);
+        g(probs_h, r * xp::kExperts);
+        g(sel_h, r * xp::kExperts);
+        g(out_h, r * xp::kUsed * xp::kIn);
+        g(codes_h, r * xp::kInBlocks);
+        g(emb_h, r * kW);
+    }
+    void floor_check(uint64_t add, const char* what) {
+        if (P.untouched() - int64_t(add) < int64_t(8 * kGiB))
+            throw std::runtime_error(std::string("prompt: below the owner's 8 GiB memory floor (") + what + ")");
     }
 
     // The embedding rows of `n` tokens (BF16, from the file) widened and repeated into the three streams.
@@ -209,8 +246,9 @@ struct Reader::Impl {
                                        att_y + size_t(r0) * kW, p0 + r0, n, P.aopt, nullptr, &err))
                         throw std::runtime_error(std::string("prompt: ") + (err ? err : "attention launch failed"));
                     own_launches += (p0 + r0 + n > Dims::idx_top_k) ? 5 : 4;
-                    check(cudaMemcpyAsync(att_all + size_t(r0) * 4096, ascratch.att, size_t(n) * 4096 * 4,
-                                          cudaMemcpyDeviceToDevice, nullptr), "copy");
+                    if (probe)   // the attention output before its projection, for the probe only
+                        check(cudaMemcpyAsync(att_all + size_t(r0) * 4096, ascratch.att, size_t(n) * 4096 * 4,
+                                              cudaMemcpyDeviceToDevice, nullptr), "copy");
                 }
                 c.stream_write(db, att_y, s_in, dst, R, nullptr);
                 v.x_att = x_att;
@@ -268,37 +306,47 @@ struct Reader::Impl {
 
     void read(const int* tokens, int n, float* logits_out, const Probe& probe) {
         if (n < 1) throw std::invalid_argument("prompt: nothing to read");
+        if (*P.broken) throw std::runtime_error("prompt: a step or prompt pass failed; reset(), load() or restore() first");
         const int p0 = *P.pos;
         if (int64_t(p0) + n > P.capacity) throw std::runtime_error("prompt: the history is full");
-        if (P.untouched() < int64_t(8 * kGiB)) throw std::runtime_error("prompt: below the owner's 8 GiB memory floor");
+        floor_check(0, "before the prompt");
         for (int i = 0; i < n; ++i)
             if (tokens[i] < 0 || tokens[i] >= Dims::vocab) throw std::out_of_range("prompt: token outside the vocabulary");
         Path path = opt.path == Path::Auto ? path_for(n) : opt.path;
         last = path;
         st.launches = 0;
-        ++st.passes;
-        st.rows += uint64_t(n);
+        // buffers first (no state changes yet), then the passes: the session is broken until they all complete
+        int span = 0;
         if (path == Path::Short) {
-            const int R = std::min(n, opt.short_max);
             need_short(opt.short_max);   // sized once, for the largest short pass
-            for (int i = 0; i < n; i += R) {
-                const int k = std::min(R, n - i);
-                short_pass(tokens + i, k, i + k == n ? logits_out : nullptr, probe);
-            }
-            return;
+            grow_host(opt.short_max);
+        } else {
+            span = path == Path::Medium ? n : std::min(n, opt.span);   // medium: one span; long: spans of opt.span
+            need_tiled(span);
+            grow_host(cur.T);
         }
-        // medium: one span of all n rows; long: spans of opt.span rows. Tiles of the fitted size inside.
-        const int span = path == Path::Medium ? n : std::min(n, opt.span);
-        need_tiled(span, std::min(span, opt.tile ? opt.tile : tile_rows ? tile_rows : fit_tile(span)));
+        *P.broken = true;
         try {
-            for (int i = 0; i < n; i += span) {
-                const int k = std::min(span, n - i);
-                span_pass(tokens + i, k, i + k == n ? logits_out : nullptr, probe);
+            if (path == Path::Short) {
+                const int R = std::min(n, opt.short_max);
+                for (int i = 0; i < n; i += R) {
+                    const int k = std::min(R, n - i);
+                    short_pass(tokens + i, k, i + k == n ? logits_out : nullptr, probe);
+                }
+            } else {
+                for (int i = 0; i < n; i += span) {
+                    floor_check(0, "at a span");
+                    const int k = std::min(span, n - i);
+                    span_pass(tokens + i, k, i + k == n ? logits_out : nullptr, probe);
+                }
             }
         } catch (...) {
             if (!slot_of.empty()) forget_arena();   // nothing staged before the failure is trusted again
-            throw;
+            throw;   // the session stays broken (states may be ahead of its position) until it is recovered
         }
+        ++st.passes;
+        st.rows += uint64_t(n);
+        *P.broken = false;
     }
 
     // ---------------------------------------------------------------------------------------------- medium and long
@@ -306,11 +354,16 @@ struct Reader::Impl {
     // same row and output), and every block runs all of the span's tiles before the next block. A row's operations
     // and their order are the token step's; the recurrent state takes the tiles in order, and an attention tile writes
     // its history rows before its own rows read them.
-    static constexpr uint64_t kTileRowBytes = 12288ull * 2 + 3072ull * 2 + 18528ull * 4 + 4096ull * 4 + 3072ull * 4 +
-                                              768ull * 4 * 2 + 3072ull * 4 + 4096ull * 4 * 2 + 512ull * 4 + 8 * 4 +
-                                              128ull * 4 * 2 + 512ull * 4 * 2 + 10ull * 4 * 2 + 4 * 2 +
-                                              uint64_t(xp::kInCodeBytes) + 10ull * 768 * 4;
-    int span_rows = 0, tile_rows = 0;
+    //
+    // One layout sizes the preflight and the allocation: the span (S rows of streams), the tile (T rows of every
+    // per-row buffer), the indexer's rows per call, and in block-sum sessions with card experts an arena of
+    // min(512, 10 T) full slots (every expert a tile can pick, so a tile never falls back to the host) with its
+    // hidden codes.
+    static constexpr int kMaxTile = 6553;   // the expert launches' grid: 10 T <= 65,535
+    struct Layout {
+        int S = 0, T = 0, attn_rows = 0, slots = 0;
+    };
+    Layout cur;                      // the allocated layout (all zero: none)
     std::unique_ptr<TrunkCard> tc;   // the recurrent kernel, the stream write and the output step (its scratch: 8 rows)
     float *sp = nullptr;             // span streams, span x 9216
     uint16_t *t_xb = nullptr, *t_iqb = nullptr, *t_actb = nullptr, *t_emb = nullptr;
@@ -321,98 +374,127 @@ struct Reader::Impl {
     unsigned* t_done = nullptr;
     uint8_t* t_codes = nullptr;
     unsigned long long* t_redo = nullptr;
+    void* t_attn = nullptr;
     attn::DevScratch tscratch;
 
-    int fit_tile(int span) const {
-        size_t fr = 0, tot = 0;
-        check(cudaMemGetInfo(&fr, &tot), "cudaMemGetInfo");
-        const uint64_t streams = uint64_t(span) * kS * 4;
-        const uint64_t sel = attn::scratch_bytes(opt.attn_rows, P.capacity);
-        const uint64_t margin = (768ull << 20) + (card_experts_on() ? uint64_t(xp::kExperts) * xp::kExpertBytes : 0);
-        const uint64_t rowb = kTileRowBytes + (card_experts_on() ? uint64_t(xp::kUsed) * 4352 : 0);
-        if (fr < streams + sel + margin + rowb * 64) throw std::runtime_error("prompt: card 0 has no room for the span");
-        uint64_t t = (fr - streams - sel - margin) / rowb;
-        int T = 64;
-        while (T * 2 <= 4096 && uint64_t(T) * 2 <= t) T *= 2;
-        return T;
-    }
-
-    std::vector<void*> town;   // the span and tile buffers (given back when a larger span or tile needs them)
+    struct Alloc {
+        void** dst;
+        uint64_t bytes;
+    };
     template <typename T>
-    T* tbuf(uint64_t count) {   // poisoned (all bits set: NaN floats, -1 integers): nothing may read before writing
-        void* p = P.card->alloc(count * sizeof(T));
-        town.push_back(p);
-        check(cudaMemset(p, 0xff, count * sizeof(T)), "cudaMemset");
-        return static_cast<T*>(p);
+    static Alloc al(T*& p, uint64_t count) { return Alloc{reinterpret_cast<void**>(&p), count * sizeof(T)}; }
+    std::vector<Alloc> allocs_of(const Layout& L) {
+        const uint64_t R = uint64_t(L.T);
+        std::vector<Alloc> a = {
+            al(sp, uint64_t(L.S) * kS), al(t_xb, R * 12288), al(t_iqb, R * kW), al(t_actb, R * Dims::dense_hidden),
+            al(t_emb, R * kW), al(t_proj, R * 18528), al(t_y, R * 4096), al(t_x, R * kW), al(t_lat, R * xp::kIn),
+            al(t_msum, R * xp::kIn), al(t_d, R * kW), al(t_q, R * 4096), al(t_att, R * 4096), al(t_iq, R * 512),
+            al(t_hwr, R * 4), al(t_hw, R * 4), al(t_ikr, R * 128), al(t_ikn, R * 128), al(t_probs, R * xp::kExperts),
+            al(t_sel, R * xp::kExperts), al(t_rw, R * xp::kUsed), al(t_rhost, R * xp::kUsed * xp::kIn),
+            al(t_logits, uint64_t(Dims::vocab)), al(t_picks, R * xp::kUsed), al(t_tie, R), al(t_done, R),
+            al(t_codes, R * xp::kInCodeBytes), al(t_redo, 1),
+            Alloc{&t_attn, attn::scratch_bytes(L.attn_rows, P.capacity) + 256}};
+        if (L.slots) {
+            a.push_back(al(arena, uint64_t(L.slots) * xp::kExpertBytes));
+            a.push_back(al(t_hid, R * xp::kUsed * xp::kHidCodeBytes));
+            a.push_back(al(t_home, uint64_t(xp::kExperts)));
+        }
+        return a;
     }
+    static constexpr uint64_t kGrain = 2ull << 20;   // cudaMalloc's granularity, counted for every buffer
+    uint64_t bytes_of(const Layout& L) {
+        uint64_t b = 0;
+        for (const Alloc& a : allocs_of(L)) b += (a.bytes + kGrain - 1) / kGrain * kGrain;
+        return b;
+    }
+    uint64_t held = 0;               // bytes of the allocated layout (as bytes_of counts them)
+    std::vector<void*> town;         // its buffers
+
     void free_tiled() {
-        if (town.empty()) return;
-        sync();
-        for (void* p : town) P.card->free(p);
-        town.clear();
-        span_rows = tile_rows = 0;
-        arena = nullptr;
-        t_hid = nullptr;
-        t_home = nullptr;
+        if (!town.empty()) {
+            try { sync(); } catch (...) {}
+            for (void* p : town) P.card->free(p);
+            town.clear();
+        }
+        cur = Layout{};
+        held = 0;
         arena_slots = 0;
         if (!slot_of.empty()) forget_arena();
     }
 
-    void need_tiled(int S, int T) {
-        if (S <= span_rows && T <= tile_rows) return;
-        S = std::max(S, span_rows);
-        T = std::max(T, tile_rows);
-        free_tiled();
+    // The layout for a span of S rows: the given tile (Options::tile) or the largest power of two up to 4,096 that
+    // fits, the indexer's rows halved down to 32 when even the smallest tile does not fit. Counts card 0's free memory
+    // with this reader's current buffers given back, TrunkCard::alloc's 256 MiB margin and a 512 MiB reserve.
+    Layout fit(int S) {
         check(cudaSetDevice(P.device), "cudaSetDevice");
-        if (!tc) tc = std::make_unique<TrunkCard>(P.device, P.trunk, 8);
-        const uint64_t R = uint64_t(T);
-        sp = tbuf<float>(uint64_t(S) * kS);
-        t_xb = tbuf<uint16_t>(R * 12288);
-        t_iqb = tbuf<uint16_t>(R * kW);
-        t_actb = tbuf<uint16_t>(R * Dims::dense_hidden);
-        t_emb = tbuf<uint16_t>(R * kW);
-        t_proj = tbuf<float>(R * 18528);
-        t_y = tbuf<float>(R * 4096);
-        t_x = tbuf<float>(R * kW);
-        t_lat = tbuf<float>(R * xp::kIn);
-        t_msum = tbuf<float>(R * xp::kIn);
-        t_d = tbuf<float>(R * kW);
-        t_q = tbuf<float>(R * 4096);
-        t_att = tbuf<float>(R * 4096);
-        t_iq = tbuf<float>(R * 512);
-        t_hwr = tbuf<float>(R * 4);
-        t_hw = tbuf<float>(R * 4);
-        t_ikr = tbuf<float>(R * 128);
-        t_ikn = tbuf<float>(R * 128);
-        t_probs = tbuf<float>(R * xp::kExperts);
-        t_sel = tbuf<float>(R * xp::kExperts);
-        t_rw = tbuf<float>(R * xp::kUsed);
-        t_rhost = tbuf<float>(R * xp::kUsed * xp::kIn);
-        t_logits = tbuf<float>(Dims::vocab);
-        t_picks = tbuf<int32_t>(R * xp::kUsed);
-        t_tie = tbuf<int32_t>(R);
-        t_done = tbuf<unsigned>(R);
-        t_codes = tbuf<uint8_t>(R * xp::kInCodeBytes);
-        t_redo = tbuf<unsigned long long>(1);
-        check(cudaMemset(t_done, 0, size_t(R) * sizeof(unsigned)), "cudaMemset");
-        check(cudaMemset(t_redo, 0, 8), "cudaMemset");
-        const size_t sb = attn::scratch_bytes(opt.attn_rows, P.capacity);
-        void* ab = P.card->alloc(sb + 256);
-        town.push_back(ab);
-        tscratch = attn::scratch_layout(reinterpret_cast<void*>((reinterpret_cast<uintptr_t>(ab) + 255) & ~uintptr_t(255)),
-                                        opt.attn_rows, P.capacity);
-        attn::scratch_clear(tscratch, nullptr);
-        picks_h.resize(std::max(picks_h.size(), size_t(R) * xp::kUsed));
-        tie_h.resize(std::max(tie_h.size(), size_t(R)));
-        weights_h.resize(std::max(weights_h.size(), size_t(R) * xp::kUsed));
-        probs_h.resize(std::max(probs_h.size(), size_t(R) * xp::kExperts));
-        sel_h.resize(std::max(sel_h.size(), size_t(R) * xp::kExperts));
-        out_h.resize(std::max(out_h.size(), size_t(R) * xp::kUsed * xp::kIn));
-        codes_h.resize(std::max(codes_h.size(), size_t(R) * xp::kInBlocks));
-        emb_h.resize(std::max(emb_h.size(), size_t(R) * kW));
-        span_rows = S;
-        tile_rows = T;
-        need_arena(T);
+        size_t fr = 0, tot = 0;
+        check(cudaMemGetInfo(&fr, &tot), "cudaMemGetInfo");
+        const uint64_t reserve = (256ull << 20) + (512ull << 20) + kGrain * 40;
+        const uint64_t avail = uint64_t(fr) + held > reserve ? uint64_t(fr) + held - reserve : 0;
+        const bool card = card_experts_on();
+        for (int ar = opt.attn_rows; ar >= std::min(32, opt.attn_rows); ar /= 2) {
+            for (int T = opt.tile ? opt.tile : 4096; T >= (opt.tile ? opt.tile : 64); T /= 2) {
+                Layout L;
+                L.S = S;
+                L.T = std::min(T, S);
+                L.attn_rows = ar;
+                L.slots = card ? std::min(xp::kExperts, xp::kUsed * L.T) : 0;
+                if (bytes_of(L) <= avail) return L;
+            }
+        }
+        Layout L;
+        L.S = S;
+        L.T = std::min(opt.tile ? opt.tile : 64, S);
+        L.attn_rows = std::min(32, opt.attn_rows);
+        L.slots = card ? std::min(xp::kExperts, xp::kUsed * L.T) : 0;
+        throw std::runtime_error("prompt: card 0 has no room for a span of " + std::to_string(S) + " rows (" +
+                                 std::to_string(bytes_of(L) >> 20) + " MiB needed at tile " + std::to_string(L.T) +
+                                 ", " + std::to_string(avail >> 20) + " MiB available)");
+    }
+
+    // Buffers for a span of S rows: the allocated layout when it holds S rows, otherwise a new fit (all buffers given
+    // back first). Published only after every allocation succeeded; a failure leaves no buffers.
+    void need_tiled(int S) {
+        if (cur.S >= S) return;
+        const Layout L = fit(S);
+        free_tiled();
+        try {
+            if (!tc) tc = std::make_unique<TrunkCard>(P.device, P.trunk, 8);
+            if (L.slots && !pinned) {
+                floor_check(uint64_t(kPinExperts) * xp::kExpertBytes, "the staging buffer");
+                check(cudaHostAlloc(reinterpret_cast<void**>(&pinned), size_t(kPinExperts) * xp::kExpertBytes, 0),
+                      "cudaHostAlloc");
+            }
+            for (const Alloc& a : allocs_of(L)) {   // poisoned (all bits set): nothing may read before writing
+                void* p = P.card->alloc(a.bytes);
+                town.push_back(p);
+                *a.dst = p;
+                check(cudaMemset(p, 0xff, a.bytes), "cudaMemset");
+            }
+            check(cudaMemset(t_done, 0, size_t(L.T) * sizeof(unsigned)), "cudaMemset");
+            check(cudaMemset(t_redo, 0, 8), "cudaMemset");
+            tscratch = attn::scratch_layout(
+                reinterpret_cast<void*>((reinterpret_cast<uintptr_t>(t_attn) + 255) & ~uintptr_t(255)), L.attn_rows,
+                P.capacity);
+            attn::scratch_clear(tscratch, nullptr);
+            if (L.slots) {
+                slot_of.assign(xp::kExperts, -1);
+                home_h.assign(xp::kExperts, xp::make_home(xp::Place::Host));
+            }
+            sync();
+        } catch (...) {
+            free_tiled();
+            throw;
+        }
+        cur = L;
+        held = bytes_of(L);
+        arena_slots = L.slots;
+        staged_block = -1;
+        next_slot = 0;
+        st.tile = L.T;
+        st.span = L.S;
+        st.attn_rows = L.attn_rows;
+        st.arena_slots = L.slots;
     }
 
     // ---------------------------------------------------------------------------------------------- card experts
@@ -431,33 +513,32 @@ struct Reader::Impl {
 
     bool card_experts_on() const { return P.blocksum && opt.card_experts; }
 
-    void need_arena(int T) {
-        if (!card_experts_on() || arena) return;
-        size_t fr = 0, tot = 0;
-        check(cudaMemGetInfo(&fr, &tot), "cudaMemGetInfo");
-        const uint64_t hid = uint64_t(T) * xp::kUsed * 4352;
-        const uint64_t margin = 512ull << 20;
-        if (fr < hid + margin + 64 * xp::kExpertBytes) return;   // no room: the host computes them
-        arena_slots = int(std::min<uint64_t>(xp::kExperts, (fr - hid - margin) / xp::kExpertBytes));
-        arena = tbuf<uint8_t>(uint64_t(arena_slots) * xp::kExpertBytes);
-        t_hid = tbuf<uint8_t>(hid);
-        t_home = tbuf<uint16_t>(xp::kExperts);
-        if (!pinned) check(cudaHostAlloc(reinterpret_cast<void**>(&pinned), size_t(kPinExperts) * xp::kExpertBytes, 0),
-                           "cudaHostAlloc");
-        slot_of.assign(xp::kExperts, -1);
-        home_h.assign(xp::kExperts, xp::make_home(xp::Place::Host));
-        staged_block = -1;
+    // One expert matrix from the model file through this reader's own descriptor; its page cache is released.
+    int sfd = -1;
+    void read_matrix(uint64_t off, uint8_t* dst) {
+        if (sfd < 0) {
+            sfd = ::open(P.m->file().path().c_str(), O_RDONLY | O_CLOEXEC);
+            if (sfd < 0) throw std::runtime_error("prompt: cannot open the model file for expert staging");
+        }
+        for (size_t got = 0; got < xp::kMatrixBytes;) {
+            const ssize_t k = ::pread(sfd, dst + got, xp::kMatrixBytes - got, off_t(off + got));
+            if (k < 0 && errno == EINTR) continue;
+            if (k <= 0) throw std::runtime_error("prompt: short read of an expert");
+            got += size_t(k);
+        }
+        ::posix_fadvise(sfd, off_t(off), off_t(xp::kMatrixBytes), POSIX_FADV_DONTNEED);
     }
+
     void forget_arena() {
         staged_block = -1;
         next_slot = 0;
         std::fill(slot_of.begin(), slot_of.end(), -1);
     }
 
-    // Stages the experts the tile's T rows picked in routed block r (physical block blk) and uploads the homes;
-    // false when the arena cannot hold them (the host computes that tile).
-    bool stage_tile(int r, const Block& blk, int T) {
-        if (!arena) return false;
+    // Stages the experts the tile's T rows picked in routed block r (physical block blk) and uploads the homes. The
+    // arena holds every expert a tile can pick (fit), so this never falls back to the host.
+    void stage_tile(int r, const Block& blk, int T) {
+        if (!arena || arena_slots < std::min(xp::kExperts, xp::kUsed * T)) throw std::logic_error("prompt: no arena for the tile");
         std::vector<char> in(xp::kExperts, 0);
         int distinct = 0;
         for (size_t k = 0; k < size_t(T) * xp::kUsed; ++k) {
@@ -465,7 +546,7 @@ struct Reader::Impl {
             if (e < 0 || e >= xp::kExperts) throw std::runtime_error("prompt: a pick outside the experts");
             if (!in[size_t(e)]) { in[size_t(e)] = 1; ++distinct; }
         }
-        if (distinct > arena_slots) return false;
+        if (distinct > arena_slots) throw std::logic_error("prompt: more experts than slots");
         if (staged_block != r) {
             forget_arena();
             staged_block = r;
@@ -484,13 +565,15 @@ struct Reader::Impl {
         staged_block = -1;   // until the staging below is complete
         for (size_t i = 0; i < need.size(); i += kPinExperts) {
             const size_t n = std::min(need.size() - i, size_t(kPinExperts));
+            // the batch's reads pass through the page cache (released after each read) while the floor is measured
+            // with some lag: count the batch and 64 MiB on top
+            floor_check(uint64_t(n) * xp::kExpertBytes + (64ull << 20), "while staging experts");
             for (size_t j = 0; j < n; ++j) {
                 const int e = need[i + j];
                 uint8_t* dst = pinned + j * xp::kExpertBytes;
                 if (opt.fault) opt.fault("stage");
-                if (!P.m->file().pread_at(Model::expert_offset(*blk.up_exps, e), dst, xp::kMatrixBytes) ||
-                    !P.m->file().pread_at(Model::expert_offset(*blk.down_exps, e), dst + xp::kMatrixBytes, xp::kMatrixBytes))
-                    throw std::runtime_error("prompt: short read of an expert");
+                read_matrix(Model::expert_offset(*blk.up_exps, e), dst);
+                read_matrix(Model::expert_offset(*blk.down_exps, e), dst + xp::kMatrixBytes);
             }
             for (size_t j = 0; j < n; ++j) {
                 const int e = need[i + j];
@@ -507,7 +590,6 @@ struct Reader::Impl {
             home_h[size_t(e)] = slot_of[size_t(e)] >= 0 ? xp::make_home(xp::Place::Card0, slot_of[size_t(e)])
                                                         : xp::make_home(xp::Place::Host);
         put(t_home, home_h.data(), size_t(xp::kExperts) * 2);
-        return true;
     }
 
     // the router's results of a tile on the host (route_host on the tile buffers)
@@ -540,35 +622,34 @@ struct Reader::Impl {
         v.pos0 = p;
         v.rows = T;
         if (r >= 0) {   // the early route reads the block's input streams
-            pd::pro_stream(S, T, db.moe_read, db.pre_exp_norm, 1e-5f, t_xb, t_x, t_redo);
+            launches += pd::pro_stream(S, T, db.moe_read, db.pre_exp_norm, 1e-5f, t_xb, t_x, t_redo);
             const pd::Seg s{db.latent_down, t_lat, xp::kIn, xp::kIn};
-            pd::wide(t_xb, kW, T, kW, &s, 1, nullptr, xp::kIn, pd::Epi::Store, pd::EpiTargets{});
+            launches += pd::wide(t_xb, kW, T, kW, &s, 1, nullptr, xp::kIn, pd::Epi::Store, pd::EpiTargets{});
             join::dev::router(P.router_w[size_t(r)], P.router_b[size_t(r)], t_x, T, nullptr, t_probs, t_sel, t_done,
                               t_picks, t_rw, t_tie, nullptr);
             join::dev::code_q8(t_lat, xp::kIn, T, t_codes, nullptr);
-            launches += 4;
+            launches += 2;   // one kernel each (join_dev.cu)
             sync();
             route_tile(T);
-            get(codes_h.data(), t_codes, size_t(T) * xp::kInCodeBytes);
+            if (!card_experts_on()) get(codes_h.data(), t_codes, size_t(T) * xp::kInCodeBytes);   // the host's input
         }
         if (blk.mixer == Mixer::Recurrent) {
             RecState& rs = P.rec[size_t(P.rec_of[size_t(b)])];
-            pd::pro_stream(S, T, db.attn_read, db.attn_norm, 1e-5f, t_xb, nullptr, t_redo);
+            launches += pd::pro_stream(S, T, db.attn_read, db.attn_norm, 1e-5f, t_xb, nullptr, t_redo);
             const uint16_t* w[6] = {db.q, db.k, db.v, db.gate, db.beta, db.alpha};
             const int rows[6] = {3072, 9216, 4608, 1536, 72, 24}, offs[6] = {0, 3072, 12288, 16896, 18432, 18504};
             pd::Seg segs[6];
             for (int k = 0; k < 6; ++k) segs[k] = pd::Seg{w[k], t_proj + offs[k], 18528, rows[k]};
-            pd::wide(t_xb, kW, T, kW, segs, 6, nullptr, 18528, pd::Epi::Store, pd::EpiTargets{});
-            tc->recurrent(db, rs, t_proj, t_y, T, nullptr);
-            pd::pro_vec(t_y, db.out_in, T, db.out_in, t_xb);
+            launches += pd::wide(t_xb, kW, T, kW, segs, 6, nullptr, 18528, pd::Epi::Store, pd::EpiTargets{});
+            tc->recurrent(db, rs, t_proj, t_y, T, nullptr);   // counted by tc
+            launches += pd::pro_vec(t_y, db.out_in, T, db.out_in, t_xb);
             const pd::Seg so{db.out, nullptr, 0, kW};
             pd::EpiTargets et;
             et.s_in = S;
             et.mix = db.attn_mix;
             et.write_w = db.attn_write;
             et.s_out = S;
-            pd::wide(t_xb, db.out_in, T, db.out_in, &so, 1, nullptr, kW, pd::Epi::Write, et);
-            launches += 5;
+            launches += pd::wide(t_xb, db.out_in, T, db.out_in, &so, 1, nullptr, kW, pd::Epi::Write, et);
             v.conv = rs.conv;
             v.state = rs.state;
         } else {
@@ -576,17 +657,16 @@ struct Reader::Impl {
             const attn::DevWeights& aw = P.aw[size_t(a)];
             const attn::DevHistory& h = P.hist[size_t(a)];
             float* x_att = r >= 0 ? t_d : t_x;   // keep the routed input for the probe
-            pd::pro_stream(S, T, db.attn_read, db.attn_norm, 1e-5f, t_xb, x_att, t_redo);
+            launches += pd::pro_stream(S, T, db.attn_read, db.attn_norm, 1e-5f, t_xb, x_att, t_redo);
             pd::AttnInArgs ai{};
             ai.wq = aw.wq; ai.wk = aw.wk; ai.wv = aw.wv; ai.wik = aw.wik; ai.wiqb = aw.wiqb; ai.wproj = aw.wproj;
             ai.iqn_w = aw.iqn_w; ai.iqn_b = aw.iqn_b; ai.ikn_w = aw.ikn_w; ai.ikn_b = aw.ikn_b;
             ai.proj_scale = aw.proj_scale; ai.iq_eps = aw.iq_eps; ai.ik_eps = aw.ik_eps;
             ai.hk = h.k; ai.hv = h.v; ai.hik = h.ik;
             ai.q = t_q; ai.iq = t_iq; ai.hw_raw = t_hwr; ai.hw = t_hw; ai.ikraw = t_ikr; ai.ikn = t_ikn;
-            pd::attn_in(ai, x_att, T, p, t_xb, t_iqb);
-            launches += 5;
-            for (int r0 = 0; r0 < T; r0 += opt.attn_rows) {
-                const int n = std::min(opt.attn_rows, T - r0);
+            launches += pd::attn_in(ai, x_att, T, p, t_xb, t_iqb);
+            for (int r0 = 0; r0 < T; r0 += cur.attn_rows) {
+                const int n = std::min(cur.attn_rows, T - r0);
                 attn::DevScratch s = tscratch;
                 s.q = t_q + size_t(r0) * 4096;
                 s.iq = t_iq + size_t(r0) * 512;
@@ -598,11 +678,10 @@ struct Reader::Impl {
                 const char* err = nullptr;
                 if (!attn::mix_rows(h, s, p + r0, n, P.aopt, nullptr, &err))
                     throw std::runtime_error(std::string("prompt: ") + (err ? err : "attention launch failed"));
-                launches += 3;
+                launches += p + r0 + n > Dims::idx_top_k ? 3 : 2;   // K2 only for rows that see more than top-k
             }
-            pd::attn_out(aw.wo, t_att, T, t_xb, t_y);
-            tc->stream_write(db, t_y, S, S, T, nullptr);
-            launches += 3;
+            launches += pd::attn_out(aw.wo, t_att, T, t_xb, t_y);
+            tc->stream_write(db, t_y, S, S, T, nullptr);   // counted by tc
             v.x_att = x_att;
             v.att = t_att;
             v.hist_k = h.k;
@@ -611,38 +690,38 @@ struct Reader::Impl {
             v.hist_capacity = h.capacity;
         }
         if (blk.ffn != Ffn::None) {
-            pd::pro_stream(S, T, db.ffn_read, db.ffn_norm, 1e-5f, t_xb, nullptr, t_redo);
+            launches += pd::pro_stream(S, T, db.ffn_read, db.ffn_norm, 1e-5f, t_xb, nullptr, t_redo);
             const pd::Seg su{db.up, nullptr, 0, db.hidden};
             pd::EpiTargets eu;
             eu.actb = t_actb;
             eu.as = db.hidden;
-            pd::wide(t_xb, kW, T, kW, &su, 1, nullptr, db.hidden, pd::Epi::Relu2, eu);
-            launches += 2;
+            launches += pd::wide(t_xb, kW, T, kW, &su, 1, nullptr, db.hidden, pd::Epi::Relu2, eu);
             if (blk.ffn == Ffn::Dense) {
                 pd::EpiTargets ed;
                 ed.s_in = S;
                 ed.mix = db.ffn_mix;
                 ed.write_w = db.ffn_write;
                 ed.s_out = S;
-                pd::wide(t_actb, db.hidden, T, db.hidden, nullptr, 0, db.down_t, kW, pd::Epi::Write, ed);
-                ++launches;
+                launches += pd::wide(t_actb, db.hidden, T, db.hidden, nullptr, 0, db.down_t, kW, pd::Epi::Write, ed);
             } else {
                 float* dd = t_proj;   // the shared part (the recurrent projections are done with t_proj)
                 const pd::Seg sd{nullptr, dd, kW, kW};
-                pd::wide(t_actb, db.hidden, T, db.hidden, &sd, 1, db.down_t, kW, pd::Epi::Store, pd::EpiTargets{});
-                const bool on_card = card_experts_on() && stage_tile(r, blk, T);
+                launches += pd::wide(t_actb, db.hidden, T, db.hidden, &sd, 1, db.down_t, kW, pd::Epi::Store, pd::EpiTargets{});
+                const bool on_card = card_experts_on();
                 if (on_card) {
-                    pd::experts(arena, t_home, t_picks, t_codes, T, t_hid, t_rhost);
+                    stage_tile(r, blk, T);
+                    launches += pd::experts(arena, t_home, t_picks, t_codes, T, t_hid, t_rhost);
                     join::dev::combine(t_home, t_picks, t_rw, T, t_rhost, nullptr, nullptr, t_msum, nullptr);
+                    ++launches;
                     st.card_expert_pairs += uint64_t(T) * xp::kUsed;
-                    launches += 3;
                 } else {
                     P.host_experts(r, picks_h.data(), T, codes_h.data(), out_h.data());
                     st.host_expert_pairs += uint64_t(T) * xp::kUsed;
                     put(t_rhost, out_h.data(), size_t(T) * xp::kUsed * xp::kIn * 4);
                     join::dev::combine(P.home, t_picks, t_rw, T, nullptr, nullptr, t_rhost, t_msum, nullptr);
+                    ++launches;
                 }
-                pd::pro_norm(t_msum, xp::kIn, T, xp::kIn, db.routed_norm, 1e-5f, t_xb, t_redo);
+                launches += pd::pro_norm(t_msum, xp::kIn, T, xp::kIn, db.routed_norm, 1e-5f, t_xb, t_redo);
                 const pd::Seg sl{db.latent_up, nullptr, 0, kW};
                 pd::EpiTargets el;
                 el.add = dd;
@@ -651,8 +730,7 @@ struct Reader::Impl {
                 el.mix = db.ffn_mix;
                 el.write_w = db.ffn_write;
                 el.s_out = S;
-                pd::wide(t_xb, xp::kIn, T, xp::kIn, &sl, 1, nullptr, kW, pd::Epi::Write, el);
-                launches += 4;
+                launches += pd::wide(t_xb, xp::kIn, T, xp::kIn, &sl, 1, nullptr, kW, pd::Epi::Write, el);
                 v.x_moe = t_x;
                 v.latent = t_lat;
                 v.moe_sum = t_msum;
@@ -670,7 +748,7 @@ struct Reader::Impl {
     }
 
     void span_pass(const int* tokens, int n, float* logits_out, const Probe& probe) {
-        const int T = std::min(tile_rows, n);
+        const int T = std::min(cur.T, n);
         uint64_t launches = 0;
         tc->reset_launches();
         for (int t0 = 0; t0 < n; t0 += T) {
@@ -681,8 +759,7 @@ struct Reader::Impl {
                                           size_t(kW) * 2))
                     throw std::runtime_error("prompt: short read of an embedding row");
             put(t_emb, emb_h.data(), size_t(k) * kW * 2);
-            prompt::dev::embed_rows(t_emb, k, sp + size_t(t0) * kS);
-            ++launches;
+            launches += prompt::dev::embed_rows(t_emb, k, sp + size_t(t0) * kS);
         }
         for (const Block& blk : P.m->blocks())
             for (int t0 = 0; t0 < n; t0 += T) {
@@ -715,5 +792,13 @@ void Reader::read(const int* tokens, int n, float* logits, const Probe& probe) {
 Path Reader::path_for(int n) const { return impl_->path_for(n); }
 Path Reader::last_path() const { return impl_->last; }
 Reader::Stats Reader::stats() const { return impl_->st; }
+void Reader::reset_stats() {
+    const Stats k = impl_->st;
+    impl_->st = Stats{};
+    impl_->st.tile = k.tile;
+    impl_->st.span = k.span;
+    impl_->st.attn_rows = k.attn_rows;
+    impl_->st.arena_slots = k.arena_slots;
+}
 
 }  // namespace strata::nano::prompt

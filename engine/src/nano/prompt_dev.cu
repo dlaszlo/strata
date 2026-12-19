@@ -456,9 +456,9 @@ WideArgs make_args(const uint16_t* x, long long ldx, int R, int Kd, const Seg* s
 
 }  // namespace
 
-void wide(const uint16_t* x, long long ldx, int R, int Kd, const Seg* segs, int nseg, const uint16_t* wt, int N, Epi epi,
+int wide(const uint16_t* x, long long ldx, int R, int Kd, const Seg* segs, int nseg, const uint16_t* wt, int N, Epi epi,
           const EpiTargets& t) {
-    if (R < 1) return;
+    if (R < 1) return 0;
     const WideArgs a = make_args(x, ldx, R, Kd, segs, nseg, wt, N, t);
     switch (epi) {
         case Epi::Store: launch_wide<int(Epi::Store)>(a); break;
@@ -469,49 +469,55 @@ void wide(const uint16_t* x, long long ldx, int R, int Kd, const Seg* segs, int 
             break;
         case Epi::AttnIn: launch_wide<int(Epi::AttnIn)>(a); break;
     }
+    return 1;
 }
 
-void experts(const uint8_t* full, const uint16_t* home, const int32_t* picks, const uint8_t* codes, int R, uint8_t* hid,
+int experts(const uint8_t* full, const uint16_t* home, const int32_t* picks, const uint8_t* codes, int R, uint8_t* hid,
              float* out) {
     namespace X = ek::strata::nano::xp::cuda;
-    if (R < 1) return;
+    if (R < 1) return 0;
     if (R * X::kUsed > 65535) throw std::runtime_error("prompt kernels: too many rows for one expert launch");
     const X::Bank bank{full, nullptr, 0};
     X::k_up<<<dim3(X::kHid / 32, R * X::kUsed), 256>>>(bank, home, picks, codes, hid, nullptr, nullptr);
     launched("expert up products");
     X::k_down<<<dim3(X::kIn / 8, R * X::kUsed), 256>>>(bank, home, picks, hid, out);
     launched("expert down products");
+    return 2;
 }
 
-void embed_rows(const uint16_t* emb, int R, float* streams) {
+int embed_rows(const uint16_t* emb, int R, float* streams) {
     k_embed_rows<<<grid_for((long long) R * kW), 256>>>(emb, R, streams);
     launched("embedding rows");
+    return 1;
 }
 
-void pro_stream(const float* streams, int R, const float* read_w, const float* norm_w, float eps, uint16_t* xb, float* x_f32,
+int pro_stream(const float* streams, int R, const float* read_w, const float* norm_w, float eps, uint16_t* xb, float* x_f32,
                 unsigned long long* redo) {
-    if (R < 1) return;
+    if (R < 1) return 0;
     k_pro<K::kProStream><<<R, 256, kW * sizeof(float)>>>(streams, 0, kW, read_w, norm_w, eps, xb, x_f32, redo);
     launched("stream prologue");
+    return 1;
 }
 
-void pro_norm(const float* x, long long xs, int R, int n_in, const float* norm_w, float eps, uint16_t* xb,
+int pro_norm(const float* x, long long xs, int R, int n_in, const float* norm_w, float eps, uint16_t* xb,
               unsigned long long* redo) {
-    if (R < 1) return;
+    if (R < 1) return 0;
     if (n_in > 12288) throw std::runtime_error("prompt kernels: norm row too wide");
     k_pro<K::kProNorm><<<R, 256, size_t(n_in) * sizeof(float)>>>(x, xs, n_in, nullptr, norm_w, eps, xb, nullptr, redo);
     launched("norm prologue");
+    return 1;
 }
 
-void pro_vec(const float* x, long long xs, int R, int n_in, uint16_t* xb) {
-    if (R < 1) return;
+int pro_vec(const float* x, long long xs, int R, int n_in, uint16_t* xb) {
+    if (R < 1) return 0;
     k_round<<<grid_for((long long) R * n_in), 256>>>(x, xs, R, n_in, xb);
     launched("rounding");
+    return 1;
 }
 
-void attn_in(const AttnInArgs& a, const float* x, int R, int pos0, uint16_t* xb, uint16_t* iqb) {
-    if (R < 1) return;
-    pro_vec(x, kW, R, kW, xb);
+int attn_in(const AttnInArgs& a, const float* x, int R, int pos0, uint16_t* xb, uint16_t* iqb) {
+    if (R < 1) return 0;
+    int n = pro_vec(x, kW, R, kW, xb);
     const Seg segs[4] = {{a.wq, nullptr, 0, 4096}, {a.wk, nullptr, 0, 256}, {a.wv, nullptr, 0, 256}, {a.wik, nullptr, 0, 128}};
     EpiTargets t;
     t.q = a.q;
@@ -519,18 +525,19 @@ void attn_in(const AttnInArgs& a, const float* x, int R, int pos0, uint16_t* xb,
     t.hv = a.hv;
     t.ikraw = a.ikraw;
     t.pos0 = pos0;
-    wide(xb, kW, R, kW, segs, 4, nullptr, 4736, Epi::AttnIn, t);
+    n += wide(xb, kW, R, kW, segs, 4, nullptr, 4736, Epi::AttnIn, t);
     k_attn_rows<<<R, 256>>>(a, x, pos0, iqb);
     launched("attention rows");
+    ++n;
     const Seg qs{a.wiqb, a.iq, 512, 512};
-    wide(iqb, kW, R, kW, &qs, 1, nullptr, 512, Epi::Store, EpiTargets{});
+    return n + wide(iqb, kW, R, kW, &qs, 1, nullptr, 512, Epi::Store, EpiTargets{});
 }
 
-void attn_out(const uint16_t* wo, const float* att, int R, uint16_t* xb, float* y) {
-    if (R < 1) return;
-    pro_vec(att, 4096, R, 4096, xb);
+int attn_out(const uint16_t* wo, const float* att, int R, uint16_t* xb, float* y) {
+    if (R < 1) return 0;
+    const int n = pro_vec(att, 4096, R, 4096, xb);
     const Seg s{wo, y, kW, kW};
-    wide(xb, 4096, R, 4096, &s, 1, nullptr, kW, Epi::Store, EpiTargets{});
+    return n + wide(xb, 4096, R, 4096, &s, 1, nullptr, kW, Epi::Store, EpiTargets{});
 }
 
 }  // namespace strata::nano::prompt::dev

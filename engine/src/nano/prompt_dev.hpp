@@ -14,7 +14,8 @@
 //   attn_*    the attention mixer's input projections for R rows (attn.cu's K1: the index key's layer norm into the
 //             history, the index query's layer norm and product, the F32 head weights) and its output projection (K5).
 //
-// All launches go to the legacy stream of the current device; errors throw.
+// All launches go to the legacy stream of the current device; errors throw. Every function returns the number of
+// kernels it launched (the prompt reader's launch count is the sum of these, never a hand count).
 #pragma once
 
 #include <cstdint>
@@ -53,26 +54,26 @@ struct EpiTargets {
 
 // R rows of BF16 input x (row stride ldx) times W: row-major segments `segs` (n of them, outputs concatenated) or,
 // when wt is given, the column-major matrix wt (K x N). K a multiple of 128, N a multiple of 8.
-void wide(const uint16_t* x, long long ldx, int R, int K, const Seg* segs, int nseg, const uint16_t* wt, int N, Epi epi,
+int wide(const uint16_t* x, long long ldx, int R, int K, const Seg* segs, int nseg, const uint16_t* wt, int N, Epi epi,
           const EpiTargets& t);
 
 // The routed experts of R rows on card 0 in block-sum arithmetic (step 5's k_up and k_down, bit for bit the host's):
 // every pair whose expert's home (512 homes of one routed block) is a card-0 full slot of `full` (up matrix, then down
 // matrix, 3,342,336 bytes a slot). codes: R x 816 bytes (the coded latent); hid: R x 10 x 4,352 bytes of scratch;
 // out: R x 10 x 768 floats (pairs of other homes are left as they are).
-void experts(const uint8_t* full, const uint16_t* home, const int32_t* picks, const uint8_t* codes, int R, uint8_t* hid,
+int experts(const uint8_t* full, const uint16_t* home, const int32_t* picks, const uint8_t* codes, int R, uint8_t* hid,
              float* out);
 
 // Embedding rows (BF16, R x 3072) widened and repeated into the three streams (R x 9216).
-void embed_rows(const uint16_t* emb, int R, float* streams);
+int embed_rows(const uint16_t* emb, int R, float* streams);
 
 // Prologues (one block per row). xb: R x n_in BF16 out; x_f32 (optional): the F32 normalised rows (R x n_in);
 // redo: counter of sums redone in the oracle's order (may be null).
-void pro_stream(const float* streams, int R, const float* read_w, const float* norm_w, float eps, uint16_t* xb,
+int pro_stream(const float* streams, int R, const float* read_w, const float* norm_w, float eps, uint16_t* xb,
                 float* x_f32, unsigned long long* redo);                         // n_in = 3072
-void pro_norm(const float* x, long long xs, int R, int n_in, const float* norm_w, float eps, uint16_t* xb,
+int pro_norm(const float* x, long long xs, int R, int n_in, const float* norm_w, float eps, uint16_t* xb,
               unsigned long long* redo);
-void pro_vec(const float* x, long long xs, int R, int n_in, uint16_t* xb);     // x rounded to BF16
+int pro_vec(const float* x, long long xs, int R, int n_in, uint16_t* xb);     // x rounded to BF16
 
 // The attention mixer's input projections for R rows at positions pos0 .. pos0+R-1 (attn.cu K1). x: R x 3072 F32
 // (the block's normalised read); xb: scratch R x 3072 BF16. Writes q (R x 4096), iq (R x 512), hw_raw and hw
@@ -85,9 +86,9 @@ struct AttnInArgs {
     uint16_t *hk, *hv, *hik;
     float *q, *iq, *hw_raw, *hw, *ikraw, *ikn;
 };
-void attn_in(const AttnInArgs& a, const float* x, int R, int pos0, uint16_t* xb, uint16_t* iqb);
+int attn_in(const AttnInArgs& a, const float* x, int R, int pos0, uint16_t* xb, uint16_t* iqb);
 
 // The output projection of R rows: y = attn_output x bf16(att) (att R x 4096, y R x 3072). xb: scratch R x 4096.
-void attn_out(const uint16_t* wo, const float* att, int R, uint16_t* xb, float* y);
+int attn_out(const uint16_t* wo, const float* att, int R, uint16_t* xb, float* y);
 
 }  // namespace strata::nano::prompt::dev

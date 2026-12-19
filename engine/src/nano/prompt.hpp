@@ -37,8 +37,10 @@ struct Options {
     int short_max = 96;          // Auto: the short path up to this many new tokens
     int medium_max = 8192;       // Auto: the medium path up to this many, the long path above
     int span = 32768;            // long path: positions of one layer span
-    int tile = 4096;             // medium and long: rows of one inner tile (0: fitted to the card's free memory)
-    int attn_rows = 256;         // rows of one indexer selection call (its scores are rows x history)
+    int tile = 0;                // medium and long: rows of one inner tile (at most 6,553), or 0: the largest power of
+                                 // two up to 4,096 that fits card 0's free memory
+    int attn_rows = 256;         // rows of one indexer selection call at most (its scores are rows x history); halved
+                                 // down to 32 when even a 64-row tile does not fit
     bool card_experts = true;    // block-sum sessions: medium and long tiles compute their experts on card 0
     // Tests only (T11): called at the fault points ("stage": before each expert read of a tile's staging); may throw.
     std::function<void(const char*)> fault;
@@ -83,8 +85,10 @@ public:
         uint64_t passes = 0, rows = 0, spans = 0, tiles = 0;
         uint64_t staged_experts = 0, staged_bytes = 0, card_expert_pairs = 0, host_expert_pairs = 0;
         uint64_t launches = 0;           // card-0 kernel launches of the last call
+        int tile = 0, span = 0, attn_rows = 0, arena_slots = 0;   // the medium and long paths' allocated layout
     };
     Stats stats() const;
+    void reset_stats();                  // counters to zero (the layout fields stay)
 
 private:
     struct Impl;
