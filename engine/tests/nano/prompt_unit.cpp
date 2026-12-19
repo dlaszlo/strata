@@ -10,11 +10,13 @@
 // product and the F32 routed input), the attention block's normalised read.
 // Attention (attn::forward in calls of at most 4 rows) against attn_in + attn::mix_rows in sub-tiles + attn_out, from
 // a random history: spans that start at 0, cross 2,048 visible rows, and lie past 2,304 with a tied indexer cut.
+// Experts: the tensor-core form (experts_tc) against step 5's kernels (experts), 1-300 rows, hidden codes and outputs.
 // Takes the GPU lock ${XDG_RUNTIME_DIR:-/run/user/UID}/gpu.lock itself (or checks a held descriptor, --lock-fd).
 #include "attn_common.hpp"
 #include "prompt_dev.hpp"
 #include "trunk_card.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -291,6 +293,64 @@ void attn_case(int dev, std::mt19937& g, const HostWeights& hw, int p0, int R, i
     check(eq_dev("history ik", A.h.ik, B.h.ik, used * 128, at));
 }
 
+
+// The tensor-core experts against step 5's kernels: random MXFP4 experts in `nexp` card slots, random coded latents
+// (F16 scales, int8 codes), random picks among them; hidden codes and outputs must be equal byte for byte.
+void experts_case(int dev, std::mt19937& g, int R, int nexp) {
+    const std::string at = "experts R=" + std::to_string(R) + " experts=" + std::to_string(nexp);
+    cuda_ok(cudaSetDevice(dev), "cudaSetDevice");
+    constexpr size_t kExpert = 2ull * 1671168, kLatent = 24 * 34, kHid = 128 * 34;
+    std::vector<uint8_t> w(size_t(nexp) * kExpert);
+    std::uniform_int_distribution<int> byte(0, 255), sc(118, 130), code(-127, 127);
+    for (size_t i = 0; i < w.size(); ++i) w[i] = uint8_t(byte(g));
+    for (int e = 0; e < nexp; ++e)   // every 17-byte block's scale byte in a sane range (both matrices)
+        for (size_t o = 0; o < kExpert; o += 17) w[size_t(e) * kExpert + o] = uint8_t(sc(g));
+    std::vector<uint8_t> lat(size_t(R) * kLatent);
+    std::uniform_real_distribution<float> dd(0.001f, 0.05f);
+    for (int r = 0; r < R; ++r)
+        for (int b = 0; b < 24; ++b) {
+            uint8_t* blk = lat.data() + size_t(r) * kLatent + size_t(b) * 34;
+            const uint16_t h = attn::f16_from_f32(dd(g));
+            blk[0] = uint8_t(h & 0xff);
+            blk[1] = uint8_t(h >> 8);
+            for (int k = 0; k < 32; ++k) blk[2 + k] = uint8_t(int8_t(code(g)));
+        }
+    std::vector<int32_t> picks(size_t(R) * 10);
+    std::vector<int> ids(nexp);
+    for (int e = 0; e < nexp; ++e) ids[size_t(e)] = e;
+    for (int r = 0; r < R; ++r) {
+        std::shuffle(ids.begin(), ids.end(), g);
+        for (int k = 0; k < 10; ++k) picks[size_t(r) * 10 + size_t(k)] = ids[size_t(k)];
+    }
+    std::vector<uint16_t> home(512, 0);
+    for (int e = 0; e < nexp; ++e) home[size_t(e)] = uint16_t((1u << 14) | unsigned(e));   // card 0, slot e
+    std::vector<int32_t> plist, chunks;   // pairs grouped by expert, chunks of at most 64
+    for (int e = 0; e < nexp; ++e) {
+        std::vector<int32_t> mine;
+        for (size_t k = 0; k < picks.size(); ++k)
+            if (picks[k] == e) mine.push_back(int32_t(k));
+        for (size_t i = 0; i < mine.size(); i += 64)
+            chunks.insert(chunks.end(), {e, int32_t(plist.size() + i), int32_t(std::min<size_t>(64, mine.size() - i)), 0});
+        plist.insert(plist.end(), mine.begin(), mine.end());
+    }
+    const uint8_t* dw = dup(w);
+    const uint8_t* dl = dup(lat);
+    const int32_t* dp = dup(picks);
+    const uint16_t* dh = dup(home);
+    const int32_t* dpl = dup(plist);
+    const int32_t* dch = dup(chunks);
+    uint8_t *h1 = dalloc<uint8_t>(size_t(R) * 10 * kHid), *h2 = dalloc<uint8_t>(size_t(R) * 10 * kHid);
+    float *o1 = dalloc<float>(size_t(R) * 10 * 768), *o2 = dalloc<float>(size_t(R) * 10 * 768);
+    cuda_ok(cudaMemset(h1, 0xff, size_t(R) * 10 * kHid), "memset");
+    cuda_ok(cudaMemset(h2, 0x00, size_t(R) * 10 * kHid), "memset");
+    cuda_ok(cudaMemset(o1, 0xff, size_t(R) * 10 * 768 * 4), "memset");
+    cuda_ok(cudaMemset(o2, 0x00, size_t(R) * 10 * 768 * 4), "memset");
+    pd::experts(dw, dh, dp, dl, R, h1, o1);
+    pd::experts_tc(dw, dpl, dch, int(chunks.size() / 4), dl, h2, o2);
+    cuda_ok(cudaDeviceSynchronize(), "experts");
+    check(eq_dev("expert hidden codes", h1, h2, size_t(R) * 10 * kHid, at));
+    check(eq_dev("expert outputs", o1, o2, size_t(R) * 10 * 768, at));
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -312,6 +372,11 @@ int main(int argc, char** argv) {
             const DevBlock shared = make_block(g, 4096);
             for (int R : {3, 64}) trunk_case(dev, g, shared, R);
         }
+        for (void* p : owned) cudaFree(p);
+        owned.clear();
+        experts_case(dev, g, 1, 10);
+        experts_case(dev, g, 37, 24);
+        experts_case(dev, g, 300, 40);
         for (void* p : owned) cudaFree(p);
         owned.clear();
         const HostWeights hw = make_attn_weights(g);
