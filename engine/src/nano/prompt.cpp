@@ -831,9 +831,7 @@ struct Reader::Impl {
     }
 
     Path path_for(int n) const {
-        if (n <= opt.short_max) return Path::Short;
-        if (n <= opt.medium_max) return Path::Medium;
-        return Path::Long;
+        return opt.path_for(n);
     }
 };
 

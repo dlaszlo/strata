@@ -56,6 +56,11 @@ struct Options {
     // Tests only (T4): called with the session's position after each short pass or span completed (all blocks), the
     // points inside a call where the whole state must equal the token step's.
     std::function<void(int)> boundary;
+
+    // Select on the whole unread suffix, before a server splits it at checkpoints.
+    Path path_for(int n) const {
+        return n <= short_max ? Path::Short : n <= medium_max ? Path::Medium : Path::Long;
+    }
 };
 
 // What a test sees of a pass: one block for `rows` consecutive positions from `pos0`. Device pointers are row-major

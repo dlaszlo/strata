@@ -302,7 +302,16 @@ void run_request(Session& session, Sampler& sampler, Committed& committed, const
             if (size - 1 > first) stop_at = std::min(stop_at, size - 1);
             if (first + n > stop_at) n = stop_at - first;
             const bool last = first + n == size;
-            logits = session.prefill(request.prompt.data() + first, static_cast<int>(n), last);
+            const int* ids = request.prompt.data() + first;
+            try {
+                if constexpr (requires { session.prefill(ids, int(n), last, stopped_by_client); })
+                    logits = session.prefill(ids, int(n), last, stopped_by_client);
+                else
+                    logits = session.prefill(ids, int(n), last);
+            } catch (const RequestStopped&) {  // the session restored the last complete chunk
+                stopped = true;
+                break;
+            }
             state.insert(state.end(), request.prompt.begin() + static_cast<std::ptrdiff_t>(first),
                          request.prompt.begin() + static_cast<std::ptrdiff_t>(first + n));
             first += n;

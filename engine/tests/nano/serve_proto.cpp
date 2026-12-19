@@ -316,6 +316,20 @@ static void test_tiles_stop_at_checkpoints() {
     run_request(s, sampler, c, r, out, never);
     CHECK(s.reads == (std::vector<std::pair<std::size_t, int>>{{0, 5}, {5, 3}, {8, 5}, {13, 3}, {16, 2}, {18, 1}}));
     CHECK(s.checkpoints == (std::vector<std::size_t>{8, 16, 18, 19}));
+
+    FakeSession live;
+    live.tile = checkpoint_every;
+    Committed full;
+    r.prompt.assign(8195, 7);
+    ScriptSampler once{{end_token}};
+    run_request(live, once, full, r, out, never);
+    CHECK(live.reads == (std::vector<std::pair<std::size_t, int>>{{0,8192}, {8192,2}, {8194,1}}));
+    CHECK(full.plan(r.prompt).keep == 8194);
+    r.prompt[8193] = 8;
+    CHECK(full.plan(r.prompt).keep == 8192);
+    ScriptSampler again{{end_token}};
+    run_request(live, again, full, r, out, never);
+    CHECK(live.reads == (std::vector<std::pair<std::size_t, int>>{{8192,2}, {8194,1}}));
 }
 
 static void test_serve_loop() {

@@ -1,0 +1,165 @@
+// Real serve::run_request + Engine against the token step. One bounded
+// invocation per schedule and arithmetic, no fixed output IDs or timing.
+#include "accept.hpp"
+#include "serve_engine.hpp"
+#include "join_parts.hpp"
+#include <sstream>
+
+namespace {
+using namespace strata::nano;
+using acceptance::check;
+using Path = prompt::Path;
+
+std::vector<uint8_t> state(join::Session& s) {
+    auto bytes = s.snapshot();
+    auto parts = s.parts();
+    auto append = [&](const uint16_t* plane, int width) {
+        const auto n = size_t(s.position()) * width * 2;
+        const auto off = bytes.size();
+        bytes.resize(off + n);
+        parts.card->get(bytes.data() + off, plane, n);
+    };
+    for (int i = 0; i < 8; ++i) {
+        append(parts.hist[i].k, 256);
+        append(parts.hist[i].v, 256);
+        append(parts.hist[i].ik, 128);
+    }
+    return bytes;
+}
+struct Capture {
+    std::vector<float> logits;
+    int select(const float* p) {
+        logits.assign(p, p + Dims::vocab);
+        return serve::end_token;
+    }
+};
+
+void test(join::Session& session, const std::vector<int>& ids, bool split) {
+    // Scale down the interval for the GPU test. serve_proto exercises the
+    // real 8192 cuts. Long must be selected before the first checkpoint.
+    prompt::Options opt;
+    check(opt.path_for(96) == Path::Short && opt.path_for(97) == Path::Medium &&
+          opt.path_for(8192) == Path::Medium && opt.path_for(8193) == Path::Long, "Auto thresholds");
+    opt.medium_max = 128;
+    opt.tile = 32;
+    int routes = 0;
+    bool stop = false, fault = false, cancel = false;
+    opt.fault = [&](const char* site) {
+        if (std::strcmp(site, "route") || ++routes != 2) return;
+        if (fault) throw std::runtime_error("injected mid-prefill");
+        if (cancel) stop = true;
+    };
+    std::map<int, std::vector<uint8_t>> states, scores;
+    std::vector<float> logits(Dims::vocab);
+    for (int i = 0; i < int(ids.size()); ++i) {
+        bool end = i+1 == 17 || i+1 == 120 || i+1 == 128 || i+1 == int(ids.size());
+        session.step(ids[i], end ? logits.data() : nullptr);
+        if (end) {
+            states[i+1] = state(session);
+            auto* p = reinterpret_cast<uint8_t*>(logits.data());
+            scores[i+1].assign(p, p + logits.size()*4);
+        }
+    }
+    session.reset();
+    serving::Engine engine(session, nullptr, opt);
+    serve::Committed committed(128);
+    auto request = [&](int n, int keep, Path path) {
+        serve::Request req;
+        req.limit = 1;
+        req.prompt.assign(ids.begin(), ids.begin()+n);
+        check(committed.plan(req.prompt).keep == size_t(keep), "unexpected reuse");
+        Capture sampler;
+        std::ostringstream out;
+        routes = 0;
+        stop = false;
+        serve::run_request(engine, sampler, committed, req, out, [&] { return stop; });
+        check(engine.prompt_path() == path, "wrong prompt path");
+        int pos = cancel ? keep : n;
+        check(session.position() == pos && int(committed.tokens().size()) == pos, "position mismatch");
+        if (cancel) check(stop && sampler.logits.empty() && out.str().find(" stop ") != std::string::npos, "STOP");
+        else check(sampler.logits.size() == Dims::vocab &&
+                   !std::memcmp(sampler.logits.data(), scores.at(n).data(), Dims::vocab * 4), "server logits");
+        check(state(session) == states.at(pos), "server history or state");
+    };
+    request(17, 0, Path::Short);
+    cancel = true;
+    request(120, 17, Path::Medium);
+    cancel = false;
+    request(120, 17, Path::Medium);
+    request(120, 119, Path::Short);
+    fault = true;
+    bool caught = false;
+    try { request(145, 120, Path::Short); }
+    catch (const std::runtime_error& e) { caught = std::string(e.what()) == "injected mid-prefill"; }
+    check(caught && committed.tokens().empty() && committed.checkpoints().empty(), "fault did not invalidate");
+    fault = false;
+    request(145, 0, Path::Long);
+    check(committed.checkpoints().count(128) == 1, "missing interval");
+    request(145, 144, Path::Short);
+    request(128, 0, Path::Medium);  // the checkpoint at 128 cannot supply row 127's logits
+    std::puts("T2 serve: short medium long, STOP, reuse, rewind, T11 fault and retry ALL EQUAL");
+
+    // Exercise the real decode hook (including a split tail) and full-row
+    // fallback, with the same seed. The draft's prompt hook runs on reuse.
+    for (int top_k : {0, 5}) {
+        std::string want;
+        for (int mode : {0, 1, 2}) {
+            session.reset();
+            sampling::CardFilter f;
+            auto active = mode == 1 ? &f : nullptr;
+            serving::Engine e(session, active);
+            if (mode == 2) e.enable_drafting(3, 4096);
+            serve::Committed c;
+            serve::Request req;
+            req.limit = 8;
+            req.prompt.assign(ids.begin(), ids.begin()+17);
+            req.sampling = {1., top_k, 1., .005, 42};
+            std::string generated;
+            for (int i = 0; i < 2; ++i) {
+                serving::Sampler sampler(req.sampling, active);
+                std::ostringstream out;
+                serve::run_request(e, sampler, c, req, out, [] { return false; });
+                std::istringstream lines(out.str());
+                for (std::string line; std::getline(lines, line);)
+                    if (line.starts_with("T ")) generated += line + "\n";
+                check(out.str().find("DONE 8 ") != std::string::npos, "short generated reply");
+            }
+            if (!mode) want = generated;
+            check(!want.empty() && generated == want, "draft or card-filter mismatch");
+            if (active) check(f.rows() == (top_k ? 0u : 14u), "filter dispatch count");
+        }
+    }
+    std::printf("T9 serve: filter, top_k fallback and draft ALL EQUAL (split %d)\n", int(split));
+}
+} // namespace
+
+int main(int argc, char** argv) try {
+    check(argc == 5, "usage: nano-serve-t2 MODEL TOKENS control|fused plain|split");
+    bool split = std::string(argv[4]) == "split", fused = std::string(argv[3]) == "fused";
+    check((split || std::string(argv[4]) == "plain") && (fused || std::string(argv[3]) == "control"), "bad mode");
+    std::ifstream input(argv[2]);
+    std::vector<int> ids(145);
+    for (int& token : ids) check(bool(input >> token), "short token list");
+    acceptance::Segment segment(8);
+    Model m(argv[1]);
+    join::Options o;
+    o.schedule = fused ? join::kFused : join::kControl;
+    o.defer_logits = true;
+    o.capacity = 4096;
+    if (split) {
+        o.arith = join::kBlockSum;
+        o.pools.device1 = 1;
+        o.pools.slots0 = o.pools.slots1 = 64;
+        o.pools.lend = true;
+        o.pools.lend_margin = 32;
+        o.trunk.out_rows_second = 62976;
+    }
+    o.expert_cache_bytes = join::admit(m, 16 * kGiB, 6 * kGiB);
+    auto fetch = join::pread_fetch(m);
+    join::Session session(m, fetch, o);
+    test(session, ids, split);
+    return 0;
+} catch (const std::exception& e) {
+    std::fprintf(stderr, "nano-serve-t2 INCOMPLETE: %s\n", e.what());
+    return 1;
+}
