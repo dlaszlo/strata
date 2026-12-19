@@ -40,6 +40,8 @@ struct Options {
     int tile = 4096;             // medium and long: rows of one inner tile (0: fitted to the card's free memory)
     int attn_rows = 256;         // rows of one indexer selection call (its scores are rows x history)
     bool card_experts = true;    // block-sum sessions: medium and long tiles compute their experts on card 0
+    // Tests only (T11): called at the fault points ("stage": before each expert read of a tile's staging); may throw.
+    std::function<void(const char*)> fault;
 };
 
 // What a test sees of a pass: one block for `rows` consecutive positions from `pos0`. Device pointers are row-major

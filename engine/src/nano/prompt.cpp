@@ -67,6 +67,7 @@ struct Reader::Impl {
         try { sync(); } catch (...) {}
         for (void* p : own) cudaFree(p);
         for (void* p : town) cudaFree(p);
+        if (pinned) cudaFreeHost(pinned);
     }
 
     void sync() {
@@ -289,9 +290,14 @@ struct Reader::Impl {
         // medium: one span of all n rows; long: spans of opt.span rows. Tiles of the fitted size inside.
         const int span = path == Path::Medium ? n : std::min(n, opt.span);
         need_tiled(span, std::min(span, opt.tile ? opt.tile : tile_rows ? tile_rows : fit_tile(span)));
-        for (int i = 0; i < n; i += span) {
-            const int k = std::min(span, n - i);
-            span_pass(tokens + i, k, i + k == n ? logits_out : nullptr, probe);
+        try {
+            for (int i = 0; i < n; i += span) {
+                const int k = std::min(span, n - i);
+                span_pass(tokens + i, k, i + k == n ? logits_out : nullptr, probe);
+            }
+        } catch (...) {
+            if (!slot_of.empty()) forget_arena();   // nothing staged before the failure is trusted again
+            throw;
         }
     }
 
@@ -322,9 +328,10 @@ struct Reader::Impl {
         check(cudaMemGetInfo(&fr, &tot), "cudaMemGetInfo");
         const uint64_t streams = uint64_t(span) * kS * 4;
         const uint64_t sel = attn::scratch_bytes(opt.attn_rows, P.capacity);
-        const uint64_t margin = 768ull << 20;
-        if (fr < streams + sel + margin + kTileRowBytes * 64) throw std::runtime_error("prompt: card 0 has no room for the span");
-        uint64_t t = (fr - streams - sel - margin) / kTileRowBytes;
+        const uint64_t margin = (768ull << 20) + (card_experts_on() ? uint64_t(xp::kExperts) * xp::kExpertBytes : 0);
+        const uint64_t rowb = kTileRowBytes + (card_experts_on() ? uint64_t(xp::kUsed) * 4352 : 0);
+        if (fr < streams + sel + margin + rowb * 64) throw std::runtime_error("prompt: card 0 has no room for the span");
+        uint64_t t = (fr - streams - sel - margin) / rowb;
         int T = 64;
         while (T * 2 <= 4096 && uint64_t(T) * 2 <= t) T *= 2;
         return T;
@@ -332,9 +339,10 @@ struct Reader::Impl {
 
     std::vector<void*> town;   // the span and tile buffers (given back when a larger span or tile needs them)
     template <typename T>
-    T* tbuf(uint64_t count) {
+    T* tbuf(uint64_t count) {   // poisoned (all bits set: NaN floats, -1 integers): nothing may read before writing
         void* p = P.card->alloc(count * sizeof(T));
         town.push_back(p);
+        check(cudaMemset(p, 0xff, count * sizeof(T)), "cudaMemset");
         return static_cast<T*>(p);
     }
     void free_tiled() {
@@ -343,6 +351,11 @@ struct Reader::Impl {
         for (void* p : town) P.card->free(p);
         town.clear();
         span_rows = tile_rows = 0;
+        arena = nullptr;
+        t_hid = nullptr;
+        t_home = nullptr;
+        arena_slots = 0;
+        if (!slot_of.empty()) forget_arena();
     }
 
     void need_tiled(int S, int T) {
@@ -399,6 +412,102 @@ struct Reader::Impl {
         emb_h.resize(std::max(emb_h.size(), size_t(R) * kW));
         span_rows = S;
         tile_rows = T;
+        need_arena(T);
+    }
+
+    // ---------------------------------------------------------------------------------------------- card experts
+    // Block-sum sessions (Options::card_experts): a tile's experts run on card 0 from an arena of full slots that
+    // holds the current routed block's staged experts (only those the tile's rows picked, read from the file once per
+    // block and span while they fit). The arena is this reader's: after any failure it is marked empty, so nothing
+    // half-staged is ever used.
+    static constexpr int kPinExperts = 16;
+    uint8_t* arena = nullptr;
+    int arena_slots = 0, staged_block = -1, next_slot = 0;
+    uint16_t* t_home = nullptr;
+    uint8_t* t_hid = nullptr;
+    uint8_t* pinned = nullptr;
+    std::vector<int> slot_of;
+    std::vector<uint16_t> home_h;
+
+    bool card_experts_on() const { return P.blocksum && opt.card_experts; }
+
+    void need_arena(int T) {
+        if (!card_experts_on() || arena) return;
+        size_t fr = 0, tot = 0;
+        check(cudaMemGetInfo(&fr, &tot), "cudaMemGetInfo");
+        const uint64_t hid = uint64_t(T) * xp::kUsed * 4352;
+        const uint64_t margin = 512ull << 20;
+        if (fr < hid + margin + 64 * xp::kExpertBytes) return;   // no room: the host computes them
+        arena_slots = int(std::min<uint64_t>(xp::kExperts, (fr - hid - margin) / xp::kExpertBytes));
+        arena = tbuf<uint8_t>(uint64_t(arena_slots) * xp::kExpertBytes);
+        t_hid = tbuf<uint8_t>(hid);
+        t_home = tbuf<uint16_t>(xp::kExperts);
+        if (!pinned) check(cudaHostAlloc(reinterpret_cast<void**>(&pinned), size_t(kPinExperts) * xp::kExpertBytes, 0),
+                           "cudaHostAlloc");
+        slot_of.assign(xp::kExperts, -1);
+        home_h.assign(xp::kExperts, xp::make_home(xp::Place::Host));
+        staged_block = -1;
+    }
+    void forget_arena() {
+        staged_block = -1;
+        next_slot = 0;
+        std::fill(slot_of.begin(), slot_of.end(), -1);
+    }
+
+    // Stages the experts the tile's T rows picked in routed block r (physical block blk) and uploads the homes;
+    // false when the arena cannot hold them (the host computes that tile).
+    bool stage_tile(int r, const Block& blk, int T) {
+        if (!arena) return false;
+        std::vector<char> in(xp::kExperts, 0);
+        int distinct = 0;
+        for (size_t k = 0; k < size_t(T) * xp::kUsed; ++k) {
+            const int e = picks_h[k];
+            if (e < 0 || e >= xp::kExperts) throw std::runtime_error("prompt: a pick outside the experts");
+            if (!in[size_t(e)]) { in[size_t(e)] = 1; ++distinct; }
+        }
+        if (distinct > arena_slots) return false;
+        if (staged_block != r) {
+            forget_arena();
+            staged_block = r;
+        }
+        std::vector<int> need;
+        for (int e = 0; e < xp::kExperts; ++e)
+            if (in[size_t(e)] && slot_of[size_t(e)] < 0) need.push_back(e);
+        if (next_slot + int(need.size()) > arena_slots) {   // full: keep only this tile's experts, restage the rest
+            forget_arena();
+            staged_block = r;
+            need.clear();
+            for (int e = 0; e < xp::kExperts; ++e)
+                if (in[size_t(e)]) need.push_back(e);
+        }
+        const int b_saved = staged_block;
+        staged_block = -1;   // until the staging below is complete
+        for (size_t i = 0; i < need.size(); i += kPinExperts) {
+            const size_t n = std::min(need.size() - i, size_t(kPinExperts));
+            for (size_t j = 0; j < n; ++j) {
+                const int e = need[i + j];
+                uint8_t* dst = pinned + j * xp::kExpertBytes;
+                if (opt.fault) opt.fault("stage");
+                if (!P.m->file().pread_at(Model::expert_offset(*blk.up_exps, e), dst, xp::kMatrixBytes) ||
+                    !P.m->file().pread_at(Model::expert_offset(*blk.down_exps, e), dst + xp::kMatrixBytes, xp::kMatrixBytes))
+                    throw std::runtime_error("prompt: short read of an expert");
+            }
+            for (size_t j = 0; j < n; ++j) {
+                const int e = need[i + j];
+                const int slot = next_slot++;
+                check(cudaMemcpy(arena + uint64_t(slot) * xp::kExpertBytes, pinned + j * xp::kExpertBytes, xp::kExpertBytes,
+                                 cudaMemcpyHostToDevice), "expert staging");
+                slot_of[size_t(e)] = slot;
+            }
+            st.staged_experts += n;
+            st.staged_bytes += n * xp::kExpertBytes;
+        }
+        staged_block = b_saved;
+        for (int e = 0; e < xp::kExperts; ++e)
+            home_h[size_t(e)] = slot_of[size_t(e)] >= 0 ? xp::make_home(xp::Place::Card0, slot_of[size_t(e)])
+                                                        : xp::make_home(xp::Place::Host);
+        put(t_home, home_h.data(), size_t(xp::kExperts) * 2);
+        return true;
     }
 
     // the router's results of a tile on the host (route_host on the tile buffers)
@@ -521,10 +630,18 @@ struct Reader::Impl {
                 float* dd = t_proj;   // the shared part (the recurrent projections are done with t_proj)
                 const pd::Seg sd{nullptr, dd, kW, kW};
                 pd::wide(t_actb, db.hidden, T, db.hidden, &sd, 1, db.down_t, kW, pd::Epi::Store, pd::EpiTargets{});
-                P.host_experts(r, picks_h.data(), T, codes_h.data(), out_h.data());
-                st.host_expert_pairs += uint64_t(T) * xp::kUsed;
-                put(t_rhost, out_h.data(), size_t(T) * xp::kUsed * xp::kIn * 4);
-                join::dev::combine(P.home, t_picks, t_rw, T, nullptr, nullptr, t_rhost, t_msum, nullptr);
+                const bool on_card = card_experts_on() && stage_tile(r, blk, T);
+                if (on_card) {
+                    pd::experts(arena, t_home, t_picks, t_codes, T, t_hid, t_rhost);
+                    join::dev::combine(t_home, t_picks, t_rw, T, t_rhost, nullptr, nullptr, t_msum, nullptr);
+                    st.card_expert_pairs += uint64_t(T) * xp::kUsed;
+                    launches += 3;
+                } else {
+                    P.host_experts(r, picks_h.data(), T, codes_h.data(), out_h.data());
+                    st.host_expert_pairs += uint64_t(T) * xp::kUsed;
+                    put(t_rhost, out_h.data(), size_t(T) * xp::kUsed * xp::kIn * 4);
+                    join::dev::combine(P.home, t_picks, t_rw, T, nullptr, nullptr, t_rhost, t_msum, nullptr);
+                }
                 pd::pro_norm(t_msum, xp::kIn, T, xp::kIn, db.routed_norm, 1e-5f, t_xb, t_redo);
                 const pd::Seg sl{db.latent_up, nullptr, 0, kW};
                 pd::EpiTargets el;
@@ -541,7 +658,8 @@ struct Reader::Impl {
                 v.moe_sum = t_msum;
                 v.picks = picks_h.data();
                 v.weights = weights_h.data();
-                v.expert_out = out_h.data();
+                v.expert_out = on_card ? nullptr : out_h.data();
+                v.expert_out_dev = on_card ? t_rhost : nullptr;
             }
         }
         v.streams = S;

@@ -24,6 +24,12 @@ namespace fn_cuda = ::strata::nano::fn_cuda;
 }
 #include "trunk_kernels.cuh"
 }  // namespace tk
+namespace ek {   // step 5's expert kernels (join_dev.cu owns the linked copies), local to this file
+namespace strata::nano {
+namespace fn_cuda = ::strata::nano::fn_cuda;
+}
+#include "experts_cuda.cuh"
+}  // namespace ek
 }  // namespace
 
 namespace strata::nano::prompt::dev {
@@ -463,6 +469,18 @@ void wide(const uint16_t* x, long long ldx, int R, int Kd, const Seg* segs, int 
             break;
         case Epi::AttnIn: launch_wide<int(Epi::AttnIn)>(a); break;
     }
+}
+
+void experts(const uint8_t* full, const uint16_t* home, const int32_t* picks, const uint8_t* codes, int R, uint8_t* hid,
+             float* out) {
+    namespace X = ek::strata::nano::xp::cuda;
+    if (R < 1) return;
+    if (R * X::kUsed > 65535) throw std::runtime_error("prompt kernels: too many rows for one expert launch");
+    const X::Bank bank{full, nullptr, 0};
+    X::k_up<<<dim3(X::kHid / 32, R * X::kUsed), 256>>>(bank, home, picks, codes, hid, nullptr, nullptr);
+    launched("expert up products");
+    X::k_down<<<dim3(X::kIn / 8, R * X::kUsed), 256>>>(bank, home, picks, hid, out);
+    launched("expert down products");
 }
 
 void embed_rows(const uint16_t* emb, int R, float* streams) {

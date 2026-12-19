@@ -56,6 +56,13 @@ struct EpiTargets {
 void wide(const uint16_t* x, long long ldx, int R, int K, const Seg* segs, int nseg, const uint16_t* wt, int N, Epi epi,
           const EpiTargets& t);
 
+// The routed experts of R rows on card 0 in block-sum arithmetic (step 5's k_up and k_down, bit for bit the host's):
+// every pair whose expert's home (512 homes of one routed block) is a card-0 full slot of `full` (up matrix, then down
+// matrix, 3,342,336 bytes a slot). codes: R x 816 bytes (the coded latent); hid: R x 10 x 4,352 bytes of scratch;
+// out: R x 10 x 768 floats (pairs of other homes are left as they are).
+void experts(const uint8_t* full, const uint16_t* home, const int32_t* picks, const uint8_t* codes, int R, uint8_t* hid,
+             float* out);
+
 // Embedding rows (BF16, R x 3072) widened and repeated into the three streams (R x 9216).
 void embed_rows(const uint16_t* emb, int R, float* streams);
 
