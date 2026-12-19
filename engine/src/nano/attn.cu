@@ -937,4 +937,27 @@ bool replay_partial_sort(const float* scores, int n, int k, uint8_t* member, voi
     return launched(err);
 }
 
+
+bool mix_rows(const DevHistory& h, const DevScratch& s, int pos0, int rows, const Options& opt, void* stream,
+              const char** err) {
+    if (rows < 1 || rows > s.max_rows || pos0 < 0 || pos0 + rows > h.capacity || h.capacity > s.capacity ||
+        !(opt.chain_split == 1 || opt.chain_split == 2 || opt.chain_split == 4 || opt.chain_split == 8)) {
+        if (err) *err = "attn::mix_rows: span, capacity or option out of range";
+        return false;
+    }
+    cudaStream_t st = static_cast<cudaStream_t>(stream);
+    const int last_visible = pos0 + rows;
+    if (last_visible > kTopK) {
+        const int n_kv = (last_visible + kKvPad - 1) / kKvPad * kKvPad;
+        const dim3 grid((n_kv + kIndexRowsPerBlock - 1) / kIndexRowsPerBlock, rows);
+        attn_index_kernel<<<grid, kThreads, 0, st>>>(IndexArgs{h, s, pos0, opt.lower_index_ties, nullptr});
+        if (!launched(err)) return false;
+    }
+    const int m_max = last_visible < kTopK ? last_visible : kTopK;
+    attn_score_kernel<<<dim3((m_max + kScoreEntries - 1) / kScoreEntries, rows), kThreads, 0, st>>>(ScoreArgs{h, s, pos0, nullptr});
+    if (!launched(err)) return false;
+    attn_chain_kernel<<<dim3(kHeads * opt.chain_split, rows), kHead / opt.chain_split, 0, st>>>(
+        ChainArgs{h, s, pos0, opt.chain_split, nullptr});
+    return launched(err);
+}
 }  // namespace strata::nano::attn

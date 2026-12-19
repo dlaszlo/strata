@@ -7,6 +7,7 @@
 #include "experts.hpp"
 #include "experts_cpu.hpp"
 #include "join_dev.hpp"
+#include "join_parts.hpp"
 #include "memory.hpp"
 #include "router.hpp"
 #include "trunk_card.hpp"
@@ -17,6 +18,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <tuple>
 #include <array>
 #include <atomic>
 #include <thread>
@@ -69,6 +72,11 @@ private:
 // least-recently-used within a byte budget. The page cache of the reads is dropped (POSIX_FADV_DONTNEED), and no
 // weight page is mapped. Growth stops while the untouched memory (Untouched) would fall below the 12 GiB admission
 // line, and a read that would cross the owner's 8 GiB floor is an error.
+// The cache cannot hold every expert one call needs at once (its budget, or the admission line, is smaller).
+struct CacheFull : std::runtime_error {
+    CacheFull() : std::runtime_error("expert cache: nothing to evict") {}
+};
+
 class ExpertCache {
 public:
     ExpertCache(const Model& m, uint64_t budget) : m_(m), mem_(m), budget_(budget) {
@@ -113,6 +121,7 @@ public:
         }
     }
     int64_t untouched() { return mem_.now(); }
+    int slots() const { return int(budget_ / xp::kExpertBytes); }   // experts the cache can hold at once (now)
     uint64_t hits() const { return hits_; }
     uint64_t misses() const { return misses_; }
     uint64_t bytes_read() const { return read_; }
@@ -149,7 +158,7 @@ private:
             bytes_ -= xp::kExpertBytes;
             return;
         }
-        throw std::runtime_error("expert cache: nothing to evict");
+        throw CacheFull();
     }
     void make_room(int r, const int32_t* picks, int n) {
         while (bytes_ + xp::kExpertBytes > budget_) evict_one(r, picks, n);
@@ -257,7 +266,7 @@ struct Session::Impl {
 
     Impl(const Model& model, const Options& o)
         : m(model), opt(o), card(o.device, o.trunk, 1), cache(model, o.expert_cache_bytes),
-          cpu(o.expert_workers, true), xopt(xp::cpu::Options::plain_avx2()),
+          cpu(o.expert_workers, true), xopt(expert_options(o)),
           placement(xp::Placement::all_host(int(model.routed_blocks().size()))),
           tier(int(model.routed_blocks().size())), out_h(size_t(xp::kUsed) * xp::kIn),
           probs_h(xp::kExperts), sel_h(xp::kExperts), codes_h(xp::kInBlocks) {
@@ -328,7 +337,8 @@ struct Session::Impl {
     }
     static uint64_t arithmetic_of(const Options& o) {
         // (the schedule is not part of it: both give the same bytes, which T2 checks, and the executable is bound)
-        const std::string a = "join-control-1 plain_avx2 all_host lower_index_ties=0 form=" + std::to_string(o.trunk.form) +
+        const std::string a = std::string("join-control-1 ") + (o.expert_blocksum ? "blocksum_rmskip" : "plain_avx2") +
+                              " all_host lower_index_ties=0 form=" + std::to_string(o.trunk.form) +
                               " unroll=" + std::to_string(o.trunk.unroll) + " zero_skip=" + std::to_string(o.trunk.zero_skip) +
                               " force_seq_norm=" + std::to_string(o.trunk.force_seq_norm) +
                               " threads=" + std::to_string(o.trunk.threads) + " down_threads=" + std::to_string(o.trunk.down_threads) +
@@ -346,6 +356,12 @@ struct Session::Impl {
         std::fclose(f);
         if (bad) throw std::runtime_error("cannot read the running executable for the checkpoint identity");
         return h;
+    }
+    static xp::cpu::Options expert_options(const Options& o) {
+        if (!o.expert_blocksum) return xp::cpu::Options::plain_avx2();
+        xp::cpu::Options x;   // block-sum on the cache's row-major copies (no column-major form on the host yet)
+        x.down = xp::cpu::Down::RmSkip;
+        return x;
     }
     static uint64_t fnv(uint64_t h, const void* p, size_t n) {
         const auto* b = static_cast<const uint8_t*>(p);
@@ -1234,6 +1250,98 @@ int Session::load(const std::string& path, const int* tokens, int count) {
     s.pos = int(pos);
     s.broken = false;
     return s.pos;
+}
+
+
+// The parts the prompt paths drive (join_parts.hpp). The host experts take the distinct picks of all rows at once, so
+// the cache sees each expert once however many rows picked it.
+namespace {
+constexpr int kHostGroup = 512;
+constexpr uint64_t kHostScratchRow = uint64_t(xp::kUsed) * xp::kHidBlocks * (sizeof(xp::BlockQ8) + sizeof(uint32_t));
+}  // namespace
+
+Parts Session::parts() {
+    Impl& s = *impl_;
+    Parts p;
+    p.m = &s.m;
+    p.card = &s.card;
+    p.blocks = s.blocks.data();
+    p.rec_of = s.rec_of.data();
+    p.att_of = s.att_of.data();
+    p.routed_of = s.routed_of.data();
+    p.rec = s.rec.data();
+    p.aw = s.aw.data();
+    p.hist = s.hist.data();
+    p.router_w = s.router_w.data();
+    p.router_b = s.router_b.data();
+    p.w_out = s.w_out;
+    p.head_read = s.head_read;
+    p.out_norm = s.out_norm;
+    p.home = s.home;
+    p.aopt = s.aopt;
+    p.pos = &s.pos;
+    p.broken = &s.broken;
+    p.capacity = s.opt.capacity;
+    p.device = s.opt.device;
+    p.blocksum = s.opt.expert_blocksum;
+    p.trunk = s.opt.trunk;
+    // Rows go in groups of at most 512 whose distinct experts the cache holds at once; a group that still does not fit
+    // (the admission line can lower the budget meanwhile) is redone one row at a time. A row's results do not depend
+    // on its group. The executor's scratch (hidden codes and their masks, 10 x 128 x 38 bytes a row) grows to the
+    // largest group and stays: 512 rows keep it under 25 MiB, checked against the floor before it grows.
+    p.host_experts = [&s](int r, const int32_t* picks, int rows, const xp::BlockQ8* codes, float* out) {
+        auto group = [&s, r](const int32_t* pk, int n, const xp::BlockQ8* cd, float* o) {
+            const xp::Work work = xp::assign(s.placement, r, pk, n);
+            std::vector<int32_t> distinct(pk, pk + size_t(n) * xp::kUsed);
+            std::sort(distinct.begin(), distinct.end());
+            distinct.erase(std::unique(distinct.begin(), distinct.end()), distinct.end());
+            try {
+                s.cache.need(r, distinct.data(), int(distinct.size()), s.tier);
+                s.cpu.run(work, s.tier, r, n, cd, nullptr, o, nullptr, s.xopt);
+            } catch (...) {
+                s.cache.forget_tier(r, distinct.data(), int(distinct.size()), s.tier);
+                throw;
+            }
+            s.cache.forget_tier(r, distinct.data(), int(distinct.size()), s.tier);
+        };
+        auto at = [&](int i) {
+            return std::make_tuple(picks + size_t(i) * xp::kUsed, codes + size_t(i) * xp::kInBlocks,
+                                   out + size_t(i) * xp::kUsed * xp::kIn);
+        };
+        for (int i = 0; i < rows;) {
+            const int cap = std::max(s.cache.slots(), int(xp::kUsed));
+            std::vector<char> seen(xp::kExperts, 0);
+            int distinct = 0, j = i;
+            for (; j < rows && j - i < kHostGroup; ++j) {
+                int add = 0;
+                for (int k = 0; k < xp::kUsed; ++k) {
+                    const int e = picks[size_t(j) * xp::kUsed + size_t(k)];
+                    if (e >= 0 && e < xp::kExperts && !seen[size_t(e)]) {
+                        seen[size_t(e)] = 1;
+                        ++add;
+                    }
+                }
+                if (j > i && distinct + add > cap) break;
+                distinct += add;
+            }
+            const auto [pk, cd, o] = at(i);
+            if (s.cache.untouched() - int64_t(uint64_t(j - i) * kHostScratchRow) < int64_t(8 * kGiB))
+                throw std::runtime_error("join: below the owner's 8 GiB memory floor (host expert scratch)");
+            try {
+                group(pk, j - i, cd, o);
+            } catch (const CacheFull&) {
+                if (j - i == 1) throw;
+                for (int k = i; k < j; ++k) {
+                    const auto [pk1, cd1, o1] = at(k);
+                    group(pk1, 1, cd1, o1);
+                }
+            }
+            i = j;
+        }
+    };
+    p.untouched = [&s] { return s.cache.untouched(); };
+    p.count_ties = [&s](uint64_t n) { s.ties += n; };
+    return p;
 }
 
 }  // namespace strata::nano::join
