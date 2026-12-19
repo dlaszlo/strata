@@ -42,6 +42,9 @@ struct Options {
     int attn_rows = 256;         // rows of one indexer selection call at most (its scores are rows x history); halved
                                  // down to 32 when even a 64-row tile does not fit
     bool card_experts = true;    // block-sum sessions: medium and long tiles compute their experts on card 0
+    // The short path's logits for every row of the call (n x 262,144, row-major) instead of the last row's only; the
+    // call must then be one short pass (n <= short_max, path Short). A verify pass (verify.hpp, plan step 8) uses it.
+    bool all_logits = false;
     bool expert_tensor_cores = true;   // ... with int8 tensor cores, pairs grouped by expert (bit for bit the same
                                        // as step 5's kernels; false: those kernels, one pair per CTA)
     // Tests only (T11): called at the fault points, which may throw: "pass" before each short pass or span, "tile"
@@ -85,7 +88,7 @@ public:
     Reader& operator=(const Reader&) = delete;
 
     // Reads tokens[0..n) at the session's position and advances it by n. logits: the 262,144 logits of the last row
-    // (host), or nullptr. A failed call leaves the session unusable until reset() or load(), as a failed step does.
+    // (host; with Options::all_logits those of all n rows), or nullptr. A failed call leaves the session unusable until reset() or load(), as a failed step does.
     void read(const int* tokens, int n, float* logits, const Probe& probe = {});
 
     Path path_for(int n) const;          // the path Auto takes for n new tokens

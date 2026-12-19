@@ -66,6 +66,7 @@ struct Reader::Impl {
         if (o.short_max < 1 || o.medium_max < o.short_max || o.span < 1 || o.tile < 0 || o.tile > kMaxTile ||
             o.attn_rows < 1)
             throw std::invalid_argument("prompt: options out of range");
+        if (o.all_logits && o.path != Path::Short) throw std::invalid_argument("prompt: all_logits needs the short path");
     }
     ~Impl() {
         try { sync(); } catch (...) {}
@@ -120,7 +121,7 @@ struct Reader::Impl {
         sel = buf<float>(uint64_t(R) * xp::kExperts);
         rw = buf<float>(uint64_t(R) * xp::kUsed);
         r_host = buf<float>(uint64_t(R) * xp::kUsed * xp::kIn);
-        logits = buf<float>(Dims::vocab);
+        logits = buf<float>(uint64_t(opt.all_logits ? R : 1) * Dims::vocab);
         emb = buf<uint16_t>(uint64_t(R) * kW);
         codes = buf<uint8_t>(uint64_t(R) * xp::kInCodeBytes);
         picks = buf<int32_t>(uint64_t(R) * xp::kUsed);
@@ -287,10 +288,11 @@ struct Reader::Impl {
             std::swap(s_in, s_out);
         }
         if (logits_out) {
-            c.output_from_streams(P.head_read, P.out_norm, s_in + size_t(R - 1) * kS, P.w_out, Dims::vocab, logits,
-                                  Dims::vocab, 1, nullptr);
+            const int out_rows = opt.all_logits ? R : 1;   // every row's, or the last row's
+            c.output_from_streams(P.head_read, P.out_norm, s_in + size_t(R - out_rows) * kS, P.w_out, Dims::vocab,
+                                  logits, Dims::vocab, out_rows, nullptr);
             sync();
-            get(logits_out, logits, size_t(Dims::vocab) * 4);
+            get(logits_out, logits, size_t(out_rows) * Dims::vocab * 4);
         } else {
             sync();
         }
@@ -313,6 +315,7 @@ struct Reader::Impl {
         floor_check(0, "before the prompt");
         for (int i = 0; i < n; ++i)
             if (tokens[i] < 0 || tokens[i] >= Dims::vocab) throw std::out_of_range("prompt: token outside the vocabulary");
+        if (opt.all_logits && n > opt.short_max) throw std::invalid_argument("prompt: all_logits takes one short pass");
         Path path = opt.path == Path::Auto ? path_for(n) : opt.path;
         last = path;
         st.launches = 0;
