@@ -11,7 +11,7 @@
 //   nano-place-bench --model GGUF --rows DIR --to B [--from A --state FILE] --warm W [--capacity 4096]
 //                    [--schedule control|fused] [--arith plain|blocksum] [--slots0 N] [--slots1 N] [--device1 D]
 //                    [--out-rows1 N] [--promote0 N] [--promote1 N] [--lend] [--lend-margin M] [--profile FILE]
-//                    [--cache-gib 16] [--minutes 8] [--wait-minutes 120]
+//                    [--cache-gib 16] [--minutes 8] [--wait-minutes 120]   (--minutes at most 10, from the lock take)
 //
 // --out-rows1: the last N rows of the output matrix on --device1 (default 0 here: set it for the split arms).
 // The timed rows must lie on one side of the visible length 2,048 (rows below 2,048 and rows from 2,048 use
@@ -96,7 +96,7 @@ int main(int argc, char** argv) {
     if (to > capacity) usage("--to beyond --capacity");
     if ((po.slots1 || out_rows1) && po.device1 < 0) usage("card 1 slots and output rows need --device1");
     if (out_rows1 < 0 || out_rows1 >= Dims::vocab) usage("--out-rows1 must be in 0..262143");
-    if (!std::isfinite(minutes) || minutes < 1.0 || minutes > 60.0) usage("--minutes must be in 1..60");
+    if (!std::isfinite(minutes) || minutes < 1.0 || minutes > 10.0) usage("--minutes must be in 1..10 (the shared lock pair)");
     const int t0row = from + warm;
     auto family = [](int p) { return p + 1 > Dims::idx_top_k; };
     if (family(t0row - 1) != family(to - 1))

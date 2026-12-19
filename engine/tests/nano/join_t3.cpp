@@ -20,6 +20,8 @@
 //                    some blocks, the first and the last slot of each pool; promotion off, lending as given
 //   half             mixed plus half-resident experts in the half pools (control schedule only)
 //   promote[-fused]  every expert on the host at the start, promotion with --promote0/1 (default 8 and 4)
+//   lend[-fused]     only the profile's residents of history slots lent to experts (--lend, --profile); must
+//                    compute ranks in lent slots
 //
 //   nano-join-t3 --model GGUF --rows DIR --to B [--from A --state FILE] [--capacity 4096] [--arms LIST]
 //                [--slots0 N] [--slots1 N --device1 1] [--half0 N] [--half1 N] [--profile FILE]
@@ -40,6 +42,7 @@
 // if FILE does not exist the run writes it first (host arm, fused, rows 0..A-1) and exits 75 (the next segment uses
 // it). Locks: nano-model.lock then gpu.lock (the pair), held at most --minutes from the acquisition.
 // Exit 0: every arm equal to the reference on every row; 1: a difference or an arm that missed its cards;
+// 3: a reference written, nothing compared;
 // 2: usage or run error; 75: the start checkpoint was written; 76: the locks were not obtained; 77: the watchdog.
 #include "join.hpp"
 #include "locks.hpp"
@@ -184,18 +187,22 @@ int main(int argc, char** argv) {
         std::stringstream ss(arms_s);
         std::string t;
         while (std::getline(ss, t, ',')) {
+            if (t.empty()) usage("an empty arm name in --arms");
             Arm a;
             a.name = t;
             a.fused = t.size() > 6 && t.compare(t.size() - 6, 6, "-fused") == 0;
             a.kind = a.fused ? t.substr(0, t.size() - 6) : t;
-            if (a.kind != "host" && a.kind != "profile" && a.kind != "mixed" && a.kind != "half" && a.kind != "promote")
+            if (a.kind != "host" && a.kind != "profile" && a.kind != "mixed" && a.kind != "half" && a.kind != "promote" &&
+                a.kind != "lend")
                 usage("unknown arm " + t);
             if (a.kind == "half" && a.fused) usage("the fused schedule has no half-resident experts");
             if (a.kind == "half" && !po.half0 && !po.half1) usage("the half arm needs --half0 or --half1");
             if (a.kind == "profile" && po.profile.empty()) usage("the profile arm needs --profile");
+            if (a.kind == "lend" && (!po.lend || po.profile.empty())) usage("the lend arm needs --lend and --profile");
             arms.push_back(a);
         }
     }
+    if (arms.empty()) usage("--arms names no arm");
     if (arms.size() < 2 && digests.empty()) usage("--arms needs a reference and at least one more arm (or --digests)");
     po.promote0 = 0;   // the arms switch promotion on where they want it
     po.promote1 = 0;
@@ -246,7 +253,7 @@ int main(int argc, char** argv) {
         // a mixed placement uses the arenas (the lent slots come and go with the position: profile and promote fill them)
         std::vector<std::vector<uint64_t>> ref;   // per row
         // a digest file: from, to, slots, a digest of the tokens, then the rows' digests
-        const uint64_t tok_digest = digest(tokens.data() + from, size_t(to - from) * sizeof(int));
+        const uint64_t tok_digest = digest(tokens.data(), size_t(to) * sizeof(int));   // rows 0..to-1 (the start state's too)
         bool ref_file = false;
         if (!digests.empty()) {
             if (std::ifstream in{digests, std::ios::binary}) {
@@ -275,6 +282,15 @@ int main(int argc, char** argv) {
                 s.set_promotion(0, 0);
                 if (arm.kind == "host" || arm.kind == "promote") s.set_placement(xp::Placement::all_host(routed));
                 else if (arm.kind == "profile") s.set_placement(start);
+                else if (arm.kind == "lend") {   // the profile's residents of the lent slots alone
+                    xp::Placement pl(routed);
+                    for (int r = 0; r < routed; ++r)
+                        for (int e = 0; e < xp::kExperts; ++e) {
+                            const xp::Home h = start.at(r, e);
+                            if (xp::home_place(h) == xp::Place::Card0 && xp::home_slot(h) >= po.slots0) pl.set(r, e, h);
+                        }
+                    s.set_placement(pl);
+                }
                 else s.set_placement(crafted(routed, po.slots0, po.slots1, po.half0, po.half1, arm.kind == "half", uint32_t(seed)));
                 if (arm.kind == "profile" || arm.kind == "promote") s.set_promotion(p0, p1);
             } else if (arm.kind != "host") {
@@ -395,13 +411,19 @@ int main(int argc, char** argv) {
             if ((fixed && po.slots0 && !ranks[1]) || (fixed && po.slots1 && !ranks[2]) || (arm.kind == "half" && !ranks[3]) ||
                 (arm.kind == "host" && (ranks[1] || ranks[2] || ranks[3])) ||
                 (arm.kind == "promote" && (p0 || p1) && (st.promotions == before.promotions || !(ranks[1] + ranks[2]))) ||
-                (arm.kind == "profile" && !(ranks[1] + ranks[2]))) {
+                (arm.kind == "profile" && !(ranks[1] + ranks[2])) || (arm.kind == "lend" && !lent_ranks)) {
                 std::printf("  arm %s did not exercise what it names (coverage failure)\n", arm.name.c_str());
                 ++failures;
             }
             std::fflush(stdout);
         }
         if (!save_prof.empty()) s.save_profile(save_prof);
+        const size_t compared = arms.size() - (ref_file ? 0 : 1);
+        if (!compared) {
+            std::printf("T3 REFERENCE ONLY: the digests of arm %s written to %s; nothing compared (not a pass)\n",
+                        arms[0].name.c_str(), digests.c_str());
+            return failures ? 1 : 3;
+        }
         std::printf("T3 %s: %zu arms, rows %d..%d, reference %s, output rows on card 1: %d\n", failures ? "FAIL" : "ALL EQUAL",
                     arms.size(), from, to - 1, ref_file ? digests.c_str() : arms[0].name.c_str(), out_rows1);
         return failures ? 1 : 0;
