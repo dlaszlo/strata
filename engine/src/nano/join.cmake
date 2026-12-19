@@ -3,7 +3,7 @@
 # Included from CMakeLists.txt after the trunk, the attention mixer and the experts. join_dev.cu owns the kernel
 # definitions of experts_cuda.cuh for this target (nano-experts-card is not linked with it).
 if(STRATA_ENABLE_CUDA)
-  add_library(nano-join STATIC join.cpp join_dev.cu)
+  add_library(nano-join STATIC join.cpp join_dev.cu pools.cpp)
   target_link_libraries(nano-join PUBLIC nano-trunk nano-attn nano-experts CUDA::cudart)
   target_compile_options(nano-join PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-fmad=false>)
   # the engine program of the server kind (terminal/serve/nano_kind.py)
@@ -14,6 +14,9 @@ if(STRATA_ENABLE_CUDA)
     add_executable(nano-join-t2 ../../tests/nano/join_t2.cpp)
     target_link_libraries(nano-join-t2 PRIVATE nano-join)
     target_include_directories(nano-join-t2 PRIVATE ../../tests/nano)
+    # step 7: the expert pools without the model
+    add_executable(nano-pools-unit ../../tests/nano/pools_unit.cpp)
+    target_link_libraries(nano-pools-unit PRIVATE nano-join)
   endif()
 endif()
 # T9: the sampler (sampler.hpp, header only, CPU) against the reference library, loaded at run time from a path argument,
