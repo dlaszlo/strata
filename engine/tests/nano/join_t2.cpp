@@ -21,6 +21,14 @@
 //   nano-join-t2 --model GGUF --rows DIR (--from A | --resume) --to B --state FILE [--minutes 9] [--wait-minutes 120]
 //                [--device 0] [--cache-gib 16] [--capacity 4096] [--keep-going]
 //                [--schedule control|fused] [--twin A..B] [--fault-check] [--l2-preload]
+//   nano-join-t2 ... --bench [--warm W]   (timing, not a test: see below)
+//
+// --bench (for a quiet machine): no probe and no comparison with the recording. Rows from .. from+W-1 run untimed on
+// the fused schedule (warm expert cache, graphs captured); then every later row runs on both schedules from the same
+// state (snapshot, step, restore, step; the restore untimed), in the order control-fused on even rows and
+// fused-control on odd rows, so neither arm always finds the experts the other just read; the state goes on from the
+// second. Each step is timed alone (Session::step with the logits, as a server samples them), and the two arms' logits
+// must be byte-equal. Prints per arm the median, 10th and 90th percentile and mean milliseconds per token.
 //
 // --schedule: the joined token's schedule (join.hpp); the run checks per row that this schedule ran (fused: exactly
 // one graph launch, kernel nodes counted in the graph itself, at most 8 kernels in every block) and the kernel count
@@ -185,7 +193,8 @@ int main(int argc, char** argv) {
     std::string model_path, dir, state;
     int from = -1, to = -1, device = 0, capacity = 4096;
     double minutes = 9.0, cache_gib = 16.0, wait_minutes = 120.0;
-    bool keep_going = false, resume = false, fault_check = false, l2_preload = false;
+    bool keep_going = false, resume = false, fault_check = false, l2_preload = false, bench = false;
+    int warm = 64;
     int schedule = join::kControl, twin_a = -1, twin_b = -1;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -204,6 +213,8 @@ int main(int argc, char** argv) {
         else if (a == "--resume") resume = true;
         else if (a == "--fault-check") fault_check = true;
         else if (a == "--l2-preload") l2_preload = true;
+        else if (a == "--bench") bench = true;
+        else if (a == "--warm") warm = std::stoi(next());
         else if (a == "--schedule") {
             const std::string v = next();
             if (v == "control") schedule = join::kControl;
@@ -279,6 +290,45 @@ int main(int argc, char** argv) {
         if (from > 0) {
             s.load(state, tokens.data(), from);
             if (s.position() != from) usage("the checkpoint is at position " + std::to_string(s.position()));
+        }
+        if (bench) {   // timing of probe-free steps, both schedules from the same state (see the header)
+            if (warm < 0 || from + warm >= to) usage("--bench needs rows after --warm");
+            std::vector<float> la(Dims::vocab), lb(Dims::vocab);
+            std::vector<double> ms[2];
+            unsigned long long differ = 0;
+            s.set_schedule(join::kFused);
+            int p = from;
+            for (; p < from + warm && std::chrono::steady_clock::now() < deadline; ++p) s.step(tokens[size_t(p)], la.data());
+            for (; p < to && std::chrono::steady_clock::now() < deadline; ++p) {
+                const std::vector<uint8_t> snap = s.snapshot();
+                const int first = (p & 1) ? join::kFused : join::kControl;
+                for (int k = 0; k < 2; ++k) {
+                    const int arm = k == 0 ? first : 1 - first;
+                    if (k == 1) s.restore(snap, p);
+                    s.set_schedule(arm);
+                    const auto t1 = std::chrono::steady_clock::now();
+                    s.step(tokens[size_t(p)], arm == join::kControl ? la.data() : lb.data());
+                    ms[arm].push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count());
+                }
+                differ += std::memcmp(la.data(), lb.data(), la.size() * 4) != 0;
+            }
+            const join::Session::Stats st = s.stats();
+            std::printf("nano-join-t2 --bench rows %d..%d of %s (warm-up %d rows, fused); timed rows %zu\n", from, p - 1,
+                        dir.c_str(), warm, ms[0].size());
+            for (int arm = 0; arm < 2; ++arm) {
+                std::vector<double> v = ms[arm];
+                if (v.empty()) continue;
+                std::sort(v.begin(), v.end());
+                double sum = 0;
+                for (double x : v) sum += x;
+                std::printf("  %-7s ms/token: median %.3f  p10 %.3f  p90 %.3f  mean %.3f  (%.2f tok/s at the median)\n",
+                            arm == join::kControl ? "control" : "fused", v[v.size() / 2], v[v.size() / 10],
+                            v[v.size() * 9 / 10], sum / double(v.size()), 1000.0 / v[v.size() / 2]);
+            }
+            std::printf("  rows whose two arms' logits differ: %llu\n", differ);
+            std::printf("  experts: %" PRIu64 " hits, %" PRIu64 " misses, %.2f GiB read; router ties %" PRIu64 "\n",
+                        st.expert_hits, st.expert_misses, double(st.expert_bytes_read) / double(1ull << 30), st.ties);
+            return differ ? 1 : 0;
         }
 
         Tally tally[kStages + 2];   // + result_output, + logits.tsv
