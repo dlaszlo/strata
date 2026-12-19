@@ -97,6 +97,29 @@ void scratch_clear(const DevScratch& s, void* stream);
 bool forward(const DevWeights& w, const DevHistory& h, const DevScratch& s, const float* x, float* y, int pos0,
              int rows, const Options& opt, void* stream, const char** err);
 
+// The graph form of the call (the joined token, plan step 6). A captured graph replays its launch arguments, so
+// the positions are read on the card from `pos` (device memory the graph's first kernel writes) instead of the
+// launch's pos0, and the output projection can end in the trunk's stream write (K5 with the write epilogue; the
+// trunk's separate stream-write kernel is then not launched). The host's pos0 still decides the launches: the index
+// kernel exists iff pos0 + rows > 2,048, with the grid index_grid(pos0 + rows); a graph replayed at another position
+// of the same family must update that node's grid (index_kernel() finds it). The score kernel always has its grid for
+// 2,048 entries (blocks past the visible rows return before any work), the other kernels have fixed grids. Every
+// kernel computes each output exactly as forward() does.
+struct StreamWrite {
+    const float* s_in = nullptr;      // rows x 3 x 3072: the block's input streams (the mix reads them)
+    const float* mix = nullptr;       // hc_attn_mix (3 x 3)
+    const float* write_w = nullptr;   // hc_attn_write (3)
+    float* s_out = nullptr;           // rows x 3 x 3072
+};
+struct Live {
+    const int* pos = nullptr;         // device: the span's first position
+    StreamWrite write;                // K5's epilogue, if write.s_out
+};
+bool forward_live(const DevWeights& w, const DevHistory& h, const DevScratch& s, const float* x, float* y, int pos0,
+                  int rows, const Options& opt, const Live& live, void* stream, const char** err);
+const void* index_kernel();             // the index kernel's function (a graph node's func)
+unsigned index_grid(int last_visible);  // its grid.x for a span whose last row sees last_visible positions
+
 // Card replay of the oracle's indexer selection (libstdc++ std::partial_sort's heap selection, first two outputs
 // swapped) on n scores: membership bytes. For the tie fixtures; runs one block.
 bool replay_partial_sort(const float* scores, int n, int k, uint8_t* member, void* stream, const char** err);

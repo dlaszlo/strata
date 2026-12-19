@@ -4,6 +4,7 @@
 #include "attn.hpp"
 
 #include "fn_cuda.cuh"
+#include "stream_write.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -226,10 +227,16 @@ struct InArgs {
     DevScratch s;
     const float* x;
     int pos0;
+    const int* live_pos;   // if set: the position is read here at run time (a captured graph), pos0 is not used
 };
+
+// the span's first position: the live one of a captured graph, else the launch's own
+template <typename A>
+__device__ __forceinline__ int first_pos(const A& a) { return a.live_pos ? *a.live_pos : a.pos0; }
 
 template <int R>
 __global__ void __launch_bounds__(kThreads) attn_in_kernel(InArgs a) {
+    a.pos0 = first_pos(a);
     __shared__ uint16_t xs[R * kWidth];
     __shared__ float gv[kWidth / 8];
     __shared__ double red[32];
@@ -436,6 +443,7 @@ struct IndexArgs {
     DevScratch s;
     int pos0;
     bool lower_index;
+    const int* live_pos;
 };
 
 constexpr int kIndexRowsPerBlock = 256;
@@ -449,7 +457,7 @@ __global__ void __launch_bounds__(kThreads) attn_index_kernel(IndexArgs a) {
     __shared__ uint32_t counters[2];
     __shared__ int is_last;
     const int r = blockIdx.y;
-    const int visible = a.pos0 + r + 1;
+    const int visible = first_pos(a) + r + 1;
     if (visible <= kTopK) return;
     const int n_kv = (visible + kKvPad - 1) / kKvPad * kKvPad;
     const size_t cap = size_t(a.s.stride);  // rows of scores, candidates and membership are padded to 256
@@ -627,6 +635,7 @@ struct ScoreArgs {
     DevHistory h;
     DevScratch s;
     int pos0;
+    const int* live_pos;
 };
 
 constexpr int kScoreEntries = 64;
@@ -634,7 +643,7 @@ constexpr int kScoreEntries = 64;
 __global__ void __launch_bounds__(kThreads) attn_score_kernel(ScoreArgs a) {
     __shared__ float qs[kQRows];
     const int r = blockIdx.y;
-    const int visible = a.pos0 + r + 1;
+    const int visible = first_pos(a) + r + 1;
     const int m = min(visible, kTopK);
     const int e0 = blockIdx.x * kScoreEntries;
     if (e0 >= m) return;
@@ -671,6 +680,7 @@ struct ChainArgs {
     DevScratch s;
     int pos0;
     int split;
+    const int* live_pos;
 };
 
 __global__ void __launch_bounds__(kThreads) attn_chain_kernel(ChainArgs a) {
@@ -681,7 +691,7 @@ __global__ void __launch_bounds__(kThreads) attn_chain_kernel(ChainArgs a) {
     const int hh = blockIdx.x / a.split, part = blockIdx.x % a.split;
     const int T = blockDim.x, t = threadIdx.x;
     const int d = part * T + t;
-    const int visible = a.pos0 + r + 1;
+    const int visible = first_pos(a) + r + 1;
     const int m = min(visible, kTopK);
     const int n_kv = (visible + kKvPad - 1) / kKvPad * kKvPad;
     const int32_t* sel = a.s.sel + size_t(r) * kTopK;
@@ -758,6 +768,7 @@ struct OutArgs {
     DevWeights w;
     DevScratch s;
     float* y;
+    StreamWrite write;   // if write.s_out: the trunk's stream write of each output (y, if set, gets the output too)
 };
 
 template <int R>
@@ -772,7 +783,13 @@ __global__ void __launch_bounds__(kThreads) attn_out_kernel(OutArgs a) {
         warp_row_bf16<R, kQRows>(a.w.wo + size_t(o) * kQRows, xs, lane, out);
         if (lane == 0)
 #pragma unroll
-            for (int r = 0; r < R; ++r) a.y[r * kWidth + o] = out[r];
+            for (int r = 0; r < R; ++r) {
+                if (a.y) a.y[r * kWidth + o] = out[r];
+                if (a.write.s_out) {
+                    const size_t k = size_t(r) * 3 * kWidth + size_t(o) * 3;
+                    kern::stream_write_one(a.write.s_in + k, a.write.mix, a.write.write_w, out[r], a.write.s_out + k);
+                }
+            }
     }
 }
 
@@ -841,16 +858,25 @@ void scratch_clear(const DevScratch& s, void* stream) {
     cudaMemsetAsync(s.ticket, 0, size_t(s.max_rows) * 2 * 4, st);
 }
 
-bool forward(const DevWeights& w, const DevHistory& h, const DevScratch& s, const float* x, float* y, int pos0,
-             int rows, const Options& opt, void* stream, const char** err) {
+namespace {
+// Both forms of the call. live: the positions are read on the card from live.pos at run time, the index kernel is
+// launched iff the host's pos0 sees more than 2,048 positions (its grid for that pos0; index_grid() for another),
+// the score kernel with its whole grid of 2,048 entries (blocks past the visible rows return at once).
+bool launch(const DevWeights& w, const DevHistory& h, const DevScratch& s, const float* x, float* y, int pos0, int rows,
+            const Options& opt, const Live* live, void* stream, const char** err) {
     if (rows < 1 || rows > kMaxSpan || rows > s.max_rows || pos0 < 0 || pos0 + rows > h.capacity ||
         h.capacity > s.capacity ||
         !(opt.chain_split == 1 || opt.chain_split == 2 || opt.chain_split == 4 || opt.chain_split == 8)) {
         if (err) *err = "attn::forward: span, capacity or option out of range";
         return false;
     }
+    if (live && (!live->pos || (!y && !live->write.s_out))) {
+        if (err) *err = "attn::forward_live: no live position or no output";
+        return false;
+    }
+    const int* lp = live ? live->pos : nullptr;
     cudaStream_t st = static_cast<cudaStream_t>(stream);
-    const InArgs in{w, h, s, x, pos0};
+    const InArgs in{w, h, s, x, pos0, lp};
     const int in_blocks = 1 + kSegB + kBlocksA;
     switch (rows) {
         case 1: attn_in_kernel<1><<<in_blocks, kThreads, 0, st>>>(in); break;
@@ -863,17 +889,17 @@ bool forward(const DevWeights& w, const DevHistory& h, const DevScratch& s, cons
     if (last_visible > kTopK) {
         const int n_kv = (last_visible + kKvPad - 1) / kKvPad * kKvPad;
         const dim3 grid((n_kv + kIndexRowsPerBlock - 1) / kIndexRowsPerBlock, rows);
-        attn_index_kernel<<<grid, kThreads, 0, st>>>(IndexArgs{h, s, pos0, opt.lower_index_ties});
+        attn_index_kernel<<<grid, kThreads, 0, st>>>(IndexArgs{h, s, pos0, opt.lower_index_ties, lp});
         if (!launched(err)) return false;
     }
-    const int m_max = last_visible < kTopK ? last_visible : kTopK;
+    const int m_max = live ? kTopK : last_visible < kTopK ? last_visible : kTopK;
     attn_score_kernel<<<dim3((m_max + kScoreEntries - 1) / kScoreEntries, rows), kThreads, 0, st>>>(
-        ScoreArgs{h, s, pos0});
+        ScoreArgs{h, s, pos0, lp});
     if (!launched(err)) return false;
     attn_chain_kernel<<<dim3(kHeads * opt.chain_split, rows), kHead / opt.chain_split, 0, st>>>(
-        ChainArgs{h, s, pos0, opt.chain_split});
+        ChainArgs{h, s, pos0, opt.chain_split, lp});
     if (!launched(err)) return false;
-    const OutArgs out{w, s, y};
+    const OutArgs out{w, s, y, live ? live->write : StreamWrite{}};
     const int out_blocks = kWidth / kOutRows;
     switch (rows) {
         case 1: attn_out_kernel<1><<<out_blocks, kThreads, 0, st>>>(out); break;
@@ -882,6 +908,24 @@ bool forward(const DevWeights& w, const DevHistory& h, const DevScratch& s, cons
         default: attn_out_kernel<4><<<out_blocks, kThreads, 0, st>>>(out); break;
     }
     return launched(err);
+}
+}  // namespace
+
+bool forward(const DevWeights& w, const DevHistory& h, const DevScratch& s, const float* x, float* y, int pos0,
+             int rows, const Options& opt, void* stream, const char** err) {
+    return launch(w, h, s, x, y, pos0, rows, opt, nullptr, stream, err);
+}
+
+bool forward_live(const DevWeights& w, const DevHistory& h, const DevScratch& s, const float* x, float* y, int pos0,
+                  int rows, const Options& opt, const Live& live, void* stream, const char** err) {
+    return launch(w, h, s, x, y, pos0, rows, opt, &live, stream, err);
+}
+
+const void* index_kernel() { return reinterpret_cast<const void*>(&attn_index_kernel); }
+
+unsigned index_grid(int last_visible) {
+    const int n_kv = (last_visible + kKvPad - 1) / kKvPad * kKvPad;
+    return unsigned((n_kv + kIndexRowsPerBlock - 1) / kIndexRowsPerBlock);
 }
 
 bool replay_partial_sort(const float* scores, int n, int k, uint8_t* member, void* stream, const char** err) {
