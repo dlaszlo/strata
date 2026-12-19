@@ -82,7 +82,7 @@ struct Pair {
         if (fd < 0 || fstat(fd, &a) != 0 || stat(path.c_str(), &b) != 0 || a.st_dev != b.st_dev || a.st_ino != b.st_ino)
             throw std::runtime_error("descriptor " + std::to_string(fd) + " is not " + path);
         // first a fresh open of the file: it must not get the lock (a free lock is an error, not taken here)
-        const int probe = ::open(path.c_str(), O_WRONLY | O_APPEND | O_CLOEXEC);
+        const int probe = ::open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
         if (probe < 0) throw std::runtime_error("cannot open " + path);
         const bool free_lock = flock(probe, LOCK_EX | LOCK_NB) == 0;
         if (free_lock) flock(probe, LOCK_UN);
