@@ -289,15 +289,19 @@ int main(int argc, char** argv) {
             poison(s, from, to);
             if (state_hash(s) != ref_state[0]) fail("the state after restore");
             // verify windows: (n, k) through every pair in turn, a single step after every third window
-            std::vector<std::pair<int, int>> pairs;
+            // T11: reuse the same Rows object for a full-width call, one row and
+            // a full-width call again. Only one row survives the first call.
+            // The rejected history is poisoned below before the narrow call.
+            std::vector<std::pair<int, int>> pairs = {{max_rows, 1}, {1, 1}, {max_rows, 2}};
             for (int n = 1; n <= max_rows; ++n)
-                for (int k = 1; k <= n; ++k) pairs.push_back({n, k});
+                for (int k = 1; k <= n; ++k)
+                    if (n != 1 && !(n == max_rows && k <= 2)) pairs.push_back({n, k});
             std::vector<float> lg(size_t(max_rows) * V);
             uint64_t windows = 0, steps = 0, rows_cmp = 0, keeps_cmp = 0, rollbacks = 0;
             size_t pi = 0;
             int q = from;
             while (q < to) {
-                if (windows % 3 == 2 && steps < windows / 3) {   // a single step between windows
+                if (windows >= 3 && windows % 3 == 2 && steps < windows / 3) {   // a single step between windows
                     std::vector<float> one(V);
                     s.step(tokens[size_t(q)], one.data());
                     ++steps;
@@ -311,6 +315,7 @@ int main(int argc, char** argv) {
                 n = std::min(n, to - q);
                 k = std::min(k, n);
                 covered.insert({n, k});   // the pair that really ran (after clamping at the range's end)
+                if (windows < 3) std::memset(lg.data(), 0xff, lg.size() * sizeof(float));
                 vr.pass(tokens.data() + q, n, lg.data());
                 ++windows;
                 for (int i = 0; i < n; ++i) {
@@ -326,6 +331,8 @@ int main(int argc, char** argv) {
                 if (state_hash(s) != ref_state[size_t(q - from + k)])
                     fail("state after keep " + std::to_string(k) + " of " + std::to_string(n) + " at " + std::to_string(q));
                 poison(s, q + k, q + n);
+                if (windows == 3 && n == max_rows && !differ)
+                    std::printf("T11 poisoned verify widths %d/1/%d equal\n", max_rows, max_rows);
                 q += k;
             }
             std::printf("T4 verify rows: %llu windows (sizes 1..%d, every kept count), %llu single steps between "

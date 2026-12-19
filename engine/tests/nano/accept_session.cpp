@@ -57,6 +57,11 @@ int growth(const Args& a, join::Session& s, Segment& segment) {
         check(start && s.load(a.state(), a.ids.data(), start) == start && s.position() == start, "prefix reuse failed");
         std::printf("T10 reused %d\n", start);
     }
+#if __has_include("pools.hpp")
+    // Loading a long prefix can itself reclaim slots. Only count reclamation by
+    // forward prompt writes, before cancellation/replay and across all segments.
+    const auto before = s.stats().pools;
+#endif
     // Always interrupt after the first short prefix. Each later segment is a
     // fresh process. Stop at the penultimate input so replay needs no saved logits.
     int end = saved ? boundary : 4096;
@@ -78,6 +83,12 @@ int growth(const Args& a, join::Session& s, Segment& segment) {
     if (start != boundary) {
         check(s.position() > start, "no growth");
         const int stop_at = s.position();
+#if __has_include("pools.hpp")
+        const auto after = s.stats().pools;
+        check(after.loans_taken_back >= before.loans_taken_back, "loan counter reset during growth");
+        std::printf("T10 growth %d..%d loans taken back %llu\n", start, stop_at - 1,
+                    static_cast<unsigned long long>(after.loans_taken_back - before.loans_taken_back));
+#endif
         s.save(a.state(), a.ids.data());
         if (!saved) {
             // Cancel an uncommitted continuation. Rewind and retry it, then
@@ -101,6 +112,9 @@ int growth(const Args& a, join::Session& s, Segment& segment) {
         if (i >= generated - 4) std::copy(x.begin(), x.end(), last.begin() + (i - generated + 4) * vocab);
     }
     check(s.position() == capacity, "short capacity run");
+#if __has_include("pools.hpp")
+    check(!s.stats().pools.loans_active, "slot still lent at capacity");
+#endif
     check(s.load(a.state(), a.ids.data(), boundary) == boundary, "second prefix restore failed");
     s.step(a.ids[boundary], x.data());
     for (int i = 0; i < generated; ++i) {
@@ -124,6 +138,10 @@ int growth(const Args& a, join::Session& s, Segment& segment) {
             check(std::memcmp(x.data(), last.data() + (i - generated + 4) * vocab, vocab * sizeof(float)) == 0, "replay logits");
     }
     check(s.position() == capacity, "short replay");
+#if __has_include("pools.hpp")
+    check(!s.stats().pools.loans_active, "slot still lent after replay");
+    std::puts("T10 no active loans at capacity on both passes");
+#endif
     s.reset();
     check(!s.position(), "reset length");
     s.step(a.ids[0], x.data());
