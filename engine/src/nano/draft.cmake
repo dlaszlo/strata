@@ -11,6 +11,10 @@ if(STRATA_ENABLE_CUDA)
     target_link_libraries(nano-verify-t4 PRIVATE nano-verify strata_spec)
     target_include_directories(nano-verify-t4 PRIVATE ../../tests/nano)
     target_compile_options(nano-verify-t4 PRIVATE -ffp-contract=off -fno-fast-math)   # the sampler's arithmetic
+    # M11: drafting against plain decoding on one prompt, one arm per run
+    add_executable(nano-draft-bench ../../tests/nano/draft_bench.cpp)
+    target_link_libraries(nano-draft-bench PRIVATE nano-verify strata_spec)
+    target_compile_options(nano-draft-bench PRIVATE -ffp-contract=off -fno-fast-math)
   endif()
 endif()
 # T9 with drafting on a fake forward pass (host only): plain and drafted generation through serve.hpp give the same tokens
