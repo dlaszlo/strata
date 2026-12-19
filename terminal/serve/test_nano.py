@@ -136,6 +136,30 @@ class EngineArgs(Tmp):
             nano_kind.inherited_fds(cfg["args"] + ["--model-lock-fd", "1000000", "--lock-fd", "1000001"])
         self.assertEqual(nano_kind.inherited_fds(cfg["args"]), ())
 
+    def test_held_lock_descriptors(self):
+        cfg = self.cfg()
+        with tempfile.TemporaryDirectory() as run:
+            old = os.environ.get("XDG_RUNTIME_DIR")
+            os.environ["XDG_RUNTIME_DIR"] = run
+            try:
+                m = os.open(os.path.join(run, "nano-model.lock"), os.O_WRONLY | os.O_CREAT | os.O_APPEND)
+                g = os.open(os.path.join(run, "gpu.lock"), os.O_WRONLY | os.O_CREAT | os.O_APPEND)
+                args = cfg["args"] + ["--model-lock-fd", str(m), "--lock-fd", str(g)]
+                with self.assertRaises(ValueError):          # free locks are refused, not taken
+                    nano_kind.held_lock_fds(args)
+                fcntl.flock(m, fcntl.LOCK_EX)
+                fcntl.flock(g, fcntl.LOCK_EX)
+                self.assertEqual(nano_kind.held_lock_fds(args), (m, g))
+                with self.assertRaises(ValueError):          # the pair the wrong way round
+                    nano_kind.held_lock_fds(cfg["args"] + ["--model-lock-fd", str(g), "--lock-fd", str(m)])
+                os.close(m)
+                os.close(g)
+            finally:
+                if old is None:
+                    os.environ.pop("XDG_RUNTIME_DIR", None)
+                else:
+                    os.environ["XDG_RUNTIME_DIR"] = old
+
     def test_the_engine_must_echo_its_key(self):
         class Engine:
             closed = False

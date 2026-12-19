@@ -129,6 +129,36 @@ def inherited_fds(args: list[str]) -> tuple[int, ...]:
     return tuple(fds)
 
 
+def _lock_file(name: str) -> str:
+    return os.path.join(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}", name)
+
+
+def held_lock_fds(args: list[str]) -> tuple[int, ...]:
+    """inherited_fds, and each descriptor checked: it is that lock file (nano-model.lock, gpu.lock under XDG_RUNTIME_DIR) and this
+    process holds its lock (flock on the descriptor succeeds at once, a fresh open of the file cannot get it)."""
+    import fcntl
+    fds = inherited_fds(args)
+    for fd, name in zip(fds, ("nano-model.lock", "gpu.lock")):
+        path = _lock_file(name)
+        if not os.path.samestat(os.fstat(fd), os.stat(path)):
+            raise ValueError(f"descriptor {fd} is not {path}")
+        probe = os.open(path, os.O_WRONLY | os.O_APPEND)   # first: a free lock is an error, not taken here
+        try:
+            fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            pass                                         # held by someone: it must be this descriptor (below)
+        else:
+            fcntl.flock(probe, fcntl.LOCK_UN)
+            raise ValueError(f"descriptor {fd} does not hold {path} (the lock is free)")
+        finally:
+            os.close(probe)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError(f"descriptor {fd} does not hold {path} (another process does)") from None
+    return fds
+
+
 def model_path(cfg: dict) -> Path:
     args = engine_args(cfg)
     return Path(cfg.get("cwd") or ".") / args[args.index("--model") + 1]
