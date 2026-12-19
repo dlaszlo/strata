@@ -16,9 +16,13 @@
 // through the prompt path; both must be equal at every boundary. --blocksum runs the session in production
 // block-sum arithmetic (T4 only); the medium and long paths then compute the tiles' experts on card 0.
 //
-// T11 (--t11 N, with --t4 --blocksum and a medium or long path): before pass 2, one pass of the same calls whose N-th
-// fault point (the N-th expert read of a tile's staging) throws; that request must fail, and pass 2, from the same
-// start through the same reader, must still equal pass 1 everywhere.
+// T4 runs per call: the token step over the call's rows from a snapshot, back to the snapshot, then the prompt path
+// over the same rows; a call starts only while such a pair still fits the bound, and the last verified boundary is
+// saved to --state. A block-sum medium or long run must have computed every expert on card 0.
+//
+// T11 (--t11 N, with --t4 --blocksum and a medium or long path): the prompt call that reaches the N-th fault point
+// (the N-th expert read of a tile's staging) must fail with exactly the injected reason; the broken session must then
+// refuse a prompt call, a step, a checkpoint and a snapshot; after restore() the same call must equal the token step.
 //
 //   nano-prompt-t2 --model GGUF --rows DIR (--from A | --resume) --to B --state FILE [--path P] [--batch N]
 //                  [--tile N] [--span N] [--attn-rows N] [--t4] [--blocksum] [--t11 N] [--minutes 8] [--wait-minutes 120]
@@ -312,84 +316,160 @@ int main(int argc, char** argv) {
             if (s.position() != from) usage("the checkpoint is at position " + std::to_string(s.position()));
         }
         // T11: the reader's N-th fault point throws (armed only for the injected pass)
-        bool armed = false;
+        bool armed = false, fault_reached = false;
         int fault_n = 0;
         if (t11) popt.fault = [&](const char* where) {
-            if (armed && ++fault_n == t11) throw std::runtime_error(std::string("T11 injected fault at ") + where);
+            if (armed && ++fault_n == t11) {
+                fault_reached = true;
+                throw std::runtime_error(std::string("T11 injected fault at ") + where);
+            }
         };
         prompt::Reader reader(s, popt);
         std::vector<float> logits(Dims::vocab);
 
         if (t4) {
-            // pass 1: the token step; at every call boundary the logits hash and the state hash
-            std::vector<uint64_t> want_l, want_s;
-            size_t k = 0;
-            int p = from;
-            for (; p < to && k < ends.size(); ++p) {
-                if (std::chrono::steady_clock::now() > deadline) break;
-                const bool end = p + 1 == ends[k];
-                s.step(tokens[size_t(p)], end ? logits.data() : nullptr);
-                if (end) {
-                    want_l.push_back(rows::hash_bytes(logits.data(), logits.size() * 4, 1));
-                    want_s.push_back(state_hash(s));
-                    ++k;
+            // Per call, a complete pair: the token step over the call's rows from a snapshot (the logits and state
+            // hashes at the call's end), back to the snapshot, then the prompt path over the same rows; both must be
+            // equal. A call starts only while a pair like the last one still fits the bound; the last verified
+            // boundary is saved as the checkpoint (also when the bound ends the segment).
+            prompt::Reader::Stats sum;   // counters of the successful prompt calls only
+            auto add_stats = [&](const prompt::Reader::Stats& a, const prompt::Reader::Stats& b) {
+                sum.passes += b.passes - a.passes;
+                sum.spans += b.spans - a.spans;
+                sum.tiles += b.tiles - a.tiles;
+                sum.staged_experts += b.staged_experts - a.staged_experts;
+                sum.staged_bytes += b.staged_bytes - a.staged_bytes;
+                sum.card_expert_pairs += b.card_expert_pairs - a.card_expert_pairs;
+                sum.host_expert_pairs += b.host_expert_pairs - a.host_expert_pairs;
+            };
+            const std::string kReason = "T11 injected fault at stage";
+            // restore() brings back the recurrent states and the position only: the token step's history rows
+            // [q, end) would stay, so a path that failed to write them would pass. They are poisoned (all bits set)
+            // in all three planes of every attention block after every restore; rows [0, q) stay.
+            const join::Parts parts = s.parts();
+            auto poison = [&](int q0, int q1) {
+                for (int a = 0; a < Dims::blocks; ++a) {
+                    if (parts.att_of[size_t(a)] < 0) continue;
+                    const attn::DevHistory& h = parts.hist[size_t(parts.att_of[size_t(a)])];
+                    const size_t kv = size_t(Dims::att_head) * 2, ik = size_t(Dims::idx_head) * 2;
+                    const size_t n = size_t(q1 - q0);
+                    if (cudaMemset(reinterpret_cast<uint8_t*>(h.k) + size_t(q0) * kv, 0xff, n * kv) != cudaSuccess ||
+                        cudaMemset(reinterpret_cast<uint8_t*>(h.v) + size_t(q0) * kv, 0xff, n * kv) != cudaSuccess ||
+                        cudaMemset(reinterpret_cast<uint8_t*>(h.ik) + size_t(q0) * ik, 0xff, n * ik) != cudaSuccess ||
+                        cudaDeviceSynchronize() != cudaSuccess)
+                        throw std::runtime_error("cannot poison the history rows");
                 }
-            }
-            const size_t calls = k;
-            std::fprintf(stderr, "T4: token step done for %zu calls (%.1f s)\n", calls,
-                         std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
-            // pass 2: the prompt path from the same start
-            if (t11) {   // a request that fails at the injected point, then the same rows again must equal pass 1
-                if (from > 0) s.load(state, tokens.data(), from);
-                else s.reset();
-                armed = true;
-                bool thrown = false;
-                int q1 = from;
-                for (size_t c = 0; c < calls && !thrown; ++c) {
-                    try {
-                        reader.read(tokens.data() + q1, ends[c] - q1, logits.data());
-                    } catch (const std::exception& e) {
-                        thrown = true;
-                        std::fprintf(stderr, "T11: the call of rows %d..%d failed as injected: %s\n", q1, ends[c] - 1, e.what());
-                    }
-                    q1 = ends[c];
-                }
-                armed = false;
-                if (!thrown) {
-                    std::printf("nano-prompt-t2 T11: fault point %d never reached\n", t11);
-                    return 2;
-                }
-            }
-            if (from > 0) s.load(state, tokens.data(), from);
-            else s.reset();
+            };
+            bool injected = false;
             uint64_t differ = 0;
             int q = from;
             size_t done_calls = 0;
-            for (size_t c = 0; c < calls; ++c) {
-                if (std::chrono::steady_clock::now() > deadline) break;
+            double last_pair = 0.0;
+            armed = t11 > 0;
+            for (size_t c = 0; c < ends.size(); ++c) {
+                const auto c0 = std::chrono::steady_clock::now();
+                if (c0 + std::chrono::duration<double>(1.5 * last_pair) > deadline) break;
                 const int n = ends[c] - q;
-                reader.read(tokens.data() + q, n, logits.data());
-                const uint64_t hl = rows::hash_bytes(logits.data(), logits.size() * 4, 1), hs = state_hash(s);
-                if (hl != want_l[c] || hs != want_s[c]) {
-                    ++differ;
-                    std::fprintf(stderr, "T4 DIFFERENCE at call ending %d (rows %d..%d, path %d): logits %s, state %s\n",
-                                 ends[c] - 1, q, ends[c] - 1, int(reader.last_path()), hl == want_l[c] ? "equal" : "DIFFER",
-                                 hs == want_s[c] ? "equal" : "DIFFER");
-                    if (!keep_going) { ++done_calls; break; }
+                const std::vector<uint8_t> snap = s.snapshot();
+                const uint64_t prefix = state_hash(s);   // the states and history rows [0, q)
+                for (int i = q; i < ends[c]; ++i) s.step(tokens[size_t(i)], i + 1 == ends[c] ? logits.data() : nullptr);
+                const uint64_t want_l = rows::hash_bytes(logits.data(), logits.size() * 4, 1), want_s = state_hash(s);
+                s.restore(snap, q);
+                poison(q, ends[c]);
+                if (armed) {   // T11: this call may reach the fault point; if it does, it must fail exactly so
+                    const auto a = reader.stats();
+                    bool thrown = false;
+                    try {
+                        reader.read(tokens.data() + q, n, logits.data());
+                    } catch (const std::exception& e) {
+                        thrown = true;
+                        if (!fault_reached || e.what() != kReason) {
+                            std::printf("nano-prompt-t2 T11: rows %d..%d failed otherwise: %s\n", q, ends[c] - 1, e.what());
+                            return 1;
+                        }
+                    }
+                    if (!thrown) add_stats(a, reader.stats());
+                    else {
+                        armed = false;
+                        injected = true;
+                        // a broken session refuses every state-changing call and every save until it is recovered
+                        auto refuses = [&](const char* what, auto&& f, const char* prefix) {
+                            try {
+                                f();
+                            } catch (const std::exception& e) {
+                                if (std::string(e.what()).rfind(prefix, 0) == 0) return true;
+                                std::printf("nano-prompt-t2 T11: %s failed otherwise: %s\n", what, e.what());
+                                return false;
+                            }
+                            std::printf("nano-prompt-t2 T11: %s was accepted on a broken session\n", what);
+                            return false;
+                        };
+                        if (!refuses("a prompt call", [&] { reader.read(tokens.data() + q, n, logits.data()); },
+                                     "prompt: a step or prompt pass failed") ||
+                            !refuses("a step", [&] { s.step(tokens[size_t(q)], nullptr); }, "join: a step failed") ||
+                            !refuses("a checkpoint", [&] { s.save(state + ".t11", tokens.data()); }, "join: no checkpoint") ||
+                            !refuses("a snapshot", [&] { (void) s.snapshot(); }, "join: no snapshot"))
+                            return 1;
+                        std::fprintf(stderr, "T11: rows %d..%d failed as injected and the session refused further work\n",
+                                     q, ends[c] - 1);
+                        s.restore(snap, q);   // recovery
+                        if (state_hash(s) != prefix) {
+                            std::printf("nano-prompt-t2 T11: the failed call changed the prefix [0, %d)\n", q);
+                            return 1;
+                        }
+                        poison(q, ends[c]);
+                    }
+                    if (!thrown) goto compare;
+                }
+                {
+                    const auto a = reader.stats();
+                    reader.read(tokens.data() + q, n, logits.data());
+                    add_stats(a, reader.stats());
+                }
+            compare:
+                if (s.position() != ends[c]) {
+                    std::printf("nano-prompt-t2 T4: position %d after the call ending %d\n", s.position(), ends[c] - 1);
+                    return 1;
+                }
+                {
+                    const uint64_t hl = rows::hash_bytes(logits.data(), logits.size() * 4, 1), hs = state_hash(s);
+                    if (hl != want_l || hs != want_s) {
+                        ++differ;
+                        std::fprintf(stderr, "T4 DIFFERENCE at call ending %d (rows %d..%d, path %d): logits %s, state %s\n",
+                                     ends[c] - 1, q, ends[c] - 1, int(reader.last_path()), hl == want_l ? "equal" : "DIFFER",
+                                     hs == want_s ? "equal" : "DIFFER");
+                        if (!keep_going) break;
+                    }
                 }
                 q = ends[c];
                 ++done_calls;
+                last_pair = std::chrono::duration<double>(std::chrono::steady_clock::now() - c0).count();
             }
             const auto rs = reader.stats();
             std::printf("nano-prompt-t2 T4 rows %d..%d of %s, %zu calls of up to %d rows, blocksum %d\n", from, q - 1,
                         dir.c_str(), done_calls, batch, int(blocksum));
-            std::printf("  passes %" PRIu64 " spans %" PRIu64 " tiles %" PRIu64 " staged experts %" PRIu64
-                        " (%.2f GiB) card pairs %" PRIu64 " host pairs %" PRIu64 "\n",
-                        rs.passes, rs.spans, rs.tiles, rs.staged_experts, double(rs.staged_bytes) / double(1ull << 30),
-                        rs.card_expert_pairs, rs.host_expert_pairs);
+            std::printf("  layout tile %d span %d attn-rows %d arena slots %d; successful calls: passes %" PRIu64
+                        " spans %" PRIu64 " tiles %" PRIu64 " staged experts %" PRIu64 " (%.2f GiB) card pairs %" PRIu64
+                        " host pairs %" PRIu64 "\n",
+                        rs.tile, rs.span, rs.attn_rows, rs.arena_slots, sum.passes, sum.spans, sum.tiles,
+                        sum.staged_experts, double(sum.staged_bytes) / double(1ull << 30), sum.card_expert_pairs,
+                        sum.host_expert_pairs);
             if (differ) { std::printf("  FAIL: %" PRIu64 " calls differ\n", differ); return 1; }
+            if (t11 && !injected) {
+                std::printf("  FAIL: T11 fault point %d never reached\n", t11);
+                return 1;
+            }
+            // the arm claimed must be the arm that ran: a block-sum medium or long run computes every expert on card 0
+            const bool card_arm = blocksum && popt.card_experts &&
+                                  (popt.path == prompt::Path::Medium || popt.path == prompt::Path::Long);
+            if (card_arm && done_calls && (sum.card_expert_pairs == 0 || sum.host_expert_pairs != 0)) {
+                std::printf("  FAIL: the card-expert arm did not run alone (card pairs %" PRIu64 ", host pairs %" PRIu64 ")\n",
+                            sum.card_expert_pairs, sum.host_expert_pairs);
+                return 1;
+            }
+            if (done_calls) s.save(state, tokens.data());   // the last verified boundary
             if (done_calls < ends.size()) {
-                std::printf("  PARTIAL: %zu of %zu calls equal (bound)\n", done_calls, ends.size());
+                std::printf("  PARTIAL: %zu of %zu calls equal (bound); checkpoint at %d\n", done_calls, ends.size(), q);
                 return done_calls ? 75 : 76;
             }
             std::printf("  ALL EQUAL (logits and every state at all %zu call ends)\n", done_calls);
