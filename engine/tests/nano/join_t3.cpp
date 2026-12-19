@@ -24,7 +24,12 @@
 //   nano-join-t3 --model GGUF --rows DIR --to B [--from A --state FILE] [--capacity 4096] [--arms LIST]
 //                [--slots0 N] [--slots1 N --device1 1] [--half0 N] [--half1 N] [--profile FILE]
 //                [--promote0 N] [--promote1 N] [--lend] [--lend-margin M] [--seed S] [--save-profile FILE]
-//                [--minutes 8] [--wait-minutes 120] [--cache-gib 16]
+//                [--out-rows1 N] [--digests FILE] [--minutes 8] [--wait-minutes 120] [--cache-gib 16]
+//
+// --out-rows1 N: the last N rows of the output matrix on card 1 (--device1; plan item 8; default 0, all on card 0).
+// --digests FILE: if FILE exists, it is the reference (every arm, the first included, is compared with it; written by
+// an earlier run over the same tokens and rows, e.g. without the output split); otherwise the first arm's digests
+// are written to it.
 //
 // --from A with --state FILE: the passes start from a checkpoint at A (the indexed attention path past 2,048 rows);
 // if FILE does not exist the run writes it first (host arm, fused, rows 0..A-1) and exits 75 (the next segment uses
@@ -131,7 +136,8 @@ int main(int argc, char** argv) {
     int from = 0, to = -1, capacity = 4096, seed = 7;
     double minutes = 8.0, wait_minutes = 120.0, cache_gib = 16.0;
     join::PoolOptions po;
-    int promote0 = -1, promote1 = -1;
+    int promote0 = -1, promote1 = -1, out_rows1 = 0;
+    std::string digests;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string { if (i + 1 >= argc) usage("missing value after " + a); return argv[++i]; };
@@ -153,6 +159,8 @@ int main(int argc, char** argv) {
         else if (a == "--lend") po.lend = true;
         else if (a == "--lend-margin") po.lend_margin = std::stoi(next());
         else if (a == "--seed") seed = std::stoi(next());
+        else if (a == "--out-rows1") out_rows1 = std::stoi(next());
+        else if (a == "--digests") digests = next();
         else if (a == "--save-profile") save_prof = next();
         else if (a == "--minutes") minutes = std::stod(next());
         else if (a == "--wait-minutes") wait_minutes = std::stod(next());
@@ -163,7 +171,8 @@ int main(int argc, char** argv) {
     if (from > 0 && state.empty()) usage("--from needs --state");
     if (!std::isfinite(minutes) || minutes < 1.0 || minutes > 10.0) usage("--minutes must be in 1..10");
     if (to > capacity) usage("--to beyond --capacity");
-    if ((po.slots1 || po.half1) && po.device1 < 0) usage("card 1 slots need --device1");
+    if ((po.slots1 || po.half1 || out_rows1) && po.device1 < 0) usage("card 1 slots and output rows need --device1");
+    if (out_rows1 < 0 || out_rows1 >= Dims::vocab) usage("--out-rows1 must be in 0..262143");
     std::vector<Arm> arms;
     {
         std::stringstream ss(arms_s);
@@ -181,7 +190,7 @@ int main(int argc, char** argv) {
             arms.push_back(a);
         }
     }
-    if (arms.size() < 2) usage("--arms needs a reference and at least one more arm");
+    if (arms.size() < 2 && digests.empty()) usage("--arms needs a reference and at least one more arm (or --digests)");
     po.promote0 = 0;   // the arms switch promotion on where they want it
     po.promote1 = 0;
     const int p0 = promote0 >= 0 ? promote0 : 8, p1 = promote1 >= 0 ? promote1 : (po.device1 >= 0 && po.slots1 ? 4 : 0);
@@ -209,6 +218,7 @@ int main(int argc, char** argv) {
         opt.expert_cache_bytes = cache_bytes;
         opt.arith = join::kBlockSum;
         opt.pools = po;
+        opt.trunk.out_rows_second = out_rows1;
         join::Session s(m, fetch, opt);
         fetch = {};
         const int routed = int(m.routed_blocks().size());
@@ -229,6 +239,22 @@ int main(int argc, char** argv) {
         }
         // a mixed placement uses the arenas (the lent slots come and go with the position: profile and promote fill them)
         std::vector<std::vector<uint64_t>> ref;   // per row
+        // a digest file: from, to, slots, a digest of the tokens, then the rows' digests
+        const uint64_t tok_digest = digest(tokens.data() + from, size_t(to - from) * sizeof(int));
+        bool ref_file = false;
+        if (!digests.empty()) {
+            if (std::ifstream in{digests, std::ios::binary}) {
+                uint64_t h[4];
+                in.read(reinterpret_cast<char*>(h), sizeof h);
+                if (!in || h[0] != uint64_t(from) || h[1] != uint64_t(to) || h[2] != uint64_t(kSlots) || h[3] != tok_digest)
+                    usage(digests + " was written for other rows or tokens");
+                ref.assign(size_t(to - from), std::vector<uint64_t>(kSlots));
+                for (auto& r : ref) in.read(reinterpret_cast<char*>(r.data()), kSlots * 8);
+                if (!in) usage(digests + " is short");
+                ref_file = true;
+                std::printf("reference: %s\n", digests.c_str());
+            }
+        }
         std::vector<float> logits(Dims::vocab);
         std::vector<uint8_t> buf;
         int failures = 0;
@@ -298,7 +324,7 @@ int main(int argc, char** argv) {
                     }
                 });
                 d[kSlots - 1] = digest(logits.data(), logits.size() * 4);
-                if (ai == 0) {
+                if (ai == 0 && !ref_file) {
                     ref.push_back(std::move(d));
                     continue;
                 }
@@ -320,8 +346,15 @@ int main(int argc, char** argv) {
                         arm.name.c_str(), from, to - 1, ranks[0], ranks[1], ranks[2], ranks[3], st.promotions - before.promotions,
                         st.uploads - before.uploads, st.evictions - before.evictions, st.loans_active,
                         st.loans_taken_back - before.loans_taken_back, st.file_reads - before.file_reads, lent_ranks, secs,
-                        ai == 0 ? "REFERENCE" : first_bad < 0 ? "EQUAL" : ("DIFFER at row " + std::to_string(first_bad) + ", " + where).c_str());
-            if (ai > 0 && first_bad >= 0) ++failures;
+                        ai == 0 && !ref_file ? "REFERENCE" : first_bad < 0 ? "EQUAL" : ("DIFFER at row " + std::to_string(first_bad) + ", " + where).c_str());
+            if ((ai > 0 || ref_file) && first_bad >= 0) ++failures;
+            if (ai == 0 && !ref_file && !digests.empty()) {
+                std::ofstream o(digests, std::ios::binary);
+                const uint64_t h[4] = {uint64_t(from), uint64_t(to), uint64_t(kSlots), tok_digest};
+                o.write(reinterpret_cast<const char*>(h), sizeof h);
+                for (const auto& r : ref) o.write(reinterpret_cast<const char*>(r.data()), kSlots * 8);
+                if (!o) usage("cannot write " + digests);
+            }
             // an arm that names cards must have computed ranks there
             const bool fixed = arm.kind == "mixed" || arm.kind == "half";
             if ((fixed && po.slots0 && !ranks[1]) || (fixed && po.slots1 && !ranks[2]) || (arm.kind == "half" && !ranks[3]) ||
@@ -334,8 +367,8 @@ int main(int argc, char** argv) {
             std::fflush(stdout);
         }
         if (!save_prof.empty()) s.save_profile(save_prof);
-        std::printf("T3 %s: %zu arms, rows %d..%d, reference %s\n", failures ? "FAIL" : "ALL EQUAL", arms.size(), from, to - 1,
-                    arms[0].name.c_str());
+        std::printf("T3 %s: %zu arms, rows %d..%d, reference %s, output rows on card 1: %d\n", failures ? "FAIL" : "ALL EQUAL",
+                    arms.size(), from, to - 1, ref_file ? digests.c_str() : arms[0].name.c_str(), out_rows1);
         return failures ? 1 : 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "nano-join-t3: %s\n", e.what());
