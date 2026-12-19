@@ -83,7 +83,7 @@ std::vector<BlockQ8> coded(int blocks, uint64_t seed, Scales s, bool wrap) {
     std::normal_distribution<float> nd(0.f, 1.f);
     std::vector<float> x(size_t(blocks) * kQK);
     for (auto& v : x) v = nd(g);
-    std::vector<BlockQ8> out(size_t(blocks));
+    std::vector<BlockQ8> out(static_cast<size_t>(blocks));
     quantize_q8_0_ref(x.data(), out.data(), blocks);
     for (int b = 0; b < blocks; ++b) {
         BlockQ8& q = out[size_t(b)];
