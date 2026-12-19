@@ -64,6 +64,12 @@ int wide(const uint16_t* x, long long ldx, int R, int K, const Seg* segs, int ns
 int experts(const uint8_t* full, const uint16_t* home, const int32_t* picks, const uint8_t* codes, int R, uint8_t* hid,
              float* out);
 
+// The same products with int8 tensor cores (bit for bit equal to `experts`), pairs grouped by expert: plist lists
+// the pairs (row * 10 + rank) grouped by expert; chunks (4 ints each: arena slot, first index into plist, pairs <= 64,
+// 0) cover it, never crossing experts. codes, hid, out as for `experts`.
+int experts_tc(const uint8_t* full, const int32_t* plist, const int* chunks, int nchunks, const uint8_t* codes,
+               uint8_t* hid, float* out);
+
 // Embedding rows (BF16, R x 3072) widened and repeated into the three streams (R x 9216).
 int embed_rows(const uint16_t* emb, int R, float* streams);
 

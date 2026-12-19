@@ -42,6 +42,8 @@ struct Options {
     int attn_rows = 256;         // rows of one indexer selection call at most (its scores are rows x history); halved
                                  // down to 32 when even a 64-row tile does not fit
     bool card_experts = true;    // block-sum sessions: medium and long tiles compute their experts on card 0
+    bool expert_tensor_cores = true;   // ... with int8 tensor cores, pairs grouped by expert (bit for bit the same
+                                       // as step 5's kernels; false: those kernels, one pair per CTA)
     // Tests only (T11): called at the fault points, which may throw: "pass" before each short pass or span, "tile"
     // before each block of a tile (medium and long), "route" after a routed block's router results reached the host,
     // "stage" before each expert read of a tile's staging.

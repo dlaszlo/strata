@@ -403,6 +403,8 @@ struct Reader::Impl {
             a.push_back(al(arena, uint64_t(L.slots) * xp::kExpertBytes));
             a.push_back(al(t_hid, R * xp::kUsed * xp::kHidCodeBytes));
             a.push_back(al(t_home, uint64_t(xp::kExperts)));
+            a.push_back(al(t_plist, R * xp::kUsed));
+            a.push_back(al(t_chunks, (R * xp::kUsed / 64 + xp::kExperts + 1) * 4));
         }
         return a;
     }
@@ -512,6 +514,9 @@ struct Reader::Impl {
     int arena_slots = 0, staged_block = -1, next_slot = 0;
     uint16_t* t_home = nullptr;
     uint8_t* t_hid = nullptr;
+    int32_t *t_plist = nullptr, *t_chunks = nullptr;   // the tensor-core form: pairs grouped by expert, their chunks
+    std::vector<int32_t> plist_h, chunks_h;
+    int nchunks = 0;
     uint8_t* pinned = nullptr;
     std::vector<int> slot_of;
     std::vector<uint16_t> home_h;
@@ -602,6 +607,22 @@ struct Reader::Impl {
             home_h[size_t(e)] = slot_of[size_t(e)] >= 0 ? xp::make_home(xp::Place::Card0, slot_of[size_t(e)])
                                                         : xp::make_home(xp::Place::Host);
         put(t_home, home_h.data(), size_t(xp::kExperts) * 2);
+        if (opt.expert_tensor_cores) {   // pairs grouped by expert (in pair order), chunks of at most 64 of one expert
+            const size_t np = size_t(T) * xp::kUsed;
+            std::vector<int> count(xp::kExperts + 1, 0);
+            for (size_t k = 0; k < np; ++k) ++count[size_t(picks_h[k]) + 1];
+            for (int e = 0; e < xp::kExperts; ++e) count[size_t(e) + 1] += count[size_t(e)];
+            plist_h.assign(np, 0);
+            std::vector<int> at(count.begin(), count.end() - 1);
+            for (size_t k = 0; k < np; ++k) plist_h[size_t(at[size_t(picks_h[k])]++)] = int32_t(k);
+            chunks_h.clear();
+            for (int e = 0; e < xp::kExperts; ++e)
+                for (int i = count[size_t(e)]; i < count[size_t(e) + 1]; i += 64)
+                    chunks_h.insert(chunks_h.end(), {slot_of[size_t(e)], i, std::min(64, count[size_t(e) + 1] - i), 0});
+            nchunks = int(chunks_h.size() / 4);
+            put(t_plist, plist_h.data(), np * 4);
+            put(t_chunks, chunks_h.data(), chunks_h.size() * 4);
+        }
     }
 
     // the router's results of a tile on the host (route_host on the tile buffers)
@@ -724,7 +745,9 @@ struct Reader::Impl {
                 const bool on_card = card_experts_on();
                 if (on_card) {
                     stage_tile(r, blk, T);
-                    launches += pd::experts(arena, t_home, t_picks, t_codes, T, t_hid, t_rhost);
+                    launches += opt.expert_tensor_cores
+                                    ? pd::experts_tc(arena, t_plist, t_chunks, nchunks, t_codes, t_hid, t_rhost)
+                                    : pd::experts(arena, t_home, t_picks, t_codes, T, t_hid, t_rhost);
                     join::dev::combine(t_home, t_picks, t_rw, T, t_rhost, nullptr, nullptr, t_msum, nullptr);
                     ++launches;
                     st.card_expert_pairs += uint64_t(T) * xp::kUsed;

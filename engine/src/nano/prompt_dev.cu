@@ -454,6 +454,140 @@ WideArgs make_args(const uint16_t* x, long long ldx, int R, int Kd, const Seg* s
     return a;
 }
 
+
+// ------------------------------------------------------------------------------------------------- tensor-core experts
+// The same block-sum arithmetic as step 5's k_up / k_down, with each block's exact integer sum taken from the int8
+// tensor-core product m16n8k32 (one 32-wide block of K is one MMA, its int32 result is the block's isum, exact) instead
+// of dp4a; the float steps are unchanged: sum = fma(float(isum_b), e8m0_half(e_b) * d_b, sum), blocks in order, then
+// (up) the activation and its Q8_0 coding per 32 hidden units. Pairs are grouped by expert (chunks of at most 64 pairs
+// of one expert), so the expert's rows are read once per chunk instead of once per pair. Warp w of a CTA computes pairs
+// 16w .. 16w+15 of the chunk against 32 outputs (four 8-wide MMA tiles).
+namespace X = ek::strata::nano::xp::cuda;
+
+__device__ __forceinline__ void mma_s8(int (&d)[4], const int (&a)[4], int b0, int b1) {
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};"
+                 : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(0));
+}
+__device__ __forceinline__ uint32_t ld4(const uint8_t* p) {
+    return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
+}
+// the four int8 codes k .. k+3 of Q8_0 block b (34 bytes: F16 scale, 32 codes) of one input row
+__device__ __forceinline__ int a_word(const uint8_t* row, int b, int k) { return int(ld4(row + b * X::kQ8Bytes + 2 + k)); }
+__device__ __forceinline__ float a_scale(const uint8_t* row, int b) {
+    return X::f16_bits_to_f32(uint16_t(row[b * X::kQ8Bytes] | (row[b * X::kQ8Bytes + 1] << 8)));
+}
+
+struct TcArgs {
+    const uint8_t* full;      // the arena: slot s at full + s * kExpertBytes (up, then down)
+    const int32_t* plist;     // pairs (row * 10 + rank), grouped by expert
+    const int4* chunks;       // {slot, first index into plist, pairs (<= 64), 0}
+    const uint8_t* in;        // up: rows x 816 coded latent; down: pairs x 4,352 coded hidden
+    uint8_t* hid;             // up's output
+    float* out;               // down's output, pairs x 768
+};
+
+// grid (128 hidden blocks, chunks), 128 threads
+__global__ void __launch_bounds__(128) k_up_tc(TcArgs a) {
+    const int4 ch = a.chunks[blockIdx.y];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+    const int first = warp * 16;
+    if (first >= ch.z) return;
+    const uint8_t* W = a.full + (unsigned long long) ch.x * X::kExpertBytes;
+    const int o0 = blockIdx.x * 32;
+    const int i0 = first + g, i1 = first + g + 8;
+    const bool v0 = i0 < ch.z, v1 = i1 < ch.z;
+    const int p0 = v0 ? a.plist[ch.y + i0] : 0, p1 = v1 ? a.plist[ch.y + i1] : 0;
+    const uint8_t* r0 = a.in + (size_t) (p0 / X::kUsed) * X::kInBlocks * X::kQ8Bytes;
+    const uint8_t* r1 = a.in + (size_t) (p1 / X::kUsed) * X::kInBlocks * X::kQ8Bytes;
+    float acc[4][4];
+#pragma unroll
+    for (int n = 0; n < 4; ++n)
+#pragma unroll
+        for (int e = 0; e < 4; ++e) acc[n][e] = 0.f;
+    for (int b = 0; b < X::kInBlocks; ++b) {
+        const int af[4] = {v0 ? a_word(r0, b, t * 4) : 0, v1 ? a_word(r1, b, t * 4) : 0, v0 ? a_word(r0, b, 16 + t * 4) : 0,
+                           v1 ? a_word(r1, b, 16 + t * 4) : 0};
+        const float d0 = v0 ? a_scale(r0, b) : 0.f, d1 = v1 ? a_scale(r1, b) : 0.f;
+#pragma unroll
+        for (int n = 0; n < 4; ++n) {
+            const uint8_t* blk = W + (size_t) (o0 + n * 8 + g) * X::kUpRowBytes + b * X::kMxBlock;   // B column g
+            const uint32_t q = ld4(blk + 1 + t * 4);
+            int c[4];
+            mma_s8(c, af, int(X::mx_lut4(q & 0x0F0F0F0Fu)), int(X::mx_lut4((q >> 4) & 0x0F0F0F0Fu)));
+            // c[0], c[1]: pair g, outputs 2t, 2t + 1 of the tile; c[2], c[3]: pair g + 8
+#pragma unroll
+            for (int e = 0; e < 2; ++e) {
+                const uint8_t* wb = W + (size_t) (o0 + n * 8 + 2 * t + e) * X::kUpRowBytes + b * X::kMxBlock;
+                const float ws = X::e8m0_half(wb[0]);
+                acc[n][e] = __fmaf_rn(__int2float_rn(c[e]), __fmul_rn(ws, d0), acc[n][e]);
+                acc[n][2 + e] = __fmaf_rn(__int2float_rn(c[2 + e]), __fmul_rn(ws, d1), acc[n][2 + e]);
+            }
+        }
+    }
+    __shared__ float y[4][16][33];
+#pragma unroll
+    for (int n = 0; n < 4; ++n)
+#pragma unroll
+        for (int e = 0; e < 2; ++e) {
+            y[warp][g][n * 8 + 2 * t + e] = acc[n][e];
+            y[warp][g + 8][n * 8 + 2 * t + e] = acc[n][2 + e];
+        }
+    __syncwarp();
+    for (int i = 0; i < 16 && first + i < ch.z; ++i) {
+        const int p = a.plist[ch.y + first + i];
+        const float v = y[warp][i][lane];
+        const float act = v > 0.f ? ::strata::nano::fn_cuda::relu2(v) : 0.f;
+        X::code_block_warp(act, a.hid + (size_t) p * X::kHidBlocks * X::kQ8Bytes + (size_t) blockIdx.x * X::kQ8Bytes, lane);
+    }
+}
+
+// grid (24 output tiles of 32, chunks), 128 threads
+__global__ void __launch_bounds__(128) k_down_tc(TcArgs a) {
+    const int4 ch = a.chunks[blockIdx.y];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+    const int first = warp * 16;
+    if (first >= ch.z) return;
+    const uint8_t* W = a.full + (unsigned long long) ch.x * X::kExpertBytes + X::kMatrixBytes;
+    const int o0 = blockIdx.x * 32;
+    const int i0 = first + g, i1 = first + g + 8;
+    const bool v0 = i0 < ch.z, v1 = i1 < ch.z;
+    const int p0 = v0 ? a.plist[ch.y + i0] : 0, p1 = v1 ? a.plist[ch.y + i1] : 0;
+    const uint8_t* r0 = a.in + (size_t) p0 * X::kHidBlocks * X::kQ8Bytes;
+    const uint8_t* r1 = a.in + (size_t) p1 * X::kHidBlocks * X::kQ8Bytes;
+    float acc[4][4];
+#pragma unroll
+    for (int n = 0; n < 4; ++n)
+#pragma unroll
+        for (int e = 0; e < 4; ++e) acc[n][e] = 0.f;
+    for (int b = 0; b < X::kHidBlocks; ++b) {
+        const int af[4] = {v0 ? a_word(r0, b, t * 4) : 0, v1 ? a_word(r1, b, t * 4) : 0, v0 ? a_word(r0, b, 16 + t * 4) : 0,
+                           v1 ? a_word(r1, b, 16 + t * 4) : 0};
+        const float d0 = v0 ? a_scale(r0, b) : 0.f, d1 = v1 ? a_scale(r1, b) : 0.f;
+#pragma unroll
+        for (int n = 0; n < 4; ++n) {
+            const uint8_t* blk = W + (size_t) (o0 + n * 8 + g) * X::kDownRowBytes + b * X::kMxBlock;
+            const uint32_t q = ld4(blk + 1 + t * 4);
+            int c[4];
+            mma_s8(c, af, int(X::mx_lut4(q & 0x0F0F0F0Fu)), int(X::mx_lut4((q >> 4) & 0x0F0F0F0Fu)));
+#pragma unroll
+            for (int e = 0; e < 2; ++e) {
+                const uint8_t* wb = W + (size_t) (o0 + n * 8 + 2 * t + e) * X::kDownRowBytes + b * X::kMxBlock;
+                const float ws = X::e8m0_half(wb[0]);
+                acc[n][e] = __fmaf_rn(__int2float_rn(c[e]), __fmul_rn(ws, d0), acc[n][e]);
+                acc[n][2 + e] = __fmaf_rn(__int2float_rn(c[2 + e]), __fmul_rn(ws, d1), acc[n][2 + e]);
+            }
+        }
+    }
+#pragma unroll
+    for (int n = 0; n < 4; ++n)
+#pragma unroll
+        for (int e = 0; e < 2; ++e) {
+            const int o = o0 + n * 8 + 2 * t + e;
+            if (v0) a.out[(size_t) p0 * X::kIn + o] = acc[n][e];
+            if (v1) a.out[(size_t) p1 * X::kIn + o] = acc[n][2 + e];
+        }
+}
 }  // namespace
 
 int wide(const uint16_t* x, long long ldx, int R, int Kd, const Seg* segs, int nseg, const uint16_t* wt, int N, Epi epi,
@@ -482,6 +616,20 @@ int experts(const uint8_t* full, const uint16_t* home, const int32_t* picks, con
     launched("expert up products");
     X::k_down<<<dim3(X::kIn / 8, R * X::kUsed), 256>>>(bank, home, picks, hid, out);
     launched("expert down products");
+    return 2;
+}
+
+int experts_tc(const uint8_t* full, const int32_t* plist, const int* chunks, int nchunks, const uint8_t* codes,
+               uint8_t* hid, float* out) {
+    if (nchunks < 1) return 0;
+    if (nchunks > 65535) throw std::runtime_error("prompt kernels: too many expert chunks for one launch");
+    const TcArgs a{full, plist, reinterpret_cast<const int4*>(chunks), codes, hid, out};
+    k_up_tc<<<dim3(X::kHid / 32, nchunks), 128>>>(a);
+    launched("tensor-core expert up products");
+    TcArgs d = a;
+    d.in = hid;
+    k_down_tc<<<dim3(X::kIn / 32, nchunks), 128>>>(d);
+    launched("tensor-core expert down products");
     return 2;
 }
 
