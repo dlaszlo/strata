@@ -14,7 +14,9 @@ if(STRATA_ENABLE_CUDA)
     add_executable(nano-join-t2 ../../tests/nano/join_t2.cpp)
     target_link_libraries(nano-join-t2 PRIVATE nano-join)
     target_include_directories(nano-join-t2 PRIVATE ../../tests/nano)
-    # step 7: the expert pools without the model
+    # step 7: T3 on whole tokens (placements, promotion, lending) in the block-sum arithmetic
+    add_executable(nano-join-t3 ../../tests/nano/join_t3.cpp)
+    target_link_libraries(nano-join-t3 PRIVATE nano-join)
     add_executable(nano-pools-unit ../../tests/nano/pools_unit.cpp)
     target_link_libraries(nano-pools-unit PRIVATE nano-join)
   endif()

@@ -1,0 +1,344 @@
+// nano-join-t3: T3 of plan R4 (4.8) on whole tokens, for step 7: the placement of the experts, its changes during the
+// run (promotion) and the history slots lent to experts must never change a byte. The same token IDs (a recording's
+// tokens.txt, teacher forcing) run through the joined token in the block-sum arithmetic (join::kBlockSum) once per
+// arm, each pass from the same start (an empty state, or a checkpoint at --from written by this executable), and
+// every arm's per-row digests must equal the first arm's:
+//
+//   for each of the 40 blocks: the output streams; recurrent blocks the convolution history and the state (whole);
+//   attention blocks the normalised read, the attention output and the new K, V and index-key rows; routed blocks
+//   the routed input, the latent, picks, weights, tie flag, every rank's unweighted result (from the device that
+//   computed it) and their weighted sum; then all 262,144 logits.
+//
+// A difference names the first row, block and stage. Each arm reports where its ranks were computed (host, card 0,
+// card 1, half) and the pools' counters, so an arm that silently ran everything on the host shows as such: an arm
+// that names cards but computed no rank there fails.
+//
+// Arms (--arms, comma separated; the first is the reference):
+//   host[-fused]     every expert on the host (promotion and lending off)
+//   profile[-fused]  the placement the session started with (--profile), with --promote0/1 and --lend as given
+//   mixed[-fused]    a fixed placement from --seed over every slot of both cards: expert numbers 0, 255, 256, 511 in
+//                    some blocks, the first and the last slot of each pool; promotion off, lending as given
+//   half             mixed plus half-resident experts in the half pools (control schedule only)
+//   promote[-fused]  every expert on the host at the start, promotion with --promote0/1 (default 8 and 4)
+//
+//   nano-join-t3 --model GGUF --rows DIR --to B [--from A --state FILE] [--capacity 4096] [--arms LIST]
+//                [--slots0 N] [--slots1 N --device1 1] [--half0 N] [--half1 N] [--profile FILE]
+//                [--promote0 N] [--promote1 N] [--lend] [--lend-margin M] [--seed S] [--save-profile FILE]
+//                [--minutes 8] [--wait-minutes 120] [--cache-gib 16]
+//
+// --from A with --state FILE: the passes start from a checkpoint at A (the indexed attention path past 2,048 rows);
+// if FILE does not exist the run writes it first (host arm, fused, rows 0..A-1) and exits 75 (the next segment uses
+// it). Locks: nano-model.lock then gpu.lock (the pair), held at most --minutes from the acquisition.
+// Exit 0: every arm equal to the reference on every row; 1: a difference or an arm that missed its cards;
+// 2: usage or run error; 75: the start checkpoint was written; 76: the locks were not obtained; 77: the watchdog.
+#include "join.hpp"
+#include "locks.hpp"
+#include "memory.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cinttypes>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <random>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+using namespace strata::nano;
+
+namespace {
+
+[[noreturn]] void usage(const std::string& why) {
+    std::fprintf(stderr, "nano-join-t3: %s\n", why.c_str());
+    std::exit(2);
+}
+
+std::vector<int> read_tokens(const std::string& path) {
+    std::ifstream in(path);
+    if (!in) usage("cannot read " + path);
+    std::vector<int> t;
+    long long v;
+    while (in >> v) {
+        if (v < 0 || v >= Dims::vocab) usage("token outside the vocabulary in " + path);
+        t.push_back(int(v));
+    }
+    return t;
+}
+
+uint64_t digest(const void* p, size_t n, uint64_t h = 0x9e3779b97f4a7c15ull) {
+    const auto* b = static_cast<const uint8_t*>(p);
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        uint64_t w;
+        std::memcpy(&w, b + i, 8);
+        h = (h ^ w) * 0x100000001b3ull;
+        h ^= h >> 29;
+    }
+    for (; i < n; ++i) h = (h ^ b[i]) * 0x100000001b3ull;
+    return h ^ n;
+}
+
+enum Stage { kStreams, kConv, kState, kXatt, kAtt, kAttY, kRowK, kRowV, kRowIK, kXmoe, kLatent, kPicks, kWeights, kTie, kOut,
+             kSum, kStages };
+const char* const kName[kStages] = {"streams", "conv", "state", "attn_norm", "kqv_out", "attn_out", "k_row", "v_row", "ik_row",
+                                    "x_moe", "latent", "picks", "weights", "tie", "expert_out", "moe_sum"};
+constexpr int kSlots = kStages * Dims::blocks + 1;   // + logits
+
+struct Arm {
+    std::string name;
+    std::string kind;   // host, profile, mixed, half, promote
+    bool fused = false;
+};
+
+// A fixed placement over every slot of both pools (and the half pools for `half`): blocks and experts drawn from
+// `seed`, with expert numbers 0, 255, 256 and 511 in the first blocks and the first and last slot of each pool used.
+xp::Placement crafted(int routed, int full0, int full1, int half0, int half1, bool halves, uint32_t seed) {
+    xp::Placement pl(routed);
+    std::mt19937 rng(seed);
+    std::vector<int> keys(size_t(routed) * xp::kExperts);
+    for (size_t i = 0; i < keys.size(); ++i) keys[i] = int(i);
+    std::shuffle(keys.begin(), keys.end(), rng);
+    const int edge[] = {0, 255, 256, 511};
+    std::vector<int> order;
+    for (int b = 0; b < 4 && b < routed; ++b)
+        for (int e : edge) order.push_back(b * xp::kExperts + e);
+    for (int k : keys)
+        if (std::find(order.begin(), order.end(), k) == order.end()) order.push_back(k);
+    size_t next = 0;
+    auto put = [&](xp::Place place, int n, int card) {
+        for (int s = 0; s < n && next < order.size(); ++s, ++next) {
+            const int k = order[next];
+            pl.set(k / xp::kExperts, k % xp::kExperts, xp::make_home(place, s, place == xp::Place::Half ? card : 0));
+        }
+    };
+    put(xp::Place::Card0, full0, 0);
+    put(xp::Place::Card1, full1, 1);
+    if (halves) {
+        put(xp::Place::Half, half0, 0);
+        put(xp::Place::Half, half1, 1);
+    }
+    return pl;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    std::string model_path, dir, state, arms_s = "host,mixed", save_prof;
+    int from = 0, to = -1, capacity = 4096, seed = 7;
+    double minutes = 8.0, wait_minutes = 120.0, cache_gib = 16.0;
+    join::PoolOptions po;
+    int promote0 = -1, promote1 = -1;
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        auto next = [&]() -> std::string { if (i + 1 >= argc) usage("missing value after " + a); return argv[++i]; };
+        if (a == "--model") model_path = next();
+        else if (a == "--rows") dir = next();
+        else if (a == "--from") from = std::stoi(next());
+        else if (a == "--to") to = std::stoi(next());
+        else if (a == "--state") state = next();
+        else if (a == "--capacity") capacity = std::stoi(next());
+        else if (a == "--arms") arms_s = next();
+        else if (a == "--slots0") po.slots0 = std::stoi(next());
+        else if (a == "--slots1") po.slots1 = std::stoi(next());
+        else if (a == "--half0") po.half0 = std::stoi(next());
+        else if (a == "--half1") po.half1 = std::stoi(next());
+        else if (a == "--device1") po.device1 = std::stoi(next());
+        else if (a == "--profile") po.profile = next();
+        else if (a == "--promote0") promote0 = std::stoi(next());
+        else if (a == "--promote1") promote1 = std::stoi(next());
+        else if (a == "--lend") po.lend = true;
+        else if (a == "--lend-margin") po.lend_margin = std::stoi(next());
+        else if (a == "--seed") seed = std::stoi(next());
+        else if (a == "--save-profile") save_prof = next();
+        else if (a == "--minutes") minutes = std::stod(next());
+        else if (a == "--wait-minutes") wait_minutes = std::stod(next());
+        else if (a == "--cache-gib") cache_gib = std::stod(next());
+        else usage("unknown argument " + a);
+    }
+    if (model_path.empty() || dir.empty() || to <= from || from < 0) usage("needs --model, --rows and --to > --from >= 0");
+    if (from > 0 && state.empty()) usage("--from needs --state");
+    if (!std::isfinite(minutes) || minutes < 1.0 || minutes > 10.0) usage("--minutes must be in 1..10");
+    if (to > capacity) usage("--to beyond --capacity");
+    if ((po.slots1 || po.half1) && po.device1 < 0) usage("card 1 slots need --device1");
+    std::vector<Arm> arms;
+    {
+        std::stringstream ss(arms_s);
+        std::string t;
+        while (std::getline(ss, t, ',')) {
+            Arm a;
+            a.name = t;
+            a.fused = t.size() > 6 && t.compare(t.size() - 6, 6, "-fused") == 0;
+            a.kind = a.fused ? t.substr(0, t.size() - 6) : t;
+            if (a.kind != "host" && a.kind != "profile" && a.kind != "mixed" && a.kind != "half" && a.kind != "promote")
+                usage("unknown arm " + t);
+            if (a.kind == "half" && a.fused) usage("the fused schedule has no half-resident experts");
+            if (a.kind == "half" && !po.half0 && !po.half1) usage("the half arm needs --half0 or --half1");
+            if (a.kind == "profile" && po.profile.empty()) usage("the profile arm needs --profile");
+            arms.push_back(a);
+        }
+    }
+    if (arms.size() < 2) usage("--arms needs a reference and at least one more arm");
+    po.promote0 = 0;   // the arms switch promotion on where they want it
+    po.promote1 = 0;
+    const int p0 = promote0 >= 0 ? promote0 : 8, p1 = promote1 >= 0 ? promote1 : (po.device1 >= 0 && po.slots1 ? 4 : 0);
+    try {
+        const std::vector<int> tokens = read_tokens(dir + "/tokens.txt");
+        if (to > int(tokens.size())) usage("--to beyond the recording's tokens");
+        locks::Pair locks;
+        if (!locks.take(wait_minutes)) {
+            std::printf("nano-join-t3: the lock pair was not free within %.1f minutes\n", wait_minutes);
+            return 76;
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        const auto deadline = t0 + std::chrono::duration<double>(minutes * 60.0 - 30.0);
+        std::thread([minutes] {
+            std::this_thread::sleep_for(std::chrono::duration<double>(minutes * 60.0));
+            std::fprintf(stderr, "nano-join-t3: watchdog: the %.1f-minute bound since the locks ran out\n", minutes);
+            std::fflush(stderr);
+            std::_Exit(77);
+        }).detach();
+        Model m(model_path);
+        const uint64_t cache_bytes = join::admit(m, uint64_t(cache_gib * double(1ull << 30)), 3 * kGiB);
+        auto fetch = join::pread_fetch(m);
+        join::Options opt;
+        opt.capacity = capacity;
+        opt.expert_cache_bytes = cache_bytes;
+        opt.arith = join::kBlockSum;
+        opt.pools = po;
+        join::Session s(m, fetch, opt);
+        fetch = {};
+        const int routed = int(m.routed_blocks().size());
+        std::fprintf(stderr, "session ready after %.1f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+        const xp::Placement start = s.placement();
+        const bool pools = po.slots0 || po.slots1 || po.half0 || po.half1 || po.lend || !po.profile.empty();
+        if (from > 0 && !std::ifstream(state)) {   // the start checkpoint, written by this executable
+            if (pools) s.set_placement(xp::Placement::all_host(routed));
+            s.set_schedule(join::kFused);
+            std::vector<float> lg(Dims::vocab);
+            for (int p = 0; p < from; ++p) {
+                if (std::chrono::steady_clock::now() > deadline) usage("the bound ran out before the start checkpoint");
+                s.step(tokens[size_t(p)], p + 1 == from ? lg.data() : nullptr);
+            }
+            s.save(state, tokens.data());
+            std::printf("nano-join-t3: start checkpoint at %d written to %s; run again for the arms\n", from, state.c_str());
+            return 75;
+        }
+        // a mixed placement uses the arenas (the lent slots come and go with the position: profile and promote fill them)
+        std::vector<std::vector<uint64_t>> ref;   // per row
+        std::vector<float> logits(Dims::vocab);
+        std::vector<uint8_t> buf;
+        int failures = 0;
+        for (size_t ai = 0; ai < arms.size(); ++ai) {
+            const Arm& arm = arms[ai];
+            // the pass's start state
+            s.set_schedule(join::kControl);
+            if (from > 0) s.load(state, tokens.data(), from);
+            else s.reset();
+            if (pools) {
+                s.set_lending(po.lend && arm.kind != "host");
+                s.set_promotion(0, 0);
+                if (arm.kind == "host" || arm.kind == "promote") s.set_placement(xp::Placement::all_host(routed));
+                else if (arm.kind == "profile") s.set_placement(start);
+                else s.set_placement(crafted(routed, po.slots0, po.slots1, po.half0, po.half1, arm.kind == "half", uint32_t(seed)));
+                if (arm.kind == "profile" || arm.kind == "promote") s.set_promotion(p0, p1);
+            } else if (arm.kind != "host") {
+                usage("arm " + arm.name + " needs card slots (--slots0, --slots1, --lend or --profile)");
+            }
+            s.set_schedule(arm.fused ? join::kFused : join::kControl);
+            const join::Pools::Stats before = s.stats().pools;
+            uint64_t ranks[4] = {0, 0, 0, 0};   // host, card 0, card 1, half (down on the host from a card's codes)
+            uint64_t lent_ranks = 0;            // card 0 ranks from a slot lent by the history
+            int first_bad = -1;
+            std::string where;
+            const auto ta = std::chrono::steady_clock::now();
+            for (int p = from; p < to; ++p) {
+                if (std::chrono::steady_clock::now() > deadline) {
+                    std::printf("nano-join-t3: the bound ran out in arm %s at row %d\n", arm.name.c_str(), p);
+                    return 2;
+                }
+                std::vector<uint64_t> d(kSlots, 0);
+                s.step(tokens[size_t(p)], logits.data(), [&](const join::BlockView& v) {
+                    auto put = [&](int stage, const void* dev, size_t bytes) {
+                        buf.resize(bytes);
+                        s.get(buf.data(), dev, bytes);
+                        d[size_t(stage * Dims::blocks + v.block)] = digest(buf.data(), bytes);
+                    };
+                    put(kStreams, v.streams, size_t(Dims::width) * 3 * 4);
+                    if (v.conv) put(kConv, v.conv, 16896ull * 3 * 4);
+                    if (v.state) put(kState, v.state, 24ull * 64 * 128 * 4);
+                    if (v.x_att) put(kXatt, v.x_att, size_t(Dims::width) * 4);
+                    if (v.att) put(kAtt, v.att, 4096ull * 4);
+                    if (v.att_y) put(kAttY, v.att_y, size_t(Dims::width) * 4);
+                    if (v.hist_k) {   // the new rows; on the last row every row written so far (lent rows untouched)
+                        const size_t lo = p + 1 == to ? 0 : size_t(v.position), n = size_t(v.position) + 1 - lo;
+                        put(kRowK, v.hist_k + lo * Dims::att_head, n * Dims::att_head * 2);
+                        put(kRowV, v.hist_v + lo * Dims::att_head, n * Dims::att_head * 2);
+                        put(kRowIK, v.hist_ik + lo * Dims::idx_head, n * Dims::idx_head * 2);
+                    }
+                    if (v.routed >= 0) {
+                        put(kXmoe, v.x_moe, size_t(Dims::width) * 4);
+                        put(kLatent, v.latent, size_t(xp::kIn) * 4);
+                        put(kSum, v.moe_sum, size_t(xp::kIn) * 4);
+                        d[size_t(kPicks * Dims::blocks + v.block)] = digest(v.picks, 40);
+                        d[size_t(kWeights * Dims::blocks + v.block)] = digest(v.weights, 40);
+                        d[size_t(kTie * Dims::blocks + v.block)] = digest(&v.tie, 4);
+                        d[size_t(kOut * Dims::blocks + v.block)] = digest(v.expert_out, size_t(xp::kUsed) * xp::kIn * 4);
+                        const xp::Placement& pl = s.placement();
+                        for (int k = 0; k < xp::kUsed; ++k) {
+                            const int sk = v.src ? v.src[k] : 0;
+                            const bool half = xp::home_place(pl.at(v.routed, v.picks[k])) == xp::Place::Half;
+                            ++ranks[half ? 3 : sk];
+                            const xp::Home h = pl.at(v.routed, v.picks[k]);
+                            if (sk == 1 && xp::home_place(h) == xp::Place::Card0 && xp::home_slot(h) >= po.slots0) ++lent_ranks;
+                        }
+                    }
+                });
+                d[kSlots - 1] = digest(logits.data(), logits.size() * 4);
+                if (ai == 0) {
+                    ref.push_back(std::move(d));
+                    continue;
+                }
+                const auto& r = ref[size_t(p - from)];
+                if (first_bad < 0)
+                    for (int k = 0; k < kSlots; ++k)
+                        if (d[size_t(k)] != r[size_t(k)]) {
+                            first_bad = p;
+                            where = k == kSlots - 1 ? std::string("logits")
+                                                    : std::string("block ") + std::to_string(k % Dims::blocks) + " " + kName[k / Dims::blocks];
+                            break;
+                        }
+            }
+            const join::Pools::Stats st = s.stats().pools;
+            const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - ta).count();
+            std::printf("arm %-14s rows %d..%d  ranks host %" PRIu64 " card0 %" PRIu64 " card1 %" PRIu64 " half %" PRIu64
+                        "  promotions %" PRIu64 " uploads %" PRIu64 " evictions %" PRIu64 " loans active %" PRIu64
+                        " taken back %" PRIu64 " file reads %" PRIu64 " lent ranks %" PRIu64 "  (%.0f s)  %s\n",
+                        arm.name.c_str(), from, to - 1, ranks[0], ranks[1], ranks[2], ranks[3], st.promotions - before.promotions,
+                        st.uploads - before.uploads, st.evictions - before.evictions, st.loans_active,
+                        st.loans_taken_back - before.loans_taken_back, st.file_reads - before.file_reads, lent_ranks, secs,
+                        ai == 0 ? "REFERENCE" : first_bad < 0 ? "EQUAL" : ("DIFFER at row " + std::to_string(first_bad) + ", " + where).c_str());
+            if (ai > 0 && first_bad >= 0) ++failures;
+            // an arm that names cards must have computed ranks there
+            const bool fixed = arm.kind == "mixed" || arm.kind == "half";
+            if ((fixed && po.slots0 && !ranks[1]) || (fixed && po.slots1 && !ranks[2]) || (arm.kind == "half" && !ranks[3]) ||
+                (arm.kind == "host" && (ranks[1] || ranks[2] || ranks[3])) ||
+                (arm.kind == "promote" && (p0 || p1) && (st.promotions == before.promotions || !(ranks[1] + ranks[2]))) ||
+                (arm.kind == "profile" && !(ranks[1] + ranks[2]))) {
+                std::printf("  arm %s did not exercise what it names (coverage failure)\n", arm.name.c_str());
+                ++failures;
+            }
+            std::fflush(stdout);
+        }
+        if (!save_prof.empty()) s.save_profile(save_prof);
+        std::printf("T3 %s: %zu arms, rows %d..%d, reference %s\n", failures ? "FAIL" : "ALL EQUAL", arms.size(), from, to - 1,
+                    arms[0].name.c_str());
+        return failures ? 1 : 0;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "nano-join-t3: %s\n", e.what());
+        return 2;
+    }
+}
