@@ -289,7 +289,7 @@ int gpu_part() {
             for (int e = 0; e < 512; ++e) {
                 const xp::Home h = pools.placement().at(r, e);
                 if (xp::home_place(h) != xp::Place::Card0 || xp::home_slot(h) < o.slots0) continue;
-                const Loan& l = plan_loans(cap, 2)[size_t(xp::home_slot(h) - o.slots0)];
+                const Loan l = plan_loans(cap, 2)[size_t(xp::home_slot(h) - o.slots0)];
                 if (l.first <= 3328) std::printf("  resident %d/%d in slot %d (loan at %d)\n", r, e, xp::home_slot(h), l.first);
                 none_below &= l.first > 3328;
             }
