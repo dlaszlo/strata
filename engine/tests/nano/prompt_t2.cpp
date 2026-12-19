@@ -29,7 +29,7 @@
 // refuse a prompt call, a step, a checkpoint and a snapshot; after restore() the same call must equal the token step.
 //
 //   nano-prompt-t2 --model GGUF --rows DIR (--from A | --resume) --to B --state FILE [--path P] [--batch N]
-//                  [--tile N] [--span N] [--attn-rows N] [--t4] [--blocksum] [--t11 N] [--t11-at P] [--handoff] [--minutes 8] [--wait-minutes 120]
+//                  [--tile N] [--span N] [--attn-rows N] [--t4] [--blocksum] [--t11 N] [--t11-at P] [--t11-stop] [--handoff] [--minutes 8] [--wait-minutes 120]
 //                  [--device 0] [--cache-gib 16] [--capacity 4096] [--keep-going]
 //
 // Locks and segments as nano-join-t2: the pair (nano-model.lock, then gpu.lock) without blocking, retried; at most
@@ -217,7 +217,7 @@ int main(int argc, char** argv) {
     std::string model_path, dir, state;
     int from = -1, to = -1, device = 0, capacity = 4096, batch = 64, t11 = 0;
     std::string t11_at = "stage";
-    bool handoff = false;
+    bool handoff = false, t11_stop = false;
     double minutes = 8.0, cache_gib = 16.0, wait_minutes = 120.0;
     bool keep_going = false, resume = false, t4 = false, blocksum = false;
     prompt::Options popt;
@@ -239,6 +239,7 @@ int main(int argc, char** argv) {
         else if (a == "--t11") t11 = std::stoi(next());
         else if (a == "--t11-at") t11_at = next();
         else if (a == "--handoff") handoff = true;
+        else if (a == "--t11-stop") t11_stop = true;
         else if (a == "--tile") popt.tile = std::stoi(next());
         else if (a == "--span") popt.span = std::stoi(next());
         else if (a == "--attn-rows") popt.attn_rows = std::stoi(next());
@@ -330,11 +331,20 @@ int main(int argc, char** argv) {
         // T11: the reader's N-th fault point throws (armed only for the injected pass)
         bool armed = false, fault_reached = false;
         int fault_n = 0;
+        std::string last_point;
         if (t11) popt.fault = [&](const char* where) {
-            if (armed && where == t11_at && ++fault_n == t11) {
+            last_point = where;
+            if (!t11_stop && armed && where == t11_at && ++fault_n == t11) {
                 fault_reached = true;
                 throw std::runtime_error(std::string("T11 injected fault at ") + where);
             }
+        };
+        if (t11 && t11_stop) popt.stop = [&] {   // STOP asked at the N-th point of the kind
+            if (armed && last_point == t11_at && ++fault_n == t11) {
+                fault_reached = true;
+                return true;
+            }
+            return false;
         };
         // T4 boundaries inside a call (after each short pass or span): the token step's state hash there
         std::map<int, uint64_t> want_b;
@@ -372,7 +382,7 @@ int main(int argc, char** argv) {
                 sum.card_expert_pairs += b.card_expert_pairs - a.card_expert_pairs;
                 sum.host_expert_pairs += b.host_expert_pairs - a.host_expert_pairs;
             };
-            const std::string kReason = "T11 injected fault at " + t11_at;
+            const std::string kReason = t11_stop ? std::string("prompt: stopped") : "T11 injected fault at " + t11_at;
             // restore() brings back the recurrent states and the position only: the token step's history rows
             // [q, end) would stay, so a path that failed to write them would pass. They are poisoned (all bits set)
             // in all three planes of every attention block after every restore; rows [0, q) stay.
