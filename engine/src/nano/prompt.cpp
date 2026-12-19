@@ -226,7 +226,7 @@ struct Reader::Impl {
                 own_launches += 2;
                 sync();
                 route_host(R);
-                if (opt.fault) opt.fault("route");
+                point("route");
                 get(codes_h.data(), codes, size_t(R) * xp::kInCodeBytes);
             }
             float* dst = blk.ffn == Ffn::None ? s_out : c_mid();
@@ -332,7 +332,7 @@ struct Reader::Impl {
                 const int R = std::min(n, opt.short_max);
                 for (int i = 0; i < n; i += R) {
                     const int k = std::min(R, n - i);
-                    if (opt.fault) opt.fault("pass");
+                    point("pass");
                     short_pass(tokens + i, k, i + k == n ? logits_out : nullptr, probe);
                     if (opt.boundary) opt.boundary(*P.pos);
                 }
@@ -340,7 +340,7 @@ struct Reader::Impl {
                 for (int i = 0; i < n; i += span) {
                     floor_check(0, "at a span");
                     const int k = std::min(span, n - i);
-                    if (opt.fault) opt.fault("pass");
+                    point("pass");
                     span_pass(tokens + i, k, i + k == n ? logits_out : nullptr, probe);
                     if (opt.boundary) opt.boundary(*P.pos);
                 }
@@ -518,6 +518,13 @@ struct Reader::Impl {
 
     bool card_experts_on() const { return P.blocksum && opt.card_experts; }
 
+    // A fault point (tests) and a STOP point: a stopped pass fails like any other (the session stays broken until it
+    // is recovered; the arena is forgotten).
+    void point(const char* where) {
+        if (opt.fault) opt.fault(where);
+        if (opt.stop && opt.stop()) throw std::runtime_error("prompt: stopped");
+    }
+
     // One expert matrix from the model file through this reader's own descriptor; its page cache is released.
     int sfd = -1;
     void read_matrix(uint64_t off, uint8_t* dst) {
@@ -576,7 +583,7 @@ struct Reader::Impl {
             for (size_t j = 0; j < n; ++j) {
                 const int e = need[i + j];
                 uint8_t* dst = pinned + j * xp::kExpertBytes;
-                if (opt.fault) opt.fault("stage");
+                point("stage");
                 read_matrix(Model::expert_offset(*blk.up_exps, e), dst);
                 read_matrix(Model::expert_offset(*blk.down_exps, e), dst + xp::kMatrixBytes);
             }
@@ -617,7 +624,7 @@ struct Reader::Impl {
     // One block for the T rows of a tile at span row t0 (position p).
     void tile_block(const Block& blk, int t0, int T, const Probe& probe, uint64_t& launches) {
         namespace pd = prompt::dev;
-        if (opt.fault) opt.fault("tile");
+        point("tile");
         const int b = blk.index, p = *P.pos + t0;
         const DevBlock& db = P.blocks[size_t(b)];
         const int r = P.routed_of[size_t(b)];
@@ -637,7 +644,7 @@ struct Reader::Impl {
             launches += 2;   // one kernel each (join_dev.cu)
             sync();
             route_tile(T);
-            if (opt.fault) opt.fault("route");
+            point("route");
             if (!card_experts_on()) get(codes_h.data(), t_codes, size_t(T) * xp::kInCodeBytes);   // the host's input
         }
         if (blk.mixer == Mixer::Recurrent) {

@@ -46,6 +46,8 @@ struct Options {
     // before each block of a tile (medium and long), "route" after a routed block's router results reached the host,
     // "stage" before each expert read of a tile's staging.
     std::function<void(const char*)> fault;
+    // STOP: asked at the same points as `fault`; true ends the pass with "prompt: stopped" (empty: never).
+    std::function<bool()> stop;
     // Tests only (T4): called with the session's position after each short pass or span completed (all blocks), the
     // points inside a call where the whole state must equal the token step's.
     std::function<void(int)> boundary;
