@@ -580,6 +580,11 @@ struct RecArgs {
     float* dbg_silu = nullptr;     // R x 16,896
     float* dbg_attn = nullptr;     // R x 1,536: the read-out after the last update (head h, row j < 64)
     float* dbg_gated = nullptr;    // R x 1,536
+    // optional per-row copies for a verify pass's rollback (plan item 19): after each row r < R - 1, the conv history
+    // (16,896 x 3) and the state (24 x 64 x 128) as they stand after that row, at conv_rows + r * 50,688 and
+    // state_rows + r * 196,608 (the last row's are the live conv and state)
+    float* conv_rows = nullptr;
+    float* state_rows = nullptr;
 };
 constexpr int kProj = 18528;
 constexpr int kQ0 = 0, kK0 = 3072, kV0 = 12288, kG0 = 16896, kB0 = 18432, kA0 = 18504;
@@ -620,6 +625,10 @@ __global__ void __launch_bounds__(256) k_rec(RecArgs a, int R) {
             s = __fadd_rn(s, __fmul_rn(in2, w[2]));
             s = __fadd_rn(s, __fmul_rn(in3, w[3]));
             hist[0] = in1; hist[1] = in2; hist[2] = in3;
+            if (a.conv_rows && r + 1 < R) {
+                float* keep = a.conv_rows + (size_t) r * (16896 * 3) + (size_t) c * 3;
+                keep[0] = in1; keep[1] = in2; keep[2] = in3;
+            }
             const float sv = fn_cuda::silu_poly(s);
             xs[k] = sv;
             if (a.dbg_conv) a.dbg_conv[(size_t) r * 16896 + c] = s;
@@ -687,6 +696,13 @@ __global__ void __launch_bounds__(256) k_rec(RecArgs a, int R) {
             const float sc = warp_norm_scale(gt, 64, 1e-5f, a.st);
             for (int j = lane; j < 64; j += 32)
                 a.y[r * a.ys + h * 64 + j] = __fmul_rn(__fmul_rn(gt[j], sc), a.ssm_norm[h * 64 + j]);
+        }
+        if (a.state_rows && r + 1 < R) {
+            float* keep = a.state_rows + (size_t) r * (24 * 64 * 128) + (size_t) h * 64 * 128;
+#pragma unroll
+            for (int jj = 0; jj < 8; ++jj)
+#pragma unroll
+                for (int m = 0; m < 4; ++m) keep[(warp * 8 + jj) * 128 + lane + 32 * m] = S[jj][m];
         }
         __syncthreads();
     }

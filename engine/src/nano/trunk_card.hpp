@@ -26,6 +26,10 @@ struct BlockDebug {
 struct RecState {
     float* conv = nullptr;
     float* state = nullptr;
+    // Optional (a verify pass, verify.hpp): where TrunkCard::recurrent also keeps the conv history and the state after
+    // every row but the last (R - 1 copies of 16,896 x 3 and 24 x 64 x 128 F32). Not owned; null: not kept.
+    float* conv_rows = nullptr;
+    float* state_rows = nullptr;
 };
 
 class TrunkCard {

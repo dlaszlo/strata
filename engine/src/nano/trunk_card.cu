@@ -333,6 +333,8 @@ void TrunkCard::recurrent(const DevBlock& b, RecState& st, const float* proj, fl
     a.proj = proj;
     a.conv = st.conv;
     a.state = st.state;
+    a.conv_rows = st.conv_rows;
+    a.state_rows = st.state_rows;
     a.conv_w = b.conv_w;
     a.dt_bias = b.dt_bias;
     a.ssm_a = b.ssm_a;
