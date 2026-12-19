@@ -24,8 +24,10 @@
 //                  [--wait-minutes 120] [--device 0] [--cache-gib 16] [--capacity 4096]
 //
 // Locks: the pair (nano-model.lock, then gpu.lock), held from before the model is opened to the end; a watchdog ends
-// the run --minutes after the locks were taken. Exit 0 all equal; 1 a difference; 2 usage or run error; 76 the locks
-// were not free in time; 77 watchdog.
+// the run --minutes after the locks were taken. Exit 0 all equal and complete; 1 a difference; 2 usage or run error;
+// 3 no difference but incomplete (T4: not every (rows, kept) pair ran, the range was too short; T9: the oracle
+// proposer reached no accepted proposal, rollback or fully used window); 76 the locks were not free in time; 77
+// watchdog. --to - --from is at most 512.
 #include "draft.hpp"
 #include "join.hpp"
 #include "join_parts.hpp"
@@ -45,6 +47,7 @@
 #include <cstring>
 #include <fstream>
 #include <random>
+#include <set>
 #include <string>
 #include <thread>
 #include <type_traits>
@@ -53,6 +56,8 @@
 using namespace strata::nano;
 
 namespace {
+
+constexpr int kMaxRows = 512;   // T4 rows of one run (the reference keeps 1 MiB of logits a row)
 
 [[noreturn]] void usage(const std::string& why) {
     std::fprintf(stderr, "nano-verify-t4: %s\n", why.c_str());
@@ -218,7 +223,8 @@ int main(int argc, char** argv) {
     try {
         const std::vector<int> tokens = read_tokens(dir + "/tokens.txt");
         if (to > int(tokens.size())) usage("--to beyond the recording's tokens");
-        if (std::max(to, from + t9) > capacity) usage("the run does not fit --capacity");
+        if (to > capacity || from >= capacity || t9 > capacity - from) usage("the run does not fit --capacity");
+        if (to - from > kMaxRows) usage("--to - --from must be at most " + std::to_string(kMaxRows));
 
         locks::Pair locks;
         if (!locks.take(wait_minutes)) {
@@ -234,7 +240,10 @@ int main(int argc, char** argv) {
         }).detach();
         auto secs = [&] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); };
         Model m(model_path);
-        const uint64_t cache_bytes = join::admit(m, uint64_t(cache_gib * double(1ull << 30)), 3 * kGiB);
+        // host memory besides the expert cache: 3 GiB of buffers and snapshots, and the reference's logits and the
+        // verify rows' (1 MiB a row each)
+        const uint64_t own = uint64_t(to - from + max_rows + 4) * Dims::vocab * 4;
+        const uint64_t cache_bytes = join::admit(m, uint64_t(cache_gib * double(1ull << 30)), 3 * kGiB + own);
         auto fetch = join::pread_fetch(m);
         join::Options opt;
         opt.device = device;
@@ -256,6 +265,8 @@ int main(int argc, char** argv) {
         std::printf("start: %d prompt rows read (%.1f s)\n", from, secs());
         const size_t V = size_t(Dims::vocab);
         uint64_t differ = 0;
+        bool incomplete = false;
+        std::set<std::pair<int, int>> covered;
         auto fail = [&](const std::string& what) {
             ++differ;
             std::printf("  DIFFER %s\n", what.c_str());
@@ -264,6 +275,8 @@ int main(int argc, char** argv) {
         if (to > from) {
             // T4 reference: single steps
             const int N = to - from;
+            if (s.untouched() - int64_t(size_t(N) * V * 4) < int64_t(8 * kGiB))
+                throw std::runtime_error("below the owner's 8 GiB memory floor (the reference logits)");
             std::vector<float> ref(size_t(N) * V);
             std::vector<uint64_t> ref_state(size_t(N) + 1);
             ref_state[0] = state_hash(s);
@@ -297,6 +310,7 @@ int main(int argc, char** argv) {
                 auto [n, k] = pairs[pi++ % pairs.size()];
                 n = std::min(n, to - q);
                 k = std::min(k, n);
+                covered.insert({n, k});   // the pair that really ran (after clamping at the range's end)
                 vr.pass(tokens.data() + q, n, lg.data());
                 ++windows;
                 for (int i = 0; i < n; ++i) {
@@ -321,6 +335,11 @@ int main(int argc, char** argv) {
                         (unsigned long long) rollbacks, secs());
             const auto vs = vr.stats();
             if (vs.rollbacks != rollbacks || vs.passes != windows) fail("verify::Rows counters");
+            if (covered.size() != pairs.size()) {
+                incomplete = true;
+                std::printf("  INCOMPLETE: %zu of %zu (rows, kept) pairs ran; widen --to - --from\n", covered.size(),
+                            pairs.size());
+            }
         }
 
         if (t9) {
@@ -348,7 +367,7 @@ int main(int argc, char** argv) {
             truth.insert(truth.end(), plain.begin(), plain.end() - 1);
             truth.resize(truth.size() + 16, 0);
             const std::vector<int> context(tokens.begin(), tokens.begin() + from);
-            auto drafted_run = [&](auto& proposer, const char* name) {
+            auto drafted_run = [&](auto& proposer, const char* name, bool exercise) {
                 s.restore(snap, from);
                 poison(s, from, std::min(capacity, from + t9 + 8));
                 Core core{s, vr};
@@ -376,22 +395,27 @@ int main(int argc, char** argv) {
                             (unsigned long long) c.offered, (unsigned long long) c.passes,
                             (unsigned long long) c.steps, (unsigned long long) c.rollbacks,
                             (unsigned long long) c.full, secs());
+                if (exercise && (c.accepted == 0 || c.rollbacks == 0 || c.full == 0)) {
+                    incomplete = true;
+                    std::printf("  INCOMPLETE: the %s proposer did not reach accepted proposals, rollbacks and fully "
+                                "used windows\n", name);
+                }
                 if (out != plain) fail(std::string("T9 tokens with the ") + name + " proposer, first difference at " +
                                        std::to_string(same));
                 if (st != plain_state) fail(std::string("T9 final state with the ") + name + " proposer");
             };
             Suffix suffix;
-            drafted_run(suffix, "suffix");
+            drafted_run(suffix, "suffix", false);   // natural text: proposals may be rare
             Oracle oracle;
             oracle.truth = &truth;
-            drafted_run(oracle, "oracle");
+            drafted_run(oracle, "oracle", true);
         }
         const auto st = s.stats();
         std::printf("experts: %llu hits, %llu misses; router ties replayed %llu\n",
                     (unsigned long long) st.expert_hits, (unsigned long long) st.expert_misses,
                     (unsigned long long) st.ties);
-        std::printf("%s (%.1f s)\n", differ ? "DIFFER" : "ALL EQUAL", secs());
-        return differ ? 1 : 0;
+        std::printf("%s (%.1f s)\n", differ ? "DIFFER" : incomplete ? "INCOMPLETE (no difference)" : "ALL EQUAL", secs());
+        return differ ? 1 : incomplete ? 3 : 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "nano-verify-t4: %s\n", e.what());
         return 2;
