@@ -30,7 +30,8 @@
 // bytes over the timed rows only, and a digest of the timed rows' logits: two arms run on the same rows must print the
 // same digest. Compare arms by separate runs with the same --from/--warm/--to and --cache-gib. The timed rows must not
 // cross the visible length 2048 (a graph capture would fall into the timing); --warm must be at least 1.
-// A run the --minutes deadline cuts short prints INCOMPLETE and exits 1. --state is only read (with --from > 0 or
+// Compare only complete runs with the same rows, --cache-gib and logits digest. A run the --minutes deadline cuts short
+// prints no timing, prints INCOMPLETE and exits 1. --state is only read (with --from > 0 or
 // --resume), never written. Not with --twin, --fault-check or --keep-going.
 //
 // --schedule: the joined token's schedule (join.hpp); the run checks per row that this schedule ran (fused: exactly
@@ -331,7 +332,7 @@ int main(int argc, char** argv) {
             std::printf("nano-join-t2 --bench rows %d..%d of %s, schedule %s, L2 pre-load %s: warm-up %d of %d rows, "
                         "timed %zu of %zu rows\n", from, p - 1, dir.c_str(), schedule == join::kFused ? "fused" : "control",
                         l2_preload ? "on" : "off", warmed, warm, ms.size(), want);
-            if (!ms.empty()) {
+            if (complete) {   // an incomplete run prints no throughput
                 std::vector<double> v = ms;
                 std::sort(v.begin(), v.end());
                 double sum = 0;
