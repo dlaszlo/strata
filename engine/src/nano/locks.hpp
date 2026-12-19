@@ -69,7 +69,7 @@ struct Pair {
         }
     }
     // Descriptors a caller already holds (inherited from a launcher that took the pair, model lock first): each must
-    // be that lock file and hold its lock (flock on the same open file succeeds; another holder makes it fail).
+    // be that lock file and hold its lock (a fresh open cannot get it; flock on the descriptor itself succeeds).
     void adopt(int model_fd, int gpu_fd) {
         model = check_held(model_fd, "nano-model.lock");
         gpu = check_held(gpu_fd, "gpu.lock");
@@ -81,8 +81,15 @@ struct Pair {
         struct stat a{}, b{};
         if (fd < 0 || fstat(fd, &a) != 0 || stat(path.c_str(), &b) != 0 || a.st_dev != b.st_dev || a.st_ino != b.st_ino)
             throw std::runtime_error("descriptor " + std::to_string(fd) + " is not " + path);
+        // first a fresh open of the file: it must not get the lock (a free lock is an error, not taken here)
+        const int probe = ::open(path.c_str(), O_WRONLY | O_APPEND | O_CLOEXEC);
+        if (probe < 0) throw std::runtime_error("cannot open " + path);
+        const bool free_lock = flock(probe, LOCK_EX | LOCK_NB) == 0;
+        if (free_lock) flock(probe, LOCK_UN);
+        ::close(probe);
+        if (free_lock) throw std::runtime_error("descriptor " + std::to_string(fd) + " does not hold " + path + " (the lock is free)");
         if (flock(fd, LOCK_EX | LOCK_NB) != 0)
-            throw std::runtime_error("descriptor " + std::to_string(fd) + " does not hold " + path);
+            throw std::runtime_error("descriptor " + std::to_string(fd) + " does not hold " + path + " (another process does)");
         return fd;
     }
     ~Pair() {   // released in the reverse order
