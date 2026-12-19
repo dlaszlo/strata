@@ -19,6 +19,8 @@ if(STRATA_ENABLE_CUDA)
     target_link_libraries(nano-join-t3 PRIVATE nano-join)
     add_executable(nano-pools-unit ../../tests/nano/pools_unit.cpp)
     target_link_libraries(nano-pools-unit PRIVATE nano-join)
+    add_executable(nano-place-bench ../../tests/nano/place_bench.cpp)
+    target_link_libraries(nano-place-bench PRIVATE nano-join)
   endif()
 endif()
 # T9: the sampler (sampler.hpp, header only, CPU) against the reference library, loaded at run time from a path argument,
