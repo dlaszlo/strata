@@ -303,6 +303,20 @@ int gpu_part() {
         pools.unreserve();
         pools.commit(0, nullptr);
         check(pools.stats().loans_active == 10, "a rewind lends them again");
+        pools.set_lending(false);
+        pools.commit(0, nullptr);
+        check(pools.stats().loans_active == 0 && homes_match(), "lending off: every loan back, home tables");
+        pools.set_lending(true);
+        pools.commit(0, nullptr);
+        check(pools.stats().loans_active == 10, "lending back on: the loans are lent again");
+        pools.reclaim(5000);
+        pools.set_lending(false);
+        pools.set_lending(true);
+        pools.commit(0, nullptr);
+        check(pools.stats().loans_active == 4, "a history reservation outlives lending off and on (only loans above 5,000)");
+        pools.unreserve();
+        pools.commit(0, nullptr);
+        check(pools.stats().loans_active == 10, "after the rewind all ten again");
         (void) lent_at;
     }
     // placement switch: back and forth reuses the bytes in the slots

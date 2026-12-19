@@ -179,6 +179,7 @@ struct Pools::Impl {
         if (k.owner[size_t(s)] >= 0 || k.pending[size_t(s)]) return false;
         return s < k.arena || lvalid[size_t(s - k.arena)];
     }
+    int take_back(int upto);
     void evict(int card, int s) {
         Card& k = c[card];
         const int32_t kk = k.owner[size_t(s)];
@@ -402,8 +403,14 @@ void Pools::initial(const Profile& p, int pos) {
 }
 
 int Pools::reclaim(int upto) {
-    Impl& m = *impl_;
-    m.reserved = std::max(m.reserved, upto);
+    impl_->reserved = std::max(impl_->reserved, upto);
+    return impl_->take_back(upto);
+}
+
+// every loan starting below `upto` back to the history (its residents go home to the host); the reservation
+// watermark is the history writers' (reclaim), not lending's on/off switch
+int Pools::Impl::take_back(int upto) {
+    Impl& m = *this;
     int n = 0;
     for (size_t i = 0; i < m.loans.size(); ++i) {
         if (!m.lvalid[i] || m.loans[i].first >= upto) continue;
@@ -431,7 +438,8 @@ int Pools::lent_floor(int att, int plane, int capacity) const {
 void Pools::commit(int p, void* stream0) {
     Impl& m = *impl_;
     if (m.o.lend) {
-        reclaim(m.lend_on ? p + 1 : (1 << 30));   // the step at p writes row p
+        if (m.lend_on) reclaim(p + 1);   // the step at p writes row p
+        else m.take_back(1 << 30);
         for (size_t i = 0; m.lend_on && i < m.loans.size(); ++i)
             if (!m.lvalid[i] && m.loans[i].first >= p + m.o.lend_margin && m.loans[i].first >= m.reserved) m.lvalid[i] = 1;
     }
@@ -691,7 +699,7 @@ void Pools::set_lending(bool on) {
     Impl& m = *impl_;
     if (on && !m.o.lend) throw std::logic_error("pools: lending was not set up (PoolOptions::lend)");
     m.lend_on = on;
-    if (!on) reclaim(1 << 30);
+    if (!on) m.take_back(1 << 30);   // lent again by the next commit once switched back on
 }
 void Pools::save_profile(const std::string& path) const {
     Profile p(impl_->routed);
