@@ -27,7 +27,16 @@
 //                [--slots0 N] [--slots1 N --device1 1] [--half0 N] [--half1 N] [--profile FILE]
 //                [--promote0 N] [--promote1 N] [--lend] [--lend-margin M] [--seed S] [--save-profile FILE]
 //                [--out-rows1 N] [--digests FILE] [--minutes 8] [--wait-minutes 120] [--cache-gib 16]
-//                [--trunk form1|noskip|seqnorm|unroll2|unroll8]
+//                [--trunk form1|noskip|seqnorm|unroll2|unroll8] [--check-slots]
+//
+// --check-slots: the slot coverage the placement arms claim. A host arm must run before any mixed arm; it counts how
+// often each (block, expert) pair is picked. The mixed arms' placement then puts the most picked pairs into the first
+// and the last slot of each card's pool (slot 0 and slots-1, homes swapped with their former occupants), and every
+// arm counts the ranks computed from those slots. A mixed arm must compute ranks from the first and the last slot of
+// each card with slots; a promote arm must show promotions, evictions (a slot reused), uploads and ranks on the cards.
+// Lines: "T3 check-slots: card C slot S <- routed R expert E (N rows of the host pass)" for each forced slot, per arm
+// "  slots: card 0 first N last N, card 1 first N last N" and, for promote arms, "  promote: promotions N evictions N
+// uploads N card ranks N"; the final line ends in ", slots checked".
 //
 // --trunk V: every arm runs the trunk in another of its kernel forms (T1's trunk forms on whole tokens): form1 the
 // warp form (one lane per position mod 32; control schedule only: the fused schedule's trunk is form 0, so a fused
@@ -150,6 +159,34 @@ xp::Placement crafted(int routed, int full0, int full1, int half0, int half1, bo
     return pl;
 }
 
+// --check-slots: the most picked (block, expert) pairs of the host pass into slot 0 and the last slot of each card's
+// pool; each one's former home goes to the slot's former occupant (a swap: every slot keeps one owner).
+void force_edge_slots(xp::Placement& pl, int routed, const std::vector<uint32_t>& picks, int slots0, int slots1) {
+    std::vector<int> keys;
+    for (size_t i = 0; i < picks.size(); ++i)
+        if (picks[i]) keys.push_back(int(i));
+    std::stable_sort(keys.begin(), keys.end(), [&](int a, int b) { return picks[size_t(a)] > picks[size_t(b)]; });
+    std::vector<std::pair<xp::Place, int>> targets;
+    for (int c = 0; c < 2; ++c) {
+        const int n = c == 0 ? slots0 : slots1;
+        if (n <= 0) continue;
+        targets.emplace_back(c == 0 ? xp::Place::Card0 : xp::Place::Card1, 0);
+        if (n > 1) targets.emplace_back(c == 0 ? xp::Place::Card0 : xp::Place::Card1, n - 1);
+    }
+    if (keys.size() < targets.size()) usage("--check-slots: the host pass picked fewer pairs than there are edge slots");
+    size_t next = 0;
+    for (const auto& [place, slot] : targets) {
+        const int k = keys[next++];
+        const xp::Home want = xp::make_home(place, slot), had = pl.at(k / xp::kExperts, k % xp::kExperts);
+        for (int r = 0; r < routed; ++r)   // the slot's former occupant takes the key's former home
+            for (int e = 0; e < xp::kExperts; ++e)
+                if (pl.at(r, e) == want) pl.set(r, e, had);
+        pl.set(k / xp::kExperts, k % xp::kExperts, want);
+        std::printf("T3 check-slots: card %d slot %d <- routed %d expert %d (%u rows of the host pass)\n",
+                    place == xp::Place::Card0 ? 0 : 1, slot, k / xp::kExperts, k % xp::kExperts, picks[size_t(k)]);
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -159,6 +196,7 @@ int main(int argc, char** argv) {
     join::PoolOptions po;
     int promote0 = -1, promote1 = -1, out_rows1 = 0, spec_rows = 2;
     std::string digests, trunk_s;
+    bool check_slots = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string { if (i + 1 >= argc) usage("missing value after " + a); return argv[++i]; };
@@ -184,6 +222,7 @@ int main(int argc, char** argv) {
         else if (a == "--spec-rows") spec_rows = std::stoi(next());
         else if (a == "--digests") digests = next();
         else if (a == "--trunk") trunk_s = next();
+        else if (a == "--check-slots") check_slots = true;
         else if (a == "--save-profile") save_prof = next();
         else if (a == "--minutes") minutes = std::stod(next());
         else if (a == "--wait-minutes") wait_minutes = std::stod(next());
@@ -217,6 +256,13 @@ int main(int argc, char** argv) {
         }
     }
     if (arms.empty()) usage("--arms names no arm");
+    if (check_slots) {   // the mixed arms take their first and last slots' experts from a host pass before them
+        bool host_seen = false;
+        for (const Arm& a : arms) {
+            if (a.kind == "host") host_seen = true;
+            if (a.kind == "mixed" && !host_seen) usage("--check-slots needs a host arm before the mixed arms");
+        }
+    }
     TrunkConfig trunk;   // the default trunk, or one of T1's trunk forms (--trunk)
     if (!trunk_s.empty()) {
         if (trunk_s == "form1") trunk.form = 1;
@@ -313,8 +359,12 @@ int main(int argc, char** argv) {
         std::vector<float> logits(Dims::vocab);
         std::vector<uint8_t> buf, wbuf(xp::kExpertBytes);
         int failures = 0;
+        // --check-slots: picks per (block, expert) of the first host pass
+        std::vector<uint32_t> host_picks(size_t(routed) * xp::kExperts, 0);
+        bool host_counted = false;
         for (size_t ai = 0; ai < arms.size(); ++ai) {
             const Arm& arm = arms[ai];
+            const bool count_picks = check_slots && arm.kind == "host" && !host_counted;
             // the pass's start state
             s.set_schedule(join::kControl);
             if (from > 0) s.load(state, tokens.data(), from);
@@ -333,7 +383,11 @@ int main(int argc, char** argv) {
                         }
                     s.set_placement(pl);
                 }
-                else s.set_placement(crafted(routed, po.slots0, po.slots1, po.half0, po.half1, arm.kind == "half", uint32_t(seed)));
+                else {
+                    xp::Placement pl = crafted(routed, po.slots0, po.slots1, po.half0, po.half1, arm.kind == "half", uint32_t(seed));
+                    if (check_slots && arm.kind == "mixed") force_edge_slots(pl, routed, host_picks, po.slots0, po.slots1);
+                    s.set_placement(pl);
+                }
                 if (arm.kind == "profile" || arm.kind == "promote") s.set_promotion(p0, p1);
             } else if (arm.kind != "host") {
                 usage("arm " + arm.name + " needs card slots (--slots0, --slots1, --lend or --profile)");
@@ -343,6 +397,7 @@ int main(int argc, char** argv) {
             const join::Pools::Stats before = tbefore.pools;
             uint64_t ranks[4] = {0, 0, 0, 0};   // host, card 0, card 1, half (down on the host from a card's codes)
             uint64_t lent_ranks = 0;            // card 0 ranks from a slot lent by the history
+            uint64_t edge_hits[2][2] = {{0, 0}, {0, 0}};   // card 0/1 ranks from the pool's first / last slot
             uint64_t not_captured = 0;          // attn_out digests one side did not capture (fused: none)
             uint64_t spec_checked[3] = {0, 0, 0}, spec_bad = 0;   // ranks against expert_ref, by source
             int first_bad = -1;
@@ -387,6 +442,14 @@ int main(int argc, char** argv) {
                             ++ranks[half ? 3 : sk];
                             const xp::Home h = pl.at(v.routed, v.picks[k]);
                             if (sk == 1 && xp::home_place(h) == xp::Place::Card0 && xp::home_slot(h) >= po.slots0) ++lent_ranks;
+                            if (count_picks) ++host_picks[size_t(v.routed) * xp::kExperts + size_t(v.picks[k])];
+                            const int c = sk == 1 && xp::home_place(h) == xp::Place::Card0   ? 0
+                                        : sk == 2 && xp::home_place(h) == xp::Place::Card1 ? 1 : -1;
+                            const int n = c == 0 ? po.slots0 : c == 1 ? po.slots1 : 0;
+                            if (c >= 0 && n > 0) {
+                                if (xp::home_slot(h) == 0) ++edge_hits[c][0];
+                                if (xp::home_slot(h) == n - 1) ++edge_hits[c][1];
+                            }
                         }
                         if (p < from + spec_rows) {   // every rank against the scalar specification
                             std::vector<float> lat(xp::kIn), want(xp::kIn);
@@ -473,6 +536,27 @@ int main(int argc, char** argv) {
                 for (const auto& r : ref) o.write(reinterpret_cast<const char*>(r.data()), kSlots * 8);
                 if (!o) usage("cannot write " + digests);
             }
+            if (count_picks) host_counted = true;
+            if (check_slots) {
+                std::printf("  slots: card 0 first %" PRIu64 " last %" PRIu64 ", card 1 first %" PRIu64 " last %" PRIu64 "\n",
+                            edge_hits[0][0], edge_hits[0][1], edge_hits[1][0], edge_hits[1][1]);
+                const bool miss0 = po.slots0 && (!edge_hits[0][0] || !edge_hits[0][1]);
+                const bool miss1 = po.slots1 && (!edge_hits[1][0] || !edge_hits[1][1]);
+                if (arm.kind == "mixed" && (miss0 || miss1)) {
+                    std::printf("  arm %s computed no rank from a forced first or last slot (coverage failure)\n", arm.name.c_str());
+                    ++failures;
+                }
+                if (arm.kind == "promote") {
+                    const uint64_t pr = st.promotions - before.promotions, ev = st.evictions - before.evictions,
+                                   up = st.uploads - before.uploads;
+                    std::printf("  promote: promotions %" PRIu64 " evictions %" PRIu64 " uploads %" PRIu64 " card ranks %" PRIu64 "\n",
+                                pr, ev, up, ranks[1] + ranks[2]);
+                    if (!pr || !ev || !up || !(ranks[1] + ranks[2])) {
+                        std::printf("  arm %s reused no slot or promoted nothing (coverage failure)\n", arm.name.c_str());
+                        ++failures;
+                    }
+                }
+            }
             // an arm that names cards must have computed ranks there
             const bool fixed = arm.kind == "mixed" || arm.kind == "half";
             if ((fixed && po.slots0 && !ranks[1]) || (fixed && po.slots1 && !ranks[2]) || (arm.kind == "half" && !ranks[3]) ||
@@ -491,9 +575,9 @@ int main(int argc, char** argv) {
                         arms[0].name.c_str(), digests.c_str());
             return failures ? 1 : 3;
         }
-        std::printf("T3 %s: %zu arms, rows %d..%d, reference %s, output rows on card 1: %d%s%s\n", failures ? "FAIL" : "ALL EQUAL",
+        std::printf("T3 %s: %zu arms, rows %d..%d, reference %s, output rows on card 1: %d%s%s%s\n", failures ? "FAIL" : "ALL EQUAL",
                     arms.size(), from, to - 1, ref_file ? digests.c_str() : arms[0].name.c_str(), out_rows1,
-                    trunk_s.empty() ? "" : ", trunk ", trunk_s.c_str());
+                    trunk_s.empty() ? "" : ", trunk ", trunk_s.c_str(), check_slots ? ", slots checked" : "");
         return failures ? 1 : 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "nano-join-t3: %s\n", e.what());
