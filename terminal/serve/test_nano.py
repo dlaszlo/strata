@@ -121,6 +121,21 @@ class EngineArgs(Tmp):
         args = nano_kind.with_conversation_key(cfg["args"], cfg, exe, {})
         self.assertEqual(args[-2:], ["--conversation-key", changed[-1]])
 
+    def test_inherited_lock_descriptors(self):
+        cfg = self.cfg()
+        exe = cfg["exe"]
+        with open(os.devnull, "rb") as a, open(os.devnull, "rb") as b:
+            fds = (a.fileno(), b.fileno())
+            args = cfg["args"] + ["--model-lock-fd", str(fds[0]), "--lock-fd", str(fds[1])]
+            self.assertEqual(nano_kind.inherited_fds(args), fds)
+            # the numbers are plumbing: the conversation key does not change with them
+            self.assertEqual(nano_kind.conversation_key(self.cfg(args=args), exe, {}), nano_kind.conversation_key(cfg, exe, {}))
+            with self.assertRaises(ValueError):
+                nano_kind.inherited_fds(cfg["args"] + ["--model-lock-fd", str(fds[0])])
+        with self.assertRaises(OSError):
+            nano_kind.inherited_fds(cfg["args"] + ["--model-lock-fd", "1000000", "--lock-fd", "1000001"])
+        self.assertEqual(nano_kind.inherited_fds(cfg["args"]), ())
+
     def test_the_engine_must_echo_its_key(self):
         class Engine:
             closed = False

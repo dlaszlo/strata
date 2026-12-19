@@ -68,6 +68,10 @@ KEY_FLAG = "--conversation-key"
 #: Engine options proven not to change a bit of any result (T3/T4 identity checks of the plan, passed on the engine that has them).
 #: Only these stay out of the conversation key; every other option is in it.  Empty until such a check has passed.
 IDENTITY_NEUTRAL_ARGS: frozenset[str] = frozenset()
+#: The lock pair a launcher already holds (nano-model.lock, then gpu.lock), handed to the engine as inherited descriptors: the
+#: launcher takes the locks before the server reads the model file's tokenizer, and the engine checks that each descriptor holds
+#: its lock.  Process plumbing, not arithmetic: outside the conversation key (the numbers differ from launch to launch).
+LOCK_FD_ARGS = ("--model-lock-fd", "--lock-fd")
 #: Environment names outside STRATA_NANO_* that the key covers: the cards the engine sees and their order.  The engine's own switches
 #: are STRATA_NANO_* names (a Nano switch that changes the arithmetic must be one, or an option); all of them are in the key.
 IDENTITY_ENV = ("CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER")
@@ -105,6 +109,24 @@ def engine_args(cfg: dict) -> list[str]:
     if "nano_history" in cfg and type(cfg["nano_history"]) is not bool:
         raise ValueError("nano_history must be true or false")
     return args
+
+
+def inherited_fds(args: list[str]) -> tuple[int, ...]:
+    """The lock descriptors the engine is to inherit: both of LOCK_FD_ARGS or neither, each an open descriptor of this process."""
+    named = [a for a in LOCK_FD_ARGS if a in args]
+    if not named:
+        return ()
+    if len(named) != len(LOCK_FD_ARGS):
+        raise ValueError("--model-lock-fd and --lock-fd go together")
+    fds = []
+    for a in LOCK_FD_ARGS:
+        v = _flag_value(args, a)
+        if not v.isascii() or not v.isdecimal():
+            raise ValueError(f"{a} must be a descriptor number")
+        fd = int(v)
+        os.fstat(fd)                                     # open in this process, or OSError
+        fds.append(fd)
+    return tuple(fds)
 
 
 def model_path(cfg: dict) -> Path:
@@ -253,7 +275,7 @@ def identity(cfg: dict, exe, env: dict) -> dict:
         has_value = i + 1 < len(args) and not args[i + 1].startswith("--")
         value = args[i + 1] if has_value else None
         i += 2 if has_value else 1
-        if a in IDENTITY_NEUTRAL_ARGS or a == "--model":
+        if a in IDENTITY_NEUTRAL_ARGS or a in LOCK_FD_ARGS or a == "--model":
             continue
         opts.append([a, value])
     envs = {k: v for k, v in sorted((env or {}).items()) if k.startswith("STRATA_NANO_") or k in IDENTITY_ENV}

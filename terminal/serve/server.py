@@ -998,6 +998,9 @@ class StrataEngine:
                 raise
             if observed_launch.build:
                 argv[0] = observed_launch.build["executable"]["path"]
+        lock_fds = nano_kind.inherited_fds(list(args))   # Nano: the lock pair the launcher holds, handed on (serve/nano_kind.py LOCK_FD_ARGS)
+        if lock_fds:
+            pin["pass_fds"] = lock_fds
         spawned_at = time.monotonic()
         try:
             self.proc = popen("the Strata engine", argv, cwd=cwd, stdin=subprocess.PIPE,
