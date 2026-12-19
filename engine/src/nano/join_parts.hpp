@@ -32,6 +32,8 @@ struct Parts {
     const uint16_t* home = nullptr;            // the 512 homes of the session's placement (on the card)
     attn::Options aopt;
     int* pos = nullptr;                        // the session's position
+    bool* broken = nullptr;                    // the session's validity flag (join.cpp Session::Impl::broken): a prompt
+                                               // pass refuses a broken session and keeps it broken until it completes
     int capacity = 0, device = 0;
     bool blocksum = false;                     // the experts' arithmetic: block-sum (production) or plain (test mode)
     TrunkConfig trunk;

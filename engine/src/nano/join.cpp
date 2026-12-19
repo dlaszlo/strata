@@ -1280,6 +1280,7 @@ Parts Session::parts() {
     p.home = s.home;
     p.aopt = s.aopt;
     p.pos = &s.pos;
+    p.broken = &s.broken;
     p.capacity = s.opt.capacity;
     p.device = s.opt.device;
     p.blocksum = s.opt.expert_blocksum;
