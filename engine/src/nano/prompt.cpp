@@ -4,6 +4,7 @@
 #include "prompt.hpp"
 
 #include "attn.hpp"
+#include "prompt_dev.hpp"
 #include "experts.hpp"
 #include "join_dev.hpp"
 #include "join_parts.hpp"
@@ -65,6 +66,7 @@ struct Reader::Impl {
     ~Impl() {
         try { sync(); } catch (...) {}
         for (void* p : own) cudaFree(p);
+        for (void* p : town) cudaFree(p);
     }
 
     void sync() {
@@ -275,13 +277,311 @@ struct Reader::Impl {
         st.launches = 0;
         ++st.passes;
         st.rows += uint64_t(n);
-        // (medium and long come with the wide kernels; until then they take the short path's pass)
-        const int R = std::min(n, opt.short_max);
-        need_short(opt.short_max);   // sized once, for the largest short pass
-        for (int i = 0; i < n; i += R) {
-            const int k = std::min(R, n - i);
-            short_pass(tokens + i, k, i + k == n ? logits_out : nullptr, probe);
+        if (path == Path::Short) {
+            const int R = std::min(n, opt.short_max);
+            need_short(opt.short_max);   // sized once, for the largest short pass
+            for (int i = 0; i < n; i += R) {
+                const int k = std::min(R, n - i);
+                short_pass(tokens + i, k, i + k == n ? logits_out : nullptr, probe);
+            }
+            return;
         }
+        // medium: one span of all n rows; long: spans of opt.span rows. Tiles of the fitted size inside.
+        const int span = path == Path::Medium ? n : std::min(n, opt.span);
+        need_tiled(span, std::min(span, opt.tile ? opt.tile : tile_rows ? tile_rows : fit_tile(span)));
+        for (int i = 0; i < n; i += span) {
+            const int k = std::min(span, n - i);
+            span_pass(tokens + i, k, i + k == n ? logits_out : nullptr, probe);
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------------- medium and long
+    // Layer-major spans: the span's three streams stay on the card (updated in place: every write reads and writes the
+    // same row and output), and every block runs all of the span's tiles before the next block. A row's operations
+    // and their order are the token step's; the recurrent state takes the tiles in order, and an attention tile writes
+    // its history rows before its own rows read them.
+    static constexpr uint64_t kTileRowBytes = 12288ull * 2 + 3072ull * 2 + 18528ull * 4 + 4096ull * 4 + 3072ull * 4 +
+                                              768ull * 4 * 2 + 3072ull * 4 + 4096ull * 4 * 2 + 512ull * 4 + 8 * 4 +
+                                              128ull * 4 * 2 + 512ull * 4 * 2 + 10ull * 4 * 2 + 4 * 2 +
+                                              uint64_t(xp::kInCodeBytes) + 10ull * 768 * 4;
+    int span_rows = 0, tile_rows = 0;
+    std::unique_ptr<TrunkCard> tc;   // the recurrent kernel, the stream write and the output step (its scratch: 8 rows)
+    float *sp = nullptr;             // span streams, span x 9216
+    uint16_t *t_xb = nullptr, *t_iqb = nullptr, *t_actb = nullptr, *t_emb = nullptr;
+    float *t_proj = nullptr, *t_y = nullptr, *t_x = nullptr, *t_lat = nullptr, *t_msum = nullptr, *t_d = nullptr,
+          *t_q = nullptr, *t_att = nullptr, *t_iq = nullptr, *t_hwr = nullptr, *t_hw = nullptr, *t_ikr = nullptr,
+          *t_ikn = nullptr, *t_probs = nullptr, *t_sel = nullptr, *t_rw = nullptr, *t_rhost = nullptr, *t_logits = nullptr;
+    int32_t *t_picks = nullptr, *t_tie = nullptr;
+    unsigned* t_done = nullptr;
+    uint8_t* t_codes = nullptr;
+    unsigned long long* t_redo = nullptr;
+    attn::DevScratch tscratch;
+
+    int fit_tile(int span) const {
+        size_t fr = 0, tot = 0;
+        check(cudaMemGetInfo(&fr, &tot), "cudaMemGetInfo");
+        const uint64_t streams = uint64_t(span) * kS * 4;
+        const uint64_t sel = attn::scratch_bytes(opt.attn_rows, P.capacity);
+        const uint64_t margin = 768ull << 20;
+        if (fr < streams + sel + margin + kTileRowBytes * 64) throw std::runtime_error("prompt: card 0 has no room for the span");
+        uint64_t t = (fr - streams - sel - margin) / kTileRowBytes;
+        int T = 64;
+        while (T * 2 <= 4096 && uint64_t(T) * 2 <= t) T *= 2;
+        return T;
+    }
+
+    std::vector<void*> town;   // the span and tile buffers (given back when a larger span or tile needs them)
+    template <typename T>
+    T* tbuf(uint64_t count) {
+        void* p = P.card->alloc(count * sizeof(T));
+        town.push_back(p);
+        return static_cast<T*>(p);
+    }
+    void free_tiled() {
+        if (town.empty()) return;
+        sync();
+        for (void* p : town) P.card->free(p);
+        town.clear();
+        span_rows = tile_rows = 0;
+    }
+
+    void need_tiled(int S, int T) {
+        if (S <= span_rows && T <= tile_rows) return;
+        S = std::max(S, span_rows);
+        T = std::max(T, tile_rows);
+        free_tiled();
+        check(cudaSetDevice(P.device), "cudaSetDevice");
+        if (!tc) tc = std::make_unique<TrunkCard>(P.device, P.trunk, 8);
+        const uint64_t R = uint64_t(T);
+        sp = tbuf<float>(uint64_t(S) * kS);
+        t_xb = tbuf<uint16_t>(R * 12288);
+        t_iqb = tbuf<uint16_t>(R * kW);
+        t_actb = tbuf<uint16_t>(R * Dims::dense_hidden);
+        t_emb = tbuf<uint16_t>(R * kW);
+        t_proj = tbuf<float>(R * 18528);
+        t_y = tbuf<float>(R * 4096);
+        t_x = tbuf<float>(R * kW);
+        t_lat = tbuf<float>(R * xp::kIn);
+        t_msum = tbuf<float>(R * xp::kIn);
+        t_d = tbuf<float>(R * kW);
+        t_q = tbuf<float>(R * 4096);
+        t_att = tbuf<float>(R * 4096);
+        t_iq = tbuf<float>(R * 512);
+        t_hwr = tbuf<float>(R * 4);
+        t_hw = tbuf<float>(R * 4);
+        t_ikr = tbuf<float>(R * 128);
+        t_ikn = tbuf<float>(R * 128);
+        t_probs = tbuf<float>(R * xp::kExperts);
+        t_sel = tbuf<float>(R * xp::kExperts);
+        t_rw = tbuf<float>(R * xp::kUsed);
+        t_rhost = tbuf<float>(R * xp::kUsed * xp::kIn);
+        t_logits = tbuf<float>(Dims::vocab);
+        t_picks = tbuf<int32_t>(R * xp::kUsed);
+        t_tie = tbuf<int32_t>(R);
+        t_done = tbuf<unsigned>(R);
+        t_codes = tbuf<uint8_t>(R * xp::kInCodeBytes);
+        t_redo = tbuf<unsigned long long>(1);
+        check(cudaMemset(t_done, 0, size_t(R) * sizeof(unsigned)), "cudaMemset");
+        check(cudaMemset(t_redo, 0, 8), "cudaMemset");
+        const size_t sb = attn::scratch_bytes(opt.attn_rows, P.capacity);
+        void* ab = P.card->alloc(sb + 256);
+        town.push_back(ab);
+        tscratch = attn::scratch_layout(reinterpret_cast<void*>((reinterpret_cast<uintptr_t>(ab) + 255) & ~uintptr_t(255)),
+                                        opt.attn_rows, P.capacity);
+        attn::scratch_clear(tscratch, nullptr);
+        picks_h.resize(std::max(picks_h.size(), size_t(R) * xp::kUsed));
+        tie_h.resize(std::max(tie_h.size(), size_t(R)));
+        weights_h.resize(std::max(weights_h.size(), size_t(R) * xp::kUsed));
+        probs_h.resize(std::max(probs_h.size(), size_t(R) * xp::kExperts));
+        sel_h.resize(std::max(sel_h.size(), size_t(R) * xp::kExperts));
+        out_h.resize(std::max(out_h.size(), size_t(R) * xp::kUsed * xp::kIn));
+        codes_h.resize(std::max(codes_h.size(), size_t(R) * xp::kInBlocks));
+        emb_h.resize(std::max(emb_h.size(), size_t(R) * kW));
+        span_rows = S;
+        tile_rows = T;
+    }
+
+    // the router's results of a tile on the host (route_host on the tile buffers)
+    void route_tile(int T) {
+        get(tie_h.data(), t_tie, size_t(T) * 4);
+        get(picks_h.data(), t_picks, size_t(T) * xp::kUsed * 4);
+        get(weights_h.data(), t_rw, size_t(T) * xp::kUsed * 4);
+        uint64_t flagged = 0;
+        for (int r = 0; r < T; ++r) flagged += tie_h[size_t(r)] != 0;
+        if (flagged) {
+            get(probs_h.data(), t_probs, size_t(T) * xp::kExperts * 4);
+            get(sel_h.data(), t_sel, size_t(T) * xp::kExperts * 4);
+            router::replay_ties(T, probs_h.data(), sel_h.data(), picks_h.data(), weights_h.data(), tie_h.data());
+            put(t_picks, picks_h.data(), size_t(T) * xp::kUsed * 4);
+            put(t_rw, weights_h.data(), size_t(T) * xp::kUsed * 4);
+            P.count_ties(flagged);
+        }
+    }
+
+    // One block for the T rows of a tile at span row t0 (position p).
+    void tile_block(const Block& blk, int t0, int T, const Probe& probe, uint64_t& launches) {
+        namespace pd = prompt::dev;
+        const int b = blk.index, p = *P.pos + t0;
+        const DevBlock& db = P.blocks[size_t(b)];
+        const int r = P.routed_of[size_t(b)];
+        float* S = sp + size_t(t0) * kS;
+        RowsView v;
+        v.block = b;
+        v.routed = r;
+        v.pos0 = p;
+        v.rows = T;
+        if (r >= 0) {   // the early route reads the block's input streams
+            pd::pro_stream(S, T, db.moe_read, db.pre_exp_norm, 1e-5f, t_xb, t_x, t_redo);
+            const pd::Seg s{db.latent_down, t_lat, xp::kIn, xp::kIn};
+            pd::wide(t_xb, kW, T, kW, &s, 1, nullptr, xp::kIn, pd::Epi::Store, pd::EpiTargets{});
+            join::dev::router(P.router_w[size_t(r)], P.router_b[size_t(r)], t_x, T, nullptr, t_probs, t_sel, t_done,
+                              t_picks, t_rw, t_tie, nullptr);
+            join::dev::code_q8(t_lat, xp::kIn, T, t_codes, nullptr);
+            launches += 4;
+            sync();
+            route_tile(T);
+            get(codes_h.data(), t_codes, size_t(T) * xp::kInCodeBytes);
+        }
+        if (blk.mixer == Mixer::Recurrent) {
+            RecState& rs = P.rec[size_t(P.rec_of[size_t(b)])];
+            pd::pro_stream(S, T, db.attn_read, db.attn_norm, 1e-5f, t_xb, nullptr, t_redo);
+            const uint16_t* w[6] = {db.q, db.k, db.v, db.gate, db.beta, db.alpha};
+            const int rows[6] = {3072, 9216, 4608, 1536, 72, 24}, offs[6] = {0, 3072, 12288, 16896, 18432, 18504};
+            pd::Seg segs[6];
+            for (int k = 0; k < 6; ++k) segs[k] = pd::Seg{w[k], t_proj + offs[k], 18528, rows[k]};
+            pd::wide(t_xb, kW, T, kW, segs, 6, nullptr, 18528, pd::Epi::Store, pd::EpiTargets{});
+            tc->recurrent(db, rs, t_proj, t_y, T, nullptr);
+            pd::pro_vec(t_y, db.out_in, T, db.out_in, t_xb);
+            const pd::Seg so{db.out, nullptr, 0, kW};
+            pd::EpiTargets et;
+            et.s_in = S;
+            et.mix = db.attn_mix;
+            et.write_w = db.attn_write;
+            et.s_out = S;
+            pd::wide(t_xb, db.out_in, T, db.out_in, &so, 1, nullptr, kW, pd::Epi::Write, et);
+            launches += 5;
+            v.conv = rs.conv;
+            v.state = rs.state;
+        } else {
+            const int a = P.att_of[size_t(b)];
+            const attn::DevWeights& aw = P.aw[size_t(a)];
+            const attn::DevHistory& h = P.hist[size_t(a)];
+            float* x_att = r >= 0 ? t_d : t_x;   // keep the routed input for the probe
+            pd::pro_stream(S, T, db.attn_read, db.attn_norm, 1e-5f, t_xb, x_att, t_redo);
+            pd::AttnInArgs ai{};
+            ai.wq = aw.wq; ai.wk = aw.wk; ai.wv = aw.wv; ai.wik = aw.wik; ai.wiqb = aw.wiqb; ai.wproj = aw.wproj;
+            ai.iqn_w = aw.iqn_w; ai.iqn_b = aw.iqn_b; ai.ikn_w = aw.ikn_w; ai.ikn_b = aw.ikn_b;
+            ai.proj_scale = aw.proj_scale; ai.iq_eps = aw.iq_eps; ai.ik_eps = aw.ik_eps;
+            ai.hk = h.k; ai.hv = h.v; ai.hik = h.ik;
+            ai.q = t_q; ai.iq = t_iq; ai.hw_raw = t_hwr; ai.hw = t_hw; ai.ikraw = t_ikr; ai.ikn = t_ikn;
+            pd::attn_in(ai, x_att, T, p, t_xb, t_iqb);
+            launches += 5;
+            for (int r0 = 0; r0 < T; r0 += opt.attn_rows) {
+                const int n = std::min(opt.attn_rows, T - r0);
+                attn::DevScratch s = tscratch;
+                s.q = t_q + size_t(r0) * 4096;
+                s.iq = t_iq + size_t(r0) * 512;
+                s.hw_raw = t_hwr + size_t(r0) * 4;
+                s.hw = t_hw + size_t(r0) * 4;
+                s.ikraw = t_ikr + size_t(r0) * 128;
+                s.ikn = t_ikn + size_t(r0) * 128;
+                s.att = t_att + size_t(r0) * 4096;
+                const char* err = nullptr;
+                if (!attn::mix_rows(h, s, p + r0, n, P.aopt, nullptr, &err))
+                    throw std::runtime_error(std::string("prompt: ") + (err ? err : "attention launch failed"));
+                launches += 3;
+            }
+            pd::attn_out(aw.wo, t_att, T, t_xb, t_y);
+            tc->stream_write(db, t_y, S, S, T, nullptr);
+            launches += 3;
+            v.x_att = x_att;
+            v.att = t_att;
+            v.hist_k = h.k;
+            v.hist_v = h.v;
+            v.hist_ik = h.ik;
+            v.hist_capacity = h.capacity;
+        }
+        if (blk.ffn != Ffn::None) {
+            pd::pro_stream(S, T, db.ffn_read, db.ffn_norm, 1e-5f, t_xb, nullptr, t_redo);
+            const pd::Seg su{db.up, nullptr, 0, db.hidden};
+            pd::EpiTargets eu;
+            eu.actb = t_actb;
+            eu.as = db.hidden;
+            pd::wide(t_xb, kW, T, kW, &su, 1, nullptr, db.hidden, pd::Epi::Relu2, eu);
+            launches += 2;
+            if (blk.ffn == Ffn::Dense) {
+                pd::EpiTargets ed;
+                ed.s_in = S;
+                ed.mix = db.ffn_mix;
+                ed.write_w = db.ffn_write;
+                ed.s_out = S;
+                pd::wide(t_actb, db.hidden, T, db.hidden, nullptr, 0, db.down_t, kW, pd::Epi::Write, ed);
+                ++launches;
+            } else {
+                float* dd = t_proj;   // the shared part (the recurrent projections are done with t_proj)
+                const pd::Seg sd{nullptr, dd, kW, kW};
+                pd::wide(t_actb, db.hidden, T, db.hidden, &sd, 1, db.down_t, kW, pd::Epi::Store, pd::EpiTargets{});
+                P.host_experts(r, picks_h.data(), T, codes_h.data(), out_h.data());
+                st.host_expert_pairs += uint64_t(T) * xp::kUsed;
+                put(t_rhost, out_h.data(), size_t(T) * xp::kUsed * xp::kIn * 4);
+                join::dev::combine(P.home, t_picks, t_rw, T, nullptr, nullptr, t_rhost, t_msum, nullptr);
+                pd::pro_norm(t_msum, xp::kIn, T, xp::kIn, db.routed_norm, 1e-5f, t_xb, t_redo);
+                const pd::Seg sl{db.latent_up, nullptr, 0, kW};
+                pd::EpiTargets el;
+                el.add = dd;
+                el.adds = kW;
+                el.s_in = S;
+                el.mix = db.ffn_mix;
+                el.write_w = db.ffn_write;
+                el.s_out = S;
+                pd::wide(t_xb, xp::kIn, T, xp::kIn, &sl, 1, nullptr, kW, pd::Epi::Write, el);
+                launches += 4;
+                v.x_moe = t_x;
+                v.latent = t_lat;
+                v.moe_sum = t_msum;
+                v.picks = picks_h.data();
+                v.weights = weights_h.data();
+                v.expert_out = out_h.data();
+            }
+        }
+        v.streams = S;
+        if (probe) {
+            sync();
+            probe(v);
+        }
+    }
+
+    void span_pass(const int* tokens, int n, float* logits_out, const Probe& probe) {
+        const int T = std::min(tile_rows, n);
+        uint64_t launches = 0;
+        tc->reset_launches();
+        for (int t0 = 0; t0 < n; t0 += T) {
+            const int k = std::min(T, n - t0);
+            const Tensor& e = P.m->embedding();
+            for (int i = 0; i < k; ++i)
+                if (!P.m->file().pread_at(e.offset + uint64_t(tokens[t0 + i]) * kW * 2, emb_h.data() + size_t(i) * kW,
+                                          size_t(kW) * 2))
+                    throw std::runtime_error("prompt: short read of an embedding row");
+            put(t_emb, emb_h.data(), size_t(k) * kW * 2);
+            prompt::dev::embed_rows(t_emb, k, sp + size_t(t0) * kS);
+            ++launches;
+        }
+        for (const Block& blk : P.m->blocks())
+            for (int t0 = 0; t0 < n; t0 += T) {
+                tile_block(blk, t0, std::min(T, n - t0), probe, launches);
+                ++st.tiles;
+            }
+        if (logits_out) {
+            tc->output_from_streams(P.head_read, P.out_norm, sp + size_t(n - 1) * kS, P.w_out, Dims::vocab, t_logits,
+                                    Dims::vocab, 1, nullptr);
+            sync();
+            get(logits_out, t_logits, size_t(Dims::vocab) * 4);
+        } else {
+            sync();
+        }
+        ++st.spans;
+        st.launches += tc->launches() + launches;
+        *P.pos += n;
     }
 
     Path path_for(int n) const {
