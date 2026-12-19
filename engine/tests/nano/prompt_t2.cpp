@@ -20,12 +20,16 @@
 // over the same rows; a call starts only while such a pair still fits the bound, and the last verified boundary is
 // saved to --state. A block-sum medium or long run must have computed every expert on card 0.
 //
-// T11 (--t11 N, with --t4 --blocksum and a medium or long path): the prompt call that reaches the N-th fault point
-// (the N-th expert read of a tile's staging) must fail with exactly the injected reason; the broken session must then
+// Inside a call, after every short pass or span, the whole state must equal the token step's at that position.
+// --handoff: after every call, the next token on the fused schedule and on the control (both from the prompt path's
+// state) must give the same logits and states.
+//
+// T11 (--t11 N [--t11-at stage|pass|tile|route], with --t4; stage needs --blocksum and a medium or long path): the
+// prompt call that reaches the N-th fault point of that kind must fail with exactly the injected reason; the broken session must then
 // refuse a prompt call, a step, a checkpoint and a snapshot; after restore() the same call must equal the token step.
 //
 //   nano-prompt-t2 --model GGUF --rows DIR (--from A | --resume) --to B --state FILE [--path P] [--batch N]
-//                  [--tile N] [--span N] [--attn-rows N] [--t4] [--blocksum] [--t11 N] [--minutes 8] [--wait-minutes 120]
+//                  [--tile N] [--span N] [--attn-rows N] [--t4] [--blocksum] [--t11 N] [--t11-at P] [--handoff] [--minutes 8] [--wait-minutes 120]
 //                  [--device 0] [--cache-gib 16] [--capacity 4096] [--keep-going]
 //
 // Locks and segments as nano-join-t2: the pair (nano-model.lock, then gpu.lock) without blocking, retried; at most
@@ -212,6 +216,8 @@ uint64_t state_hash(join::Session& s) {
 int main(int argc, char** argv) {
     std::string model_path, dir, state;
     int from = -1, to = -1, device = 0, capacity = 4096, batch = 64, t11 = 0;
+    std::string t11_at = "stage";
+    bool handoff = false;
     double minutes = 8.0, cache_gib = 16.0, wait_minutes = 120.0;
     bool keep_going = false, resume = false, t4 = false, blocksum = false;
     prompt::Options popt;
@@ -231,6 +237,8 @@ int main(int argc, char** argv) {
         else if (a == "--batch") batch = std::stoi(next());
         else if (a == "--path") popt.path = parse_path(next());
         else if (a == "--t11") t11 = std::stoi(next());
+        else if (a == "--t11-at") t11_at = next();
+        else if (a == "--handoff") handoff = true;
         else if (a == "--tile") popt.tile = std::stoi(next());
         else if (a == "--span") popt.span = std::stoi(next());
         else if (a == "--attn-rows") popt.attn_rows = std::stoi(next());
@@ -253,7 +261,11 @@ int main(int argc, char** argv) {
     if (!std::isfinite(cache_gib) || cache_gib < 1.0 || cache_gib > 64.0) usage("--cache-gib must be in 1..64");
     if (batch < 1) usage("--batch must be positive");
     if (blocksum && !t4) usage("--blocksum is a T4 setting (the oracle's experts are plain)");
-    if (t11 < 0 || (t11 && !(t4 && blocksum))) usage("--t11 N needs --t4 --blocksum (the staging of card experts)");
+    if (t11 < 0 || (t11 && !t4)) usage("--t11 N needs --t4");
+    if (t11_at != "stage" && t11_at != "pass" && t11_at != "tile" && t11_at != "route")
+        usage("--t11-at must be stage, pass, tile or route");
+    if (t11 && t11_at == "stage" && !blocksum) usage("--t11-at stage needs --blocksum (the staging of card experts)");
+    if (handoff && !t4) usage("--handoff is a T4 setting");
     if (state.empty()) usage("needs --state");
     try {
         const std::vector<int> tokens = read_tokens(dir + "/tokens.txt");
@@ -319,9 +331,27 @@ int main(int argc, char** argv) {
         bool armed = false, fault_reached = false;
         int fault_n = 0;
         if (t11) popt.fault = [&](const char* where) {
-            if (armed && ++fault_n == t11) {
+            if (armed && where == t11_at && ++fault_n == t11) {
                 fault_reached = true;
                 throw std::runtime_error(std::string("T11 injected fault at ") + where);
+            }
+        };
+        // T4 boundaries inside a call (after each short pass or span): the token step's state hash there
+        std::map<int, uint64_t> want_b;
+        int call_end = 0;
+        uint64_t boundary_checks = 0, boundary_differ = 0;
+        if (t4) popt.boundary = [&](int pos) {
+            if (pos >= call_end) return;   // the call's end is compared after the call
+            const auto it = want_b.find(pos);
+            if (it == want_b.end()) {
+                std::fprintf(stderr, "T4: boundary at %d not expected\n", pos);
+                ++boundary_differ;
+                return;
+            }
+            ++boundary_checks;
+            if (state_hash(s) != it->second) {
+                std::fprintf(stderr, "T4 DIFFERENCE at the inner boundary %d (state)\n", pos);
+                ++boundary_differ;
             }
         };
         prompt::Reader reader(s, popt);
@@ -342,7 +372,7 @@ int main(int argc, char** argv) {
                 sum.card_expert_pairs += b.card_expert_pairs - a.card_expert_pairs;
                 sum.host_expert_pairs += b.host_expert_pairs - a.host_expert_pairs;
             };
-            const std::string kReason = "T11 injected fault at stage";
+            const std::string kReason = "T11 injected fault at " + t11_at;
             // restore() brings back the recurrent states and the position only: the token step's history rows
             // [q, end) would stay, so a path that failed to write them would pass. They are poisoned (all bits set)
             // in all three planes of every attention block after every restore; rows [0, q) stay.
@@ -361,7 +391,7 @@ int main(int argc, char** argv) {
                 }
             };
             bool injected = false;
-            uint64_t differ = 0;
+            uint64_t differ = 0, handoffs = 0;
             int q = from;
             size_t done_calls = 0;
             double last_pair = 0.0;
@@ -372,7 +402,17 @@ int main(int argc, char** argv) {
                 const int n = ends[c] - q;
                 const std::vector<uint8_t> snap = s.snapshot();
                 const uint64_t prefix = state_hash(s);   // the states and history rows [0, q)
-                for (int i = q; i < ends[c]; ++i) s.step(tokens[size_t(i)], i + 1 == ends[c] ? logits.data() : nullptr);
+                // the inner boundaries the path will report: every short_max rows (short) or span rows (long)
+                const prompt::Path path = popt.path == prompt::Path::Auto ? reader.path_for(n) : popt.path;
+                const int stride = path == prompt::Path::Short ? popt.short_max
+                                 : path == prompt::Path::Long  ? popt.span : n;
+                want_b.clear();
+                for (int i = q; i < ends[c]; ++i) {
+                    s.step(tokens[size_t(i)], i + 1 == ends[c] ? logits.data() : nullptr);
+                    if (i + 1 < ends[c] && (i + 1 - q) % stride == 0) want_b[i + 1] = state_hash(s);
+                }
+                call_end = ends[c];
+                uint64_t b0 = boundary_checks, bd0 = boundary_differ;
                 const uint64_t want_l = rows::hash_bytes(logits.data(), logits.size() * 4, 1), want_s = state_hash(s);
                 s.restore(snap, q);
                 poison(q, ends[c]);
@@ -418,6 +458,8 @@ int main(int argc, char** argv) {
                             return 1;
                         }
                         poison(q, ends[c]);
+                        b0 = boundary_checks;   // the boundaries of the failed call do not count
+                        bd0 = boundary_differ;
                     }
                     if (!thrown) goto compare;
                 }
@@ -433,11 +475,39 @@ int main(int argc, char** argv) {
                 }
                 {
                     const uint64_t hl = rows::hash_bytes(logits.data(), logits.size() * 4, 1), hs = state_hash(s);
-                    if (hl != want_l || hs != want_s) {
+                    if (boundary_checks - b0 != want_b.size()) {
+                        std::fprintf(stderr, "T4: %zu inner boundaries expected in rows %d..%d, %" PRIu64 " reported\n",
+                                     want_b.size(), q, ends[c] - 1, boundary_checks - b0);
+                        ++boundary_differ;
+                    }
+                    if (hl != want_l || hs != want_s || boundary_differ != bd0) {
                         ++differ;
                         std::fprintf(stderr, "T4 DIFFERENCE at call ending %d (rows %d..%d, path %d): logits %s, state %s\n",
                                      ends[c] - 1, q, ends[c] - 1, int(reader.last_path()), hl == want_l ? "equal" : "DIFFER",
                                      hs == want_s ? "equal" : "DIFFER");
+                        if (!keep_going) break;
+                    }
+                }
+                if (handoff && ends[c] < int(tokens.size())) {
+                    // the next token after the prompt path, on the fused schedule and on the control: same logits and
+                    // states (then back to the call's end, the step's history row poisoned again)
+                    const int e = ends[c];
+                    const std::vector<uint8_t> snap2 = s.snapshot();
+                    s.set_schedule(join::kFused);
+                    s.step(tokens[size_t(e)], logits.data());
+                    const uint64_t fl = rows::hash_bytes(logits.data(), logits.size() * 4, 1), fs = state_hash(s);
+                    s.restore(snap2, e);
+                    poison(e, e + 1);
+                    s.set_schedule(join::kControl);
+                    s.step(tokens[size_t(e)], logits.data());
+                    const uint64_t cl = rows::hash_bytes(logits.data(), logits.size() * 4, 1), cs = state_hash(s);
+                    s.restore(snap2, e);
+                    poison(e, e + 1);
+                    ++handoffs;
+                    if (fl != cl || fs != cs) {
+                        ++differ;
+                        std::fprintf(stderr, "T4 HANDOFF DIFFERENCE after the call ending %d: logits %s, state %s\n", e - 1,
+                                     fl == cl ? "equal" : "DIFFER", fs == cs ? "equal" : "DIFFER");
                         if (!keep_going) break;
                     }
                 }
@@ -454,6 +524,7 @@ int main(int argc, char** argv) {
                         rs.tile, rs.span, rs.attn_rows, rs.arena_slots, sum.passes, sum.spans, sum.tiles,
                         sum.staged_experts, double(sum.staged_bytes) / double(1ull << 30), sum.card_expert_pairs,
                         sum.host_expert_pairs);
+            std::printf("  inner boundaries checked %" PRIu64 ", fused hand-offs %" PRIu64 "\n", boundary_checks, handoffs);
             if (differ) { std::printf("  FAIL: %" PRIu64 " calls differ\n", differ); return 1; }
             if (t11 && !injected) {
                 std::printf("  FAIL: T11 fault point %d never reached\n", t11);
