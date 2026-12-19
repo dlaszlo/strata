@@ -140,7 +140,7 @@ int main(int argc, char** argv) {
         opt.device = device;
         opt.capacity = capacity;
         opt.expert_cache_bytes = cache_bytes;
-        opt.expert_blocksum = blocksum;
+        opt.arith = blocksum ? join::kBlockSum : join::kPlain;
         join::Session s(m, fetch, opt);
         fetch = {};
         prompt::Reader reader(s, popt);

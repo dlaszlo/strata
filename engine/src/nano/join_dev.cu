@@ -57,6 +57,53 @@ void combine(const uint16_t* home, const int32_t* picks, const float* weights, i
     check(cudaGetLastError(), "combine launch");
 }
 
+namespace {
+__host__ __device__ inline xp::cuda::Bank bank_of(const ExpertBank& b) {
+    xp::cuda::Bank k{nullptr, nullptr, b.card};
+    k.full_ptr = b.full_ptr;
+    k.half_ptr = b.half_ptr;
+    return k;
+}
+__global__ void k_publish1(const float* __restrict__ out, Card1Packet* pkt, uint32_t gen) {
+    for (int i = threadIdx.x; i < 10 * 768; i += blockDim.x) ((volatile float*) pkt->out)[i] = out[i];
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        pkt->stamp = gen;
+        __threadfence_system();
+    }
+}
+}  // namespace
+
+void experts(const ExpertBank& bank, const uint16_t* home, const int32_t* picks, int rows, const uint8_t* latent,
+             uint8_t* hid, uint8_t* half_out, float* out, void* stream) {
+    if (!bank.full_ptr || !bank.half_ptr) throw std::invalid_argument("experts: the bank needs both slot tables");
+    xp::cuda::launch_experts(bank_of(bank), home, picks, rows, latent, hid, half_out, out, nullptr, st(stream));
+    check(cudaGetLastError(), "experts launch");
+}
+
+void publish1(const float* out, Card1Packet* pkt, uint32_t gen, void* stream) {
+    k_publish1<<<1, 256, 0, st(stream)>>>(out, pkt, gen);
+    check(cudaGetLastError(), "card 1 publish launch");
+}
+
+namespace {
+__global__ void k_publish_x(const float* __restrict__ x, XPacket* pkt, const Desc* desc) {
+    for (int i = threadIdx.x; i < 3072; i += blockDim.x) ((volatile float*) pkt->x)[i] = x[i];
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        pkt->stamp = desc->gen;
+        __threadfence_system();
+    }
+}
+}  // namespace
+
+void publish_x(const float* x, XPacket* pkt, const Desc* desc, void* stream) {
+    k_publish_x<<<1, 256, 0, st(stream)>>>(x, pkt, desc);
+    check(cudaGetLastError(), "output input publish launch");
+}
+
 // ------------------------------------------------------------------------------------------ the fused schedule
 namespace {
 
@@ -126,11 +173,16 @@ __device__ __forceinline__ void grid_barrier(const RouteArgs& a) {
 template <int U>
 __global__ void __launch_bounds__(256) k_route(RouteArgs a) {
     using namespace strata::nano::kern;
-    __shared__ __align__(16) uint16_t xsm[kW];
-    __shared__ float tmp[kW];
-    __shared__ float xf[kW];
+    // the trunk bodies' buffers, and the same bytes for the experts' bodies (each at most kSmem)
+    constexpr int kSmem = kW * 2 + kW * 4 + kW * 4;
+    static_assert(xp::cuda::kUpSmem <= kSmem && xp::cuda::kDownSmem <= kSmem, "expert tiles fit the route kernel's buffers");
+    __shared__ __align__(16) unsigned char smraw[kSmem];
+    uint16_t* xsm = reinterpret_cast<uint16_t*>(smraw);
+    float* tmp = reinterpret_cast<float*>(smraw + kW * 2);
+    float* xf = reinterpret_cast<float*>(smraw + kW * 6);
     __shared__ double red[33];
     __shared__ float wsh[kUsed];
+    __shared__ int srcsh[kUsed];
     __shared__ bool last;
     __shared__ int go;   // this CTA may do the next phase's work: every wait so far succeeded (status clear)
     const int cta = blockIdx.x, ncta = gridDim.x;
@@ -149,6 +201,27 @@ __global__ void __launch_bounds__(256) k_route(RouteArgs a) {
                 for (unsigned long long off = (unsigned long long) (cta * blockDim.x + threadIdx.x) * 128; off < a.preload_bytes[k];
                      off += (unsigned long long) ncta * blockDim.x * 128)
                     asm volatile("prefetch.global.L2 [%0];" ::"l"(static_cast<const char*>(a.preload[k]) + off));
+        // X (step 7): card 0's own experts of this block, over the whole grid, before the wait. The barriers are
+        // uniform (x_on is an argument); a CTA whose status shows a failure, or a flagged route (the host then
+        // computes every rank), does no work.
+        if (a.x_on) {
+            if (threadIdx.x == 0) go = !failed(a) && *(const volatile int32_t*) a.tie == 0;
+            __syncthreads();
+            const xp::cuda::Bank bank = bank_of(a.x_bank);
+            if (go)
+                for (int t = cta; t < kUsed * 128; t += ncta)
+                    xp::cuda::up_tile(bank, a.x_home, a.picks, a.codes, a.x_hid, a.x_half, nullptr, t / 128, t % 128, smraw);
+            grid_barrier(a);
+            if (go)
+                for (int t = cta; t < kUsed * 96; t += ncta)
+                    xp::cuda::down_tile(bank, a.x_home, a.picks, a.x_hid, a.x_out, t / 96, t % 96, smraw);
+            grid_barrier(a);
+            if (cta == 0 && threadIdx.x == 0) {   // card 0 reads none of its slots after this in the token's block
+                __threadfence_system();
+                a.x_done[a.r_this] = gen;
+                __threadfence_system();
+            }
+        }
         if (threadIdx.x == 0) {
             const unsigned long long t0 = now_ns();
             unsigned ns = 32;
@@ -163,6 +236,31 @@ __global__ void __launch_bounds__(256) k_route(RouteArgs a) {
             }
             __threadfence_system();
             if (good && *(const volatile int32_t*) &rp->error) { fail(a, 4); good = 0; }
+            // the sources of the ten ranks: a card 0 rank needs this kernel's own results (never on a flagged
+            // route), a card 1 rank its packet of this generation (a bounded wait)
+            bool need1 = false;
+            for (int k = 0; good && k < kUsed; ++k) {
+                const int sk = *(const volatile int32_t*) &rp->src[k];
+                srcsh[k] = sk;
+                if (sk < 0 || sk > 2 || (sk == 1 && (!a.x_on || *(const volatile int32_t*) a.tie)) || (sk == 2 && !a.c1)) {
+                    fail(a, 5);
+                    good = 0;
+                }
+                need1 |= sk == 2;
+            }
+            if (good && need1) {
+                const Card1Packet* c1 = a.c1 + a.r_this;
+                ns = 32;
+                for (;;) {
+                    if (c1->stamp == gen) break;
+                    if (failed(a)) { good = 0; break; }
+                    if (*(const volatile int32_t*) &a.in->abort) { fail(a, 2); good = 0; break; }
+                    if ((long long) (now_ns() - t0) > a.timeout_ns) { fail(a, 1); good = 0; break; }
+                    __nanosleep(ns);
+                    if (ns < 1024) ns *= 2;
+                }
+                __threadfence_system();
+            }
             go = good && !failed(a);
         }
         __syncthreads();
@@ -174,7 +272,10 @@ __global__ void __launch_bounds__(256) k_route(RouteArgs a) {
             for (int i = cta * blockDim.x + threadIdx.x; i < kLat; i += ncta * blockDim.x) {
                 float v[kUsed];
 #pragma unroll
-                for (int k = 0; k < kUsed; ++k) v[k] = __ldcv(&rp->out[k * kLat + i]);
+                for (int k = 0; k < kUsed; ++k)
+                    v[k] = srcsh[k] == 1   ? __ldcg(a.x_out + k * kLat + i)
+                         : srcsh[k] == 2 ? __ldcv(&a.c1[a.r_this].out[k * kLat + i])
+                                         : __ldcv(&rp->out[k * kLat + i]);
                 a.moe_sum[i] = xp::cuda::combine_vals(v, wsh);
             }
         }
