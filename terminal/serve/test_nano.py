@@ -226,6 +226,55 @@ class ProjectionCache(Tmp):
         with self.assertRaisesRegex(ValueError, "private"):
             nemochonk_kind.image_reader_config(self.cfg, args)
 
+    @unittest.skipUnless(sys.platform == "linux", "private launcher slots use Linux locks")
+    def test_native_managed_projections_follow_lease_lifetime(self):
+        from serve import nc_sessions, nemochonk_kind
+        self.cfg["nano_vision"]["session_cache"] = True
+        self.cfg = nemochonk_kind.image_reader_config(self.cfg, ["--park-dir", str(self.tmp)])
+        tag = "b" * 32
+        with nc_sessions.locked(self.tmp) as fd:
+            nc_sessions.write(fd, "1.lease", tag.encode())
+        self.restart()
+        self.addCleanup(self.reader._input_guard.close)
+        for i in range(2):
+            ids, path, pending = self.reader.build([10], ["image"], lambda _: b"a")
+            try:
+                self.assertEqual(ids, [-1, 13])
+                self.reader.remember_scoped(path, pending, tag)
+                self.assertFalse(self.reader._cache)
+                self.assertEqual(len(list(self.projections.glob("*.f32"))), 1)
+            finally:
+                Path(path).unlink()
+        self.assertEqual(self.calls, [b"a"])
+        self.reader.remember_scoped(None, {}, tag)
+        self.assertFalse(list(self.projections.iterdir()))
+        ids, path, pending = self.reader.build([10], ["image"], lambda _: b"b")
+        try:
+            with nc_sessions.locked(self.tmp) as fd:
+                nc_sessions.retire(fd, 1)
+                nc_sessions.write(fd, "1.lease", b"c" * 32)
+            self.reader.remember_scoped(path, pending, tag)
+            self.assertFalse(list(self.projections.iterdir()))
+        finally:
+            Path(path).unlink()
+
+    @unittest.skipUnless(sys.platform == "linux", "private launcher slots use Linux locks")
+    def test_resume_requires_this_run_and_an_existing_child(self):
+        import hashlib
+        from serve import nc_sessions
+        headers = {"X-Strata-Run": "a" * 64, "X-Session-Id": "child"}
+        with nc_sessions.locked(self.tmp) as fd:
+            nc_sessions.write(fd, ".run", b"a" * 64)
+            for i in [0, 1]:
+                nc_sessions.write(fd, f"{i}.lease", str(i).encode() * 32)
+                nc_sessions.write(fd, f"{i}.route", hashlib.sha256(b"child").hexdigest().encode())
+        self.assertEqual(nc_sessions.resumed_child(self.tmp, headers), "nc-" + "1" * 32)
+        for key in headers:
+            self.assertFalse(nc_sessions.resumed_child(self.tmp, {**headers, key: "b" * 64}))
+        with nc_sessions.locked(self.tmp) as fd:
+            nc_sessions.retire(fd, 1)
+        self.assertFalse(nc_sessions.resumed_child(self.tmp, headers))
+
     def test_only_success_is_cached_and_content_weights_and_settings_must_match(self):
         self.picture(b"a", success=False)
         self.picture(b"a")

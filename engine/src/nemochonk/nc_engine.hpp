@@ -381,7 +381,7 @@ public:
     const NcStats& stats() const { return stats_; }
     void reset_stats() { stats_.reset(); }
     bool peer_timed_out() const;
-    bool park_save(const std::string& path, int position, std::string& err);
+    bool park_save(const std::string& path, int position, std::string& err, uint64_t budget = UINT64_MAX);
     int park_load(const std::string& path, const int* ids, int count, std::string& err,
                   const NcImagePrefix* image = nullptr);
     int cur_pos() const { return cur_pos_; }

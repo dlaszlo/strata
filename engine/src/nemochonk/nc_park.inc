@@ -32,6 +32,8 @@ struct ParkFile {
     std::string name, temporary;
     bool writing = false, pending = false, device_error = false;
     ParkHash checksum;
+    uint64_t remaining = UINT64_MAX;
+    bool managed = false;
 
     ~ParkFile() {
         if (fd >= 0) ::close(fd);
@@ -88,10 +90,13 @@ struct ParkFile {
     }
 
     bool io(void* data, size_t n) {
+        if (n > remaining) return false;
+        remaining -= n;
         auto* p = static_cast<uint8_t*>(data);
         for (size_t off = 0; off < n;) {
             const ssize_t sent = writing ? ::write(fd, p + off, n - off) : ::read(fd, p + off, n - off);
             if (sent < 0 && errno == EINTR) continue;
+            if (sent < 0 && !writing) throw std::runtime_error("checkpoint read unavailable");
             if (sent <= 0) return false;
             off += (size_t)sent;
         }
@@ -147,7 +152,10 @@ struct ParkFile {
         uint64_t expected = checksum.value, stored = expected;
         if (!io(&stored, sizeof(stored)) || stored != expected) return false;
         uint8_t extra;
-        return writing || ::read(fd, &extra, 1) == 0;
+        if (writing) return true;
+        const auto trailing = ::read(fd, &extra, 1);
+        if (trailing < 0) throw std::runtime_error("checkpoint read unavailable");
+        return trailing == 0;
     }
 
     bool publish() {
@@ -155,6 +163,9 @@ struct ParkFile {
         // Only a complete, synced file ever has a name. The proc fd form
         // of linkat works without CAP_DAC_READ_SEARCH on older kernels.
         const auto src = std::filesystem::path("/") / "proc/self/fd" / std::to_string(fd);
+        // Managed slots are empty on publication. Link atomically without
+        // a named temporary, including when a process dies during shutdown.
+        if (managed) return !::linkat(AT_FDCWD, src.c_str(), dir, name.c_str(), AT_SYMLINK_FOLLOW) && !::fsync(dir);
         for (int attempt = 0; attempt < 16; ++attempt) {
             temporary = name + ".tmp." + std::to_string(::getpid()) + "." + std::to_string(attempt);
             if (::linkat(AT_FDCWD, src.c_str(), dir, temporary.c_str(), AT_SYMLINK_FOLLOW) == 0) {
@@ -220,7 +231,7 @@ uint64_t NcEngine::park_identity() const {
     return hash.value;
 }
 
-bool NcEngine::park_save(const std::string& path, int position, std::string& err) try {
+bool NcEngine::park_save(const std::string& path, int position, std::string& err, uint64_t budget) try {
     err.clear();
     if (peer_timed_out() || !loaded_identity_ || loaded_identity_ != park_identity() ||
         position < 1 || position > cur_pos_ || (size_t)position > active_tokens_.size()) {
@@ -240,6 +251,23 @@ bool NcEngine::park_save(const std::string& path, int position, std::string& err
         return false;
     }
     ParkFile file;
+    file.remaining = budget;
+    file.managed = budget != UINT64_MAX;
+    if (file.managed) {
+        // Reject an over-budget checkpoint before staging any GPU memory.
+        // io() also enforces the limit in case the format grows.
+        uint64_t need = 4 * sizeof(uint64_t) + cp.tokens.size() * sizeof(int)
+                        + cp.saved_last_h.size() * sizeof(uint16_t);
+        if (image) need += cp.image.batches.size() * sizeof(int) + cp.image.rows.size() * sizeof(uint16_t);
+        for (const auto& layer : cp.gdp)
+            need += layer.q_conv.size() + layer.k_conv.size() + layer.v_conv.size() + layer.ssm.size();
+        for (const auto& block : impl_->blocks) {
+            if (block.spec.mixer == MixerKind::GDP) continue;
+            const auto& ds = impl_->dsa_caches[(size_t)block.spec.dsa_idx];
+            need += (uint64_t)position * (2 * nc_kv_row_bytes(cfg_.head_dim, ds.kv_type) + 2 * cfg_.dsa_head_dim);
+        }
+        if (need > budget) { err = "storage limit"; return false; }
+    }
     if (!file.open_private(path, true, err)) return false;
     uint64_t header[] = {image ? ParkFile::image_magic : ParkFile::magic, loaded_identity_, (uint64_t)position};
     if (!file.io(header, sizeof(header)) || !file.vector(cp.tokens, position) ||
@@ -297,8 +325,8 @@ int NcEngine::park_load(const std::string& path, const int* ids, int count, std:
     impl_->prefix_kv.kv_tokens = cp.tokens;
     impl_->checkpoints.push_back(std::move(cp));
     return reuse_prefix(ids, count, err, image);
-} catch (const std::exception& e) {
-    err = e.what();
+} catch (const std::exception&) {
+    err = "checkpoint read unavailable";
     impl_->checkpoints.clear();
     impl_->prefix_kv.clear();
     reset_state();
@@ -307,7 +335,7 @@ int NcEngine::park_load(const std::string& path, const int* ids, int count, std:
 
 #else
 uint64_t NcEngine::park_identity() const { return 0; }
-bool NcEngine::park_save(const std::string&, int, std::string& err) { err = "requires Linux"; return false; }
+bool NcEngine::park_save(const std::string&, int, std::string& err, uint64_t) { err = "requires Linux"; return false; }
 int NcEngine::park_load(const std::string&, const int*, int, std::string& err, const NcImagePrefix*) {
     err = "requires Linux";
     return 0;

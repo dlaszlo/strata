@@ -16,15 +16,16 @@ import sys
 import tempfile
 
 
-def run(argv, park, prompts, locks):
-    def gen(prompt):
+def run(argv, park, prompts, locks, sessions=None):
+    def gen(index, prompt):
         rows = ""
         if isinstance(prompt, tuple):
             prompt, source = prompt
             rows = "vision=" + os.fsencode(source).hex() + " "
-        return "GEN 24 temperature=0 seed=42 " + rows + ",".join(map(str, prompt)) + "\n"
+        ticket = f"session={sessions[index]} " if sessions and sessions[index] else ""
+        return "GEN 24 temperature=0 seed=42 " + ticket + rows + ",".join(map(str, prompt)) + "\n"
 
-    requests = "".join(map(gen, prompts))
+    requests = "".join(gen(i, prompt) for i, prompt in enumerate(prompts))
     # EOF drains the queue before saving. Sending QUIT alongside GEN cancels it.
     cmd = [*argv, "--park", str(park)] if park else argv
     result = subprocess.run(cmd, input=requests, text=True,
@@ -110,8 +111,83 @@ def check_images(argv, root, locks):
     print("PASS: live and persisted images, extension, replacement and text")
 
 
+def check_sessions(argv, root, locks):
+    """Four owners, two images, non-stack returns and two actual restarts."""
+    keys = [f"{i + 1:032x}" for i in range(4)]
+    for i, key in enumerate(keys):
+        with (root / f"{i}.lease").open("xb") as f:
+            os.fchmod(f.fileno(), 0o600)
+            f.write(key.encode())
+    images = []
+    for i in range(2):
+        path = root / f"{i}.f32"
+        with path.open("xb") as f:
+            os.fchmod(f.fileno(), 0o600)
+            f.write(struct.pack("<f", (1 if i else -1) * 0.125) * (4 * 3072))
+        images.append(([1, -1, -1, 12, -1, -1, 13, 2026, 1024, 1025], path))
+    prompts = [list(range(1024, 1216)), *images, list(range(2048, 2240))]
+    cuts = [128, 6, 6, 128]
+    opts = [*argv, "--image-rows", "--park-dir", str(root)]
+    def sequence(order):
+        return run(opts, None, [prompts[i] for i in order], locks, [keys[i] for i in order])
+    order = [0, 1, 2, 3, 1, 2, 3, 0]
+    cold = sequence(order)
+    for i in range(4):
+        if cold[i][0] or cold[i + 4] != (cuts[order[i + 4]], cold[order[i + 4]][1]):
+            raise RuntimeError("crossing sessions changed tokens or missed a checkpoint")
+    files = [root / f"{i}.ncp" for i in range(4)]
+    if not all(p.is_file() and p.stat().st_mode & 0o777 == 0o600 for p in files):
+        raise RuntimeError("expected four private checkpoints")
+    with files[3].open("r+b") as f:
+        f.seek(-1, os.SEEK_END)
+        last = f.read(1)
+        f.seek(-1, os.SEEK_END)
+        f.write(bytes([last[0] ^ 1]))
+    # A same-size replacement B->C must not match. A malformed ticket
+    # cannot select a slot. A damaged fourth checkpoint must recompute.
+    second = run(opts, None, [prompts[i] for i in [0, 2, 2, 3, 0]], locks,
+                 [keys[0], keys[1], keys[2], keys[3], "../0"])
+    for result, i, reused in zip(second, [0, 2, 2, 3, 0], [128, 0, 6, 0, 0]):
+        if result != (reused, cold[i][1]):
+            raise RuntimeError("restart or replacement differs from cold reference")
+    # Stop the first generation after restoring A. The transferred slot
+    # must be empty while live, then eligible for saving again on exit.
+    with subprocess.Popen(opts, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          text=True, pass_fds=locks) as proc:
+        proc.stdin.write(f"GEN 1024 temperature=0 session={keys[0]} " +
+                         ",".join(map(str, prompts[0])) + "\n")
+        proc.stdin.flush()
+        sent = False
+        for line in proc.stdout:
+            if line.startswith("ERR"):
+                proc.kill()
+                raise RuntimeError(line)
+            if line.startswith("T ") and not sent:
+                if files[0].exists():
+                    proc.kill()
+                    raise RuntimeError("live slot still present on disk")
+                proc.stdin.write("STOP\n")
+                proc.stdin.flush()
+                sent = True
+            if line.startswith("DONE "):
+                break
+        proc.stdin.close()
+        if proc.wait(timeout=60) or not sent or " stopped " not in line or not files[0].exists():
+            raise RuntimeError("lost checkpoint after STOP")
+    # Consume A, then revoke B. The old ticket cannot read or write it.
+    files[1].unlink()
+    (root / "1.lease").unlink()
+    last = run(opts, None, [prompts[0], prompts[1]], locks, [keys[0], keys[1]])
+    if last != [(128, cold[0][1]), cold[1]] or files[1].exists():
+        raise RuntimeError("revocation failed")
+    print("PASS: crossing, images, restart, corruption, malformed and retired leases")
+
+
 if __name__ == "__main__":
-    if len(sys.argv) < 3 or "--park" in sys.argv[3:]:
+    managed = "--sessions" in sys.argv
+    if managed:
+        sys.argv.remove("--sessions")
+    if len(sys.argv) < 3 or {"--park", "--park-dir"}.intersection(sys.argv[3:]):
         raise SystemExit(__doc__)
     args = [sys.argv[1], "--serve", "--model", sys.argv[2], "--ctx", "4096", "--chunk", "256",
             "--deterministic", "--reuse-load-buffers", "--expert-profile", "off", *sys.argv[3:]]
@@ -123,5 +199,5 @@ if __name__ == "__main__":
             fcntl.flock(lock, fcntl.LOCK_EX)
             fds.append(lock.fileno())
         folder = stack.enter_context(tempfile.TemporaryDirectory(dir=".", prefix=".nc-check-"))
-        test = check_images if "--image-rows" in args else check
+        test = check_sessions if managed else check_images if "--image-rows" in args else check
         test(args, Path(folder), tuple(fds))

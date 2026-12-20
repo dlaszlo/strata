@@ -329,7 +329,10 @@ def image_reader_config(cfg: dict, args: list[str]) -> dict:
     """Only opt-in session caching may write projections beside a native --park file."""
     if not cfg["nano_vision"].get("session_cache"):
         return cfg
-    directory = cfg.get("nano_park_dir")
+    managed = next((v for k, v in zip(args, args[1:]) if k == "--park-dir"), None)
+    directory = cfg.get("nano_park_dir") or managed
+    if managed and directory != managed:
+        raise ValueError("nano_park_dir must match --park-dir")
     if directory is not None and not isinstance(directory, str):
         raise ValueError("nano_park_dir must name a private session directory")
     if not directory:
@@ -343,7 +346,7 @@ def image_reader_config(cfg: dict, args: list[str]) -> dict:
     st = folder.stat()
     if st.st_uid != os.getuid() or st.st_mode & 0o077:
         raise ValueError("nano_vision.session_cache needs a private session directory")
-    return {**cfg, "nano_park_dir": str(folder)}
+    return {**cfg, "nano_park_dir": str(folder), **({"_nc_sessions": True} if managed else {})}
 
 
 def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> list[str]:

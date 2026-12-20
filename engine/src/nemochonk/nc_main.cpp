@@ -5,6 +5,7 @@
 #include "nc_vision_input.hpp"
 #include "nc_http_server.hpp"
 #include "nc_sampling.hpp"
+#include "nc_sessions.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -115,6 +116,7 @@ void print_usage() {
         "  --gpus N               Number of GPUs (1 or 2, default: 1)\n"
         "  --gpu-ids CSV          Explicit CUDA device IDs (e.g. 0 or 0,1)\n"
         "  --image-rows          Linux external vision=HEX projected rows, --serve --deterministic\n"
+        "  --park-dir DIR         Linux private launcher-managed prompt slots (--serve --deterministic)\n"
         "  --park FILE            Linux GGUF prompt (including image rows) across restarts, private directory, --serve --deterministic\n"
         "  --peer-device ID       Asymmetric Peer Experts GPU (requires --gpus 1)\n"
         "  --deterministic       Fixed MXFP4 sums and placement, read-only profile (native GGUF)\n"
@@ -223,7 +225,14 @@ static int checkpoint_cut(int n, int chunk) {
     return pos;
 }
 
-int run_serve(NcEngine& eng, const NcEngineOpts& opts, const std::string& park_path, bool image_rows) {
+int run_serve(NcEngine& eng, const NcEngineOpts& opts, const std::string& park_path, bool image_rows, const std::string& park_dir) {
+    NcSessions sessions;
+    const bool managed = !park_dir.empty();
+    const bool parking = managed || !park_path.empty();
+    if (managed && !sessions.open(park_dir)) {
+        std::fprintf(stderr, "private session directory unsafe or busy\n");
+        return 2;
+    }
     int park_at = 0;
     bool try_text_park = !park_path.empty();
     bool try_image_park = !park_path.empty();
@@ -319,7 +328,8 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts, const std::string& park_p
         if (line == "QUIT" || line == "EXIT") break;
 
         if (line.rfind("GEN ", 0) == 0) {
-            park_at = 0; // A failure or STOP must not publish a checkpoint.
+            if (!managed) park_at = 0;
+            std::string session;
             const uint64_t my_seq = cmd.seq;
             sq.stop_requested.store(sq.stop_seq.load(std::memory_order_acquire) >= my_seq,
                                     std::memory_order_release);
@@ -373,6 +383,8 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts, const std::string& park_p
                         if (parse_i32_safe(v, iv) && iv != 0) prefill_only = true;
                     } else if (k == "image") {
                         image_paths.push_back(nc_decode_serve_path(v));
+                    } else if (managed && k == "session") {
+                        session = v;
                     } else if (k == "vision") {
                         if (!image_rows || !vision_hex.empty() || v.empty()) invalid_vision = true;
                         vision_hex = v;
@@ -428,7 +440,8 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts, const std::string& park_p
                 // A title request can precede the real conversation after a swap.
                 // A miss in deterministic reuse clears the tracker, so only then
                 // is it safe to try a disk snapshot, once per prompt kind.
-                reused = eng.reuse_prefix(prompt.data(), (int)prompt.size(), err, image);
+                reused = managed ? sessions.resume(eng, park_at, session, prompt, image, err)
+                                 : eng.reuse_prefix(prompt.data(), (int)prompt.size(), err, image);
                 bool& try_park = image ? try_image_park : try_text_park;
                 if (reused == 0 && try_park && prompt.size() > 1) {
                     try_park = false;
@@ -521,7 +534,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts, const std::string& park_p
                 }
 
                 const int first_img_pos = replace_placeholders ? img_pos[0] : fallback_pos;
-                const bool match_rows = external || !park_path.empty();
+                const bool match_rows = external || parking;
                 if (opts.deterministic) {
                     // Only projected rows or opt-in parking use live image checkpoints.
                     if (!match_rows && eng.reuse_prefix(nullptr, 0, err) < 0) {
@@ -684,7 +697,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts, const std::string& park_p
             } else {
                 auto t0 = std::chrono::steady_clock::now();
                 const int cut = opts.deterministic ? checkpoint_cut((int)ids.size(), step_chunk) : 0;
-                if (!park_path.empty()) save_cut = cut;
+                if (parking) save_cut = cut;
                 if (!resume(ids)) continue;
 
                 const int delta = (int)ids.size() - reused;
@@ -693,7 +706,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts, const std::string& park_p
                     TekkenTokenizer::ID_EOS, TekkenTokenizer::ID_INST_END);
 
                 eng.reset_stats();
-                if (park_path.empty()) t0 = std::chrono::steady_clock::now();
+                if (!parking) t0 = std::chrono::steady_clock::now();
                 int off = 0;
                 while (off < delta) {
                     if (is_stopped()) {
@@ -738,7 +751,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts, const std::string& park_p
             if (!opts.deterministic && !stopped_prefill && !has_images && eng.cur_pos() >= 16) {
                 eng.save_prefix_checkpoint();
             }
-            if (stopped_prefill || (!park_path.empty() && is_stopped())) {
+            if (stopped_prefill || (parking && is_stopped())) {
                 const auto& pst = eng.stats();
                 std::printf("DONE 0 %zu %.2f 0.00 stopped 0 0 %d %llu %llu\n",
                             effective_prompt_tokens, pp_ms, reused,
@@ -859,6 +872,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts, const std::string& park_p
     }
 
     if (stdin_thread.joinable()) stdin_thread.join();
+    if (managed && !sessions.finish(eng, park_at)) return 1;
     if (!park_path.empty() && park_at > 0) {
         std::string why;
         if (eng.park_save(park_path, park_at, why)) {
@@ -875,7 +889,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts, const std::string& park_p
 int main(int argc, char** argv) {
     NcEngineOpts opts;
     std::string chat_msg, system_msg, prompt_txt, ids_csv, image_path;
-    std::string park_path;
+    std::string park_path, park_dir;
     bool image_rows = false;
     std::string reasoning_effort = "low";
     std::string pp_csv = "512,2048";
@@ -905,6 +919,10 @@ int main(int argc, char** argv) {
         else if (a == "--bench") do_bench = true;
         else if (a == "--serve") do_serve = true;
         else if (a == "--image-rows") image_rows = true;
+        else if (a == "--park-dir") {
+            park_dir = nx();
+            if (park_dir.empty()) return 2;
+        }
         else if (a == "--park") {
             park_path = nx();
             if (park_path.empty()) { std::fprintf(stderr, "--park requires a file name\n"); return 2; }
@@ -1001,7 +1019,11 @@ int main(int argc, char** argv) {
         return 2;
 #endif
     }
-    if (!park_path.empty()) {
+    if (!park_path.empty() && !park_dir.empty()) {
+        std::fprintf(stderr, "choose --park or --park-dir\n");
+        return 2;
+    }
+    if (!park_path.empty() || !park_dir.empty()) {
 #if defined(__linux__)
         if (!do_serve || !opts.deterministic) {
             std::fprintf(stderr, "--park requires --serve --deterministic --kv bf16 --elastic 0 --promote 0 --mtp 0 --lookup 0\n");
@@ -1091,7 +1113,7 @@ int main(int argc, char** argv) {
         }
     } exit_on_timeout{eng};
 
-    if (do_serve) return run_serve(eng, opts, park_path, image_rows);
+    if (do_serve) return run_serve(eng, opts, park_path, image_rows, park_dir);
     if (http_port > 0) {
         http_cfg.port = http_port;
         http_cfg.default_reasoning_effort = reasoning_effort;

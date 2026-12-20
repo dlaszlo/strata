@@ -143,6 +143,10 @@ class NanoPictures:
         park = cfg.get("nano_park_dir")
         self.park = Path(park) if opts["session_cache"] and park and os.name == "posix" else None
         self.dir = Path(os.environ.get("XDG_RUNTIME_DIR") or self.weights.parent).absolute()
+        self.managed_sessions = bool(self.park and cfg.get("_nc_sessions"))
+        if self.managed_sessions:
+            from serve import nc_sessions
+            self._input_guard, self.dir = nc_sessions.input_workspace(self.park)
         if not self.weights.is_file() or not self.python.is_file() or not os.access(self.python, os.X_OK):
             raise ValueError("nano_vision needs a readable weights file and an executable Python interpreter")
         for marker, token in (("[IMG]", IMG), ("[IMG_BREAK]", BREAK), ("[IMG_END]", END)):
@@ -282,6 +286,22 @@ class NanoPictures:
         except (OSError, ValueError, RuntimeError):
             pass  # Session storage is optional, even if a swap is in progress.
 
+    def remember_scoped(self, path, pictures, tag):
+        from serve import nc_sessions
+        if not tag:
+            return
+        try:
+            with nc_sessions.locked(self.park) as fd:
+                if not nc_sessions.update_images(fd, tag, pictures) or not pictures:
+                    return
+                stat = os.fstatvfs(fd)
+                if stat.f_bavail * stat.f_frsize < (4 << 30) + CACHE_BYTES:
+                    return
+                self.remember(path, pictures)
+        except OSError:
+            import sys
+            print("[nc] projection cache maintenance failed", file=sys.stderr)
+
     def remember(self, path, pictures):
         """Publish only after a successful generation. Queued requests retain offsets, never vectors."""
         try:
@@ -299,7 +319,8 @@ class NanoPictures:
                     source.seek(offset)
                     vectors = source.read(size)
                     if len(vectors) == size:
-                        self._cache[key] = (rows, cols, vectors)
+                        if not getattr(self, "managed_sessions", False):
+                            self._cache[key] = (rows, cols, vectors)
                         if publish:
                             self._session_write(key, rows, cols, vectors)
         except OSError:
@@ -322,6 +343,9 @@ class NanoPictures:
         out, last, remaining = [], 0, MAX_ROWS - len(marks)
         identity = self._identity()
         pictures = {}
+        if getattr(self, "managed_sessions", False):
+            from serve import nc_sessions
+            nc_sessions.check_input_room(self.dir)
         fd, path = tempfile.mkstemp(prefix="strata-nano-", suffix=".f32", dir=self.dir)
         try:
             with os.fdopen(fd, "w+b") as target, tempfile.TemporaryDirectory(dir=self.dir) as tmp:

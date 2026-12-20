@@ -131,6 +131,36 @@ engine with parking enabled. The parent-loss watchdog allows 90 seconds
 plus the configured request drain. Give the outer supervisor at least
 this much time. A second stop signal can force an immediate exit.
 
+## Multiple conversations within one launcher run
+
+On Linux, use `--park-dir DIR` instead of `--park FILE` with the same
+deterministic serve settings. This mode requires a local launcher with
+a private, dedicated directory. Without a launcher use the single-file
+option. The directory holds sensitive, unencrypted data.
+
+One native engine owns the directory. The launcher and engine take the
+same exclusive directory lock for slot changes. The launcher grants
+slots 0 through 3 by writing a private `N.lease` containing exactly
+32 lowercase hexadecimal characters from a fresh random value. Only a
+matching `GEN session=...` may select that slot. For Chat Completions
+the corresponding `prompt_cache_key` is `nc-` followed by that value.
+A retained child may also present its run credential and session ID
+to look up an existing child grant. Requests cannot create a grant.
+
+On a switch the engine saves the departing conversation if eligible,
+then clears its live state. It validates the target checkpoint exactly
+as in single-file mode, including all projected rows. A successful load
+consumes the file. A stopped turn can retain the previously validated
+cut. A crash after a transfer may require a cold prefill. The caller
+must always supply the complete prompt.
+
+The engine reserves 512 MiB of the 8 GiB budget for projections, image
+inputs and metadata. It skips a save that would exceed the available
+budget or encroach on the 4 GiB free-space reserve. Revoke a grant
+before removing its checkpoint and image references. Delete the
+dedicated run directory once the engine and all producers exit.
+The single-file option remains independent of this protocol.
+
 ## Regression check
 
 From the repository root with the model available and enough free host
@@ -147,3 +177,6 @@ For two GPUs, include `--peer-device 1` and pass both counts in
 cases and removes its private test directory on exit.
 Run the same check with `--image-rows` to test synthetic image rows,
 including a same-size image replacement and a text-only follow-up.
+
+Run with `--sessions` to exercise four managed slots, crossing returns,
+image replacement, STOP after restore, corruption and revoked grants.

@@ -369,6 +369,7 @@ from serve import runconfig  # noqa: E402
 from serve import comet_kind  # noqa: E402
 from serve import nano_kind  # noqa: E402
 from serve import nano_pictures  # noqa: E402
+from serve import nc_sessions  # noqa: E402
 from serve import nano_dialect  # noqa: E402
 from serve import expert_heat  # noqa: E402
 from serve import commit_limit  # noqa: E402
@@ -442,7 +443,7 @@ def _owner_grace(cfg, drain):
     # The parent-loss watchdog must outlive close() and its escalation.
     budget = 40
     if nemochonk_kind.is_nemochonk(cfg) and any(
-            "--park" in (cfg.get(key) or ()) for key in ("args", "user_args")):
+            {"--park", "--park-dir"}.intersection(cfg.get(key) or ()) for key in ("args", "user_args")):
         budget = NEMOCHONK_PARK_QUIT_WAIT_S + ENGINE_TERM_WAIT_S + ENGINE_KILL_WAIT_S + 5
     return (drain or 0) + budget
 
@@ -963,6 +964,8 @@ class StrataEngine:
         self.ling32_engine = ling32_kind.is_ling32_exe(exe)      # Ling-3.2-Air (serve/ling32_kind.py): one request at a time, a memory tier, no logprobs, no logit bias, no penalties
         self.comet_engine = comet or getattr(self, "comet_engine", False)
         self.nemochonk_engine = nemochonk_kind.is_nemochonk_exe(exe)   # NemoChonk-Nano-95B-A7B (serve/nemochonk_kind.py): one request at a time, a memory tier, no logprobs, no logit bias, no penalties; min_p is taken
+        self.nemochonk_sessions = self.nemochonk_engine and "--park-dir" in args
+        self.nc_session_dir = args[args.index("--park-dir") + 1] if self.nemochonk_sessions else None
         self.nemochonk_image_rows = self.nemochonk_engine and "--image-rows" in args
         self.stat = {}                   # the last request's STAT line (Ling / NemoChonk: lookahead hit rate, bytes per token, tok/s), see ling32_kind.parse_stat
         self.session_save_reclaim = '--session-save-reclaim' in args
@@ -3157,6 +3160,8 @@ class StrataEngine:
                 if not getattr(self, "nemochonk_image_rows", False) or nemochonk_kind.image_rows_problem(self.info):
                     raise ValueError("NemoChonk needs nano_vision and image_rows=1 to accept projected pictures")
                 keys += " vision=" + os.fsencode(embeddings).hex()
+        if getattr(self, "nemochonk_sessions", False) and (ticket := nc_sessions.ticket(sampling)):
+            keys += " session=" + ticket
         projected = getattr(self, "nano_engine", False) or getattr(self, "nemochonk_image_rows", False)
         head = f"GENI {int(max_new)}{keys} {embeddings}" if embeddings and not projected else f"GEN {int(max_new)}{keys}"
         if prefill_only:                                 # split serving (serve/split.py): read the prompt, make no token
@@ -3513,7 +3518,7 @@ class StrataEngine:
                     self.proc.stdin.write("STOP\nQUIT\n")
                     self.proc.stdin.flush()
                     self.proc.stdin.close()  # Windows' detached stdin reader must see EOF before shutdown
-                    parking = getattr(self, "nemochonk_engine", False) and "--park" in self.spawn[1]
+                    parking = getattr(self, "nemochonk_engine", False) and bool({"--park", "--park-dir"}.intersection(self.spawn[1]))
                     self.proc.wait(timeout=NEMOCHONK_PARK_QUIT_WAIT_S if parking else ENGINE_QUIT_WAIT_S)
                 except (OSError, ValueError, subprocess.TimeoutExpired):
                     self.proc.terminate()
@@ -7698,8 +7703,11 @@ class Service:
                               "same, restart the server and report it (#606)", flush=True)
                     if self.comet_history is not None and finish in ("stop", "length") and not cancel.is_set():
                         self.comet_history.remember(ids, raw_ids)
-                    if nano_images and finish in ("stop", "length") and not cancel.is_set() and not nonfinite:
-                        self.vision.remember(emb, nano_images)
+                    if finish in ("stop", "length") and not cancel.is_set() and not nonfinite:
+                        if getattr(getattr(self, "vision", None), "managed_sessions", False):
+                            self.vision.remember_scoped(emb, nano_images or {}, nc_sessions.ticket(sampling))
+                        elif nano_images:
+                            self.vision.remember(emb, nano_images)
                 except GpuBusy:
                     # #3040 (PR #5044's approach): a batch engine can use up its BGEN retries before it has admitted this
                     # request.  The monitor keeps an error row, but it is not a completed generation: no prompt tokens
@@ -9556,7 +9564,12 @@ def make_handler(svc: Service):
 
         def _openai(self, req):
             req = svc.with_shared(req, "openai")
-            ck = req.get("prompt_cache_key")                  # OpenAI: a string the client groups requests by: checked and otherwise ignored (a slot is chosen by what it holds of the prompt, never by a key)
+            root = getattr(svc.engine, "nc_session_dir", None)
+            if root and "prompt_cache_key" not in req:
+                key = nc_sessions.resumed_child(root, self.headers)
+                if key:
+                    req = {**req, "prompt_cache_key": key}
+            ck = req.get("prompt_cache_key")                  # OpenAI: optional routing hint for locally leased Nano slots. The engine verifies the prefix.
             if ck is not None and (not isinstance(ck, str) or len(ck) > 1024):
                 raise ValueError("prompt_cache_key must be a string of at most 1024 characters")
             bias_api.normalize(req.get("logit_bias"), len(getattr(svc.tok, "tokens", ())) or None)
