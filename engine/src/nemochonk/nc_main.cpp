@@ -114,6 +114,7 @@ void print_usage() {
         "  --gpus N               Number of GPUs (1 or 2, default: 1)\n"
         "  --gpu-ids CSV          Explicit CUDA device IDs (e.g. 0 or 0,1)\n"
         "  --peer-device ID       Asymmetric Peer Experts GPU (requires --gpus 1)\n"
+        "  --reuse-load-buffers   Reuse MXFP4 conversion and upload storage while loading GGUF\n"
         "  --peer-direct 0|1      Direct hardware PCIe flag signaling for --peer-device (or STRATA_PEER_DIRECT_SIGNAL=1)\n"
         "  --peer-auto 0|1        Peer-Direct: measure both host links at start and make the card on the faster link the\n"
         "                         primary when both cards are alike (default 0: the order given is used)\n"
@@ -769,6 +770,7 @@ int main(int argc, char** argv) {
         else if (a == "--gpus") num_gpus_flag = std::atoi(nx().c_str());
         else if (a == "--gpu-ids") { opts.gpu_ids = parse_csv_ints(nx()); explicit_gpu_ids = true; }
         else if (a == "--peer-device") opts.peer_device = std::atoi(nx().c_str());
+        else if (a == "--reuse-load-buffers") opts.reuse_load_buffers = true;
         else if (a == "--peer-direct") opts.peer_direct_signal = std::atoi(nx().c_str());
         else if (a == "--peer-auto") peer_auto = std::atoi(nx().c_str()) != 0;
         else if (a == "--split") opts.split_block = std::atoi(nx().c_str());

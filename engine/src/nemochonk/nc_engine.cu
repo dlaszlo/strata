@@ -1883,12 +1883,35 @@ struct NcEngine::Impl {
         return gguf_load_moe_dense_only(gguf, g, bpref, cfg, m, err, wide_shortcut);
     }
 
+    // One workspace per serial device-loading loop. Readers have disjoint slices,
+    // join before the next batch, and each upload consumes its source synchronously.
+    // The workspace is destroyed before READY.
+    struct GgufLoadBuffers {
+        static constexpr int batch = 16;
+        std::vector<uint8_t> raw, stage;
+        size_t stride = 0;
+        void prepare(size_t up, size_t down) {
+            stride = std::max(up, down);
+            raw.resize(batch * stride);
+        }
+        uint8_t* reader(int index) { return raw.data() + index * stride; }
+    };
+
     bool gguf_read_one_expert(const MoeLayerWeights& m, int e, const NcConfig& cfg,
-                              uint8_t* dst, std::string& err) const {
+                              uint8_t* dst, std::string& err, uint8_t* scratch) const {
         const NcGgufDir& src = m.gguf_src ? *m.gguf_src : gguf;
         if (m.is_kquant) {
             if (!src.read_slice(m.gguf_up_exps, (uint64_t)e * m.eb.raw_w1, dst, m.eb.raw_w1, err)) return false;
             if (!src.read_slice(m.gguf_down_exps, (uint64_t)e * m.eb.raw_w2, dst + m.eb.w1_packed, m.eb.raw_w2, err)) return false;
+            return true;
+        } else if (scratch) {
+            if (!src.read_slice(m.gguf_up_exps, (uint64_t)e * m.eb.raw_w1, scratch, m.eb.raw_w1, err)) return false;
+            nc_dq::convert_mxfp4_blk_to_ocp(scratch, dst, dst + m.eb.w1_packed,
+                                            cfg.expert_hidden_dim, cfg.expert_latent_dim);
+            if (!src.read_slice(m.gguf_down_exps, (uint64_t)e * m.eb.raw_w2, scratch, m.eb.raw_w2, err)) return false;
+            uint8_t* down = dst + m.eb.w1_packed + m.eb.w1_scale;
+            nc_dq::convert_mxfp4_blk_to_ocp(scratch, down, down + m.eb.w2_packed,
+                                            cfg.expert_latent_dim, cfg.expert_hidden_dim);
             return true;
         } else {
             std::vector<uint8_t> r1(m.eb.raw_w1), r2(m.eb.raw_w2);
@@ -1905,7 +1928,7 @@ struct NcEngine::Impl {
     }
 
     bool gguf_load_moe_experts_placed(GpuCtx& g, MoeLayerWeights& m, const NcConfig& cfg,
-                                      int slots, int promote_thresh, std::string& err,
+                                      GgufLoadBuffers* buffers, int slots, int promote_thresh, std::string& err,
                                       PeerCtx* peer_p = nullptr, int peer_slots = 0,
                                       const uint64_t* hot_counts = nullptr) {
         const int E = cfg.num_experts;
@@ -1962,7 +1985,9 @@ struct NcEngine::Impl {
         m.host_arena_bytes = cur_off;
         if (cur_off > 0) m.host_arena.reset(new uint8_t[cur_off]);
 
-        const int n_thr = std::min(16, nc_usable_cpu_count());   // the affinity mask, not every online CPU
+        if (m.is_kquant) buffers = nullptr;
+        if (buffers) buffers->prepare(m.eb.raw_w1, m.eb.raw_w2);
+        const int n_thr = std::min(GgufLoadBuffers::batch, nc_usable_cpu_count());   // the affinity mask, not every online CPU
         if (cur_off > 0) {
             std::vector<std::string> terrs((size_t)n_thr);
             std::vector<std::thread> threads;
@@ -1972,7 +1997,7 @@ struct NcEngine::Impl {
                     for (int e = t; e < E; e += n_thr) {
                         if (in_peer[(size_t)e] || (in_vram[(size_t)e] && skip_host_for_vram)) continue;
                         std::string lerr;
-                        if (!gguf_read_one_expert(m, e, cfg, m.host_arena.get() + m.slices[(size_t)e].w1_off, lerr)) {
+                        if (!gguf_read_one_expert(m, e, cfg, m.host_arena.get() + m.slices[(size_t)e].w1_off, lerr, buffers ? buffers->reader(t) : nullptr)) {
                             terrs[(size_t)t] = lerr; return;
                         }
                     }
@@ -1990,8 +2015,10 @@ struct NcEngine::Impl {
                     NC_CUDA_CHECK(cudaMemcpy(m.gpu_slot_base(s, m.eb), m.host_w1_p(e), m.eb.total(), cudaMemcpyHostToDevice));
                 }
             } else {
-                constexpr int BATCH = 16;
-                std::vector<uint8_t> stage((size_t)BATCH * m.eb.total());
+                constexpr int BATCH = GgufLoadBuffers::batch;
+                std::vector<uint8_t> local;
+                auto& stage = buffers ? buffers->stage : local;
+                stage.resize((size_t)BATCH * m.eb.total());
                 for (int s0 = 0; s0 < m.vram_slots; s0 += BATCH) {
                     int cnt = std::min(BATCH, m.vram_slots - s0);
                     std::vector<std::string> berrs((size_t)cnt);
@@ -2001,7 +2028,7 @@ struct NcEngine::Impl {
                         bths.emplace_back([&, j]() {
                             int e = m.slot_to_expert[(size_t)(s0 + j)];
                             std::string lerr;
-                            if (!gguf_read_one_expert(m, e, cfg, stage.data() + (size_t)j * m.eb.total(), lerr)) {
+                            if (!gguf_read_one_expert(m, e, cfg, stage.data() + (size_t)j * m.eb.total(), lerr, buffers ? buffers->reader(j) : nullptr)) {
                                 berrs[(size_t)j] = lerr;
                             }
                         });
@@ -2015,8 +2042,10 @@ struct NcEngine::Impl {
         }
         if (m.peer_vram_slots > 0 && peer_p && peer_p->active()) {
             cudaSetDevice(peer_p->dev_id);
-            constexpr int BATCH = 16;
-            std::vector<uint8_t> stage((size_t)BATCH * m.eb.total());
+            constexpr int BATCH = GgufLoadBuffers::batch;
+            std::vector<uint8_t> local;
+            auto& stage = buffers ? buffers->stage : local;
+            stage.resize((size_t)BATCH * m.eb.total());
             for (int s0 = 0; s0 < m.peer_vram_slots; s0 += BATCH) {
                 int cnt = std::min(BATCH, m.peer_vram_slots - s0);
                 std::vector<std::string> berrs((size_t)cnt);
@@ -2026,7 +2055,7 @@ struct NcEngine::Impl {
                     bths.emplace_back([&, j]() {
                         int e = m.peer_slot_to_expert[(size_t)(s0 + j)];
                         std::string lerr;
-                        if (!gguf_read_one_expert(m, e, cfg, stage.data() + (size_t)j * m.eb.total(), lerr)) {
+                        if (!gguf_read_one_expert(m, e, cfg, stage.data() + (size_t)j * m.eb.total(), lerr, buffers ? buffers->reader(j) : nullptr)) {
                             berrs[(size_t)j] = lerr;
                         }
                     });
@@ -4063,6 +4092,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             }
         }
         placement_.vram_slots_per_moe[(size_t)gi] = slots_per_layer;
+        Impl::GgufLoadBuffers load_buffers;
         for (auto& pr : gpu_moes) {
             MoeLayerWeights* mp = pr.first;
             const int mi = pr.second;
@@ -4072,7 +4102,8 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             PeerCtx* peer_arg = (gi == 0 && impl_->peer.active()) ? &impl_->peer : nullptr;
             int peer_sl_arg   = (gi == 0 && impl_->peer.active()) ? peer_slots_per_layer : 0;
             bool ok = use_gguf_exp
-                ? impl_->gguf_load_moe_experts_placed(g, *mp, cfg_, slots_per_layer, opts.promote_thresh, err, peer_arg, peer_sl_arg, hot_ptr)
+                ? impl_->gguf_load_moe_experts_placed(g, *mp, cfg_, opts.reuse_load_buffers ? &load_buffers : nullptr,
+                                                    slots_per_layer, opts.promote_thresh, err, peer_arg, peer_sl_arg, hot_ptr)
                 : impl_->load_moe_experts_placed(g, *mp, cfg_, slots_per_layer, opts.promote_thresh, err, peer_arg, peer_sl_arg, hot_ptr);
             if (!ok) return false;
             if (opts.promote_thresh > 0 && !mp->pinned_mxfp4_no_host) {
