@@ -97,7 +97,7 @@ struct CacheFull : std::runtime_error {
 
 class ExpertCache {
 public:
-    ExpertCache(const Model& m, uint64_t budget, bool background) : m_(m), mem_(m, background), budget_(budget) {
+    ExpertCache(const Model& m, uint64_t budget, bool background) : m_(m), mem_(m, background), budget_(budget), parallel_(background) {
         fd_ = ::open(m.file().path().c_str(), O_RDONLY | O_CLOEXEC);
         if (fd_ < 0) throw std::runtime_error("cannot open " + m.file().path() + " for expert reads");
         if (budget_ < uint64_t(xp::kUsed) * xp::kExpertBytes) throw std::runtime_error("expert cache below ten experts");
@@ -130,14 +130,18 @@ public:
                 lru_.splice(lru_.begin(), lru_, it->second.pos);
             } else {
                 ++misses_;
-                make_room(r, picks, n);
                 Entry en;
-                en.buf.reset(new uint8_t[xp::kExpertBytes]);
-                read(Model::expert_offset(*blk.up_exps, e), en.buf.get());
-                read(Model::expert_offset(*blk.down_exps, e), en.buf.get() + xp::kMatrixBytes);
+                en.buf = make_room(r, picks, n);
+                if (!en.buf) en.buf.reset(new uint8_t[xp::kExpertBytes]);
+                read_pair(blk, e, en.buf.get());
                 lru_.push_front(key);
                 en.pos = lru_.begin();
-                it = map_.emplace(key, std::move(en)).first;
+                try {
+                    it = map_.emplace(key, std::move(en)).first;
+                } catch (...) {
+                    lru_.pop_front();
+                    throw;
+                }
                 bytes_ += xp::kExpertBytes;
             }
             tier.up[tier.at(r, e)] = it->second.buf.get();
@@ -162,6 +166,7 @@ public:
     // refresh existing entries for that scan. Prefer these copies as victims.
     uint64_t prompt_host = 0, prompt_device = 0, prompt_disk = 0, prompt_seeded = 0;
     size_t seed_count(size_t n) {
+        if (bytes_ >= budget_) return 0;
         const size_t slots = (budget_ - bytes_) / xp::kExpertBytes;
         if (!slots) return 0;
         const int64_t room = mem_.now() - int64_t(12 * kGiB);
@@ -186,8 +191,7 @@ public:
         if (mem_.now() < int64_t(8 * kGiB)) throw std::runtime_error("expert read: below the owner's 8 GiB memory floor");
         const Block& blk = m_.blocks()[size_t(m_.routed_blocks().at(size_t(r)))];
         const uint64_t before = read_;
-        read(Model::expert_offset(*blk.up_exps, e), dst);
-        read(Model::expert_offset(*blk.down_exps, e), dst + xp::kMatrixBytes);
+        read_pair(blk, e, dst);
         read_ = before;
     }
     // T11 (Session::inject kShortRead; tests only): the next expert matrix read comes back short
@@ -206,7 +210,23 @@ private:
         std::unique_ptr<uint8_t[]> buf;
         std::list<uint32_t>::iterator pos;
     };
-    void read(uint64_t off, uint8_t* dst) {
+    void read_pair(const Block& blk, int e, uint8_t* dst) {
+        const auto up = Model::expert_offset(*blk.up_exps, e);
+        const auto down = Model::expert_offset(*blk.down_exps, e);
+        // Keep fault injection and counters on the coordinator. The future
+        // joins before the caller can recycle dst, including on an exception.
+        if (parallel_ && !short_) {
+            auto other = std::async(std::launch::async | std::launch::deferred,
+                                    [this, down, dst] { read_matrix(down, dst + xp::kMatrixBytes); });
+            read_matrix(up, dst);
+            other.get();
+        } else {
+            read_matrix(up, dst);
+            read_matrix(down, dst + xp::kMatrixBytes);
+        }
+        read_ += xp::kExpertBytes;
+    }
+    void read_matrix(uint64_t off, uint8_t* dst) {
         if (short_) {   // T11: half the bytes arrive, then the read stops (the loop below's error)
             short_ = false;
             short_hit_ = true;
@@ -222,38 +242,43 @@ private:
             }
         }
         ::posix_fadvise(fd_, off_t(off), off_t(xp::kMatrixBytes), POSIX_FADV_DONTNEED);
-        read_ += xp::kMatrixBytes;
     }
     bool current(uint32_t key, int r, const int32_t* picks, int n) const {
         for (int k = 0; k < n; ++k)
             if (key == uint32_t(r) * xp::kExperts + uint32_t(picks[k])) return true;
         return false;
     }
-    void evict_one(int r, const int32_t* picks, int n) {
+    std::unique_ptr<uint8_t[]> evict_one(int r, const int32_t* picks, int n) {
         for (auto it = lru_.end(); it != lru_.begin();) {
             --it;
             if (current(*it, r, picks, n)) continue;
+            auto buffer = std::move(map_.at(*it).buf);
             map_.erase(*it);
             lru_.erase(it);
             bytes_ -= xp::kExpertBytes;
-            return;
+            return buffer;
         }
         throw CacheFull();
     }
-    void make_room(int r, const int32_t* picks, int n) {
-        while (bytes_ + xp::kExpertBytes > budget_) evict_one(r, picks, n);
+    std::unique_ptr<uint8_t[]> make_room(int r, const int32_t* picks, int n) {
+        // Reuse the victim's already faulted pages only after detaching it
+        // from the LRU. A failed read cannot publish a partially filled slot.
+        std::unique_ptr<uint8_t[]> spare;
+        while (bytes_ + xp::kExpertBytes > budget_) spare = evict_one(r, picks, n);
         const int64_t need = int64_t(xp::kExpertBytes);
         if (mem_.now() < int64_t(12 * kGiB) + need && map_.size() > size_t(xp::kUsed)) {
             budget_ = bytes_;   // stop growing: the admission line
-            evict_one(r, picks, n);
+            spare = evict_one(r, picks, n);
         }
         if (mem_.now() < int64_t(8 * kGiB) + need)
             throw std::runtime_error("expert cache: a read would cross the owner's 8 GiB memory floor");
+        return spare;
     }
 
     const Model& m_;
     Untouched mem_;
     uint64_t budget_;
+    bool parallel_;
     int fd_ = -1;
     std::unordered_map<uint32_t, Entry> map_;
     std::list<uint32_t> lru_;
@@ -1826,9 +1851,8 @@ Parts Session::parts() {
         p.wait1 = [&s] { s.pools->card1_wait(); };
     }
     if (s.opt.reuse_experts) {
-        p.stage_cached = [&s](int r, int e, uint8_t* dst) {
-            if (const auto* data = s.cache.peek(r, e)) {
-                std::memcpy(dst, data, xp::kExpertBytes);
+        p.stage_cached = [&s](int r, int e, uint8_t* dst, const uint8_t*& source) {
+            if ((source = s.cache.peek(r, e))) {
                 ++s.cache.prompt_host;
                 return true;
             }

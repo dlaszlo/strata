@@ -44,8 +44,9 @@ struct Parts {
     // replay), codes rows x 24 coded latent blocks; out gets rows x 10 x 768 unweighted results in rank order. Reads
     // the picked experts through the session's bounded cache (pread, memory floor checked).
     std::function<void(int r, const int32_t* picks, int rows, const xp::BlockQ8* codes, float* out)> host_experts;
-    // Optional prompt reuse. A hit copies a whole expert to dst. On a miss offer the complete read back.
-    std::function<bool(int r, int e, uint8_t* dst)> stage_cached;
+    // A hit either copies the resident expert to dst or returns its immutable host buffer.
+    // Prompt seeding never evicts. The reader joins all host copies before returning to decode.
+    std::function<bool(int r, int e, uint8_t* dst, const uint8_t*& source)> stage_cached;
     // Limit speculative copies to available cache space. The caller publishes
     // them in staging order only after all positional reads have completed.
     std::function<size_t(size_t)> seed_count;

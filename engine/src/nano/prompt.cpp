@@ -486,8 +486,9 @@ struct Reader::Impl {
         try {
             if (!tc) tc = std::make_unique<TrunkCard>(P.device, P.trunk, 8);
             if (L.slots && !pinned) {
-                floor_check(uint64_t(kPinExperts) * xp::kExpertBytes, "the staging buffer");
-                check(cudaHostAlloc(reinterpret_cast<void**>(&pinned), size_t(kPinExperts) * xp::kExpertBytes, 0),
+                const size_t bytes = (P.stage_cached ? 2 : 1) * size_t(kPinExperts) * xp::kExpertBytes;
+                floor_check(bytes, "the staging buffer");
+                check(cudaHostAlloc(reinterpret_cast<void**>(&pinned), bytes, 0),
                       "cudaHostAlloc");
             }
             for (const Alloc& a : allocs_of(L)) {   // poisoned (all bits set): nothing may read before writing
@@ -601,7 +602,19 @@ struct Reader::Impl {
         }
         const int b_saved = staged_block;
         staged_block = -1;   // until the staging below is complete
+        // Fill one pinned batch while the previous batch travels to card 0. Drain the
+        // default stream even on STOP or error before the reader can reuse its buffers.
+        struct Upload {
+            bool busy = false;
+            void wait() {
+                if (busy) check(cudaStreamSynchronize(nullptr), "staging completion");
+                busy = false;
+            }
+            ~Upload() { if (busy) cudaStreamSynchronize(nullptr); }
+        } upload;
         for (size_t i = 0; i < need.size(); i += kPinExperts) {
+            const size_t offset = P.stage_cached ? ((i / kPinExperts) & 1) * kPinExperts : 0;
+            auto* batch = pinned + offset * xp::kExpertBytes;
             const size_t n = std::min(need.size() - i, size_t(kPinExperts));
             // the batch's reads pass through the page cache (released after each read) while the floor is measured
             // with some lag: count the batch and 64 MiB on top
@@ -611,61 +624,71 @@ struct Reader::Impl {
             // batch. The ordinary (no reuse) reader keeps its serial path.
             auto read_one = [&](size_t j) {
                 const int e = need[i + j];
-                uint8_t* dst = pinned + j * xp::kExpertBytes;
+                uint8_t* dst = batch + j * xp::kExpertBytes;
                 read_matrix(Model::expert_offset(*blk.up_exps, e), dst);
                 read_matrix(Model::expert_offset(*blk.down_exps, e), dst + xp::kMatrixBytes);
             };
-            size_t misses[kPinExperts], count = 0;
+            size_t misses[kPinExperts], count = 0, hits[kPinExperts], cached = 0;
+            const uint8_t* sources[kPinExperts]{};
             for (size_t j = 0; j < n; ++j) {
                 point("stage");
                 if (!P.stage_cached) {
                     open_staging();
                     read_one(j);
-                } else if (!P.stage_cached(r, need[i + j], pinned + j * xp::kExpertBytes)) {
+                } else if (!P.stage_cached(r, need[i + j], batch + j * xp::kExpertBytes, sources[j])) {
                     misses[count++] = j;
+                } else if (sources[j]) {
+                    hits[cached++] = j;
                 }
             }
-            if (count) {
-                open_staging();
+            if (count || cached) {
+                if (count) open_staging();
                 constexpr size_t readers = 4;
                 // First-touch the cache pages alongside the reads. Only the
                 // caller can admit a batch, mutate the LRU or publish buffers.
                 std::unique_ptr<uint8_t[]> copies[kPinExperts];
-                const size_t keep = P.seed_count(count);
+                const size_t keep = count ? P.seed_count(count) : 0;
                 auto part = [&](size_t k) {
+                    for (size_t h = k; h < cached; h += readers) {
+                        const size_t j = hits[h];
+                        std::memcpy(batch + j * xp::kExpertBytes, sources[j], xp::kExpertBytes);
+                    }
                     for (; k < count; k += readers) {
                         read_one(misses[k]);
                         if (k < keep) {
                             copies[k].reset(new uint8_t[xp::kExpertBytes]);
-                            std::memcpy(copies[k].get(), pinned + misses[k] * xp::kExpertBytes, xp::kExpertBytes);
+                            std::memcpy(copies[k].get(), batch + misses[k] * xp::kExpertBytes, xp::kExpertBytes);
                         }
                     }
                 };
                 // On an exception, destruction joins every async task before
                 // the pinned buffer can be reused or the descriptor closed.
                 std::future<void> tasks[readers - 1];
-                for (size_t k = 1; k < std::min(readers, count); ++k)
+                for (size_t k = 1; k < std::min(readers, std::max(count, cached)); ++k)
                     tasks[k - 1] = std::async(std::launch::async | std::launch::deferred, part, k);
                 part(0);
                 for (auto& task : tasks) if (task.valid()) task.get();
                 // A STOP during I/O waits for at most this batch. Drop its
                 // pending disk fills before they enter the LRU or reach CUDA.
-                point("stage-read");
+                if (count) point("stage-read");
                 for (size_t k = 0; k < count; ++k) {
                     const size_t j = misses[k];
                     P.seed_cached(r, need[i + j], std::move(copies[k]));
                 }
             }
-            for (size_t j = 0; j < n; ++j) {
-                const int e = need[i + j];
-                const int slot = next_slot++;
-                check(cudaMemcpy(arena + uint64_t(slot) * xp::kExpertBytes, pinned + j * xp::kExpertBytes, xp::kExpertBytes,
-                                 cudaMemcpyHostToDevice), "expert staging");
-                slot_of[size_t(e)] = slot;
+            auto* dst = arena + uint64_t(next_slot) * xp::kExpertBytes;
+            if (P.stage_cached) {
+                upload.wait();
+                upload.busy = true;
+                check(cudaMemcpyAsync(dst, batch, n * xp::kExpertBytes, cudaMemcpyHostToDevice, nullptr), "expert staging");
+            } else {
+                check(cudaMemcpy(dst, batch, n * xp::kExpertBytes, cudaMemcpyHostToDevice), "expert staging");
             }
+            for (size_t j = 0; j < n; ++j) slot_of[size_t(need[i + j])] = next_slot++;
             st.staged_experts += n;
             st.staged_bytes += n * xp::kExpertBytes;
         }
+        upload.wait();
         staged_block = b_saved;
         for (int e = 0; e < xp::kExperts; ++e)
             home_h[size_t(e)] = remote && xp::home_place(remote[e]) == xp::Place::Card1 ? remote[e] :
