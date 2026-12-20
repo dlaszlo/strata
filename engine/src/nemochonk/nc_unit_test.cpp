@@ -6,6 +6,7 @@
 #include "nc_kernels.cuh"
 #include "nc_mmproj.hpp"
 #include "nc_tekken.hpp"
+#include "nc_vision_input.hpp"
 #include "nc_http_server.hpp"
 
 #include <algorithm>
@@ -1658,6 +1659,35 @@ static bool test_prefix_kv_invalidation() {
     tr.on_trunk_write(1, nullptr, 1, cps);
     if (!cps.empty()) ok = false;
 
+    // 6) A vision prefix binds embedding positions, all BF16 words and the
+    // exact sequence of prefill batches (including ordinary text delimiters).
+    tr.clear();
+    const int delimiter = 12;
+    tr.on_trunk_write(0, pref, 2, cps);
+    tr.on_trunk_write(2, nullptr, 2, cps);
+    tr.on_trunk_write(4, &delimiter, 1, cps);
+    tr.on_trunk_write(5, nullptr, 2, cps);
+    cps.push_back({7, 0, {1, 2, -1, -1, 12, -1, -1}, {}});
+    const auto& picture = cps.front().tokens;
+    if (tr.checkpoint_valid(cps.front(), false) || !tr.checkpoint_valid(cps.front(), false, true)) ok = false;
+    const NcImagePrefix saved{{2, -2, 1, -2}, {1, 2, 3, 4, 5, 6, 7, 8}};
+    if (!saved.valid(picture, 2) || saved.valid(picture, 3) || !saved.matches(saved)) ok = false;
+    auto extended = saved;
+    extended.batches.insert(extended.batches.end(), {1, -1});
+    extended.rows.insert(extended.rows.end(), {9, 10});
+    size_t batches, words;
+    if (!saved.matches(extended) || !extended.sizes_at(picture, 2, batches, words) ||
+        batches != 4 || words != 8 || extended.valid(picture, 2)) ok = false;
+    extended.rows[7] ^= 1;
+    if (saved.matches(extended)) ok = false;
+    auto reshaped = saved;
+    reshaped.batches = {1, 1, -2, 1, -2};
+    if (!reshaped.valid(picture, 2) || saved.matches(reshaped)) ok = false;
+    if (saved.valid({1, 2, -1, 12, -1, -1, -1}, 2) ||
+        saved.valid({1, 2, -1, -1, 12, -1, -2}, 2)) ok = false;
+    tr.on_trunk_write(5, nullptr, 2, cps);
+    if (!cps.empty()) ok = false;
+
     std::printf("[PASS/CHECK] Prefix Checkpoint DSA/MTP KV Invalidation: %s\n", ok ? "OK" : "FAIL");
     return ok;
 }
@@ -3137,6 +3167,63 @@ static bool test_prefix_split_pos() {
     return ok;
 }
 
+static bool test_projected_grid() {
+    if (nc_vision_rows({1, -1, -1, 12, -1, -1, 13, -1, 13, 3}) != 5) return false;
+    if (nc_vision_rows({-1, 12, -1, -1, 13}) || nc_vision_rows({-1, 12}) ||
+        nc_vision_rows({12, -1, 13}) || nc_vision_rows({-1, 4, -1, 13}) ||
+        nc_vision_rows({10, -1, 13}) || nc_vision_rows({-1, 13, 13})) return false;
+    std::vector<int> wide(56, -1);
+    wide.push_back(13);
+    if (nc_vision_rows(wide)) return false;
+    std::vector<int> grids;
+    for (int i = 0; i < 8192; ++i) grids.insert(grids.end(), {-1, 13});
+    if (nc_vision_rows(grids) != 8192) return false;
+    grids.insert(grids.end(), {-1, 13});
+    return nc_vision_rows(grids) == 0;
+}
+
+#if defined(__linux__)
+static bool test_projected_file() {
+    struct Fixture {
+        char name[32] = "nc-vision-rows-XXXXXX";
+        int fd = ::mkstemp(name);
+        ~Fixture() { if (fd >= 0) { ::close(fd); ::unlink(name); } }
+    } file;
+    if (file.fd < 0 || ::fchmod(file.fd, 0600)) return false;
+    std::string hex;
+    for (const unsigned char c : std::string(file.name)) {
+        const char* digits = "0123456789abcdef";
+        hex += digits[c >> 4];
+        hex += digits[c & 15];
+    }
+    const std::vector<int> ids{1, -1, 12, -1, 13};
+    std::vector<uint16_t> out;
+    std::string err;
+    const std::vector<uint16_t> separator(nc_vision_width, 0xbf80);
+    auto read_rows = [&]() { return nc_read_vision(hex, ids, separator, out, err); };
+    // Two rows of little-endian F32. Ties round to even, including negative values.
+    const size_t bytes = 2 * nc_vision_width * 4;
+    auto put = [&](size_t index, uint32_t bits) {
+        unsigned char buf[4];
+        for (int i = 0; i < 4; ++i) buf[i] = (unsigned char)(bits >> (8 * i));
+        return ::pwrite(file.fd, buf, sizeof(buf), (off_t)(4 * index)) == 4;
+    };
+    if (::ftruncate(file.fd, bytes) || !put(0, 0x3f808000) || !put(1, 0x3f818000) ||
+        !put(nc_vision_width, 0xbf818000) || !put(2 * nc_vision_width - 1, 0x80000000)) return false;
+    if (!read_rows() || out.size() != 3 * nc_vision_width ||
+        out[0] != 0x3f80 || out[1] != 0x3f82 || !std::equal(separator.begin(), separator.end(), out.begin() + nc_vision_width) ||
+        out[2 * nc_vision_width] != 0xbf82 || out.back() != 0x8000)
+        return false;
+    if (nc_read_vision(hex + "00", ids, separator, out, err) || nc_read_vision(hex + "x", ids, separator, out, err) ||
+        nc_read_vision(hex, {-1, 13}, separator, out, err)) return false;
+    if (::fchmod(file.fd, 0640) || read_rows() || ::fchmod(file.fd, 0600) || !read_rows()) return false;
+    for (uint32_t bits : {0x7fc00000u, 0xff800000u, 0x7f7fffffu}) {
+        if (!put(nc_vision_width, bits) || read_rows()) return false;
+    }
+    return true;
+}
+#endif
+
 static bool test_decode_serve_path() {
     bool ok = true;
     ok &= (nc_decode_serve_path("/tmp/a.png") == "/tmp/a.png");
@@ -3200,6 +3287,14 @@ int main() {
     ok &= test_rollback_copy();
     ok &= test_prefix_split_pos();
     ok &= test_decode_serve_path();
+    {
+        bool projection = test_projected_grid();
+#if defined(__linux__)
+        projection &= test_projected_file();
+#endif
+        std::printf("[%s] External image rows\n", projection ? "PASS/CHECK" : "FAIL");
+        ok &= projection;
+    }
     std::printf("ALL UNIT TESTS: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

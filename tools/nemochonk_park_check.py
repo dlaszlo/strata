@@ -3,22 +3,31 @@
 python3 tools/nemochonk_park_check.py <strata-nemochonk> <model.gguf> [placement flags...]
 
 Pass the same GPU, slot and profile flags as in the intended --serve command.
-This starts four fresh processes and uses a temporary private directory.
+This starts four fresh processes (five with projected images) and uses a temporary private directory.
+Add --image-rows to exercise projection checkpoints with synthetic data instead.
 """
 import contextlib
 import fcntl
 import os
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
 
 
 def run(argv, park, prompts, locks):
-    requests = "".join("GEN 24 temperature=0 seed=42 " + ",".join(map(str, ids)) + "\n"
-                       for ids in prompts)
+    def gen(prompt):
+        rows = ""
+        if isinstance(prompt, tuple):
+            prompt, source = prompt
+            rows = "vision=" + os.fsencode(source).hex() + " "
+        return "GEN 24 temperature=0 seed=42 " + rows + ",".join(map(str, prompt)) + "\n"
+
+    requests = "".join(map(gen, prompts))
     # EOF drains the queue before saving. Sending QUIT alongside GEN cancels it.
-    result = subprocess.run([*argv, "--park", str(park)], input=requests, text=True,
+    cmd = [*argv, "--park", str(park)] if park else argv
+    result = subprocess.run(cmd, input=requests, text=True,
                             stdout=subprocess.PIPE, timeout=450, pass_fds=locks, check=True)
     records, tokens = [], []
     for line in result.stdout.splitlines():
@@ -34,7 +43,7 @@ def run(argv, park, prompts, locks):
             tokens = []
     if len(records) != len(prompts) or tokens:
         raise RuntimeError("incomplete generation")
-    if park.is_symlink() or park.stat().st_mode & 0o777 != 0o600 or park.stat().st_size <= 32:
+    if park and (park.is_symlink() or park.stat().st_mode & 0o777 != 0o600 or park.stat().st_size <= 32):
         raise RuntimeError("missing or non-private checkpoint")
     print("Reused", [reuse for reuse, _ in records], flush=True)
     return records
@@ -70,6 +79,37 @@ def check(argv, root, locks):
     print("PASS: cold, extended, live, corrupted and changed-prefix cases")
 
 
+def check_images(argv, root, locks):
+    path = root / "images.ncp"
+    a, b = root / "a.f32", root / "b.f32"
+    for src, value in [(a, 0.125), (b, -0.125)]:
+        with src.open("xb") as f:
+            os.fchmod(f.fileno(), 0o600)
+            f.write(struct.pack("<f", value) * (4 * 3072))
+    text = [1, 2026, 1024, 1025]
+    ids = [1, -1, -1, 12, -1, -1, 13, 2026, 1024, 1025]
+    extended = ids + [1200, 1300]
+    # The last text batch starts with the image end marker at position 6.
+    plain, base_b, base_ext, base_a = run(
+        argv, path, [text, (ids, b), (extended, a), (ids, a)], locks)
+    if [plain[0], base_b[0], base_ext[0], base_a[0]] != [0, 0, 0, 6]:
+        raise RuntimeError("live image prefix mismatch")
+    # A text-only side request must not consume the image restore opportunity.
+    title, restored, other = run(argv, path, [text, (extended, a), (ids, b)], locks)
+    if title != plain or restored != (6, base_ext[1]) or other != base_b:
+        raise RuntimeError("image extension or same-size replacement differs")
+    changed, = run(argv, path, [(ids, a)], locks)
+    if changed != (0, base_a[1]):
+        raise RuntimeError("same-sized image with different contents reused on disk")
+    after, = run(argv, path, [text], locks)
+    if after != plain:
+        raise RuntimeError("text reused image state")
+    cold, live, replacement = run(argv, None, [(ids, a), (extended, a), (ids, b)], locks)
+    if cold != (0, base_a[1]) or live != restored or replacement != base_b:
+        raise RuntimeError("live image reuse without --park differs")
+    print("PASS: live and persisted images, extension, replacement and text")
+
+
 if __name__ == "__main__":
     if len(sys.argv) < 3 or "--park" in sys.argv[3:]:
         raise SystemExit(__doc__)
@@ -80,7 +120,8 @@ if __name__ == "__main__":
         fds = []
         for name in ("nano-model.lock", "gpu.lock"):
             lock = stack.enter_context((runtime / name).open("ab"))
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(lock, fcntl.LOCK_EX)
             fds.append(lock.fileno())
         folder = stack.enter_context(tempfile.TemporaryDirectory(dir=".", prefix=".nc-check-"))
-        check(args, Path(folder), tuple(fds))
+        test = check_images if "--image-rows" in args else check
+        test(args, Path(folder), tuple(fds))

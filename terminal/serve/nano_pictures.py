@@ -55,7 +55,7 @@ def settings(cfg: dict) -> dict:
             "max_edge": edge, "threads": threads, "session_cache": options.get("session_cache", False)}
 
 
-def template_messages(messages):
+def template_messages(messages, *, native=False):
     """Nano reads only the type of an image. Avoid scanning base64 for literal control tokens.
 
     The template joins adjacent text parts without a separator, so mark their literals together
@@ -65,6 +65,13 @@ def template_messages(messages):
     for message in messages:
         content = message.get("content")
         if isinstance(content, list):
+            if native:
+                pictures = any(p.get("type") == "image" for p in content)
+                if pictures and message.get("role") not in ("user", "tool"):
+                    raise ValueError("NemoChonk takes pictures in user and tool messages")
+                if not pictures and message.get("role") == "tool":
+                    out.append(message)  # Keep the native template's ordinary JSON form.
+                    continue
             parts = []
             for kind, group in groupby(content, key=lambda part: part.get("type")):
                 if kind == "text":
@@ -74,6 +81,23 @@ def template_messages(messages):
                 else:
                     parts.extend(group)
             message = {**message, "content": parts}
+        out.append(message)
+    return out
+
+
+def native_tool_results(marked):
+    """The pinned template writes a string tool result verbatim, but a list as JSON.
+    Insert real markers only after literal tags in the text parts have been escaped.
+    """
+    out = []
+    for message in marked:
+        parts = message.get("content")
+        if (message.get("role") == "tool" and isinstance(parts, list)
+                and any(p.get("type") == "image" for p in parts)):
+            if any(p.get("type") not in ("image", "text") for p in parts):
+                raise ValueError("a pictured NemoChonk tool result must contain only text and images")
+            content = "".join("[IMG]" if p["type"] == "image" else p["text"] for p in parts)
+            message = {**message, "content": content}
         out.append(message)
     return out
 
@@ -96,12 +120,16 @@ def ordered_sources(messages, ids):
             continue
         ordered.extend(group)
     sources = images_of(ordered)
+    check_sources(sources, ids)
+    return sources
+
+
+def check_sources(sources, ids):
     # Every picture needs at least one vector. Refuse impossible requests before fetching URLs.
     if len(sources) > MAX_ROWS:
         raise ValueError(f"Nano takes at most {MAX_ROWS} image vectors per prompt")
     if ids.count(IMG) != len(sources):
         raise ValueError("the Nano prompt and its images do not match")
-    return sources
 
 
 class NanoPictures:
@@ -120,7 +148,7 @@ class NanoPictures:
         for marker, token in (("[IMG]", IMG), ("[IMG_BREAK]", BREAK), ("[IMG_END]", END)):
             if tokenizer.special_tokens.get(marker) != token:
                 raise ValueError(f"nano_vision needs {marker} at token {token}")
-        self._run("check")
+        self._versions = self._run("check").get("versions")
 
     def _run(self, command, *args, cancel=None):
         if cancel is not None and cancel.is_set():
@@ -161,7 +189,7 @@ class NanoPictures:
 
     def _identity(self):
         st = self.weights.stat()
-        identity = ("nano-f32-v1", str(self.python), self.max_edge, self.threads, str(self.weights),
+        identity = ("nano-f32-v2", str(self.python), self._versions, self.max_edge, self.threads, str(self.weights),
                     st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns,
                     hashlib.sha256(HELPER.read_bytes()).hexdigest())
         return hashlib.sha256(json.dumps(identity).encode()).digest()

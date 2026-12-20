@@ -776,6 +776,7 @@ struct NcEngine::Impl {
         std::vector<int> mtp_tokens;
         std::vector<GdpLayerSnap> gdp;
         std::vector<uint16_t> saved_last_h;
+        NcImagePrefix image;
     };
     // ---- Elastic VRAM helpers (per-GPU VMM KV <-> MoE expert borrowing) ----
     static int64_t kv_chunks_for_bytes(int tokens, size_t row_bytes, uint64_t gran) {
@@ -3369,6 +3370,10 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
         cudaDeviceProp prop{};
         NC_CUDA_CHECK(cudaGetDeviceProperties(&prop, g.dev_id));
+        if (opts.deterministic && prop.warpSize != 32) {
+            err = "--deterministic requires 32-lane warps on every participating GPU";
+            return false;
+        }
         g.dev_name = prop.name;
         g.sm_version = nc_device_sm_version(g.dev_id);
         g.has_bf16_tc = nc_device_has_bf16_tc(g.dev_id);
@@ -3991,6 +3996,10 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         NC_CUDA_CHECK(cudaSetDevice(p.dev_id));
         cudaDeviceProp prop{};
         NC_CUDA_CHECK(cudaGetDeviceProperties(&prop, p.dev_id));
+        if (opts.deterministic && prop.warpSize != 32) {
+            err = "--deterministic requires 32-lane warps on every participating GPU";
+            return false;
+        }
         p.dev_name = prop.name;
         p.sm_version = prop.major * 10 + prop.minor;
         NC_CUDA_CHECK(cudaStreamCreateWithFlags(&p.stream, cudaStreamNonBlocking));
@@ -4331,14 +4340,15 @@ void NcEngine::reset_state() {
 
 bool NcEngine::peer_timed_out() const { return impl_->peer.timed_out(); }
 
-bool NcEngine::save_prefix_checkpoint() {
+bool NcEngine::save_prefix_checkpoint(NcImagePrefix* image) {
     if (peer_timed_out()) return false;
+    if (image && (!loaded_identity_ || !image->valid(active_tokens_, cfg_.dim))) return false;
     std::string err;
     if (cur_pos_ <= 0 || (int)active_tokens_.size() != cur_pos_) return false;
     if ((int)impl_->prefix_kv.kv_tokens.size() < cur_pos_) return false;
     for (int i = 0; i < cur_pos_; ++i) {
         int t = active_tokens_[(size_t)i];
-        if (t < 0 || impl_->prefix_kv.kv_tokens[(size_t)i] != t) return false; // physical KV must match active tokens
+        if (t < (image ? -1 : 0) || impl_->prefix_kv.kv_tokens[(size_t)i] != t) return false;
     }
     if (impl_->mtp.loaded && (impl_->mtp.pos < 0 || impl_->mtp.pos > (int)impl_->prefix_kv.mtp_kv_tokens.size())) {
         return false;
@@ -4387,6 +4397,11 @@ bool NcEngine::save_prefix_checkpoint() {
         NC_CUDA_CHECK(cudaStreamSynchronize(g.stream));
     }
 
+    if (image) {
+        // Keep only one copy of potentially large projection buffers.
+        cp.image = std::move(*image);
+        impl_->checkpoints.clear();
+    }
     for (auto& existing : impl_->checkpoints) {
         if (existing.pos == cp.pos && existing.tokens == cp.tokens) {
             existing = std::move(cp);
@@ -4400,7 +4415,8 @@ bool NcEngine::save_prefix_checkpoint() {
     return true;
 }
 
-int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& err) {
+int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& err,
+                           const NcImagePrefix* image) {
     if (!impl_->peer.check(err)) return -1;
     auto discard = [&]() {
         if (opts_.deterministic) {
@@ -4409,7 +4425,7 @@ int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& er
         }
         reset_state();
     };
-    if (!token_ids || prompt_len <= 1) {
+    if (!token_ids || prompt_len <= 1 || (image && !loaded_identity_)) {
         discard();
         return 0;
     }
@@ -4436,12 +4452,14 @@ int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& er
 
     // Search saved checkpoints for longest matching prefix <= max_match whose physical DSA & MTP KV is intact
     const int best_idx = impl_->prefix_kv.find_best_checkpoint_idx(
-        token_ids, max_match, impl_->mtp.loaded, impl_->checkpoints);
+        token_ids, max_match, impl_->mtp.loaded, impl_->checkpoints, image != nullptr);
     const Impl::PrefixCheckpoint* best = (best_idx >= 0) ? &impl_->checkpoints[(size_t)best_idx] : nullptr;
 
-    // Below the first canonical boundary, only an exact cut can be reused.
-    if (!best || (opts_.deterministic && best->pos < std::min(32, opts_.max_chunk) &&
-                  best->pos != max_match)) {
+    // Image batches have explicit boundaries, text uses the canonical split.
+    // Never use a text checkpoint for an image request or vice versa.
+    if (!best || (image ? !best->image.matches(*image)
+                        : (opts_.deterministic && best->pos < std::min(32, opts_.max_chunk) &&
+                           best->pos != max_match))) {
         discard();
         return 0;
     }
@@ -4612,6 +4630,13 @@ bool NcEngine::forward_and_sample(const int* token_ids, int T,
     }
     *out_id = cands.back().second;
     return true;
+}
+
+std::vector<uint16_t> NcEngine::token_embedding_bf16(int token) {
+    if (token < 0 || token >= cfg_.vocab_size) return {};
+    std::vector<uint16_t> row(cfg_.dim);
+    impl_->stage_token_embeddings(&token, 1, cfg_.dim, cfg_.vocab_size, row.data());
+    return row;
 }
 
 bool NcEngine::forward_embeddings_bf16(const uint16_t* emb_bf16, int T,

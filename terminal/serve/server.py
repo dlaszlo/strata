@@ -963,6 +963,7 @@ class StrataEngine:
         self.ling32_engine = ling32_kind.is_ling32_exe(exe)      # Ling-3.2-Air (serve/ling32_kind.py): one request at a time, a memory tier, no logprobs, no logit bias, no penalties
         self.comet_engine = comet or getattr(self, "comet_engine", False)
         self.nemochonk_engine = nemochonk_kind.is_nemochonk_exe(exe)   # NemoChonk-Nano-95B-A7B (serve/nemochonk_kind.py): one request at a time, a memory tier, no logprobs, no logit bias, no penalties; min_p is taken
+        self.nemochonk_image_rows = self.nemochonk_engine and "--image-rows" in args
         self.stat = {}                   # the last request's STAT line (Ling / NemoChonk: lookahead hit rate, bytes per token, tok/s), see ling32_kind.parse_stat
         self.session_save_reclaim = '--session-save-reclaim' in args
         paths = {k: v for k, v in zip(args, args[1:]) if k in ("--native", "--pack") or ((self.ling32_engine or self.nemochonk_engine or self.comet_engine) and k == "--model")}
@@ -1191,6 +1192,8 @@ class StrataEngine:
                              start_failure_hint(log, log_start) + tail)
         ready_check = self.__dict__.get("ready_check")   # a kind's check of every fresh READY (Nano: its conversation key, serve/nano_kind.py), before
         problem = ready_check(self) if ready_check is not None else None   # the engine is published and before restart() merges the old INFO
+        if not problem and self.nemochonk_image_rows:
+            problem = nemochonk_kind.image_rows_problem(self.info)
         if problem:
             try:
                 proc.kill()
@@ -3148,7 +3151,12 @@ class StrataEngine:
                                       ling32=getattr(self, "ling32_engine", False),
                                       split=getattr(self, "split_engine", False),
                                       nemochonk=getattr(self, "nemochonk_engine", False))
-        head = f"GENI {int(max_new)}{keys} {embeddings}" if embeddings and not getattr(self, "nano_engine", False) else f"GEN {int(max_new)}{keys}"
+            if embeddings and getattr(self, "nemochonk_engine", False):
+                if not getattr(self, "nemochonk_image_rows", False) or nemochonk_kind.image_rows_problem(self.info):
+                    raise ValueError("NemoChonk needs nano_vision and image_rows=1 to accept projected pictures")
+                keys += " vision=" + os.fsencode(embeddings).hex()
+        projected = getattr(self, "nano_engine", False) or getattr(self, "nemochonk_image_rows", False)
+        head = f"GENI {int(max_new)}{keys} {embeddings}" if embeddings and not projected else f"GEN {int(max_new)}{keys}"
         if prefill_only:                                 # split serving (serve/split.py): read the prompt, make no token
             if embeddings or int(max_new) != 0:
                 raise ValueError("prefill_only is a text prompt and max_new 0")
@@ -6445,9 +6453,13 @@ class Service:
         A control token's text (<|im_start|>, <|im_end|>, <|endoftext|>, ...) inside a message is text as well: only
         the control tokens the template writes are control tokens.  `store=False` (a token count) reuses the kept
         prompts without adding or replacing one."""
-        if self.family == "nano":
-            messages = nano_pictures.template_messages(messages)
+        native_images = (self.family == "nemochonk" and isinstance(self.vision, nano_pictures.NanoPictures)
+                         and images_of(messages))
+        if self.family == "nano" or native_images:
+            messages = nano_pictures.template_messages(messages, native=bool(native_images))
         marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals)
+        if native_images:
+            marked = nano_pictures.native_tool_results(marked)
         if self.family == "nano":               # the schema in [MODEL_SETTINGS] is text too (keys and values)
             kwargs, schema_marked = nano_dialect.mark_settings(kwargs, self.literals)
             marked_tools, keys_marked = mark_json_literals(marked_tools, self.literals)
@@ -6607,12 +6619,17 @@ class Service:
         self.embeddings.keys = None
         images = images_of(messages)
         if isinstance(self.vision, nano_pictures.NanoPictures) and (images or nano_pictures.IMG in ids):
-            images = nano_pictures.ordered_sources(messages, ids)
+            if self.family == "nemochonk":
+                # The native template preserves message order, including tool results.
+                nano_pictures.check_sources(images, ids)
+            else:
+                images = nano_pictures.ordered_sources(messages, ids)
         had_images = bool(images)
         self.embeddings.hy4 = self._drop_hy4_images(getattr(self.embeddings, "hy4", None))
         self.embeddings.inkling = self._drop_hy4_images(getattr(self.embeddings, "inkling", None))      # an earlier pass of this request left its files: gone first
         gguf_images = False
-        if images and (self.hy4 or self.inkling or getattr(self, "ling32", False) or getattr(self, "nemochonk", False)):    # the engine reads pictures directly (INFO images=1)
+        if images and not isinstance(self.vision, nano_pictures.NanoPictures) and (
+                self.hy4 or self.inkling or getattr(self, "ling32", False) or getattr(self, "nemochonk", False)):
             kind_mod = inkling_kind if self.inkling else ling32_kind if getattr(self, "ling32", False) else nemochonk_kind if getattr(self, "nemochonk", False) else hy4_kind
             if (getattr(self.engine, "info", None) or {}).get("images") != 1:
                 raise ValueError(kind_mod.NO_IMAGES_REPLY)
@@ -10781,8 +10798,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         print(retired.server_line(_ds), flush=True)
         return 2
     native_nano = a.engine == "strata" and nano_kind.is_nano(cfg)
-    if "nano_vision" in cfg and not native_nano:
-        ap.error("nano_vision requires arch nano and the strata engine")
+    native_rows = ("nano_vision" in cfg and a.engine == "strata" and not native_nano
+                   and nemochonk_kind.is_nemochonk(cfg) and not comet_kind.is_comet(cfg))
+    if "nano_vision" in cfg and not (native_nano or native_rows):
+        ap.error("nano_vision requires arch nano or nemochonk and the strata engine")
     if native_nano and isinstance(cfg.get("args"), list):   # the lock pair, held before the tokenizer or anything else reads the model file
         try:
             if any(f in cfg["args"] for f in nano_kind.LOCK_FD_ARGS):
@@ -10920,6 +10939,17 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             tok = ST.Tokenizer(tokens, merges, types, tcfg.get("pre") or "qwen35", tcfg.get("special_ids") or None, normalizer=tcfg.get("normalizer"))
         except ST.UnknownPreTokenizer as e:             # a model with its own splitting rule: stop here, never split with another's
             ap.error(f"the model's tokenizer ({tpath}): {e}")
+    if native_rows:
+        # Use the same tokenizer and template as the text-only native route.
+        # Only the pinned template guarantees the image and tool ordering here.
+        try:
+            args = nemochonk_kind.engine_args(cfg)
+            template = ChatTemplate(tpath / "chat_template.jinja")
+            if not template.native_json_schema:
+                raise ValueError("nano_vision requires the native NemoChonk chat template for image ordering")
+            nano_reader = nano_pictures.NanoPictures(nemochonk_kind.image_reader_config(cfg, args), tok)
+        except (OSError, ValueError) as e:
+            ap.error(str(e))
     if a.engine == "strata" and not cfg.get("arch") and arch_from_tokenizer(None, tcfg.get("pre")):
         cfg["arch"] = arch_from_tokenizer(None, tcfg.get("pre"))
         print(f"[strata] inferred model family {cfg['arch']} from the tokenizer; "

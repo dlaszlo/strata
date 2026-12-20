@@ -60,6 +60,43 @@ class KindTest(unittest.TestCase):
         self.assertFalse(K.is_nemochonk({"arch": "ling32", "exe": "strata-ling32"}) or K.is_nemochonk(None) or K.is_nemochonk({}))
         self.assertTrue(K.is_nemochonk_exe("/opt/strata-nemochonk") and not K.is_nemochonk_exe("/opt/strata"))
 
+    @unittest.skipUnless(sys.platform == "linux", "the native projected-row reader needs Linux")
+    def test_external_rows_require_explicit_nano_vision(self):
+        args = ["--model", "M.gguf", "--deterministic"]
+        cfg = {"args": args, "nano_vision": {"weights": "vision.safetensors", "python": sys.executable}}
+        self.assertEqual(K.engine_args(cfg), [*args, "--image-rows"])
+        mmproj = [*args, "--mmproj", "mmproj.gguf"]
+        self.assertEqual(K.engine_args({"args": mmproj}), mmproj)
+        for bad in [args[:-1], ["--model", "M.strata", "--deterministic"], mmproj]:
+            with self.assertRaisesRegex(ValueError, "nano_vision"):
+                K.engine_args({**cfg, "args": bad})
+        with self.assertRaisesRegex(ValueError, "nano_vision"):
+            K.engine_args({"args": [*args, "--image-rows"]})
+        with self.assertRaisesRegex(ValueError, "ui_vision_enabled"):
+            K.engine_args({**cfg, "ui_vision_enabled": False})
+
+    def test_native_image_rows_gen(self):
+        import os
+        import threading
+        from unittest.mock import Mock
+        from serve import server
+        engine = server.StrataEngine.__new__(server.StrataEngine)
+        engine.nemochonk_engine = engine.nemochonk_image_rows = True
+        engine.alive = lambda: True
+        engine.proc, engine.lines = Mock(), None
+        engine.proc.stdin.write.side_effect = RuntimeError("sent")
+        path = "private/picture rows.f32"
+        def send():
+            return next(engine.generate([1, -1, 13], 8, {"min_p": 0.005}, threading.Event(), path))
+        for engine.info in ({}, {"images": 1}, {"image_rows": 1}):
+            with self.assertRaisesRegex(ValueError, "image_rows"):
+                send()
+        engine.proc.stdin.write.assert_not_called()
+        engine.info = {"images": 1, "image_rows": 1}
+        with self.assertRaisesRegex(RuntimeError, "sent"):
+            send()
+        engine.proc.stdin.write.assert_called_once_with(f"GEN 8 min_p=0.005 vision={os.fsencode(path).hex()} 1,-1,13\n")
+
     def test_model_paths(self):
         for yes in ("D:/m/NemoChonk-Nano-95B-A7B-Ultra.strata", "nemochonk-nano-95b-a7b-compact.strata", "/m/NemoChonk-Nano-95B-A7B-Preview-Q4_K_M.gguf", "/m/NemoChonk-Nano-95B-A7B-Preview"):
             self.assertTrue(K.is_nemochonk_model_path(yes), yes)

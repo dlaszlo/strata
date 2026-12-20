@@ -100,6 +100,42 @@ struct NcPlacementSummary {
 };
 
 
+// An image checkpoint binds each -1 to the actual BF16 row used for prefill.
+// The signed batch sizes (+token, -embedding) also bind the arithmetic shape.
+// Only whole batches can be reused, even if the new prompt extends the old one.
+struct NcImagePrefix {
+    std::vector<int> batches;
+    std::vector<uint16_t> rows;
+
+    bool sizes_at(const std::vector<int>& tokens, int dim, size_t& n, size_t& words) const {
+        n = words = 0;
+        size_t pos = 0;
+        for (int batch : batches) {
+            if (pos == tokens.size()) break;
+            const size_t count = (size_t)(batch < 0 ? -(int64_t)batch : batch);
+            if (!count || count > tokens.size() - pos) return false;
+            for (size_t i = 0; i < count; ++i) {
+                const int id = tokens[pos++];
+                if (batch < 0 ? id != -1 : id < 0) return false;
+            }
+            if (batch < 0) words += count * (size_t)dim;
+            ++n;
+        }
+        return pos == tokens.size() && words > 0 && words <= rows.size();
+    }
+
+    bool valid(const std::vector<int>& tokens, int dim) const {
+        size_t n, words;
+        return sizes_at(tokens, dim, n, words) && n == batches.size() && words == rows.size();
+    }
+
+    bool matches(const NcImagePrefix& request) const {
+        return !rows.empty() && batches.size() <= request.batches.size() && rows.size() <= request.rows.size() &&
+               std::equal(batches.begin(), batches.end(), request.batches.begin()) &&
+               std::equal(rows.begin(), rows.end(), request.rows.begin());
+    }
+};
+
 // Tracks exact token IDs physically resident in trunk DSA KV caches and MTP KV cache so
 // prefix checkpoints are provably invalidated whenever physical KV slots are overwritten.
 struct NcPrefixKvTracker {
@@ -202,11 +238,13 @@ struct NcPrefixKvTracker {
     }
 
     template <typename Checkpoint>
-    bool checkpoint_valid(const Checkpoint& cp, bool mtp_loaded) const {
+    bool checkpoint_valid(const Checkpoint& cp, bool mtp_loaded, bool image = false) const {
         if (cp.pos <= 0 || (int)cp.tokens.size() != cp.pos) return false;
         if ((int)kv_tokens.size() < cp.pos) return false;
         for (int i = 0; i < cp.pos; ++i) {
-            if (cp.tokens[(size_t)i] < 0 || kv_tokens[(size_t)i] != cp.tokens[(size_t)i]) return false;
+            // This is only physical residency. The engine must additionally
+            // match the image bytes and batch boundaries before any reuse.
+            if (cp.tokens[(size_t)i] < (image ? -1 : 0) || kv_tokens[(size_t)i] != cp.tokens[(size_t)i]) return false;
         }
         if (mtp_loaded) {
             if (cp.mtp_pos < 0 || (int)cp.mtp_tokens.size() != cp.mtp_pos) return false;
@@ -218,13 +256,13 @@ struct NcPrefixKvTracker {
 
     template <typename CheckpointVec>
     int find_best_checkpoint_idx(const int* token_ids, int max_match, bool mtp_loaded,
-                                 const CheckpointVec& checkpoints) const {
+                                 const CheckpointVec& checkpoints, bool image = false) const {
         int best_idx = -1;
         int best_pos = 0;
         for (size_t idx = 0; idx < checkpoints.size(); ++idx) {
             const auto& cp = checkpoints[idx];
             if (cp.pos <= best_pos || cp.pos > max_match) continue;
-            if (!checkpoint_valid(cp, mtp_loaded)) continue;
+            if (!checkpoint_valid(cp, mtp_loaded, image)) continue;
             bool match = true;
             for (int i = 0; i < cp.pos; ++i) {
                 if (cp.tokens[(size_t)i] != token_ids[i]) { match = false; break; }
@@ -287,12 +325,13 @@ public:
     void reset_state();
 
     // Snapshot current KV+GDP state at cur_pos() into the prefix checkpoint ring (up to 4).
-    bool save_prefix_checkpoint();
+    bool save_prefix_checkpoint(NcImagePrefix* image = nullptr); // consumes image on success
 
     // Reuse the longest matching KV+GDP prefix for `token_ids[0..prompt_len)` (always leaving >= 1
     // token to evaluate for logits). Restores GDP state from a checkpoint if needed, or resets to 0.
     // Returns the number of reused prefix tokens P in [0, max(0, prompt_len - 1)].
-    int reuse_prefix(const int* token_ids, int prompt_len, std::string& err);
+    int reuse_prefix(const int* token_ids, int prompt_len, std::string& err,
+                     const NcImagePrefix* image = nullptr);
 
     // Process a batch of tokens (prefill chunk or single decode token).
     // Returns host pointer to FP32 logits for the LAST token in the batch (size vocab_size) if need_logits=true,
@@ -307,6 +346,9 @@ public:
     bool forward_and_sample(const int* token_ids, int T,
                             float temp, float top_p, float min_p, int top_k,
                             uint64_t rng_seed, int* out_id, std::string& err);
+
+    // Use the ordinary token lookup, including dequantisation, for [IMG_BREAK].
+    std::vector<uint16_t> token_embedding_bf16(int token);
 
     // Process a batch of pre-projected BF16 embeddings (T * config().dim uint16_t elements, e.g. from
     // an external vision projector) without touching the token embedding table.
@@ -340,7 +382,8 @@ public:
     void reset_stats() { stats_.reset(); }
     bool peer_timed_out() const;
     bool park_save(const std::string& path, int position, std::string& err);
-    int park_load(const std::string& path, const int* ids, int count, std::string& err);
+    int park_load(const std::string& path, const int* ids, int count, std::string& err,
+                  const NcImagePrefix* image = nullptr);
     int cur_pos() const { return cur_pos_; }
     int max_ctx() const { return opts_.max_ctx; }
     int max_chunk() const { return opts_.max_chunk; }

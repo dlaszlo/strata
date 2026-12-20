@@ -23,7 +23,9 @@ The protocol (what nc_main.cpp --serve does today, checked against its source):
     ids      <s> 1, </s> 2 (the stop id), [INST] 3, [/INST] 4, [AVAILABLE_TOOLS] 5/6, [TOOL_RESULTS] 7/8, [TOOL_CALLS] 9, [SYSTEM_PROMPT] 17/18, [ARGS] 32, [THINK] 34, [/THINK] 35, [MODEL_SETTINGS] 36/37
              (the model's own tekken.json; the engine's nc_tekken.hpp has the same).
 
-Where it differs from Ling's engine protocol (the gaps, for the engine lane): no `--info FILE --kv` facts line (`--info --model DIR` prints a human summary), so serve cannot ask the program what it
+Opt-in native GGUF pictures on Linux use nano_vision with --deterministic. The server projects image rows on the CPU and sends vision=HEX to an engine advertising image_rows=1.
+
+Where the original PR differs from Ling's engine protocol (the gaps, for the engine lane): no `--info FILE --kv` facts line (`--info --model DIR` prints a human summary), so serve cannot ask the program what it
 takes: the INFO line is all it knows; no `images=` / `vision=` in INFO and no `image=<path>` GEN key (the PR reads pictures only on its HTTP route, `--mmproj` + a `data:` URL), so serve answers a
 picture request with a 400; no `tier=` / `kv=` / per-tier expert counts in INFO (only `vram_experts=A/B`); no STAT line; no expert hit/lookup counts in DONE (8 fields, not 11); finish `stopped`;
 `--serve` and `--port` are separate modes (the line protocol on stdin/stdout, or the HTTP server).
@@ -31,6 +33,7 @@ picture request with a 400; no `tier=` / `kv=` / per-tier expert counts in INFO 
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 
 from strata_control import nemochonk_family
@@ -315,14 +318,62 @@ def memory_args(args: list[str], cfg: dict, mine: list[str], *, environ=None) ->
 ENGINE_FLAGS_GGUF_RESERVE = "--vram-reserve-gb"
 
 
+def image_rows_problem(info: dict) -> str | None:
+    """images=1 alone can mean a native projector accepting only image=."""
+    if info.get("images") != 1 or info.get("image_rows") != 1:
+        return "NemoChonk nano_vision requires an engine reporting images=1 image_rows=1"
+    return None
+
+
+def image_reader_config(cfg: dict, args: list[str]) -> dict:
+    """Only opt-in session caching may write projections beside a native --park file."""
+    if not cfg["nano_vision"].get("session_cache"):
+        return cfg
+    directory = cfg.get("nano_park_dir")
+    if directory is not None and not isinstance(directory, str):
+        raise ValueError("nano_park_dir must name a private session directory")
+    if not directory:
+        park = next((v for k, v in zip(args, args[1:]) if k == "--park" and not v.startswith("--")), None)
+        if not park:
+            raise ValueError("nano_vision.session_cache needs a private nano_park_dir or --park file")
+        directory = (Path(cfg.get("cwd") or ".") / park).parent.resolve()
+    folder = Path(directory)
+    if not folder.is_absolute() or not folder.is_dir() or folder.resolve() != folder:
+        raise ValueError("nano_vision.session_cache needs a resolved, absolute session directory")
+    st = folder.stat()
+    if st.st_uid != os.getuid() or st.st_mode & 0o077:
+        raise ValueError("nano_vision.session_cache needs a private session directory")
+    return {**cfg, "nano_park_dir": str(folder)}
+
+
 def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> list[str]:
     """The arguments of a NemoChonk start: the config's (the launcher wrote --model, --ctx, --chunk, --promote, --mtp, --kv, --gpus ...), the options the person set by hand over them, and
-    `--pool-workers N` as `--cpu-threads N`.  Nothing else is added: speculative decoding and the picture projector are the launcher's words (`--mtp`, `--mmproj`).  `--serve` is put first by the caller."""
+    `--pool-workers N` as `--cpu-threads N`.  The optional nano_vision reader selects --image-rows instead of --mmproj.  `--serve` is put first by the caller."""
     from strata_control import user_args
     args = [str(a) for a in cfg["args"] if str(a) != "--serve"]
     mine = user_args.capture(cfg)
     if mine:
         args = [str(a) for a in user_args.merge(args, mine) if str(a) != "--serve"]
+    if "nano_vision" in cfg:
+        from serve import nano_pictures
+        nano_pictures.settings(cfg)
+        model = next((v for k, v in zip(args, args[1:]) if k == "--model"), "")
+        if sys.platform != "linux" or not model.lower().endswith(".gguf") or "--deterministic" not in args:
+            raise ValueError("NemoChonk nano_vision requires Linux, --model <file.gguf> and --deterministic")
+        if cfg.get("ui_vision_enabled") is False:
+            raise ValueError("NemoChonk nano_vision conflicts with ui_vision_enabled=false")
+        if cfg.get("split_serve") or cfg.get("split_fallback") or cfg.get("replicas") or cfg.get("parallel", 1) != 1:
+            raise ValueError("NemoChonk nano_vision uses one engine with one concurrent request")
+        program = exe or cfg.get("exe")
+        if program and program != REFERENCE and not is_nemochonk_exe(program):
+            raise ValueError("NemoChonk nano_vision needs a strata-nemochonk executable")
+        if (cfg.get("vision") or cfg.get("nemochonk_vision")
+                or any(x in args for x in ("--mmproj", "--vision", "--vision-mode"))):
+            raise ValueError("NemoChonk nano_vision cannot be combined with a second picture reader")
+        if "--image-rows" not in args:
+            args.append("--image-rows")
+    elif "--image-rows" in args:
+        raise ValueError("--image-rows requires nano_vision in the server config")
     if "--pool-workers" in args:
         pw_val = None
         out_args: list[str] = []

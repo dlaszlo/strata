@@ -198,7 +198,11 @@ def main(argv=None):
     import cv2
     if args.command == "check":
         from mistral_common.tokens.tokenizers.image import ImageEncoder  # noqa: F401
-        print(json.dumps({"tensors": len(_load(args.weights))}))
+        import platform
+        from importlib.metadata import version
+        versions = [platform.python_version(), str(torch.__version__), np.__version__, cv2.__version__,
+                    version("mistral-common"), version("Pillow"), version("safetensors")]
+        print(json.dumps({"tensors": len(_load(args.weights)), "versions": versions}))
         return
     if args.threads <= 0:
         parser.error("--threads must be positive")

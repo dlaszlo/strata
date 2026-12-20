@@ -84,7 +84,7 @@ class ProjectionCache(Tmp):
         self.weights = self.tmp / "weights"
         self.weights.touch()
         self.cfg = {"nano_vision": {"weights": str(self.weights), "python": sys.executable}}
-        self.tok, _ = assets(self.tmp)
+        self.tok, self.template = assets(self.tmp)
         self.projections = self.tmp / "projections"
 
         def encode(command, *args, cancel=None):
@@ -119,6 +119,112 @@ class ProjectionCache(Tmp):
                 self.reader.remember(path, pending)
         finally:
             Path(path).unlink()
+
+    def native_service(self, *, vision=True):
+        from serve import frontend, server
+        engine = server.MockEngine(self.tok, ["ok"])
+        engine.nemochonk_engine = True
+        engine.info = {"images": 1, "image_rows": 1}
+        native = ChatTemplate(TERMINAL / "data" / "nemochonk-chat_template.jinja")
+        svc = server.Service(engine, self.tok, native, vision=self.reader if vision else None)
+        self.addCleanup(frontend.use_family, frontend._FAMILY)
+        svc.set_family("nemochonk")
+        self.addCleanup(svc.drop_embeddings)
+        return svc
+
+    def test_native_nemochonk_projects_only_real_picture_markers(self):
+        from serve import server
+        svc = self.native_service()
+        image = {"type": "image", "source": "data:image/png;base64,YQ=="}
+        messages = [{"role": "user", "content": [
+            {"type": "text", "text": "literal [IM"}, {"type": "text", "text": "G]"}, image]}]
+        with patch.object(server.Vision, "load", return_value=b"a"):
+            ids, _, _ = svc.prepare(messages, TOOLS, {"reasoning_effort": "high"}, 8)
+        self.assertEqual(ids[0], 1)
+        self.assertEqual(ids.count(-1), 1)
+        self.assertEqual(ids[ids.index(-1) + 1], 13)
+        self.assertNotIn(10, ids)
+        self.assertEqual(Path(svc.embeddings.path).read_bytes(), b"a" * nano_pictures.ROW_BYTES)
+        self.assertFalse(svc.embeddings.hy4)
+        self.assertEqual(self.calls, [b"a"])
+
+    def test_native_text_identical_with_and_without_projection(self):
+        from serve import frontend, nemochonk_dialect as dialect, nemochonk_kind
+        self.addCleanup(dialect.set_default, dialect.default_effort())
+        plain, projected = self.native_service(vision=False), self.native_service()
+        self.assertEqual(projected.family, "nemochonk")
+        self.assertEqual(projected.stop_ids, plain.stop_ids)
+        self.assertIs(projected.parser_cls, frontend.NemochonkOutputParser)
+        messages = [{"role": "user", "content": "what is [IMG]?"}]
+        for config, default in [({}, "high"), ({"reasoning_effort": "max"}, "max")]:
+            dialect.set_default(nemochonk_kind.default_effort(config))
+            for effort in (None, "low", "high", "max", "none", "medium", "xhigh"):
+                kwargs = {"reasoning_effort": effort} if effort else {}
+                with self.subTest(default=default, effort=effort):
+                    actual = projected.encode_prompt(messages, TOOLS, kwargs)
+                    self.assertEqual(actual, plain.encode_prompt(messages, TOOLS, kwargs))
+                    if not effort:
+                        self.assertEqual(actual, plain.encode_prompt(messages, TOOLS, {"reasoning_effort": default}))
+        self.assertEqual(self.calls, [])
+
+    def test_native_tool_pictures_stay_in_message_order(self):
+        from serve import server
+        svc = self.native_service()
+        messages = [{"role": "user", "content": "inspect"}]
+        for label in ("b", "a"):
+            messages.append({"role": "tool", "tool_call_id": label, "content": [
+                {"type": "text", "text": "[IMG]"},
+                {"type": "image", "source": label}]})
+        with patch.object(server.Vision, "load", side_effect=lambda src, **kw: src.encode()), \
+                patch.object(server.Vision, "normalize"):
+            ids, _, _ = svc.prepare(messages, None, {}, 8)
+        self.assertEqual(ids.count(-1), 2)
+        self.assertEqual(self.calls, [b"b", b"a"])
+        self.assertNotIn(10, ids)
+        with self.assertRaisesRegex(ValueError, "user and tool"):
+            svc.encode_prompt([{**messages[1], "role": "system"}], None, {})
+
+    def test_native_projected_route_plain_text_and_json(self):
+        from serve import server
+        svc = self.native_service()
+        self.assertTrue(svc.nemochonk)
+        messages = [{"role": "user", "content": "literal [IMG]"}]
+        kw = {"reasoning_effort": "high"}
+        plain, _, _ = svc.prepare(messages, None, kw, 8)
+        self.assertEqual(plain[0], 1)
+        self.assertNotIn(10, plain)
+        self.assertNotIn(-1, plain)
+        self.assertIsNone(svc.embeddings.path)
+        messages, _ = server.format_for(svc, {"type": "json_object"}, messages, kw)
+        from serve import nemochonk_dialect
+        self.assertEqual(kw["json_schema"], nemochonk_dialect.JSON_OBJECT_SCHEMA)
+        structured, _, _ = svc.prepare(messages, None, kw, 8)
+        self.assertNotEqual(plain, structured)
+        self.assertNotIn(-1, structured)
+        self.assertIsNone(svc.embeddings.path)
+        self.assertEqual(self.calls, [])
+
+    @unittest.skipUnless(sys.platform == "linux", "the native projected-row reader needs Linux")
+    def test_native_session_cache_is_opt_in_and_private(self):
+        from serve import nemochonk_kind
+        args = ["--park", "private/session.ncp"]
+        self.cfg["cwd"] = str(self.tmp)
+        folder = self.tmp / "private"
+        folder.mkdir(mode=0o700)
+        self.assertNotIn("nano_park_dir", nemochonk_kind.image_reader_config(self.cfg, args))
+        self.cfg["nano_vision"]["session_cache"] = True
+        with self.assertRaisesRegex(ValueError, "private"):
+            nemochonk_kind.image_reader_config(self.cfg, [])
+        self.cfg = nemochonk_kind.image_reader_config(self.cfg, args)
+        self.assertEqual(Path(self.cfg["nano_park_dir"]), folder)
+        self.restart()
+        self.picture(b"a")
+        self.restart()
+        self.picture(b"a")
+        self.assertEqual(self.calls, [b"a"])
+        folder.chmod(0o750)
+        with self.assertRaisesRegex(ValueError, "private"):
+            nemochonk_kind.image_reader_config(self.cfg, args)
 
     def test_only_success_is_cached_and_content_weights_and_settings_must_match(self):
         self.picture(b"a", success=False)
@@ -195,6 +301,16 @@ class ProjectionCache(Tmp):
             self.restart()
             self.picture(image)
         self.assertEqual(self.calls, [image] * 5)
+
+    def test_projection_cache_misses_after_encoder_upgrade(self):
+        self.enable_session()
+        self.reader._versions = ["3.13", "2.10"]
+        self.picture(b"a")
+        self.restart()
+        self.reader._versions = ["3.13", "2.11"]
+        self.picture(b"a")
+        self.picture(b"a")
+        self.assertEqual(self.calls, [b"a", b"a"])
 
     def test_session_rejects_bad_keys_dimensions_sizes_checksums_and_unsafe_files(self):
         self.enable_session()

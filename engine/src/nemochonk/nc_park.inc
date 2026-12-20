@@ -1,5 +1,5 @@
 // Included by nc_engine.cu after the in-process checkpoint implementation.
-// A local, private, replaceable text checkpoint. The old strata-nano format
+// A local, private, replaceable prompt checkpoint. The old strata-nano format
 // and checkpoints produced by other configurations are not interchangeable.
 #ifdef __linux__
 namespace {
@@ -27,6 +27,7 @@ struct ParkHash {
 
 struct ParkFile {
     static constexpr uint64_t magic = 0x014B524150434EULL;  // NCPARK v1
+    static constexpr uint64_t image_magic = 0x024B524150434EULL;  // includes BF16 image rows
     int dir = -1, fd = -1, writer = -1;
     std::string name, temporary;
     bool writing = false, pending = false, device_error = false;
@@ -71,7 +72,7 @@ struct ParkFile {
             uint64_t tag = 0;
             if (::fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_uid != ::geteuid() ||
                 (st.st_mode & 0077) || st.st_nlink != 1 ||
-                ::pread(fd, &tag, sizeof(tag), 0) != sizeof(tag) || tag != magic) {
+                ::pread(fd, &tag, sizeof(tag), 0) != sizeof(tag) || (tag != magic && tag != image_magic)) {
                 err = "not a private native checkpoint";
                 return false;
             }
@@ -227,16 +228,23 @@ bool NcEngine::park_save(const std::string& path, int position, std::string& err
         return false;
     }
     auto& tracker = impl_->prefix_kv;
-    int index = tracker.find_best_checkpoint_idx(active_tokens_.data(), position, false, impl_->checkpoints);
+    int index = tracker.find_best_checkpoint_idx(active_tokens_.data(), position, false, impl_->checkpoints, true);
     if (index < 0 || impl_->checkpoints[(size_t)index].pos != position) {
         err = "prompt checkpoint unavailable";
         return false;
     }
     auto& cp = impl_->checkpoints[(size_t)index];
+    const bool image = std::find(cp.tokens.begin(), cp.tokens.end(), -1) != cp.tokens.end();
+    if (image && !cp.image.valid(cp.tokens, cfg_.dim)) {
+        err = "image rows unavailable";
+        return false;
+    }
     ParkFile file;
     if (!file.open_private(path, true, err)) return false;
-    uint64_t header[] = {ParkFile::magic, loaded_identity_, (uint64_t)position};
+    uint64_t header[] = {image ? ParkFile::image_magic : ParkFile::magic, loaded_identity_, (uint64_t)position};
     if (!file.io(header, sizeof(header)) || !file.vector(cp.tokens, position) ||
+        (image && (!file.vector(cp.image.batches, cp.image.batches.size()) ||
+                   !file.vector(cp.image.rows, cp.image.rows.size()))) ||
         !file.state(cp, *impl_, cfg_) || !file.publish()) {
         err = file.device_error ? "copying GPU state" : "writing private checkpoint";
         return false;
@@ -249,7 +257,8 @@ bool NcEngine::park_save(const std::string& path, int position, std::string& err
 
 // Only called on an empty engine. No partial DSA data becomes usable:
 // the tracker and live position stay empty until the checksum and EOF pass.
-int NcEngine::park_load(const std::string& path, const int* ids, int count, std::string& err) try {
+int NcEngine::park_load(const std::string& path, const int* ids, int count, std::string& err,
+                        const NcImagePrefix* image) try {
     err.clear();
     if (!impl_->peer.check(err)) return -1;
     if (!ids || count <= 1 || count > opts_.max_ctx || cur_pos_ || !active_tokens_.empty() ||
@@ -257,7 +266,7 @@ int NcEngine::park_load(const std::string& path, const int* ids, int count, std:
     ParkFile file;
     if (!file.open_private(path, false, err)) return 0;
     uint64_t header[3];
-    if (!file.io(header, sizeof(header)) || header[0] != ParkFile::magic ||
+    if (!file.io(header, sizeof(header)) || header[0] != (image ? ParkFile::image_magic : ParkFile::magic) ||
         !loaded_identity_ || header[1] != loaded_identity_ || loaded_identity_ != park_identity() ||
         header[2] == 0 || header[2] >= (uint64_t)count) {
         err = "incompatible checkpoint";
@@ -266,9 +275,20 @@ int NcEngine::park_load(const std::string& path, const int* ids, int count, std:
     Impl::PrefixCheckpoint cp;
     cp.pos = (int)header[2];
     if (!file.vector(cp.tokens, cp.pos) || !std::equal(cp.tokens.begin(), cp.tokens.end(), ids) ||
-        std::any_of(cp.tokens.begin(), cp.tokens.end(), [](int id) { return id < 0; })) {
+        (!image && std::any_of(cp.tokens.begin(), cp.tokens.end(), [](int id) { return id < 0; }))) {
         err = "different prompt";
         return 0;
+    }
+    if (image) {
+        // Bound both reads by the actual request. Compare the rows and their
+        // positions before making a single GPU copy from a parked image.
+        size_t batches, words;
+        if (!image->sizes_at(cp.tokens, cfg_.dim, batches, words) ||
+            !file.vector(cp.image.batches, batches) || !file.vector(cp.image.rows, words) ||
+            !cp.image.matches(*image)) {
+            err = "different image rows or layout";
+            return 0;
+        }
     }
     if (!file.state(cp, *impl_, cfg_)) {
         err = file.device_error ? "restoring GPU state" : "invalid checkpoint data";
@@ -276,7 +296,7 @@ int NcEngine::park_load(const std::string& path, const int* ids, int count, std:
     }
     impl_->prefix_kv.kv_tokens = cp.tokens;
     impl_->checkpoints.push_back(std::move(cp));
-    return reuse_prefix(ids, count, err);
+    return reuse_prefix(ids, count, err, image);
 } catch (const std::exception& e) {
     err = e.what();
     impl_->checkpoints.clear();
@@ -288,5 +308,8 @@ int NcEngine::park_load(const std::string& path, const int* ids, int count, std:
 #else
 uint64_t NcEngine::park_identity() const { return 0; }
 bool NcEngine::park_save(const std::string&, int, std::string& err) { err = "requires Linux"; return false; }
-int NcEngine::park_load(const std::string&, const int*, int, std::string& err) { err = "requires Linux"; return 0; }
+int NcEngine::park_load(const std::string&, const int*, int, std::string& err, const NcImagePrefix*) {
+    err = "requires Linux";
+    return 0;
+}
 #endif
