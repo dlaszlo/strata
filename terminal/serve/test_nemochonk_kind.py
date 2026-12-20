@@ -24,6 +24,32 @@ class FakeEngine:
 
 
 class KindTest(unittest.TestCase):
+    def test_quit_grace_for_native_parking_only(self):
+        from unittest.mock import Mock
+        from serve import server
+
+        for native, args, wait in [
+            (True, ["--park", "private/text.ncp"], server.NEMOCHONK_PARK_QUIT_WAIT_S),
+            (True, [], server.ENGINE_QUIT_WAIT_S),
+            (False, ["--park", "private/text.nck"], server.ENGINE_QUIT_WAIT_S),
+        ]:
+            engine = server.StrataEngine.__new__(server.StrataEngine)
+            engine.nemochonk_engine, engine.spawn = native, ("engine", args)
+            proc = engine.proc = Mock()
+            proc.poll.side_effect = [None, 0]
+            engine.pump = engine.log = None
+            engine.close()
+            proc.wait.assert_called_once_with(timeout=wait)
+            proc.terminate.assert_not_called()
+            cfg = {"arch": K.ARCH if native else "nano", "args": args}
+            if native and "--park" in args:
+                self.assertGreater(server._owner_grace(cfg, 13),
+                                   13 + wait + server.ENGINE_TERM_WAIT_S + server.ENGINE_KILL_WAIT_S)
+            else:
+                self.assertEqual(server._owner_grace(cfg, 13), 53)
+        override = {"arch": K.ARCH, "user_args": ["--park", "private/text.ncp"]}
+        self.assertGreater(server._owner_grace(override, None), server.NEMOCHONK_PARK_QUIT_WAIT_S)
+
     def setUp(self):                               # the memory flags (--ram-gib) are made from the live RAM at a start: not in these argument tests
         self._ram_now = K._ram_now
         K._ram_now = lambda: (0.0, 0.0)

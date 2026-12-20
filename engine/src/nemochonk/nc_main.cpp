@@ -113,14 +113,17 @@ void print_usage() {
         "  --gen N                Max tokens to generate (default: 128)\n"
         "  --gpus N               Number of GPUs (1 or 2, default: 1)\n"
         "  --gpu-ids CSV          Explicit CUDA device IDs (e.g. 0 or 0,1)\n"
+        "  --park FILE            Linux GGUF text prefix across restarts, private directory, --serve --deterministic\n"
         "  --peer-device ID       Asymmetric Peer Experts GPU (requires --gpus 1)\n"
+        "  --deterministic       Fixed MXFP4 sums and placement, read-only profile (native GGUF)\n"
+        "  --fixed-expert-slots N[,P]   Exact slots per layer on primary and optional peer (--deterministic)\n"
         "  --reuse-load-buffers   Reuse MXFP4 conversion and upload storage while loading GGUF\n"
         "  --peer-direct 0|1      Direct hardware PCIe flag signaling for --peer-device (or STRATA_PEER_DIRECT_SIGNAL=1)\n"
         "  --peer-auto 0|1        Peer-Direct: measure both host links at start and make the card on the faster link the\n"
         "                         primary when both cards are alike (default 0: the order given is used)\n"
         "  --split B              Block split index for 2-GPU pipeline (default: auto=21)\n"
         "  --ctx N                Max KV context length (default: 8192)\n"
-        "  --chunk N              Prefill chunk size (default: 0 = auto 256..4096)\n"
+        "  --chunk N              Prefill chunk size (0 = auto 256..4096, fixed 256 with --deterministic)\n"
         "  --vram-experts-gb F    Cap VRAM expert cache per GPU in GiB (-1 = auto fill)\n"
         "  --vram-reserve-gb F    VRAM headroom per GPU in GiB (default: 0.375)\n"
         "  --elastic 0|1          Enable CUDA VMM elastic KV <-> experts VRAM borrowing (default: 0)\n"
@@ -207,7 +210,20 @@ int run_info(const std::string& model_dir) {
     return 0;
 }
 
-int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
+// Only reuse state computed at canonical prefill boundaries. A token forwarded
+// in a larger batch or by decode may have a different floating-point result.
+static int checkpoint_cut(int n, int chunk) {
+    const int limit = n - 1;
+    if (limit >= chunk) return limit / chunk * chunk;
+    if (limit < 32) return limit;
+    int pos = 32;
+    while (pos <= limit / 2) pos *= 2;
+    return pos;
+}
+
+int run_serve(NcEngine& eng, const NcEngineOpts& opts, const std::string& park_path) {
+    int park_at = 0;
+    bool try_park = !park_path.empty();
     const auto& cfg = eng.config();
     const auto& pl  = eng.placement();
     const int total_gpu_experts = pl.total_vram_experts + pl.total_peer_experts;
@@ -296,6 +312,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
         if (line == "QUIT" || line == "EXIT") break;
 
         if (line.rfind("GEN ", 0) == 0) {
+            park_at = 0; // A failure, STOP or image request must not publish a text checkpoint.
             const uint64_t my_seq = cmd.seq;
             sq.stop_requested.store(sq.stop_seq.load(std::memory_order_acquire) >= my_seq,
                                     std::memory_order_release);
@@ -450,7 +467,16 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                 }
 
                 const int first_img_pos = replace_placeholders ? img_pos[0] : fallback_pos;
-                if (first_img_pos > 0) {
+                if (opts.deterministic) {
+                    // Vision uses its own operation boundaries. Neither load nor
+                    // retain text checkpoints across these differently shaped writes.
+                    try_park = false;
+                    if (eng.reuse_prefix(nullptr, 0, err) < 0) {
+                        std::printf("ERR %s\n", err.c_str());
+                        std::fflush(stdout);
+                        continue;
+                    }
+                } else if (first_img_pos > 0) {
                     const int reuse_lim = std::min<int>(first_img_pos + 1, (int)ids.size());
                     reused = eng.reuse_prefix(ids.data(), reuse_lim, err);
                     if (reused < 0) {
@@ -550,7 +576,19 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                 pp_ms = std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - t0).count();
             } else {
-                reused = eng.reuse_prefix(ids.data(), (int)ids.size(), err);
+                auto t0 = std::chrono::steady_clock::now();
+                const int cut = opts.deterministic ? checkpoint_cut((int)ids.size(), step_chunk) : 0;
+                if (try_park) {
+                    try_park = false;
+                    reused = eng.park_load(park_path, ids.data(), (int)ids.size(), err);
+                    if (reused > 0) std::fprintf(stderr, "[nc] restored %d prompt tokens\n", reused);
+                    if (reused == 0 && !err.empty()) {
+                        std::fprintf(stderr, "[nc] skipping parked prompt: %s\n", err.c_str());
+                        err.clear();
+                    }
+                } else {
+                    reused = eng.reuse_prefix(ids.data(), (int)ids.size(), err);
+                }
                 if (reused < 0) {
                     std::printf("ERR %s\n", err.c_str());
                     std::fflush(stdout);
@@ -562,12 +600,12 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                 }
 
                 const int delta = (int)ids.size() - reused;
-                const int split_pos = nc_prefix_split_pos(
+                const int split_pos = opts.deterministic ? cut : nc_prefix_split_pos(
                     ids.data(), (int)ids.size(), reused,
                     TekkenTokenizer::ID_EOS, TekkenTokenizer::ID_INST_END);
 
                 eng.reset_stats();
-                auto t0 = std::chrono::steady_clock::now();
+                if (park_path.empty()) t0 = std::chrono::steady_clock::now();
                 int off = 0;
                 while (off < delta) {
                     if (is_stopped()) {
@@ -575,6 +613,11 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                         break;
                     }
                     int chunk = std::min(delta - off, step_chunk);
+                    if (opts.deterministic && reused + off < step_chunk) {
+                        const int pos = reused + off;
+                        const int next = pos == 0 ? 32 : pos + std::min(pos, step_chunk - pos);
+                        chunk = std::min(chunk, std::min(step_chunk, next) - pos);
+                    }
                     if (split_pos > reused + off && reused + off + chunk > split_pos) {
                         chunk = split_pos - (reused + off);
                     }
@@ -589,7 +632,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                         break;
                     }
                     off += chunk;
-                    if (split_pos > 0 && reused + off == split_pos && eng.cur_pos() >= 16) {
+                    if (split_pos > 0 && reused + off == split_pos && (opts.deterministic || eng.cur_pos() >= 16)) {
                         eng.save_prefix_checkpoint();
                     }
                     const double cur_pp_ms = std::chrono::duration<double, std::milli>(
@@ -604,7 +647,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                     std::chrono::steady_clock::now() - t0).count();
             }
 
-            if (!stopped_prefill && image_paths.empty() && eng.cur_pos() >= 16) {
+            if (!opts.deterministic && !stopped_prefill && image_paths.empty() && eng.cur_pos() >= 16) {
                 eng.save_prefix_checkpoint();
             }
             if (stopped_prefill) {
@@ -616,7 +659,10 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                 std::fflush(stdout);
                 continue;
             }
+            const int save_cut = !park_path.empty() && image_paths.empty()
+                ? checkpoint_cut((int)ids.size(), step_chunk) : 0;
             if (max_new == 0) {
+                park_at = save_cut;
                 const auto& pst = eng.stats();
                 std::printf("DONE 0 %zu %.2f 0.00 length 0 0 %d %llu %llu\n",
                             effective_prompt_tokens, pp_ms, reused,
@@ -707,10 +753,11 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                 }
             }
             if (decode_err) continue;
+            if (std::strcmp(finish, "stopped") != 0) park_at = save_cut;
 
             const double tg_ms = std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - tg0).count();
-            if (gen_cnt > 0 && image_paths.empty() && eng.cur_pos() >= 16) {
+            if (!opts.deterministic && gen_cnt > 0 && image_paths.empty() && eng.cur_pos() >= 16) {
                 eng.save_prefix_checkpoint();
             }
             const auto& st = eng.stats();
@@ -726,6 +773,14 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
     }
 
     if (stdin_thread.joinable()) stdin_thread.join();
+    if (park_at > 0) {
+        std::string why;
+        if (eng.park_save(park_path, park_at, why)) {
+            std::fprintf(stderr, "[nc] parked %d prompt tokens\n", park_at);
+        } else {
+            std::fprintf(stderr, "[nc] could not park prompt: %s\n", why.c_str());
+        }
+    }
     return 0;
 }
 
@@ -734,6 +789,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
 int main(int argc, char** argv) {
     NcEngineOpts opts;
     std::string chat_msg, system_msg, prompt_txt, ids_csv, image_path;
+    std::string park_path;
     std::string reasoning_effort = "low";
     std::string pp_csv = "512,2048";
     int gen_n = 128;
@@ -741,6 +797,7 @@ int main(int argc, char** argv) {
     int bench_repeats = 1;
     bool explicit_gpu_ids = false;
     bool peer_auto = false;
+    bool explicit_promote = false;
     int num_gpus_flag = -1;
     float temp = 0.0f, top_p = 1.0f, min_p = 0.005f;
     int top_k = 0;
@@ -760,6 +817,10 @@ int main(int argc, char** argv) {
         else if (a == "--info") do_info = true;
         else if (a == "--bench") do_bench = true;
         else if (a == "--serve") do_serve = true;
+        else if (a == "--park") {
+            park_path = nx();
+            if (park_path.empty()) { std::fprintf(stderr, "--park requires a file name\n"); return 2; }
+        }
         else if (a == "--port") http_port = std::atoi(nx().c_str());
         else if (a == "--host") http_cfg.host = nx();
         else if (a == "--served-model-name") http_cfg.served_model_name = nx();
@@ -773,6 +834,18 @@ int main(int argc, char** argv) {
         else if (a == "--gpus") num_gpus_flag = std::atoi(nx().c_str());
         else if (a == "--gpu-ids") { opts.gpu_ids = parse_csv_ints(nx()); explicit_gpu_ids = true; }
         else if (a == "--peer-device") opts.peer_device = std::atoi(nx().c_str());
+        else if (a == "--deterministic") opts.deterministic = true;
+        else if (a == "--fixed-expert-slots") {
+            std::string arg = nx();
+            const auto sep = arg.find(',');
+            opts.fixed_peer_slots = -1;
+            if (!parse_i32_safe(arg.substr(0, sep), opts.fixed_slots) || opts.fixed_slots < 0 ||
+                (sep != std::string::npos && (!parse_i32_safe(arg.substr(sep + 1), opts.fixed_peer_slots) ||
+                                              opts.fixed_peer_slots < 0))) {
+                std::fprintf(stderr, "--fixed-expert-slots expects N or N,P\n");
+                return 2;
+            }
+        }
         else if (a == "--reuse-load-buffers") opts.reuse_load_buffers = true;
         else if (a == "--peer-direct") opts.peer_direct_signal = std::atoi(nx().c_str());
         else if (a == "--peer-auto") peer_auto = std::atoi(nx().c_str()) != 0;
@@ -797,7 +870,7 @@ int main(int argc, char** argv) {
                 return 2;
             }
         }
-        else if (a == "--promote") opts.promote_thresh = std::atoi(nx().c_str());
+        else if (a == "--promote") { opts.promote_thresh = std::atoi(nx().c_str()); explicit_promote = true; }
         else if (a == "--expert-profile") opts.expert_profile = nx();
         else if (a == "--overlap") opts.shortcut_overlap = (std::atoi(nx().c_str()) != 0);
         else if (a == "--cpu-threads") opts.cpu_threads = std::atoi(nx().c_str());
@@ -828,6 +901,18 @@ int main(int argc, char** argv) {
         print_usage();
         return 2;
     }
+    if (opts.deterministic && !explicit_promote) opts.promote_thresh = 0;
+    if (!park_path.empty()) {
+#if defined(__linux__)
+        if (!do_serve || !opts.deterministic) {
+            std::fprintf(stderr, "--park requires --serve --deterministic --kv bf16 --elastic 0 --promote 0 --mtp 0 --lookup 0\n");
+            return 2;
+        }
+#else
+        std::fprintf(stderr, "--park requires Linux\n");
+        return 2;
+#endif
+    }
     if (do_info) return run_info(opts.model_dir);
 
     if (num_gpus_flag > 0 && !explicit_gpu_ids) {
@@ -839,6 +924,10 @@ int main(int argc, char** argv) {
     // routing reads on the primary card, while the peer only holds a static expert tier, so the primary should be the
     // card on the faster host link (docs/NEMOCHONK.md, "Choosing the primary GPU"). Measure both links; swap the
     // cards when the peer's is clearly faster (twice in a row) and either card can hold the primary's share.
+    if (opts.deterministic && peer_auto) {
+        std::fprintf(stderr, "ERROR: --deterministic needs fixed GPU order (--peer-auto 0)\n");
+        return 1;
+    }
     if (peer_auto && opts.peer_device >= 0 && opts.gpu_ids.size() == 1 && opts.peer_device != opts.gpu_ids[0]) {
         const char* env_ds = std::getenv("STRATA_PEER_DIRECT_SIGNAL");
         const bool direct = opts.peer_direct_signal >= 0 ? opts.peer_direct_signal != 0
@@ -903,7 +992,7 @@ int main(int argc, char** argv) {
         }
     } exit_on_timeout{eng};
 
-    if (do_serve) return run_serve(eng, opts);
+    if (do_serve) return run_serve(eng, opts, park_path);
     if (http_port > 0) {
         http_cfg.port = http_port;
         http_cfg.default_reasoning_effort = reasoning_effort;

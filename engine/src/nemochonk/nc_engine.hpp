@@ -25,6 +25,8 @@ struct NcEngineOpts {
     std::string model_dir;
     std::vector<int> gpu_ids = {0};     // e.g. {0} for 1x3090, {0, 1} for 2x3090
     int peer_device = -1;               // >=0: asymmetric Peer Experts GPU (all dense/KV on gpu_ids[0], cold MoE tier on peer_device)
+    int fixed_slots = -1, fixed_peer_slots = -1; // exact expert placement, -1 selects automatically
+    bool deterministic = false;        // fixed MXFP4 reductions and static placement
     bool reuse_load_buffers = false;    // reuse GGUF conversion and device staging buffers during load
     int peer_direct_signal = -1;        // -1 = read STRATA_PEER_DIRECT_SIGNAL env (default 0), 0 = off, 1 = hardware mapped-flag handoff
     int split_block = -1;               // -1 = auto balanced split across gpu_ids
@@ -337,11 +339,15 @@ public:
     const NcStats& stats() const { return stats_; }
     void reset_stats() { stats_.reset(); }
     bool peer_timed_out() const;
+    bool park_save(const std::string& path, int position, std::string& err);
+    int park_load(const std::string& path, const int* ids, int count, std::string& err);
     int cur_pos() const { return cur_pos_; }
     int max_ctx() const { return opts_.max_ctx; }
     int max_chunk() const { return opts_.max_chunk; }
 
 private:
+    uint64_t park_identity() const;
+    uint64_t loaded_identity_ = 0;
     bool step_mtp_impl(int last_token, int depth, const NcSamplingParams* sp, std::mt19937_64* rng,
                        std::vector<int>& out_tokens, std::string& err);
     bool forward_input_impl(const int* token_ids, const uint16_t* emb_bf16, int T,

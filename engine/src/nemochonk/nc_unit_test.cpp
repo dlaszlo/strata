@@ -16,6 +16,7 @@
 #include <functional>
 #include <random>
 #include <set>
+#include <type_traits>
 #include <vector>
 
 using namespace strata::nemochonk;
@@ -342,7 +343,7 @@ static bool test_fp8_block32_linear() {
 }
 
 static bool test_grouped_cpu_mxfp4() {
-    // Verify grouped 5-token AVX2 MXFP4 matches 5 independent single-token calls bit-for-bit!
+    // Compare the grouped and single-token implementations.
     std::mt19937 rng(31415);
     const int T = 5, L = 768, I = 4096;
     std::vector<uint8_t> w1p(I * (L/2)), w1s(I * (L/32)), w2p(L * (I/2)), w2s(L * (I/32));
@@ -371,11 +372,128 @@ static bool test_grouped_cpu_mxfp4() {
     pool.run_tasks(tasks.data(), T, out_single.data(), T, L, I, 16.0f);
     pool.run_groups(&grp, 1, lat.data(), out_grp.data(), T, L, I, 16.0f);
 
+    // Non-associative sums: changing the order loses a small contribution.
+    // Exercise both the single and grouped MXFP4 paths, with a row count
+    // that does not split evenly between workers.
+    std::vector<CpuExpertGroup> groups(5, grp);
+    for (int rows : {1, T}) {
+        for (size_t j = 0; j < groups.size(); ++j) {
+            groups[j].count = rows;
+            for (int t = 0; t < rows; ++t) {
+                const float weights[] = {1.0f, 1e-8f, -1.0f, 0.125f, -0.02f};
+                groups[j].weight[t] = weights[j];
+            }
+        }
+        std::vector<float> expected(rows * L);
+        for (int workers : {1, 5}) {
+            CpuMxfp4Pool ordered(workers, true);
+            for (int repeat = 0; repeat < 3; ++repeat) {
+                std::vector<float> output(rows * L, 0.0f);
+                ordered.run_groups(groups.data(), (int)groups.size(), lat.data(), output.data(), rows, L, I, 16.0f);
+                if (workers == 1 && repeat == 0) expected = output;
+                if (std::memcmp(expected.data(), output.data(), expected.size() * sizeof(float))) return false;
+            }
+        }
+    }
+    std::printf("[PASS/CHECK] Ordered CPU MXFP4 sums: 1 and 5 workers match\n");
+
     double max_d = 0, nrm = 0;
     for (int i = 0; i < T * L; ++i) { max_d = std::max(max_d, (double)std::abs(out_single[i] - out_grp[i])); nrm += out_single[i]*out_single[i]; }
     double rel = max_d / (std::sqrt(nrm) + 1e-12);
     std::printf("[PASS/CHECK] Grouped 5-tok AVX2 MXFP4 vs single-tok: rel=%.2e max_abs=%.6f\n", rel, max_d);
     return rel < 1e-5;
+}
+
+// Compare a complete ordered launch against the original kernels called in
+// sequence, with at most one task per token per launch. Include a pre-existing
+// sum, overlapping token subsets, an untouched token, and a partial last warp.
+static bool test_mxfp4_ordered(int device) {
+    constexpr int L = 96, I = 128, K = 10, T = 37;
+    constexpr int packed = L * I / 2, scales = L * I / 32;
+    if (cudaSetDevice(device) != cudaSuccess) return false;
+    struct Storage {
+        std::vector<void*> allocations;
+        ~Storage() { for (auto p : allocations) cudaFree(p); }
+    } storage;
+    auto upload = [&](const auto& data) {
+        using Element = typename std::decay_t<decltype(data)>::value_type;
+        Element* p = nullptr;
+        size_t bytes = data.size() * sizeof(Element);
+        if (cudaMalloc((void**)&p, bytes) != cudaSuccess) return (Element*)nullptr;
+        storage.allocations.push_back(p);
+        if (cudaMemcpy(p, data.data(), bytes, cudaMemcpyHostToDevice) != cudaSuccess) return (Element*)nullptr;
+        return p;
+    };
+    std::mt19937 rng(1124);
+    std::vector<uint16_t> x(T * L);
+    std::vector<uint8_t> matrices(2 * K * packed), exponents(2 * K * scales);
+    for (auto& v : x) v = f32_to_bf16(((int)(rng() % 256) - 128) / 256.0f);
+    for (auto& v : matrices) v = (uint8_t)rng();
+    for (auto& v : exponents) v = (uint8_t)(121 + rng() % 6);
+    auto dx = reinterpret_cast<__nv_bfloat16*>(upload(x));
+    auto m = upload(matrices);
+    auto s = upload(exponents);
+    auto inter = reinterpret_cast<__nv_bfloat16*>(upload(std::vector<uint16_t>(K * T * I)));
+    auto partial = upload(std::vector<float>(K * T * L));
+    std::vector<float> initial(T * L, 0.125f), ref(T * L), out(T * L);
+    auto accum = upload(initial);
+    if (!dx || !m || !s || !inter || !partial || !accum) return false;
+    std::vector<const uint8_t*> weights, scale;
+    for (int i = 0; i < 2 * K; ++i) {
+        weights.push_back(m + i * packed);
+        scale.push_back(s + i * scales);
+    }
+    auto dw = upload(weights);
+    auto ds = upload(scale);
+    if (!dw || !ds) return false;
+    for (int mode = 0; mode < 3; ++mode) {
+        const bool decode = mode == 0, tc = mode == 2;
+#if defined(STRATA_USE_HIP)
+        if (tc) continue;  // CUDA-only WMMA groups can contain more than eight tokens.
+#else
+        if (tc && !nc_device_has_bf16_tc(device)) continue;
+#endif
+        std::vector<int32_t> ids;
+        std::vector<float> prob;
+        std::vector<GpuExpertGroup> groups;
+        for (int i = 0; i < K; ++i) {
+            int count = decode ? 1 : (tc ? T - 1 : 8) - i % 3;
+            groups.push_back({weights[i], scale[i], weights[K + i], scale[K + i], (int)ids.size(), count});
+            for (int j = 0; j < count; ++j) {
+                ids.push_back(decode ? 0 : (j + i) % (T - 1));
+                prob.push_back((1 + rng() % 1000) / 1024.0f);
+            }
+        }
+        auto tokens = upload(ids);
+        auto factors = upload(prob);
+        auto dg = upload(groups);
+        if (!tokens || !factors || !dg) return false;
+        auto launch = [&](int start, int count, float* ordered) {
+            if (decode) {
+                nc_mxfp4_experts_gpu_batched(dx, dw + start, ds + start, dw + K + start, ds + K + start,
+                    tokens + start, factors + start, inter, accum, count, L, I, 16.0f, nullptr, ordered, 1);
+            } else {
+                nc_mxfp4_experts_gpu_grouped(dx, dg + start, count, tokens, factors, inter, accum, L, I,
+                    16.0f, nullptr, tc, ordered, T, (int)ids.size());
+            }
+        };
+        size_t bytes = initial.size() * sizeof(float);
+        if (cudaMemcpy(accum, initial.data(), bytes, cudaMemcpyHostToDevice) != cudaSuccess) return false;
+        for (int i = 0; i < K; ++i) launch(i, 1, nullptr);
+        if (cudaMemcpy(ref.data(), accum, bytes, cudaMemcpyDeviceToHost) != cudaSuccess || ref == initial) return false;
+        for (int repeat = 0; repeat < 3; ++repeat) {
+            if (cudaMemcpy(accum, initial.data(), bytes, cudaMemcpyHostToDevice) != cudaSuccess) return false;
+            if (cudaMemset(partial, 0xff, ids.size() * L * sizeof(float)) != cudaSuccess) return false;
+            launch(0, K, partial);
+            if (cudaMemcpy(out.data(), accum, bytes, cudaMemcpyDeviceToHost) != cudaSuccess ||
+                std::memcmp(ref.data(), out.data(), bytes) != 0) {
+                std::printf("[FAIL] Ordered MXFP4 device=%d mode=%d repeat=%d\n", device, mode, repeat);
+                return false;
+            }
+        }
+        std::printf("[PASS] Ordered MXFP4 device=%d decode=%d tc=%d tasks=%zu\n", device, decode, tc, ids.size());
+    }
+    return true;
 }
 
 static bool test_grouped_gpu_vs_cpu_mxfp4() {
@@ -1031,6 +1149,35 @@ static bool test_mqa16_and_256k_dsa_topk() {
     }
     std::printf("[PASS/CHECK] 256K DSA 11-bit parallel radix Top-2048 over 65536 tokens: bad=%d\n", bad);
     if (bad != 0) ok = false;
+
+    // Interleaved groups straddle the cutoff. The winning positions, including
+    // the earliest ties, must appear in ascending order in both radix paths.
+    std::fill(hq.begin(), hq.end(), f32_to_bf16(1.0f));
+    std::fill(hw.begin(), hw.end(), f32_to_bf16(1.0f));
+    std::fill(hk.begin(), hk.end(), 0);
+    for (int j = 0; j < KV; ++j) hk[(size_t)j * ID] = f32_to_bf16((float)(j % 67));
+    if (cudaMemcpy(dq, hq.data(), hq.size() * 2, cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(dw, hw.data(), hw.size() * 2, cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(dk, hk.data(), hk.size() * 2, cudaMemcpyHostToDevice) != cudaSuccess) ok = false;
+    int ordered_bad = 0;
+    for (const int len : {TOPK + 1, 3548, 8192, 8193, KV - 1, KV}) {
+        std::vector<int32_t> want(len);
+        for (int j = 0; j < len; ++j) want[j] = j;
+        std::partial_sort(want.begin(), want.begin() + TOPK, want.end(), [](int a, int b) {
+            return a % 67 == b % 67 ? a < b : a % 67 > b % 67;
+        });
+        want.resize(TOPK);
+        std::sort(want.begin(), want.end());
+        for (int trial = 0; trial < 2; ++trial) {
+            cudaMemset(dtop, 0xff, TOPK * sizeof(int32_t));
+            nc_dsa_indexer_topk(dq, dw, dk, dsc, dtop, len - 1, 1, IH, ID, TOPK,
+                                nullptr, dscr, false, false, true);
+            if (cudaMemcpy(gtop.data(), dtop, TOPK * sizeof(int32_t), cudaMemcpyDeviceToHost) != cudaSuccess ||
+                gtop != want) ++ordered_bad;
+        }
+    }
+    std::printf("[PASS/CHECK] DSA deterministic decode, cutoff ties: bad=%d\n", ordered_bad);
+    if (ordered_bad != 0) ok = false;
     cudaFree(dq); cudaFree(dw); cudaFree(dk); cudaFree(dsc); cudaFree(dtop); cudaFree(dscr);
     return ok;
 }
@@ -1954,9 +2101,23 @@ static bool test_dsa_indexer_tc_parity() {
     cudaEventElapsedTime(&ref_ms, e0, e1);
     cudaEventElapsedTime(&tc_ms,  e1, e2);
     cudaEventDestroy(e0); cudaEventDestroy(e1); cudaEventDestroy(e2);
+
+    // A tile across the dense/sparse boundary with all equal scores.
+    // Rows shorter than K must retain the -1 padding.
+    cudaMemset(dq, 0, hq.size() * 2);
+    nc_dsa_indexer_topk(dq, dw, dk, d_sc, d_top_tc, K - 2, T, H, D, K, nullptr,
+                        nullptr, true, false, true);
+    bool ordered = cudaMemcpy(htc.data(), d_top_tc, htc.size() * sizeof(int32_t),
+                              cudaMemcpyDeviceToHost) == cudaSuccess;
+    for (int t = 0; t < T; ++t) {
+        for (int i = 0; i < K; ++i) {
+            if (htc[(size_t)t * K + i] != (i < K - 1 + t ? i : -1)) ordered = false;
+        }
+    }
+    std::printf("[%s] DSA deterministic prefill, all ties and padding\n", ordered ? "PASS/CHECK" : "FAIL");
     cudaFree(dq); cudaFree(dw); cudaFree(dk); cudaFree(d_sc); cudaFree(d_top_ref); cudaFree(d_top_tc);
 
-    bool pass = (mismatch <= T * 4);
+    bool pass = ordered && (mismatch <= T * 4);
     std::printf("[%s] DSA Indexer WMMA TC (T=%d, kv=%d, K=%d): mismatch=%d | ref=%.3fms tc=%.3fms (%.2fx)\n",
                 pass ? "PASS/CHECK" : "FAIL", T, kv_len, K, mismatch, ref_ms * 0.2f, tc_ms * 0.2f, ref_ms / (tc_ms + 1e-6f));
     return pass;
@@ -2996,6 +3157,12 @@ int main() {
     ok &= test_f32_to_bf16_cpu();
     ok &= test_mxfp4_cpu_gpu_parity();
     ok &= test_grouped_gpu_vs_cpu_mxfp4();
+    {
+        int count = 0;
+        ok &= cudaGetDeviceCount(&count) == cudaSuccess && count > 0;
+        for (int dev = 0; dev < std::min(count, 2); ++dev) ok &= test_mxfp4_ordered(dev);
+        ok &= cudaSetDevice(0) == cudaSuccess;
+    }
     ok &= test_gdp_recurrence_parity();
     ok &= test_gdp_warp_fast_paths();
     ok &= test_gdp_wy_prefill_parity();

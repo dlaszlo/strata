@@ -257,7 +257,8 @@ void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
                          float* score_scratch, int32_t* topk_out,
                          int pos_start, int T, int idx_heads, int idx_dim, int topk,
                          cudaStream_t stream, uint32_t* topk_scratch = nullptr,
-                         bool use_tc = false, bool scores_only = false);  // nc-fastmtp: scores_only leaves the selection to the caller
+                         bool use_tc = false, bool scores_only = false,  // scores_only leaves the selection to the caller
+                         bool deterministic = false);  // take earliest ties and emit selected positions in order
 
 void nc_mqa_attention(const __nv_bfloat16* q,
                       const void* k_cache, const void* v_cache,
@@ -276,6 +277,9 @@ void nc_moe_router_topk(const float* router_logits, const float* router_biases,
                         int T, int E, int K, float routed_scale,
                         bool bias_in_score_space, cudaStream_t stream);
 
+// Optional ordered scratch contains n_tasks * latent_dim floats. Both launchers
+// add to the existing accumulator. Grouped tasks occupy consecutive slots in
+// tok_offset order, with n_tasks the sum of all group counts.
 void nc_mxfp4_experts_gpu_batched(
     const __nv_bfloat16* latent_in,
     const uint8_t* const* d_w1_ptrs,
@@ -287,7 +291,7 @@ void nc_mxfp4_experts_gpu_batched(
     __nv_bfloat16* inter_scratch,
     float* latent_accum,
     int n_tasks, int latent_dim, int inter_dim, float clamp_scale,
-    cudaStream_t stream);
+    cudaStream_t stream, float* ordered = nullptr, int n_tokens = 0);
 
 struct GpuExpertGroup {
     const uint8_t* w1_packed;
@@ -313,7 +317,8 @@ void nc_mxfp4_experts_gpu_grouped(
     __nv_bfloat16* inter_scratch,
     float* latent_accum,
     int latent_dim, int inter_dim, float clamp_scale,
-    cudaStream_t stream, bool use_tc = false);
+    cudaStream_t stream, bool use_tc = false, float* ordered = nullptr,
+    int n_tokens = 0, int n_tasks = 0);
 
 void nc_kquant_experts_gpu_batched(
     NcQuantType w1_qt, NcQuantType w2_qt,

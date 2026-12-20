@@ -604,7 +604,7 @@ int nc_auto_cpu_threads() {
     return std::max(1, hc > 4 ? hc - 2 : hc);   // previous default (non-Linux, or the mask could not be read)
 }
 
-CpuMxfp4Pool::CpuMxfp4Pool(int num_threads) {
+CpuMxfp4Pool::CpuMxfp4Pool(int num_threads, bool deterministic) : deterministic_(deterministic) {
     use_avx2_ = nc_cpu_has_avx2();
     if (num_threads <= 0) {
         num_threads_ = nc_auto_cpu_threads();
@@ -903,8 +903,20 @@ void CpuMxfp4Pool::run_single_range(int tid) {
         std::vector<float> sk_tile_out;
         int cached_sk_grp = -1;
 
+        // Only W2 accumulates different experts into the same row. Assign
+        // each tile to one worker across all groups, visiting them in order.
+        // Leave the independent W1 and quantization jobs dynamically balanced.
+        int next_tile = tid, group = 0;
         while (true) {
-            int w = next_work_.fetch_add(1, std::memory_order_relaxed);
+            int w;
+            if (deterministic_) {
+                if (tid >= tiles_per_grp) break;
+                w = group * tiles_per_grp + next_tile;
+                next_tile += num_threads_;
+                if (next_tile >= tiles_per_grp) { ++group; next_tile = tid; }
+            } else {
+                w = next_work_.fetch_add(1, std::memory_order_relaxed);
+            }
             if (w >= total_work) break;
             int g_i = w / tiles_per_grp;
             int r0  = (w % tiles_per_grp) * TILE;

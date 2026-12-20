@@ -434,6 +434,17 @@ def popen(what: str, args: list, role: str = "engine", **kw):
 
 # How long close() gives the engine at each step of ending it (seconds). Module values so that a test can shorten them.
 ENGINE_QUIT_WAIT_S, ENGINE_TERM_WAIT_S, ENGINE_KILL_WAIT_S = 20, 5, 20
+# Native GGUF can flush a multi-GiB checkpoint before it releases the model.
+NEMOCHONK_PARK_QUIT_WAIT_S = 60
+
+
+def _owner_grace(cfg, drain):
+    # The parent-loss watchdog must outlive close() and its escalation.
+    budget = 40
+    if nemochonk_kind.is_nemochonk(cfg) and any(
+            "--park" in (cfg.get(key) or ()) for key in ("args", "user_args")):
+        budget = NEMOCHONK_PARK_QUIT_WAIT_S + ENGINE_TERM_WAIT_S + ENGINE_KILL_WAIT_S + 5
+    return (drain or 0) + budget
 
 
 def end_leftover_engines(exe: str) -> None:
@@ -3492,7 +3503,8 @@ class StrataEngine:
                     self.proc.stdin.write("STOP\nQUIT\n")
                     self.proc.stdin.flush()
                     self.proc.stdin.close()  # Windows' detached stdin reader must see EOF before shutdown
-                    self.proc.wait(timeout=ENGINE_QUIT_WAIT_S)
+                    parking = getattr(self, "nemochonk_engine", False) and "--park" in self.spawn[1]
+                    self.proc.wait(timeout=NEMOCHONK_PARK_QUIT_WAIT_S if parking else ENGINE_QUIT_WAIT_S)
                 except (OSError, ValueError, subprocess.TimeoutExpired):
                     self.proc.terminate()
                     self.proc.wait(timeout=ENGINE_TERM_WAIT_S)
@@ -10735,15 +10747,15 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         import _thread
         _thread.interrupt_main()
     lifeline.install_stop_handlers(request_stop, finished)
-    if a.owner_fd is not None:
-        try:
-            owner_guard.start(a.owner_fd, grace=(a.shutdown_timeout or 0) + 40)
-        except (OSError, ValueError) as exc:
-            ap.error(str(exc))
     if a.shutdown_timeout is not None and not 0 <= a.shutdown_timeout <= 300:
         ap.error("--shutdown-timeout must be in 0..300 seconds")
     config_bytes = Path(a.config).read_bytes() if a.config else b""
     cfg = parse_config_text(config_bytes.decode("utf-8-sig"), a.config) if a.config else {}   # Notepad adds a BOM
+    if a.owner_fd is not None:
+        try:
+            owner_guard.start(a.owner_fd, grace=_owner_grace(cfg, a.shutdown_timeout))
+        except (OSError, ValueError) as exc:
+            ap.error(str(exc))
     measurement = Measurement.from_environment()
     observed_launch = {"measurement": measurement} if measurement is not None else {}
     if measurement is not None:

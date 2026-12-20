@@ -19,6 +19,12 @@
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#ifdef __linux__
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace strata::nemochonk {
 
@@ -368,6 +374,7 @@ struct GpuCtx {
     float*         d_topk_wts = nullptr;
     __nv_bfloat16* d_latent_in = nullptr;
     float*         d_latent_in_f32 = nullptr;
+    float*         d_ordered = nullptr;
     float*         d_latent_accum = nullptr;
     float*         d_latent_cpu_in = nullptr;
     __nv_bfloat16* d_latent_normed = nullptr;
@@ -527,6 +534,7 @@ struct PeerCtx {
 
     __nv_bfloat16* d_latent_in = nullptr;
     __nv_bfloat16* d_moe_inter = nullptr;
+    float* d_ordered = nullptr;
     float* d_latent_accum = nullptr;
     uint8_t* d_moe_lat_q8 = nullptr;
     uint8_t* d_moe_glat_q8 = nullptr;
@@ -995,6 +1003,7 @@ struct NcEngine::Impl {
 
     // Reusable prefill expert buckets (zero per-layer heap allocs!)
     PeerCtx peer;
+    bool deterministic = false;
     bool peer_direct_signal = false;
     std::vector<std::vector<std::pair<int, float>>> gpu_buckets;
     std::vector<std::vector<std::pair<int, float>>> peer_buckets;
@@ -2154,7 +2163,7 @@ struct NcEngine::Impl {
                                     g.d_idx_scores,
                                     g.d_idx_topk + (size_t)t0 * cfg.dsa_topk,
                                     pos_start + t0, tc, cfg.dsa_n_heads, cfg.dsa_head_dim, cfg.dsa_topk,
-                                    g.stream, g.d_idx_topk_scratch, nc_tc_ok(g.sm_version));
+                                    g.stream, g.d_idx_topk_scratch, nc_tc_ok(g.sm_version), false, deterministic);
             }
             sparse_ptr = g.d_idx_topk;
         }
@@ -2767,7 +2776,7 @@ struct NcEngine::Impl {
                     nc_mxfp4_experts_gpu_batched(
                         peer.d_latent_in, pp_w1, pp_s1, pp_w2, pp_s2, pp_tk, pp_wt,
                         peer.d_moe_inter, peer.d_latent_accum,
-                        plan.n_peer_tasks, L, cfg.expert_hidden_dim, cfg.clamp_scale, peer.stream);
+                        plan.n_peer_tasks, L, cfg.expert_hidden_dim, cfg.clamp_scale, peer.stream, peer.d_ordered, T);
                 }
             } else {
                 const GpuExpertGroup* p_grps = peer.d_groups;
@@ -2799,7 +2808,8 @@ struct NcEngine::Impl {
                         peer.d_latent_in, p_grps, plan.n_peer_groups,
                         p_toks, p_wts, peer.d_moe_inter, peer.d_latent_accum,
                         L, cfg.expert_hidden_dim, cfg.clamp_scale, peer.stream,
-                        (T >= 32 && nc_tc_ok(peer.sm_version) && !m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4));
+                        (T >= 32 && nc_tc_ok(peer.sm_version) && !m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4),
+                        peer.d_ordered, T, plan.n_peer_tasks);
                 }
             }
             if (peer_direct_signal) {
@@ -2875,13 +2885,14 @@ struct NcEngine::Impl {
                 nc_mxfp4_experts_gpu_batched(
                     g.d_latent_in, dp_w1, dp_s1, dp_w2, dp_s2,
                     dp_tk, dp_wt, g.d_moe_inter, g.d_latent_accum,
-                    plan.n_gpu_tasks, L, I, cfg.clamp_scale, g.stream);
+                    plan.n_gpu_tasks, L, I, cfg.clamp_scale, g.stream, g.d_ordered, T);
             } else {
                 nc_mxfp4_experts_gpu_grouped(
                     g.d_latent_in, dg_grps, plan.n_gpu_groups,
                     dg_toks, dg_wts, g.d_moe_inter, g.d_latent_accum,
                     L, I, cfg.clamp_scale, g.stream,
-                    (T >= 32 && nc_tc_ok(g.sm_version) && !m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4));
+                    (T >= 32 && nc_tc_ok(g.sm_version) && !m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4),
+                    g.d_ordered, T, plan.n_gpu_tasks);
             }
         }
 
@@ -2948,7 +2959,7 @@ struct NcEngine::Impl {
                     nc_mxfp4_experts_gpu_grouped(
                         g.d_latent_in, g.d_cold_groups[buf], c_grps,
                         g.d_cold_tok[buf], g.d_cold_wt[buf], g.d_moe_inter, g.d_latent_accum,
-                        L, I, cfg.clamp_scale, g.stream, mxfp4_tc_shape);
+                        L, I, cfg.clamp_scale, g.stream, mxfp4_tc_shape, g.d_ordered, T, c_toks);
                 }
                 cudaEventRecord(g.ev_cold_compute[buf], g.stream);
             }
@@ -3106,7 +3117,7 @@ NcEngine::~NcEngine() { unload(); }
 
 void NcEngine::unload() {
     if (!impl_) return;
-    if (!impl_->eprof_path.empty() && cfg_.num_moe_layers > 0 && cfg_.num_experts > 0) {
+    if (!opts_.deterministic && !impl_->eprof_path.empty() && cfg_.num_moe_layers > 0 && cfg_.num_experts > 0) {
         std::vector<uint64_t> merged((size_t)cfg_.num_moe_layers * cfg_.num_experts, 0);
         Impl::read_eprof_file(impl_->eprof_path, cfg_.num_moe_layers, cfg_.num_experts, merged);
         bool any_new = false;
@@ -3240,6 +3251,18 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     auto t0 = std::chrono::steady_clock::now();
 
     impl_->is_gguf = NcGgufDir::is_gguf_path(opts.model_dir);
+    impl_->deterministic = opts.deterministic;
+    if ((opts.fixed_slots >= 0 || opts.fixed_peer_slots >= 0) &&
+        (!opts.deterministic || opts.gpu_ids.size() != 1 || opts.fixed_slots < 0 ||
+         (opts.peer_device >= 0) != (opts.fixed_peer_slots >= 0))) {
+        err = "--fixed-expert-slots requires --deterministic and one main GPU, with a second count only for --peer-device";
+        return false;
+    }
+    if (opts.deterministic && (!impl_->is_gguf || opts.promote_thresh != 0 || opts.elastic ||
+                               opts.load_mtp || opts.lookup_min_match || opts.kv_type != NcKvType::BF16)) {
+        err = "--deterministic requires native MXFP4 GGUF, --kv bf16, --promote 0, --elastic 0, --mtp 0, --lookup 0";
+        return false;
+    }
     if (impl_->is_gguf) {
         if (!impl_->gguf.open(opts.model_dir, err)) return false;
         if (!parse_nc_config_from_gguf(impl_->gguf, cfg_, err)) return false;
@@ -3460,6 +3483,9 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     }
 
     int Tmax = opts.max_chunk;
+    // Keep ordered reduction scratch and prompt boundaries independent of
+    // transient VRAM pressure. Explicit chunk sizes still take precedence.
+    if (opts.deterministic && Tmax <= 0) Tmax = 256;
     if (Tmax <= 0) {
         size_t sum_free_b = 0;
         for (int gi = 0; gi < n_gpus; ++gi) {
@@ -3561,6 +3587,8 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         if (!(g.d_topk_wts      = g.dev_alloc<float>((size_t)Tmax * K, err))) return false;
         if (!(g.d_latent_in     = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * L, err))) return false;
         if (!(g.d_latent_in_f32 = g.dev_alloc<float>((size_t)Tmax * L, err))) return false;
+        g.d_ordered = nullptr;
+        if (opts.deterministic && !(g.d_ordered = g.dev_alloc<float>((size_t)Tmax * K * L, err))) return false;
         if (!(g.d_latent_accum  = g.dev_alloc<float>((size_t)Tmax * L, err))) return false;
         if (!(g.d_latent_cpu_in = g.dev_alloc<float>((size_t)Tmax * L, err))) return false;
         if (!(g.d_latent_normed = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * L, err))) return false;
@@ -3971,6 +3999,8 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
 
         if (!(p.d_latent_in       = p.dev_alloc<__nv_bfloat16>((size_t)Tmax * L, err))) return false;
         if (!(p.d_moe_inter       = p.dev_alloc<__nv_bfloat16>((size_t)Tmax * K * I, err))) return false;
+        p.d_ordered = nullptr;
+        if (opts.deterministic && !(p.d_ordered = p.dev_alloc<float>((size_t)Tmax * K * L, err))) return false;
         if (!(p.d_latent_accum    = p.dev_alloc<float>((size_t)Tmax * L, err))) return false;
         if (!(p.d_w1_ptrs         = p.dev_alloc<const uint8_t*>((size_t)Tmax * K, err))) return false;
         if (!(p.d_s1_ptrs         = p.dev_alloc<const uint8_t*>((size_t)Tmax * K, err))) return false;
@@ -4044,6 +4074,13 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             peer_slots_per_layer = (int)(p_avail / sum_eb_all);
             peer_slots_per_layer = std::min(peer_slots_per_layer, cfg_.num_experts);
         }
+        if (opts.fixed_peer_slots >= 0) {
+            if (opts.fixed_peer_slots > peer_slots_per_layer) {
+                err = "--fixed-expert-slots: insufficient peer space for requested count";
+                return false;
+            }
+            peer_slots_per_layer = opts.fixed_peer_slots;
+        }
         placement_.peer_device = p.dev_id;
         placement_.peer_slots_per_moe = peer_slots_per_layer;
         placement_.peer_direct_signal = impl_->peer_direct_signal;
@@ -4093,6 +4130,13 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             if (sum_eb > 0) slots_per_layer = (int)(avail_b / sum_eb);
             slots_per_layer = std::min(slots_per_layer, cfg_.num_experts);
         }
+        if (opts.fixed_slots >= 0) {
+            if (opts.fixed_slots > slots_per_layer || opts.fixed_slots > cfg_.num_experts - peer_slots_per_layer) {
+                err = "--fixed-expert-slots: insufficient primary space or too many total slots";
+                return false;
+            }
+            slots_per_layer = opts.fixed_slots;
+        }
         if (opts.elastic && !gpu_moes.empty() && slots_per_layer > 0) {
             size_t total_exp_bytes = 0;
             for (auto& pr : gpu_moes) {
@@ -4123,6 +4167,10 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             const bool use_gguf_exp = (mp->gguf_src != nullptr);
             PeerCtx* peer_arg = (gi == 0 && impl_->peer.active()) ? &impl_->peer : nullptr;
             int peer_sl_arg   = (gi == 0 && impl_->peer.active()) ? peer_slots_per_layer : 0;
+            if (opts.deterministic && (!use_gguf_exp || mp->is_kquant)) {
+                err = "--deterministic requires MXFP4 GGUF experts";
+                return false;
+            }
             bool ok = use_gguf_exp
                 ? impl_->gguf_load_moe_experts_placed(g, *mp, cfg_, opts.reuse_load_buffers ? &load_buffers : nullptr,
                                                     slots_per_layer, opts.promote_thresh, err, peer_arg, peer_sl_arg, hot_ptr)
@@ -4198,7 +4246,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         }
     }
 
-    impl_->cpu_pool = std::make_unique<CpuMxfp4Pool>(opts.cpu_threads);
+    impl_->cpu_pool = std::make_unique<CpuMxfp4Pool>(opts.cpu_threads, opts.deterministic);
     if (opts.lookup_min_match > 0) {
         const int min_m = std::max(3, opts.lookup_min_match);
         impl_->suffix_drafter = std::make_unique<strata::spec::SuffixDrafter>(
@@ -4247,6 +4295,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                      100.0 * (total_vram_exp + total_peer_exp) / total_moe_exp,
                      total_peer_exp, placement_.expert_ram_gib);
     }
+    loaded_identity_ = opts_.deterministic ? park_identity() : 0;
     return true;
 }
 
@@ -4353,14 +4402,23 @@ bool NcEngine::save_prefix_checkpoint() {
 
 int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& err) {
     if (!impl_->peer.check(err)) return -1;
-    if (!token_ids || prompt_len <= 1) {
+    auto discard = [&]() {
+        if (opts_.deterministic) {
+            impl_->checkpoints.clear();
+            impl_->prefix_kv.clear();
+        }
         reset_state();
+    };
+    if (!token_ids || prompt_len <= 1) {
+        discard();
         return 0;
     }
     const int max_match = prompt_len - 1; // leave >= 1 token to forward for output logits
 
     // Fast path: exact append onto active KV + GDP state (zero copy, zero rollback)
-    if (cur_pos_ > 0 && cur_pos_ <= max_match &&
+    // Decode and prefill may use different kernels. Deterministic requests
+    // must resume a prefill checkpoint, never the active generated suffix.
+    if (!opts_.deterministic && cur_pos_ > 0 && cur_pos_ <= max_match &&
         (int)active_tokens_.size() == cur_pos_ &&
         (int)impl_->prefix_kv.kv_tokens.size() >= cur_pos_ &&
         (!impl_->mtp.loaded || (impl_->mtp.pos >= 0 && impl_->mtp.pos <= (int)impl_->prefix_kv.mtp_kv_tokens.size()))) {
@@ -4381,8 +4439,10 @@ int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& er
         token_ids, max_match, impl_->mtp.loaded, impl_->checkpoints);
     const Impl::PrefixCheckpoint* best = (best_idx >= 0) ? &impl_->checkpoints[(size_t)best_idx] : nullptr;
 
-    if (!best) {
-        reset_state();
+    // Below the first canonical boundary, only an exact cut can be reused.
+    if (!best || (opts_.deterministic && best->pos < std::min(32, opts_.max_chunk) &&
+                  best->pos != max_match)) {
+        discard();
         return 0;
     }
 
@@ -4394,7 +4454,7 @@ int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& er
     auto cuda_chk = [&](cudaError_t ce) -> bool {
         if (ce == cudaSuccess) return true;
         err = std::string("reuse_prefix CUDA error: ") + cudaGetErrorString(ce);
-        reset_state();
+        discard();
         return false;
     };
 
@@ -4431,8 +4491,18 @@ int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& er
     impl_->mtp_accept_ema = 0.70;
     impl_->mtp_eff_depth = opts_.mtp_depth;
     impl_->mtp_cooldown = 0;
-    return best->pos;
+    // Any later rows may now be overwritten in differently shaped batches,
+    // even if the token IDs happen to match what was there before.
+    if (opts_.deterministic) {
+        auto& cps = impl_->checkpoints;
+        cps.erase(std::remove_if(cps.begin(), cps.end(),
+                                [&](const auto& cp) { return cp.pos > cur_pos_; }), cps.end());
+        impl_->prefix_kv.kv_tokens.resize((size_t)cur_pos_);
+    }
+    return cur_pos_;
 }
+
+#include "nc_park.inc"
 
 bool NcEngine::forward_tokens(const int* token_ids, int T,
                               bool need_full_logits,
@@ -4494,7 +4564,10 @@ bool NcEngine::forward_and_sample(const int* token_ids, int T,
         }
     }
 
-    std::sort(cands.begin(), cands.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    std::sort(cands.begin(), cands.end(), [this](const auto& a, const auto& b) {
+        if (opts_.deterministic && a.first == b.first) return a.second < b.second;
+        return a.first > b.first;
+    });
     if (top_k > 0 && (int)cands.size() > top_k) cands.resize((size_t)top_k);
 
     const float max_l = cands.empty() ? 0.0f : cands[0].first;

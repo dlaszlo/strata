@@ -73,7 +73,7 @@ void nc_kquant_row_multi_tok_cpu(NcQuantType qt, const uint8_t* row,
 
 class CpuMxfp4Pool {
 public:
-    explicit CpuMxfp4Pool(int num_threads = 0);
+    explicit CpuMxfp4Pool(int num_threads = 0, bool deterministic = false);
     ~CpuMxfp4Pool();
 
     CpuMxfp4Pool(const CpuMxfp4Pool&) = delete;
@@ -102,6 +102,7 @@ private:
     void async_loop();
     void run_single_range(int tid);
 
+    bool deterministic_;
     int num_threads_ = 1;
     bool use_avx2_ = false;
     std::vector<std::thread> workers_;

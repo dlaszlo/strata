@@ -2828,6 +2828,53 @@ __device__ __forceinline__ uint32_t float_to_ordered_u32(float f) {
     return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
 }
 
+// The radix counts give an exact threshold, but atomic output positions make
+// both the cutoff ties and the order used by attention depend on scheduling.
+// Each of the 8 warps owns a consecutive range. Count preceding ranges once,
+// then compact in position order, admitting only the earliest ties. This also
+// handles a whole row of zero scores without serializing every tied update.
+__device__ __forceinline__ void dsa_emit_ordered(const float* row, int n, int32_t* dst,
+                                                uint32_t threshold, uint32_t need_ties) {
+    constexpr int warps = 8;
+    __shared__ uint32_t above[warps], ties[warps];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int span = ((n + 255) / 256) * 32;
+    const int begin = warp * span, end = min(begin + span, n);
+    uint32_t gt = 0, eq = 0;
+    for (int j = begin + lane; j < end; j += 32) {
+        const uint32_t key = float_to_ordered_u32(row[j]);
+        gt += key > threshold;
+        eq += key == threshold;
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        gt += __shfl_xor_sync(0xffffffffu, gt, off);
+        eq += __shfl_xor_sync(0xffffffffu, eq, off);
+    }
+    if (lane == 0) { above[warp] = gt; ties[warp] = eq; }
+    __syncthreads();
+    uint32_t out = 0, preceding_ties = 0;
+    #pragma unroll
+    for (int w = 0; w < warps; ++w) {
+        if (w < warp) { out += above[w]; preceding_ties += ties[w]; }
+    }
+    out += min(preceding_ties, need_ties);
+    const uint32_t below = (1u << lane) - 1u;
+    for (int base = begin; base < end; base += 32) {
+        const int j = base + lane;
+        const uint32_t key = j < end ? float_to_ordered_u32(row[j]) : 0u;
+        const bool tied = j < end && key == threshold;
+        const uint32_t mask = __ballot_sync(0xffffffffu, tied);
+        const bool take = (j < end && key > threshold) ||
+                          (tied && preceding_ties + __popc(mask & below) < need_ties);
+        const uint32_t selected = __ballot_sync(0xffffffffu, take);
+        if (take) dst[out + __popc(selected & below)] = j;
+        out += __popc(selected);
+        preceding_ties += __popc(mask);
+    }
+}
+
+template <bool Ordered>
 __global__ void k_dsa_radix_topk(const float* __restrict__ scores, int score_stride,
                                  int32_t* __restrict__ topk_out,
                                  int pos_start, int topk) {
@@ -2877,17 +2924,21 @@ __global__ void k_dsa_radix_topk(const float* __restrict__ scores, int score_str
     }
 
     const uint32_t thresh = s_prefix;
-    for (int j = tid; j < kv_len; j += blockDim.x) {
-        if (float_to_ordered_u32(s_row[j]) > thresh) {
-            uint32_t pos = atomicAdd(&s_write_cnt, 1u);
-            if ((int)pos < topk) dst[pos] = j;
+    if constexpr (Ordered) {
+        dsa_emit_ordered(s_row, kv_len, dst, thresh, s_rem);
+    } else {
+        for (int j = tid; j < kv_len; j += blockDim.x) {
+            if (float_to_ordered_u32(s_row[j]) > thresh) {
+                uint32_t pos = atomicAdd(&s_write_cnt, 1u);
+                if ((int)pos < topk) dst[pos] = j;
+            }
         }
-    }
-    __syncthreads();
-    for (int j = tid; j < kv_len; j += blockDim.x) {
-        if (float_to_ordered_u32(s_row[j]) == thresh) {
-            uint32_t pos = atomicAdd(&s_write_cnt, 1u);
-            if ((int)pos < topk) dst[pos] = j;
+        __syncthreads();
+        for (int j = tid; j < kv_len; j += blockDim.x) {
+            if (float_to_ordered_u32(s_row[j]) == thresh) {
+                uint32_t pos = atomicAdd(&s_write_cnt, 1u);
+                if ((int)pos < topk) dst[pos] = j;
+            }
         }
     }
 }
@@ -2973,7 +3024,8 @@ k_dsa_emit11(const float* __restrict__ scores, int kv_len, int topk,
     }
 }
 
-__global__ void k_dsa_finish11(const float* __restrict__ scores, int topk,
+template <bool Ordered>
+__global__ void k_dsa_finish11(const float* __restrict__ scores, int topk, int kv_len,
                                uint32_t* __restrict__ g_meta, int32_t* __restrict__ topk_out,
                                const uint32_t* __restrict__ g_cand) {
     const int tid = threadIdx.x;
@@ -3026,19 +3078,25 @@ __global__ void k_dsa_finish11(const float* __restrict__ scores, int topk,
     }
 
     const uint32_t thresh = s_prefix;
-    for (uint32_t i = (uint32_t)tid; i < n_cand; i += blockDim.x) {
-        uint32_t j = g_cand[i];
-        if (float_to_ordered_u32(__ldg(scores + j)) > thresh) {
-            uint32_t pos = atomicAdd(&s_wcnt, 1u);
-            if ((int)pos < topk) topk_out[pos] = (int32_t)j;
+    if constexpr (Ordered) {
+        // The candidate list order is arbitrary. Use it only to count keys,
+        // then replace the entire provisional result using the original row.
+        dsa_emit_ordered(scores, kv_len, topk_out, thresh, s_rem);
+    } else {
+        for (uint32_t i = (uint32_t)tid; i < n_cand; i += blockDim.x) {
+            uint32_t j = g_cand[i];
+            if (float_to_ordered_u32(__ldg(scores + j)) > thresh) {
+                uint32_t pos = atomicAdd(&s_wcnt, 1u);
+                if ((int)pos < topk) topk_out[pos] = (int32_t)j;
+            }
         }
-    }
-    __syncthreads();
-    for (uint32_t i = (uint32_t)tid; i < n_cand; i += blockDim.x) {
-        uint32_t j = g_cand[i];
-        if (float_to_ordered_u32(__ldg(scores + j)) == thresh) {
-            uint32_t pos = atomicAdd(&s_wcnt, 1u);
-            if ((int)pos < topk) topk_out[pos] = (int32_t)j;
+        __syncthreads();
+        for (uint32_t i = (uint32_t)tid; i < n_cand; i += blockDim.x) {
+            uint32_t j = g_cand[i];
+            if (float_to_ordered_u32(__ldg(scores + j)) == thresh) {
+                uint32_t pos = atomicAdd(&s_wcnt, 1u);
+                if ((int)pos < topk) topk_out[pos] = (int32_t)j;
+            }
         }
     }
 }
@@ -3047,7 +3105,8 @@ void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
                          const __nv_bfloat16* idx_k_cache,
                          float* score_scratch, int32_t* topk_out,
                          int pos_start, int T, int idx_heads, int idx_dim, int topk,
-                         cudaStream_t stream, uint32_t* topk_scratch, bool use_tc, bool scores_only) {
+                         cudaStream_t stream, uint32_t* topk_scratch, bool use_tc, bool scores_only,
+                         bool deterministic) {
     int max_kv = pos_start + T;
     float w_scale = 1.0f / sqrtf((float)(idx_dim * idx_heads));
 #if !defined(STRATA_USE_HIP)
@@ -3076,9 +3135,15 @@ void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
         k_dsa_hist11<<<nb, 256, 0, stream>>>(score_scratch, max_kv, g_hist);
         k_dsa_find_bin11<<<1, 256, 0, stream>>>(g_hist, g_meta, topk);
         k_dsa_emit11<<<nb, 256, 0, stream>>>(score_scratch, max_kv, topk, g_meta, topk_out, g_cand);
-        k_dsa_finish11<<<1, 256, 0, stream>>>(score_scratch, topk, g_meta, topk_out, g_cand);
+        if (deterministic)
+            k_dsa_finish11<true><<<1, 256, 0, stream>>>(score_scratch, topk, max_kv, g_meta, topk_out, g_cand);
+        else
+            k_dsa_finish11<false><<<1, 256, 0, stream>>>(score_scratch, topk, max_kv, g_meta, topk_out, g_cand);
+    } else if (deterministic) {
+        k_dsa_radix_topk<true><<<T, 256, 0, stream>>>(
+            score_scratch, max_kv, topk_out, pos_start, topk);
     } else {
-        k_dsa_radix_topk<<<T, 256, 0, stream>>>(
+        k_dsa_radix_topk<false><<<T, 256, 0, stream>>>(
             score_scratch, max_kv, topk_out, pos_start, topk);
     }
 }
@@ -3897,6 +3962,50 @@ __global__ void __launch_bounds__(128, 4) k_mxfp4_w1_act_batched(
     }
 }
 
+// The ordered variant writes one weighted vector per task. The next kernel
+// visits tasks in dispatch order, independent of CTA scheduling on either GPU.
+template<bool Ordered>
+__device__ __forceinline__ void nc_mxfp4_put_w2(float* dest, float value) {
+    if constexpr (Ordered) *dest = value;
+    else atomicAdd(dest, value);
+}
+
+__global__ void k_mxfp4_sum_ordered(const float* __restrict__ partial,
+                                    const int32_t* __restrict__ tokens,
+                                    float* __restrict__ accum,
+                                    int n_tasks, int latent_dim) {
+    const int tok = blockIdx.y;
+    const int row = blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t dst = (int64_t)tok * latent_dim + row;
+    float sum = row < latent_dim ? accum[dst] : 0.0f;
+    if (gridDim.y == 1) {
+        // Decode: all tasks belong to token zero.
+        for (int i = 0; i < n_tasks; ++i) {
+            if (row < latent_dim) sum += partial[(int64_t)i * latent_dim + row];
+        }
+    } else {
+        // One coalesced metadata scan per warp, and only matching rows read
+        // partials. Keep every lane in the ballot even on a partial last warp.
+        for (int i = 0; i < n_tasks; i += 32) {
+            const int j = i + (threadIdx.x & 31);
+            unsigned matches = __ballot_sync(0xffffffffu, j < n_tasks && tokens[j] == tok);
+            while (matches) {
+                const int task = i + __ffs(matches) - 1;
+                if (row < latent_dim) sum += partial[(int64_t)task * latent_dim + row];
+                matches &= matches - 1;
+            }
+        }
+    }
+    if (row < latent_dim) accum[dst] = sum;
+}
+
+static void nc_mxfp4_sum_ordered(const float* partial, const int32_t* tokens, float* accum,
+                                  int n_tokens, int n_tasks, int latent_dim, cudaStream_t stream) {
+    dim3 grid((latent_dim + 127) / 128, n_tokens);
+    k_mxfp4_sum_ordered<<<grid, 128, 0, stream>>>(partial, tokens, accum, n_tasks, latent_dim);
+}
+
+template<bool Ordered>
 __global__ void __launch_bounds__(128, 4) k_mxfp4_w2_accum_batched(
     const __nv_bfloat16* __restrict__ inter_in,
     const uint8_t* const* __restrict__ w2_ptrs,
@@ -3925,8 +4034,8 @@ __global__ void __launch_bounds__(128, 4) k_mxfp4_w2_accum_batched(
     }
     acc = warp_reduce_sum(acc);
     if (lane == 0) {
-        int tok = tok_idx[task_i];
-        atomicAdd(&latent_accum[(int64_t)tok * latent_dim + row], acc * weights[task_i]);
+        int tok = Ordered ? task_i : tok_idx[task_i];
+        nc_mxfp4_put_w2<Ordered>(&latent_accum[(int64_t)tok * latent_dim + row], acc * weights[task_i]);
     }
 }
 
@@ -3937,7 +4046,7 @@ void nc_mxfp4_experts_gpu_batched(
     const int32_t* d_tok_idx, const float* d_weights,
     __nv_bfloat16* inter_scratch, float* latent_accum,
     int n_tasks, int latent_dim, int inter_dim, float clamp_scale,
-    cudaStream_t stream) {
+    cudaStream_t stream, float* ordered, int n_tokens) {
     if (n_tasks <= 0) return;
     dim3 g1((inter_dim + 15) / 16, n_tasks);
     k_mxfp4_w1_act_batched<<<g1, 128, 0, stream>>>(
@@ -3945,9 +4054,16 @@ void nc_mxfp4_experts_gpu_batched(
         inter_dim, latent_dim, clamp_scale, 1.0f / clamp_scale);
 
     dim3 g2((latent_dim + 3) / 4, n_tasks);
-    k_mxfp4_w2_accum_batched<<<g2, 128, 0, stream>>>(
-        inter_scratch, d_w2_ptrs, d_s2_ptrs, d_tok_idx, d_weights, latent_accum,
-        latent_dim, inter_dim);
+    if (ordered) {
+        k_mxfp4_w2_accum_batched<true><<<g2, 128, 0, stream>>>(
+            inter_scratch, d_w2_ptrs, d_s2_ptrs, d_tok_idx, d_weights, ordered,
+            latent_dim, inter_dim);
+        nc_mxfp4_sum_ordered(ordered, d_tok_idx, latent_accum, n_tokens, n_tasks, latent_dim, stream);
+    } else {
+        k_mxfp4_w2_accum_batched<false><<<g2, 128, 0, stream>>>(
+            inter_scratch, d_w2_ptrs, d_s2_ptrs, d_tok_idx, d_weights, latent_accum,
+            latent_dim, inter_dim);
+    }
 }
 
 // Grouped Prefill W1: decodes each 8-weight word ONCE into 8 regs, multiplies across cnt<=8 tokens (low regs, 0 spills, 0B smem!)
@@ -4041,6 +4157,7 @@ __global__ void __launch_bounds__(128, 4) k_mxfp4_w1_act_grouped(
     }
 }
 
+template<bool Ordered>
 __global__ void __launch_bounds__(128, 4) k_mxfp4_w2_accum_grouped(
     const __nv_bfloat16* __restrict__ inter_in,
     const GpuExpertGroup* __restrict__ groups,
@@ -4119,9 +4236,9 @@ __global__ void __launch_bounds__(128, 4) k_mxfp4_w2_accum_grouped(
         if (m >= cnt) break;
         float s = warp_reduce_sum(acc[m]);
         if (lane == 0) {
-            int tok = group_tok_ids[grp.tok_offset + m];
+            int tok = Ordered ? grp.tok_offset + m : group_tok_ids[grp.tok_offset + m];
             float wt = group_weights[grp.tok_offset + m];
-            atomicAdd(&latent_accum[(int64_t)tok * latent_dim + row], s * wt);
+            nc_mxfp4_put_w2<Ordered>(&latent_accum[(int64_t)tok * latent_dim + row], s * wt);
         }
     }
 }
@@ -4401,6 +4518,7 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w1_tc_grouped(
 #endif
 }
 
+template<bool Ordered>
 __global__ void __launch_bounds__(64, 8) k_mxfp4_w2_tc_grouped(
     const __nv_bfloat16* __restrict__ inter_in,
     const GpuExpertGroup* __restrict__ groups,
@@ -4420,7 +4538,7 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w2_tc_grouped(
     __shared__ int32_t s_toks[64];
     __shared__ float s_wts[64];
     if (tid < cnt) {
-        s_toks[tid] = group_tok_ids[grp.tok_offset + tid];
+        s_toks[tid] = Ordered ? grp.tok_offset + tid : group_tok_ids[grp.tok_offset + tid];
         s_wts[tid]  = group_weights[grp.tok_offset + tid];
     }
     __syncthreads();
@@ -4515,16 +4633,16 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w2_tc_grouped(
         const int c0 = 2 * tig;
         const int c1 = c0 + 1;
         if (r0 < latent_dim) {
-            if (c0 < tc) atomicAdd(&latent_accum[(int64_t)s_toks[t0 + c0] * latent_dim + r0], s_wts[t0 + c0] * acc0[0]);
-            if (c1 < tc) atomicAdd(&latent_accum[(int64_t)s_toks[t0 + c1] * latent_dim + r0], s_wts[t0 + c1] * acc0[1]);
-            if (8 + c0 < tc) atomicAdd(&latent_accum[(int64_t)s_toks[t0 + 8 + c0] * latent_dim + r0], s_wts[t0 + 8 + c0] * acc1[0]);
-            if (8 + c1 < tc) atomicAdd(&latent_accum[(int64_t)s_toks[t0 + 8 + c1] * latent_dim + r0], s_wts[t0 + 8 + c1] * acc1[1]);
+            if (c0 < tc) nc_mxfp4_put_w2<Ordered>(&latent_accum[(int64_t)s_toks[t0 + c0] * latent_dim + r0], s_wts[t0 + c0] * acc0[0]);
+            if (c1 < tc) nc_mxfp4_put_w2<Ordered>(&latent_accum[(int64_t)s_toks[t0 + c1] * latent_dim + r0], s_wts[t0 + c1] * acc0[1]);
+            if (8 + c0 < tc) nc_mxfp4_put_w2<Ordered>(&latent_accum[(int64_t)s_toks[t0 + 8 + c0] * latent_dim + r0], s_wts[t0 + 8 + c0] * acc1[0]);
+            if (8 + c1 < tc) nc_mxfp4_put_w2<Ordered>(&latent_accum[(int64_t)s_toks[t0 + 8 + c1] * latent_dim + r0], s_wts[t0 + 8 + c1] * acc1[1]);
         }
         if (r1 < latent_dim) {
-            if (c0 < tc) atomicAdd(&latent_accum[(int64_t)s_toks[t0 + c0] * latent_dim + r1], s_wts[t0 + c0] * acc0[2]);
-            if (c1 < tc) atomicAdd(&latent_accum[(int64_t)s_toks[t0 + c1] * latent_dim + r1], s_wts[t0 + c1] * acc0[3]);
-            if (8 + c0 < tc) atomicAdd(&latent_accum[(int64_t)s_toks[t0 + 8 + c0] * latent_dim + r1], s_wts[t0 + 8 + c0] * acc1[2]);
-            if (8 + c1 < tc) atomicAdd(&latent_accum[(int64_t)s_toks[t0 + 8 + c1] * latent_dim + r1], s_wts[t0 + 8 + c1] * acc1[3]);
+            if (c0 < tc) nc_mxfp4_put_w2<Ordered>(&latent_accum[(int64_t)s_toks[t0 + c0] * latent_dim + r1], s_wts[t0 + c0] * acc0[2]);
+            if (c1 < tc) nc_mxfp4_put_w2<Ordered>(&latent_accum[(int64_t)s_toks[t0 + c1] * latent_dim + r1], s_wts[t0 + c1] * acc0[3]);
+            if (8 + c0 < tc) nc_mxfp4_put_w2<Ordered>(&latent_accum[(int64_t)s_toks[t0 + 8 + c0] * latent_dim + r1], s_wts[t0 + 8 + c0] * acc1[2]);
+            if (8 + c1 < tc) nc_mxfp4_put_w2<Ordered>(&latent_accum[(int64_t)s_toks[t0 + 8 + c1] * latent_dim + r1], s_wts[t0 + 8 + c1] * acc1[3]);
         }
     }
 #elif !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
@@ -4538,7 +4656,7 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w2_tc_grouped(
     __shared__ int32_t s_toks[64];
     __shared__ float s_wts[64];
     if (tid < cnt) {
-        s_toks[tid] = group_tok_ids[grp.tok_offset + tid];
+        s_toks[tid] = Ordered ? grp.tok_offset + tid : group_tok_ids[grp.tok_offset + tid];
         s_wts[tid]  = group_weights[grp.tok_offset + tid];
     }
     __syncthreads();
@@ -4607,7 +4725,7 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w2_tc_grouped(
             const int r = idx >> 5;
             const int c = idx & 31;
             if (row0 + c < latent_dim) {
-                atomicAdd(&latent_accum[(int64_t)s_toks[t0 + r] * latent_dim + row0 + c], s_wts[t0 + r] * s_C[r][c]);
+                nc_mxfp4_put_w2<Ordered>(&latent_accum[(int64_t)s_toks[t0 + r] * latent_dim + row0 + c], s_wts[t0 + r] * s_C[r][c]);
             }
         }
         __syncthreads();
@@ -4624,7 +4742,7 @@ void nc_mxfp4_experts_gpu_grouped(
     const int32_t* d_group_tok_ids, const float* d_group_weights,
     __nv_bfloat16* inter_scratch, float* latent_accum,
     int latent_dim, int inter_dim, float clamp_scale, cudaStream_t stream,
-    bool use_tc) {
+    bool use_tc, float* ordered, int n_tokens, int n_tasks) {
     if (n_groups <= 0) return;
 #if defined(STRATA_USE_HIP)
     use_tc = false;  // the WMMA grouped kernels are compiled out (empty) on HIP
@@ -4636,9 +4754,16 @@ void nc_mxfp4_experts_gpu_grouped(
             inter_dim, latent_dim, clamp_scale, 1.0f / clamp_scale);
 
         dim3 g2((latent_dim + 31) / 32, n_groups);
-        k_mxfp4_w2_tc_grouped<<<g2, 64, 0, stream>>>(
-            inter_scratch, d_groups, d_group_tok_ids, d_group_weights, latent_accum,
-            latent_dim, inter_dim);
+        if (ordered) {
+            k_mxfp4_w2_tc_grouped<true><<<g2, 64, 0, stream>>>(
+                inter_scratch, d_groups, d_group_tok_ids, d_group_weights, ordered,
+                latent_dim, inter_dim);
+            nc_mxfp4_sum_ordered(ordered, d_group_tok_ids, latent_accum, n_tokens, n_tasks, latent_dim, stream);
+        } else {
+            k_mxfp4_w2_tc_grouped<false><<<g2, 64, 0, stream>>>(
+                inter_scratch, d_groups, d_group_tok_ids, d_group_weights, latent_accum,
+                latent_dim, inter_dim);
+        }
         return;
     }
     dim3 g1((inter_dim + 15) / 16, n_groups);
@@ -4647,9 +4772,16 @@ void nc_mxfp4_experts_gpu_grouped(
         inter_dim, latent_dim, clamp_scale, 1.0f / clamp_scale);
 
     dim3 g2((latent_dim + 3) / 4, n_groups);
-    k_mxfp4_w2_accum_grouped<<<g2, 128, 0, stream>>>(
-        inter_scratch, d_groups, d_group_tok_ids, d_group_weights, latent_accum,
-        latent_dim, inter_dim);
+    if (ordered) {
+        k_mxfp4_w2_accum_grouped<true><<<g2, 128, 0, stream>>>(
+            inter_scratch, d_groups, d_group_tok_ids, d_group_weights, ordered,
+            latent_dim, inter_dim);
+        nc_mxfp4_sum_ordered(ordered, d_group_tok_ids, latent_accum, n_tokens, n_tasks, latent_dim, stream);
+    } else {
+        k_mxfp4_w2_accum_grouped<false><<<g2, 128, 0, stream>>>(
+            inter_scratch, d_groups, d_group_tok_ids, d_group_weights, latent_accum,
+            latent_dim, inter_dim);
+    }
 }
 
 // ============================================================================
