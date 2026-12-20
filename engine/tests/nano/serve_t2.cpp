@@ -3,6 +3,7 @@
 #include "accept.hpp"
 #include "serve_engine.hpp"
 #include "join_parts.hpp"
+#include <cstdlib>
 #include <sstream>
 
 namespace {
@@ -34,7 +35,7 @@ struct Capture {
     }
 };
 
-void test(join::Session& session, const std::vector<int>& ids, bool split) {
+void test(join::Session& session, const std::vector<int>& ids, bool split, const std::filesystem::path& build) {
     // Scale down the interval for the GPU test. serve_proto exercises the
     // real 8192 cuts. Long must be selected before the first checkpoint.
     prompt::Options opt;
@@ -98,6 +99,55 @@ void test(join::Session& session, const std::vector<int>& ids, bool split) {
     request(145, 144, Path::Short);
     request(128, 0, Path::Medium);  // the checkpoint at 128 cannot supply row 127's logits
     std::puts("T2 serve: short medium long, STOP, reuse, rewind, T11 fault and retry ALL EQUAL");
+
+    // Compare the restored last row's logits and all history bytes to the step reference. A damaged payload
+    // must return to position zero and give the same result as a fresh request.
+    {
+        std::string dir = (build / "nano-serve-XXXXXX").string();
+        check(::mkdtemp(dir.data()) != nullptr, "parking test directory");
+        const auto file = dir + "/" + std::string(64, 'a') + ".nck";
+        struct Cleanup {
+            std::string dir, file, tmp;
+            ~Cleanup() {
+                std::remove(tmp.c_str());
+                std::remove(file.c_str());
+                ::rmdir(dir.c_str());
+            }
+        } cleanup{dir, file, file + ".tmp"};
+        const auto prompt = committed.tokens();
+        engine.save_park(file, prompt, 127);
+        struct stat st{};
+        check(!::lstat(file.c_str(), &st) && (st.st_mode & 0777) == 0600, "parked file permissions");
+        auto restart = [&] {
+            session.reset();
+            committed.invalidate();
+            serve::unpark(engine, committed, file, prompt);
+        };
+        auto changed = prompt;
+        changed[0] ^= 1;
+        for (const size_t size : {prompt.size(), prompt.size() - 1}) {
+            session.reset();
+            committed.invalidate();
+            auto mismatch = size == prompt.size() ? changed : prompt;
+            mismatch.resize(size);
+            serve::unpark(engine, committed, file, mismatch);
+            check(committed.tokens().empty() && committed.checkpoints().empty(), "unrelated or too long prefix");
+            request(17, 0, Path::Short);
+        }
+        restart();
+        request(128, 127, Path::Short);
+        std::fstream f(file, std::ios::in | std::ios::out | std::ios::binary);
+        f.seekg(-1, std::ios::end);
+        const int last = f.get();
+        f.seekp(-1, std::ios::end);
+        f.put(char(last ^ 1));
+        f.close();
+        check(last >= 0 && bool(f), "could not damage parked payload");
+        restart();
+        check(committed.tokens().empty() && committed.checkpoints().empty(), "damaged checkpoint accepted");
+        request(17, 0, Path::Short);
+        std::puts("T2 serve: parked prefix and retry after corruption ALL EQUAL");
+    }
 
     // Exercise the real decode hook (including a split tail) and full-row
     // fallback, with the same seed. The draft's prompt hook runs on reuse.
@@ -231,7 +281,7 @@ int main(int argc, char** argv) try {
                     (unsigned long long)(b.prompt_host - a.prompt_host));
         session.reset();
     }
-    test(session, ids, split);
+    test(session, ids, split, std::filesystem::path(argv[0]).parent_path());
     return 0;
 } catch (const std::exception& e) {
     std::fprintf(stderr, "nano-serve-t2 INCOMPLETE: %s\n", e.what());

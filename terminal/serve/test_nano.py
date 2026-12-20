@@ -121,6 +121,16 @@ class EngineArgs(Tmp):
         args = nano_kind.with_conversation_key(cfg["args"], cfg, exe, {})
         self.assertEqual(args[-2:], ["--conversation-key", changed[-1]])
 
+    def test_parking_is_scoped_to_private_folder_and_key(self):
+        cfg = self.cfg(nano_park_dir=str(self.tmp))
+        args = nano_kind.with_conversation_key(cfg["args"], cfg, cfg["exe"], {})
+        self.assertEqual(args[-2:], ["--park", str(self.tmp.resolve() / (args[-3] + ".nck"))])
+        with self.assertRaisesRegex(ValueError, "nano_park_dir"):
+            nano_kind.engine_args({**cfg, "args": cfg["args"] + ["--park", "other"]})
+        self.tmp.chmod(0o755)
+        with self.assertRaisesRegex(ValueError, "private directory"):
+            nano_kind.with_conversation_key(cfg["args"], cfg, cfg["exe"], {})
+
     def test_inherited_lock_descriptors(self):
         cfg = self.cfg()
         exe = cfg["exe"]

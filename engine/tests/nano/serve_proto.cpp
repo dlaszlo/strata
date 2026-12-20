@@ -33,6 +33,22 @@ struct FakeSession {
     int advances = 0, prefills = 0;
     bool finished = false, finished_ok = false;
     float logits[1] = {0};
+    std::vector<int> parked;
+    int loads = 0, saves = 0, invalidations = 0;
+    bool corrupt = false;
+
+    int load_park(const std::string&, const int* ids, int count) {
+        ++loads;
+        if (corrupt || int(parked.size()) > count || !std::equal(parked.begin(), parked.end(), ids))
+            throw std::runtime_error("invalid fake checkpoint");
+        position = parked.size();
+        return int(position);
+    }
+    void save_park(const std::string&, const std::vector<int>& ids, std::size_t n) {
+        ++saves;
+        CHECK(live.count(n) && n <= ids.size() && ids.size() == position);
+        parked.assign(ids.begin(), ids.begin() + n);
+    }
 
     std::size_t begin(const Request&, const ReusePlan& plan) {
         reads.clear(); checkpoints.clear(); dropped.clear(); advances = 0; prefills = 0; finished = false;
@@ -54,7 +70,7 @@ struct FakeSession {
         ++position;
         return logits;
     }
-    void finish(bool ok) { finished = true; finished_ok = ok; if (!ok) live.clear(); }
+    void finish(bool ok) { finished = true; finished_ok = ok; if (!ok) { ++invalidations; live.clear(); } }
 };
 
 static const auto never = [] { return false; };
@@ -345,6 +361,45 @@ static void test_serve_loop() {
     int dones = 0;
     for (const auto& x : l) dones += x.rfind("DONE ", 0) == 0;
     CHECK(dones == 1);
+    CHECK(!s.loads && !s.saves);
+}
+
+static void test_parking() {
+    const std::string key(64, 'b');
+    auto pipe = [&](FakeSession& s, const std::string& commands) {
+        std::istringstream in(commands);
+        std::ostringstream out;
+        serve(s, [](const Sampling&) { return ScriptSampler{{9, 10, 11, 12, end_token}}; },
+              32, key, in, out, 4, key + ".nck");
+        return lines_of(out.str()).back();
+    };
+    const std::string gen = "GEN 6 1,3,5,7\n";
+    FakeSession cold;
+    CHECK(fields(pipe(cold, gen + "QUIT\n"), 5) == "eos 0 0 0");
+    CHECK(cold.loads == 1 && cold.saves == 1 && cold.parked == std::vector<int>({1, 3, 5}));
+    FakeSession warm;
+    warm.parked = cold.parked;
+    CHECK(fields(pipe(warm, gen + "QUIT\n"), 5) == "eos 0 0 3");
+    CHECK(warm.reads == (std::vector<std::pair<std::size_t, int>>{{3, 1}}));
+    CHECK(warm.live.count(3) && warm.parked == cold.parked);
+    FakeSession extension;
+    extension.parked = cold.parked;
+    CHECK(fields(pipe(extension, "GEN 6 1,3,5,7,90,91\n" + gen + "QUIT\n"), 5) == "eos 0 0 3");
+    CHECK(extension.loads == 1 && extension.saves == 1 && extension.parked == cold.parked);
+    for (const auto& ids : {std::vector<int>{1, 99}, std::vector<int>{1, 3, 5, 7}, cold.parked}) {
+        FakeSession bad;
+        bad.parked = ids;
+        bad.corrupt = ids == cold.parked;
+        CHECK(fields(pipe(bad, gen + "QUIT\n"), 5) == "eos 0 0 0");
+        CHECK(bad.invalidations == 1 && bad.reads.front().first == 0 && bad.parked == cold.parked);
+    }
+    FakeSession eof, fault, stop;
+    pipe(eof, gen);
+    fault.fail_prefill = 0;
+    CHECK(pipe(fault, gen + "QUIT\n").starts_with("ERR "));
+    stop.stop_after = 0;
+    CHECK(fields(pipe(stop, gen + "QUIT\n"), 5) == "stop 0 0 0");
+    CHECK(!eof.saves && !fault.saves && !stop.saves);
 }
 
 // An input the test writes while serve() runs (blocking reads, like a pipe).
@@ -442,6 +497,7 @@ int main() {
     test_checkpoint_peak();
     test_tiles_stop_at_checkpoints();
     test_serve_loop();
+    test_parking();
     test_live_stop();
     std::printf("nano-serve-proto: %s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;

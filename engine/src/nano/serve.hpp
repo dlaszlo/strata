@@ -31,8 +31,8 @@
 // shorter prefix keeps the attention history up to the nearest real checkpoint at or below the shared prefix (rows past it are
 // cut, not recomputed), restores the recurrent state from that checkpoint, and reads the rest again; checkpoints past it are
 // dropped, because the branch they belong to is gone. A request that fails (an exception in the forward pass, non-finite logits)
-// leaves no committed state: the next one reads from position 0. A STOP keeps what was committed before it. Saved or parked
-// states carry the conversation key; a state with another key is never restored (it was computed by other arithmetic).
+// leaves no committed state: the next one reads from position 0. A STOP keeps what was committed before it. With --park,
+// the launcher's conversation key names one checkpoint. Only the first request can restore it, after checking its tokens.
 //
 // STOP is read while a request runs: serve() reads the input on its own thread, and run_request checks the flag before every
 // prompt tile and every generated token.
@@ -263,11 +263,10 @@ inline long long elapsed_ms(Clock::time_point from) {
     return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - from).count();
 }
 
-// `stopped_by_client()`: true once a STOP for this request came.
+// `stopped_by_client()`: true once a STOP for this request came. Return true for a completed, successful request.
 template<class Session, class Sampler, class Stopped>
-void run_request(Session& session, Sampler& sampler, Committed& committed, const Request& request, std::ostream& out,
-                 const Stopped& stopped_by_client) {
-    const auto t0 = Clock::now();
+bool run_request(Session& session, Sampler& sampler, Committed& committed, const Request& request, std::ostream& out,
+                 const Stopped& stopped_by_client, Clock::time_point t0 = Clock::now()) {
     const ReusePlan plan = committed.plan(request.prompt);
     std::vector<int> state;          // the tokens the session's state stands for, as the request goes on
     std::size_t reused = 0;
@@ -362,6 +361,27 @@ void run_request(Session& session, Sampler& sampler, Committed& committed, const
     }
     out << "DONE " << generated.size() << ' ' << request.prompt.size() << ' ' << prompt_ms << ' ' << elapsed_ms(t1) << ' '
         << finish << ' ' << accepted << ' ' << offered << ' ' << reused << '\n' << std::flush;
+    return std::string_view(finish) != "stop" && std::string_view(finish) != "nonfinite";
+}
+
+// Never load into a live conversation. Session::load checks the saved tokens against this exact prompt and leaves
+// at least one row to read for logits. Recreate just this one real checkpoint for later in-process rewinds.
+template<class Session>
+void unpark(Session& session, Committed& committed, const std::string& file, const std::vector<int>& prompt) {
+    if (prompt.size() <= 1) return;
+    try {
+        const auto n = session.load_park(file, prompt.data(), int(prompt.size() - 1));
+        if (!n) return;
+        if (std::size_t(n) >= prompt.size()) throw std::logic_error("invalid parked position");
+        session.checkpoint_at(n);
+        committed.mark(n);
+        committed.commit(std::vector<int>(prompt.begin(), prompt.begin() + n));
+        std::fprintf(stderr, "strata-nano: restored %d prompt tokens\n", n);
+    } catch (const std::exception& e) {
+        committed.invalidate();
+        session.finish(false);   // even a partial device copy must reset before begin()
+        std::fprintf(stderr, "strata-nano: skipping parked prompt: %s\n", e.what());
+    }
 }
 
 // The pipe: INFO and READY, then one request at a time. The input is read on its own thread, so a STOP that comes while a request
@@ -369,7 +389,7 @@ void run_request(Session& session, Sampler& sampler, Committed& committed, const
 // sent); with no request unanswered it is ignored, so it can never end a later request.
 template<class Session, class MakeSampler>
 void serve(Session& session, MakeSampler make_sampler, int capacity, const std::string& conversation_key, std::istream& in,
-           std::ostream& out, int every = checkpoint_every) {
+           std::ostream& out, int every = checkpoint_every, const std::string& park = {}) {
     if (capacity <= 0) throw std::invalid_argument("Nano context capacity must be positive");
     Committed committed(every);
     std::mutex mu;
@@ -400,6 +420,8 @@ void serve(Session& session, MakeSampler make_sampler, int capacity, const std::
         cv.notify_one();
     });
     long index = 0;
+    bool try_load = !park.empty(), quit = false;
+    std::size_t save_at = 0;
     for (;;) {
         std::string line;
         {
@@ -412,13 +434,26 @@ void serve(Session& session, MakeSampler make_sampler, int capacity, const std::
         std::istringstream fields(line);
         std::string command;
         fields >> command;
-        if (command == "QUIT") break;
+        if (command == "QUIT") { quit = true; break; }
         const long mine = command == "GEN" ? ++index : 0;
         try {
             if (command != "GEN") throw std::invalid_argument("unknown command " + command);
+            save_at = 0;
             const Request request = parse_request(fields, capacity, true);
             auto sampler = make_sampler(request.sampling);
-            run_request(session, sampler, committed, request, out, [&] { return stop_for.load() == mine; });
+            const auto stopped = [&] { return stop_for.load() == mine; };
+            const auto t0 = Clock::now();  // count restore time in prompt_ms
+            if (try_load) {
+                try_load = false;
+                if (!stopped()) unpark(session, committed, park, request.prompt);
+            }
+            if (run_request(session, sampler, committed, request, out, stopped, t0) && !park.empty()) {
+                // A client can rewrite the generated suffix. Keep the last checkpoint strictly before the prompt
+                // end so the same prompt can be sent again. An extension can start on an unmarked live position.
+                const auto& marks = committed.checkpoints();
+                auto end = marks.lower_bound(request.prompt.size());
+                if (end != marks.begin()) save_at = *std::prev(end);
+            }
         } catch (const std::exception& error) {
             std::string message(error.what());
             std::replace(message.begin(), message.end(), '\n', ' ');
@@ -432,6 +467,14 @@ void serve(Session& session, MakeSampler make_sampler, int capacity, const std::
     }
     // The loop ends only at QUIT or at the end of the input, and the reader stops at both: it is always joined.
     reader.join();
+    if (quit && save_at) {
+        try {
+            session.save_park(park, committed.tokens(), save_at);
+            std::fprintf(stderr, "strata-nano: parked %zu prompt tokens\n", save_at);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "strata-nano: could not park prompt: %s\n", e.what());
+        }
+    }
 }
 
 } // namespace strata::nano::serve

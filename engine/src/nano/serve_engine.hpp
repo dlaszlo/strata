@@ -12,15 +12,20 @@
 #include <strata/spec/suffix_drafter.hpp>
 
 #include <algorithm>
+#include <cerrno>
 #include <cinttypes>
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
 #include <iostream>
 #include <map>
 #include <memory>
 #include <random>
 #include <string>
 #include <vector>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace strata::nano::serving {
 
@@ -177,6 +182,26 @@ public:
         snaps_[position] = s_.snapshot();
     }
     void drop_checkpoint(std::size_t position) { snaps_.erase(position); }
+    int load_park(const std::string& path, const int* ids, int count) {
+        return private_file(path) ? s_.load(path, ids, count) : 0;
+    }
+    // Called only at QUIT. Rewind while the prefix's attention rows are still live, then release the snapshots
+    // before allocating Session::save's bounded buffer. The model lock serialises writers in this private directory.
+    void save_park(const std::string& path, const std::vector<int>& ids, std::size_t position) {
+        if (broken_ || std::size_t(s_.position()) != ids.size()) throw std::logic_error("uncommitted Nano state");
+        private_file(path);
+        s_.restore(snaps_.at(position), int(position));
+        snaps_.clear();
+        const auto tmp = path + ".tmp";
+        if (!private_file(tmp)) {
+            // Session::save reopens this file before the atomic rename. A previous interrupted save may have left it.
+            const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+            if (fd < 0) throw std::runtime_error("cannot create private checkpoint");
+            ::close(fd);
+        }
+        try { s_.save(path, ids.data()); }
+        catch (...) { std::remove(tmp.c_str()); throw; }
+    }
     void finish(bool ok) {
         reader_.reset();
         if (!ok) {
@@ -196,6 +221,20 @@ public:
     }
 
 private:
+    static bool private_file(const std::filesystem::path& path) {
+        const auto dir = path.has_parent_path() ? path.parent_path() : std::filesystem::path(".");
+        struct stat st{};
+        if (::lstat(dir.c_str(), &st) || !S_ISDIR(st.st_mode) || st.st_uid != ::geteuid() || (st.st_mode & 0077))
+            throw std::runtime_error("Nano parking needs a private directory");
+        if (::lstat(path.c_str(), &st) != 0) {
+            if (errno == ENOENT) return false;
+            throw std::runtime_error("cannot check Nano checkpoint");
+        }
+        if (!S_ISREG(st.st_mode) || st.st_uid != ::geteuid() || st.st_nlink != 1 || (st.st_mode & 0077))
+            throw std::runtime_error("unsafe Nano checkpoint");
+        return true;
+    }
+
     join::Session& s_;
     sampling::CardFilter* filter_;
     std::vector<float> logits_;

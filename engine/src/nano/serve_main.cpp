@@ -4,10 +4,12 @@
 //
 //   strata-nano --serve --model M.gguf --ctx N --conversation-key HEX [--device 0] [--cache-gib 16] [--reuse-experts] [--prompt-device1]
 //               [--expert-workers 5] [--lock-wait-minutes 60] [--schedule control|fused] [--card-filter] [--l2-preload] [--draft N]
+//               [--park FILE]
 //
 // --expert-workers: CPU helpers in addition to the calling thread.
 // --reuse-experts: share prompt reads with the size-limited host cache for plain-card.
 // --prompt-device1: use full expert slots on device 1 for prompt tiles of up to 1024 rows.
+// --park: one <conversation-key>.nck checkpoint in a private directory. Load on the first GEN, save on QUIT.
 //
 // --schedule: the joined token's unfused control path (the default) or the fused schedule, one CUDA graph per token
 // (join.hpp; the same bytes, checked by nano-join-t2 --schedule fused). --l2-preload: the fused schedule's L2
@@ -67,7 +69,7 @@ int main(int argc, char** argv) {
     bool serve_mode = false, l2_preload = false, card_filter = false;
     int model_fd = -1, gpu_fd = -1, schedule = join::kControl, arith = join::kPlain;
     join::PoolOptions pools;   // step 7: the experts' places (all off: every expert on the host)
-    std::string save_profile;
+    std::string save_profile, park;
     bool pool_flags = false;
     int out_rows1 = -1;   // output rows on card 1; -1: the trunk's default share (62,976) when --device1 is given
     bool reuse_experts = false, prompt_device1 = false;
@@ -80,6 +82,9 @@ int main(int argc, char** argv) {
         else if (a == "--model") model_path = next();
         else if (a == "--ctx") ctx = std::stoi(next());
         else if (a == "--conversation-key") key = next();
+        else if (a == "--park") {
+            if (!park.empty() || (park = next()).empty()) usage("--park needs one file");
+        }
         else if (a == "--device") device = std::stoi(next());
         else if (a == "--prompt-device1") prompt_device1 = true;
         else if (a == "--reuse-experts") reuse_experts = true;
@@ -138,6 +143,9 @@ int main(int argc, char** argv) {
     if (!serve_mode) usage("only --serve is supported");
     if (model_path.empty() || ctx < 1 || ctx > 262144) usage("needs --model and --ctx in 1..262144");
     if (key.empty()) usage("needs --conversation-key");
+    if (!park.empty() && (key.size() != 64 || key.find_first_not_of("0123456789abcdef") != std::string::npos ||
+                          std::filesystem::path(park).filename() != key + ".nck"))
+        usage("--park filename must be <64-hex-conversation-key>.nck");
     if (!std::isfinite(cache_gib) || cache_gib < 1 || cache_gib > 64) usage("--cache-gib must be in 1..64");
     if (!std::isfinite(wait) || wait < 0 || wait > 24 * 60) usage("--lock-wait-minutes must be in 0..1440");
     if (l2_preload && schedule != join::kFused) usage("--l2-preload needs --schedule fused");
@@ -172,7 +180,8 @@ int main(int argc, char** argv) {
         auto* active = card_filter ? &filter : nullptr;
         Engine engine(session, active);
         if (draft_depth > 0) engine.enable_drafting(draft_depth, ctx);
-        serve::serve(engine, [active](const serve::Sampling& s) { return Sampler(s, active); }, ctx, key, std::cin, std::cout);
+        serve::serve(engine, [active](const serve::Sampling& s) { return Sampler(s, active); }, ctx, key, std::cin, std::cout,
+                     serve::checkpoint_every, park);
         if (active) std::fprintf(stderr, "strata-nano: card-filter rows %llu\n", (unsigned long long)filter.rows());
         std::fprintf(stderr, "strata-nano: %s\n", engine.draft_summary().c_str());
         if (!save_profile.empty()) session.save_profile(save_profile);

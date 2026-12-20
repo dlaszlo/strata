@@ -44,6 +44,7 @@ import hashlib
 import json
 import math
 import os
+import stat
 import threading
 from collections import OrderedDict
 from pathlib import Path
@@ -97,6 +98,8 @@ def engine_args(cfg: dict) -> list[str]:
     ctx = _flag_value(args, "--ctx")
     if not ctx.isascii() or not ctx.isdecimal() or not 1 <= int(ctx) <= MAX_CTX:
         raise ValueError(f"Nano --ctx must be an integer from 1 to {MAX_CTX}")
+    if "--park" in args:
+        raise ValueError("use nano_park_dir for a key-bound park file")
     if KEY_FLAG in args:
         raise ValueError(f"{KEY_FLAG} is computed by the server from the engine's settings; leave it out of args")
     exe = cfg.get("exe")
@@ -406,7 +409,19 @@ def conversation_key(cfg: dict, exe, env: dict) -> str:
 
 
 def with_conversation_key(args: list[str], cfg: dict, exe, env: dict) -> list[str]:
-    return [*args, KEY_FLAG, conversation_key(cfg, exe, env)]
+    key = conversation_key(cfg, exe, env)
+    launch = [*args, KEY_FLAG, key]
+    # The caller owns this private, session-scoped directory. It must not be a
+    # shared cache across users. A new process still checks every prefix token.
+    if cfg.get("nano_park_dir"):
+        folder = Path(cfg["nano_park_dir"])
+        if not folder.is_absolute():
+            raise ValueError("resolve nano_park_dir before starting Nano")
+        st = folder.lstat()
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+            raise ValueError("Nano parking needs a private directory owned by this user")
+        launch.extend(["--park", str(folder.resolve() / (key + ".nck"))])
+    return launch
 
 
 def key_problem(engine) -> str | None:
