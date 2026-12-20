@@ -3,7 +3,11 @@
 // host in the oracle's plain arithmetic).
 //
 //   strata-nano --serve --model M.gguf --ctx N --conversation-key HEX [--device 0] [--cache-gib 16] [--reuse-experts] [--prompt-device1]
-//               [--lock-wait-minutes 60] [--schedule control|fused] [--card-filter] [--l2-preload] [--draft N]
+//               [--expert-workers 5] [--lock-wait-minutes 60] [--schedule control|fused] [--card-filter] [--l2-preload] [--draft N]
+//
+// --expert-workers: CPU helpers in addition to the calling thread.
+// --reuse-experts: share prompt reads with the size-limited host cache for plain-card.
+// --prompt-device1: use full expert slots on device 1 for prompt tiles of up to 1024 rows.
 //
 // --schedule: the joined token's unfused control path (the default) or the fused schedule, one CUDA graph per token
 // (join.hpp; the same bytes, checked by nano-join-t2 --schedule fused). --l2-preload: the fused schedule's L2
@@ -68,6 +72,7 @@ int main(int argc, char** argv) {
     int out_rows1 = -1;   // output rows on card 1; -1: the trunk's default share (62,976) when --device1 is given
     bool reuse_experts = false, prompt_device1 = false;
     int draft_depth = 0;
+    int workers = join::Options{}.expert_workers;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string { if (i + 1 >= argc) usage("missing value after " + a); return argv[++i]; };
@@ -78,6 +83,11 @@ int main(int argc, char** argv) {
         else if (a == "--device") device = std::stoi(next());
         else if (a == "--prompt-device1") prompt_device1 = true;
         else if (a == "--reuse-experts") reuse_experts = true;
+        else if (a == "--expert-workers") {
+            const std::string count = next();
+            if (count.empty() || count.size() > 2 || count.find_first_not_of("0123456789") != std::string::npos ||
+                (workers = std::stoi(count)) > 32) usage("--expert-workers must be in 0..32");
+        }
         else if (a == "--cache-gib") cache_gib = std::stod(next());
         else if (a == "--lock-wait-minutes") wait = std::stod(next());
         else if (a == "--model-lock-fd") model_fd = std::stoi(next());
@@ -145,6 +155,7 @@ int main(int argc, char** argv) {
         opt.device = device;
         opt.capacity = ctx;
         opt.expert_cache_bytes = cache;
+        opt.expert_workers = workers;
         opt.reuse_experts = reuse_experts;
         opt.prompt_device1 = prompt_device1;
         opt.schedule = schedule;

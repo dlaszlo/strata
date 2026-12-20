@@ -438,8 +438,8 @@ inline void down_cm_bs(const uint8_t* cm, int t0, int t1, const BlockQ8* const* 
 // ---------------------------------------------------------------- spinning worker pool
 
 // A flat batch per call: jobs are claimed with one fetch_add; run() returns when every job is done and every worker
-// has left the batch. Workers spin with pause between batches (plan item 17; parking them while the engine is idle
-// belongs to the whole-token step). With host_works the calling thread claims jobs too.
+// has left the batch. Spin between nearby batches, park across model load, prompt staging and user input.
+// With host_works the calling thread claims jobs too.
 class SpinPool {
 public:
     using JobFn = void (*)(void* ctx, int job);
@@ -448,7 +448,11 @@ public:
         for (int i = 0; i < n_workers; ++i) th_.emplace_back([this, i] { worker(i); });
     }
     ~SpinPool() {
+        // Change the value as well as notifying, including for a worker
+        // about to wait. A zero epoch is otherwise only used at startup.
         quit_.store(true, std::memory_order_release);
+        epoch_.fetch_add(1, std::memory_order_release);
+        epoch_.notify_all();
         for (auto& t : th_) t.join();
     }
     SpinPool(const SpinPool&) = delete;
@@ -465,6 +469,7 @@ public:
         done_.store(0, std::memory_order_relaxed);
         const uint64_t e = epoch_.load(std::memory_order_relaxed) + 1;
         epoch_.store(e, std::memory_order_release);
+        epoch_.notify_all();
         if (host_works_ || th_.empty()) drain();
         while (done_.load(std::memory_order_acquire) < njobs) _mm_pause();
         for (size_t i = 0; i < th_.size(); ++i)
@@ -487,10 +492,12 @@ private:
         uint64_t seen = 0;
         for (;;) {
             uint64_t e;
+            unsigned spins = 0;
             while ((e = epoch_.load(std::memory_order_acquire)) == seen) {
-                if (quit_.load(std::memory_order_relaxed)) return;
-                _mm_pause();
+                if (++spins < 131072) _mm_pause();
+                else epoch_.wait(seen, std::memory_order_acquire);
             }
+            if (quit_.load(std::memory_order_acquire)) return;
             seen = e;
             drain();
             slots_[size_t(i)].finished.store(e, std::memory_order_release);

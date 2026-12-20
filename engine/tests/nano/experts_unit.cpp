@@ -369,6 +369,33 @@ void test_plain() {
     CHECK(rejected, "plain must reject sparse down");
 }
 
+// Compare the single-input CPU path to independent AVX2 dots. Exercise a nonzero
+// starting row and partial groups as well as exceptional codes and scales.
+template <int Width>
+void check_cpu_rows() {
+    constexpr int nb = Width / kQK, stride = nb * kMxBlock;
+    std::mt19937 rng(Width);
+    const auto dot = cpu::Options::plain_avx2().plain_dot;
+    std::vector<uint8_t> weights(20 * stride);
+    BlockQ8 a[nb];
+    for (int test = 0; test < 128; ++test) {
+        for (auto& b : weights) b = uint8_t(rng());
+        for (auto& b : a) {
+            b.d = uint16_t(rng() % 0x7c00);
+            for (auto& y : b.qs) y = int8_t(int(rng() % (Width == kIn ? 255 : 128)) - (Width == kIn ? 127 : 0));
+        }
+        constexpr uint16_t scales[] = {0, 1, 0x8000, 0x7bff, 0x7c00, 0x7e01};
+        if (test < 6) a[0].d = scales[test];
+        if (test == 6) a[0].qs[1] = -128;
+        if (test == 7) a[0].qs[1] = -1;
+        const int n = (test % 9 == 8 ? 15 : 16);
+        float got[16], ref[16];
+        cpu::plain_eight<Width>(dot, weights.data(), 3, 3 + n, a, got);
+        for (int i = 0; i < n; ++i) dot(Width, ref + i, weights.data() + (3 + i) * stride, a);
+        CHECK(!std::memcmp(ref, got, n * sizeof(float)), "CPU width %d test %d", Width, test);
+    }
+}
+
 void test_router_spec() {
     // dot_f32 against a direct 8-lane emulation written another way: four accumulators of 8 lanes over steps of 32
     const auto w = random_latent(3072, 900), x = random_latent(3072, 901);
@@ -398,6 +425,8 @@ int main() {
     test_kernels();
     test_executor();
     test_plain();
+    check_cpu_rows<kIn>();
+    check_cpu_rows<kHid>();
     test_router_spec();
     std::printf("nano-experts-unit: %d failures\n", failures);
     return failures ? 1 : 0;

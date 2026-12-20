@@ -577,16 +577,25 @@ bool Pools::pump(const std::function<bool()>& more) try {
         else { m.read(j.r, j.e, sg->buf); ++m.st.file_reads; }
         Impl::Card& cd = m.c[j.card];
         ck(cudaSetDevice(cd.dev), "cudaSetDevice");
-        ck(m.fault == kUploadFail ? m.fire()   // T11
-                                  : cudaMemcpyAsync(const_cast<uint8_t*>(cd.ptr_h[size_t(j.slot)]), sg->buf, kSlot,
-                                                    cudaMemcpyHostToDevice, cd.copy),
-           "upload");
         ck(cudaEventCreateWithFlags(&j.ev, cudaEventDisableTiming), "event");
-        ck(cudaEventRecord(j.ev, cd.copy), "event");
-        ck(cudaEventRecord(sg->ev[j.card], cd.copy), "event");
+        try {
+            ck(cudaMemcpyAsync(const_cast<uint8_t*>(cd.ptr_h[size_t(j.slot)]), sg->buf, kSlot,
+                               cudaMemcpyHostToDevice, cd.copy), "upload");
+            // Inject T11 after enqueue so the error path really has a copy to drain.
+            ck(m.fault == kUploadFail ? m.fire() : cudaEventRecord(j.ev, cd.copy), "upload");
+            ck(cudaEventRecord(sg->ev[j.card], cd.copy), "event");
+            m.dev0();
+            m.inflight.push_back(j);
+        } catch (...) {
+            // Neither the slot nor the pinned source may be reused while a
+            // copy without a tracking event is outstanding. Leave the job
+            // queued for retry or cancellation, with no published home.
+            cudaSetDevice(cd.dev);
+            cudaStreamSynchronize(cd.copy);
+            cudaEventDestroy(j.ev);
+            throw;
+        }
         sg->card = j.card;
-        m.dev0();
-        m.inflight.push_back(j);
         m.queue.pop_front();
     }
     return m.queue.empty();
