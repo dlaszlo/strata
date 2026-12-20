@@ -576,7 +576,8 @@ struct PeerCtx {
     bool timed_out() const { return h_done_flag && h_done_flag[1] != 0; }
     bool check(std::string& err) const {
         if (!timed_out()) return true;
-        err = "peer_wait_timeout: engine reload required";
+        // The server treats this prefix as EngineDied and restarts on the next request.
+        err = "fatal GPU error: peer_wait_timeout: engine reload required";
         return false;
     }
     uint32_t seq = 0;
@@ -4958,6 +4959,7 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
         };
         accepted = nc_spec_verify_drafts(draft_ids, V, *sp, target_logits, *rng, out_tokens);
         if (accepted < 0) {
+            if (!impl_->peer.check(err)) return false;
             err = "MTP speculative sampling: logits copy failed: " + copy_err;
             return false;
         }
