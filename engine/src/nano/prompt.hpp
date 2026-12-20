@@ -38,7 +38,8 @@ struct Options {
     int medium_max = 8192;       // Auto: the medium path up to this many, the long path above
     int span = 32768;            // long path: positions of one layer span
     int tile = 0;                // medium and long: rows of one inner tile (at most 6,553), or 0: the largest power of
-                                 // two up to 4,096 that fits card 0's free memory
+                                 // two up to 4,096 that fits card 0's free memory (1,024 for the optional prompt split).
+                                 // Explicit tiles larger than the split scratch use card 0 alone.
     int attn_rows = 256;         // rows of one indexer selection call at most (its scores are rows x history); halved
                                  // down to 32 when even a 64-row tile does not fit
     bool card_experts = true;    // card-enabled sessions: medium and long tiles compute their experts on card 0

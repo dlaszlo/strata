@@ -1801,6 +1801,10 @@ Parts Session::parts() {
             }
             if (s.pools && s.pools->stage_resident(r, e, dst)) {
                 ++s.cache.prompt_device;
+                // Card 0 evicts its profile entries during promotions and
+                // gives loans back to history. Keep a copy while space permits.
+                if (xp::home_place(s.pools->placement().at(r, e)) == xp::Place::Card0)
+                    s.cache.seed(r, e, dst);
                 return true;
             }
             return false;

@@ -142,6 +142,7 @@ public:
     bool stage_resident(int r, int e, uint8_t* dst);
     // Optional prompt split. The caller waits for card 1 before reading the
     // returned pinned rows, including on an aborted tile.
+    static constexpr int kPromptRows = 1024;
     void enable_prompt1();
     const float* prompt1(int r, int rows, const int32_t* picks, const uint8_t* codes0, uint16_t* homes);
     // device side

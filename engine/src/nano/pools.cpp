@@ -140,7 +140,7 @@ struct Pools::Impl {
     // Separate from the token packets. A larger tile simply stages all
     // experts on card 0. No second arena of expert weights is needed.
     struct Prompt {
-        static constexpr int rows = 1024;
+        static constexpr int rows = Pools::kPromptRows;
         uint16_t* home = nullptr;
         int32_t* picks = nullptr;
         uint8_t *codes = nullptr, *hid = nullptr;
@@ -705,7 +705,8 @@ const float* Pools::prompt1(int r, int rows, const int32_t* picks, const uint8_t
     ck(cudaSetDevice(c.dev), "prompt card 1");
     ck(cudaMemcpyAsync(a.codes, h.codes, bytes, cudaMemcpyHostToDevice, c.work), "prompt codes");
     ck(cudaMemcpyAsync(a.home, h.home, xp::kExperts * 2, cudaMemcpyHostToDevice, c.work), "prompt homes");
-    ck(cudaMemcpyAsync(a.picks, h.picks, pairs * 4, cudaMemcpyHostToDevice, c.work), "prompt picks");
+    ck(m.fault == kCard1Fail ? m.fire() : cudaMemcpyAsync(a.picks, h.picks, pairs * 4, cudaMemcpyHostToDevice, c.work),
+       "prompt card 1 picks");
     dev::experts(bank(1), a.home, a.picks, rows, a.codes, a.hid, nullptr, a.out, c.work, true);
     ck(cudaMemcpyAsync(h.out, a.out, pairs * xp::kIn * 4, cudaMemcpyDeviceToHost, c.work), "prompt results");
     m.dev0();

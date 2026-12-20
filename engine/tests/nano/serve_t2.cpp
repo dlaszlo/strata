@@ -178,10 +178,34 @@ int main(int argc, char** argv) try {
             reader.read(ids.data(), 120, logits.data());
             return std::pair{logits, state(session)};
         };
+        session.inject(join::Session::kCard1Fail, -1);
+        bool failed = false;
+        try { medium(); }
+        catch (const std::runtime_error& e) {
+            failed = session.fault_reached() == join::Session::kCard1Fail &&
+                     std::string(e.what()).find("prompt card 1 picks") != std::string::npos;
+        }
+        check(failed, "card 1 prompt transfer fault missing");
+        session.inject(join::Session::kNoFault, -1);
+        session.reset();
         const auto cold = medium();
         const auto a = session.stats();
         check(a.pools.prompt1_pairs > 0, "no card 1 prompt work");
         check(a.prompt_device && a.prompt_disk && a.prompt_seeded, "missing cold staging source");
+        session.reset();
+        {
+            prompt::Options stopped;
+            bool stop = false, caught = false;
+            stopped.fault = [&](const char* site) {
+                if (!std::strcmp(site, "stage") && session.stats().pools.prompt1_pairs > a.pools.prompt1_pairs)
+                    stop = true;
+            };
+            stopped.stop = [&] { return stop; };
+            prompt::Reader reader(session, stopped);
+            try { reader.read(ids.data(), 120, nullptr); }
+            catch (const std::runtime_error& e) { caught = std::string(e.what()) == "prompt: stopped"; }
+            check(caught && stop, "missing STOP after card 1 dispatch");
+        }
         session.reset();
         const auto hot = medium();
         const auto b = session.stats();

@@ -360,6 +360,7 @@ struct Reader::Impl {
             }
         } catch (...) {
             if (!slot_of.empty()) forget_arena();   // nothing staged before the failure is trusted again
+            if (P.wait1) P.wait1();  // drain peer reads even on STOP inside the mixer or staging
             throw;   // the session stays broken (states may be ahead of its position) until it is recovered
         }
         ++st.passes;
@@ -452,8 +453,9 @@ struct Reader::Impl {
         const uint64_t reserve = (256ull << 20) + (512ull << 20) + kGrain * 40;
         const uint64_t avail = uint64_t(fr) + held > reserve ? uint64_t(fr) + held - reserve : 0;
         const bool card = card_experts_on();
+        const int max_tile = card && P.prompt1 ? join::Pools::kPromptRows : 4096;
         for (int ar = opt.attn_rows; ar >= std::min(32, opt.attn_rows); ar /= 2) {
-            for (int T = opt.tile ? opt.tile : 4096; T >= (opt.tile ? opt.tile : 64); T /= 2) {
+            for (int T = opt.tile ? opt.tile : max_tile; T >= (opt.tile ? opt.tile : 64); T /= 2) {
                 Layout L;
                 L.S = S;
                 L.T = std::min(T, S);
@@ -673,6 +675,8 @@ struct Reader::Impl {
         v.routed = r;
         v.pos0 = p;
         v.rows = T;
+        uint16_t remote[xp::kExperts];
+        const float* peer = nullptr;
         if (r >= 0) {   // the early route reads the block's input streams
             launches += pd::pro_stream(S, T, db.moe_read, db.pre_exp_norm, 1e-5f, t_xb, t_x, t_redo);
             const pd::Seg s{db.latent_down, t_lat, xp::kIn, xp::kIn};
@@ -684,7 +688,9 @@ struct Reader::Impl {
             sync();
             route_tile(T);
             point("route");
-            if (!card_experts_on()) get(codes_h.data(), t_codes, size_t(T) * xp::kInCodeBytes);   // the host's input
+            if (!card_experts_on()) get(codes_h.data(), t_codes, size_t(T) * xp::kInCodeBytes);
+            // Dispatch before the mixer. An operator probe needs all ranks in t_rhost.
+            else if (P.prompt1 && !probe) peer = P.prompt1(r, T, picks_h.data(), t_codes, remote);
         }
         if (blk.mixer == Mixer::Recurrent) {
             RecState& rs = P.rec[size_t(P.rec_of[size_t(b)])];
@@ -762,26 +768,16 @@ struct Reader::Impl {
                 launches += pd::wide(t_actb, db.hidden, T, db.hidden, &sd, 1, db.down_t, kW, pd::Epi::Store, pd::EpiTargets{});
                 const bool on_card = card_experts_on();
                 if (on_card) {
-                    // A probe needs every pair in t_rhost. Otherwise let card 1
-                    // work on its residents in parallel with staging and card 0.
-                    uint16_t remote[xp::kExperts];
-                    const float* peer = P.prompt1 && !probe ? P.prompt1(r, T, picks_h.data(), t_codes, remote) : nullptr;
-                    try {
-                        stage_tile(r, blk, T, peer ? remote : nullptr);
-                        if (P.plain_card)
-                            launches += join::dev::plain_prompt_experts(arena, t_home, t_picks, T, t_codes, t_hid, t_rhost);
-                        else
-                            launches += opt.expert_tensor_cores
-                                        ? pd::experts_tc(arena, t_plist, t_chunks, nchunks, t_codes, t_hid, t_rhost)
-                                        : pd::experts(arena, t_home, t_picks, t_codes, T, t_hid, t_rhost);
-                    } catch (...) {
-                        if (peer) P.wait1();
-                        throw;
-                    }
+                    stage_tile(r, blk, T, peer ? remote : nullptr);
+                    if (P.plain_card)
+                        launches += join::dev::plain_prompt_experts(arena, t_home, t_picks, T, t_codes, t_hid, t_rhost);
+                    else
+                        launches += opt.expert_tensor_cores
+                                    ? pd::experts_tc(arena, t_plist, t_chunks, nchunks, t_codes, t_hid, t_rhost)
+                                    : pd::experts(arena, t_home, t_picks, t_codes, T, t_hid, t_rhost);
                     const float* other = nullptr;
                     if (peer) {
                         P.wait1();
-                        launches += 2;
                         // The default stream has finished reading the hidden codes
                         // before this copy. Combine reads only the ranks owned by 1.
                         static_assert(xp::kHidCodeBytes >= xp::kIn * sizeof(float));
