@@ -1,4 +1,4 @@
-"""Private native Nano slots. Only the local launcher issues or revokes leases."""
+"""Private managed engine slots. Only the local launcher issues or revokes leases."""
 from contextlib import contextmanager
 import hashlib
 import hmac
@@ -102,6 +102,10 @@ def retire(fd, slot):
         raise ValueError("invalid slot")
     remove(fd, f"{slot}.lease")  # disable publication before freeing anything
     remove(fd, f"{slot}.route")
+    for name in os.listdir(fd):
+        match = _STATE.fullmatch(name)
+        if (match and int(match[1]) == slot) or pending_slot(name) == slot:
+            remove(fd, name)
     remove(fd, f"{slot}.ncp")
     remove(fd, f"{slot}.images")
 
@@ -174,3 +178,83 @@ def check_input_room(folder):
     stat = os.statvfs(folder)
     if total > (192 << 20) or stat.f_bavail * stat.f_frsize < (4 << 30) + (166 << 20):
         raise ValueError("insufficient private workspace for another Nano image request")
+
+
+# Each engine serializes its own state. The launcher owns the lifetime of
+# the conversation and the engine never receives a pathname from a request.
+ENGINES = ("qwen4", "qwen4one", "ornith", "hy4", "comet", "tess", "inkling")
+_STATE = re.compile(r"([0-3])\.(" + "|".join(ENGINES) + r")\.[a-f0-9]{64}\.[a-f0-9]{16}\.state")
+# core/conversation_file.cpp truncates the final name to 64 bytes.
+_PENDING = re.compile(r"\.(([0-3])\.qwen4(?:one)?\.[a-f0-9]+)\.[a-f0-9]{16}\.tmp")
+
+
+def pending_slot(name):
+    match = _PENDING.fullmatch(name)
+    return int(match[2]) if match and len(match[1]) == 64 else None
+
+
+def engine_env(exe, args, cwd, env):
+    """Compute an independent identity for this exact engine invocation."""
+    import fcntl
+    import json
+    from pathlib import Path
+    root = env["STRATA_SESSION_DIR"]
+    family = env.get("STRATA_SESSION_ENGINE")
+    if family not in ENGINES or not os.path.isabs(root):
+        raise ValueError("invalid managed engine or session directory")
+    with locked(root) as fd:
+        # A previous Qwen4 process may have died before publishing its file.
+        guard = os.open("engine.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
+                        0o600, dir_fd=fd)
+        try:
+            private(os.fstat(guard))
+            fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            for name in os.listdir(fd):
+                if pending_slot(name) is not None:
+                    remove(fd, name)
+        finally:
+            os.close(guard)
+
+    base = Path(cwd or ".")
+    digest = hashlib.sha256()
+    with (base / exe).open("rb") as stream:
+        while chunk := stream.read(1024 * 1024):
+            digest.update(chunk)
+    files = {}
+
+    def record(path):
+        st = path.stat()
+        files[str(path)] = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+    argv = list(map(str, args))
+    inputs = {"--model", "--native", "--native-dense-gguf", "--ple-gguf", "--pack",
+              "--engram", "--expert-profile", "--profile", "--mtp", "--draft-model",
+              "--mtp-draft-vocab", "--mmproj", "--vision", "--cvec"}
+    for i, arg in enumerate(argv):
+        key, sep, value = arg.partition("=")
+        if key in inputs and sep:
+            path = base / value
+        elif i and argv[i-1] in inputs and not arg.startswith("-"):
+            path = base / arg
+        else:
+            continue
+        if path.is_file():
+            record(path)
+            shard = re.fullmatch(r"(.+)-[0-9]{5}-of-([0-9]{5})\.gguf", path.name)
+            if shard:
+                for other in path.parent.glob("*-of-" + shard[2] + ".gguf"):
+                    if other.name.startswith(shard[1] + "-"):
+                        record(other)
+        elif path.is_dir() and str(path) != root and (key if sep else argv[i-1]) in {"--pack", "--mtp", "--draft-model"}:
+            for other in path.rglob("*"):
+                if other.is_file():
+                    record(other)
+    opts = {k: v for k, v in env.items() if k.startswith(("CUDA_", "HIP_", "STRATA_"))
+            and not k.startswith(("STRATA_OWNER_", "STRATA_SESSION_", "STRATA_MEASUREMENT_"))}
+    if family == "hy4" and env.get("STRATA_HY4_DEC_COLD_GPU", "0") == "0":
+        # The launcher adjusts the CPU file cache to available RAM. Its
+        # capacity only changes SSD hits. With GPU staging it can also size
+        # a pinned ring, so keep it in that configuration's identity.
+        opts.pop("STRATA_CPUEXP_COLD_CACHE_MB", None)
+    digest.update(json.dumps([family, argv, files, opts], sort_keys=True).encode())
+    return dict(env, STRATA_SESSION_IDENTITY=digest.hexdigest())

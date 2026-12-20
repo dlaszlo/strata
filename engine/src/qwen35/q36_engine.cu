@@ -43,6 +43,7 @@
 #include "strata/qwen35/expert_info.hpp"
 #include "strata/qwen35/hybrid_fit.hpp"
 #include "q36_kernels.cuh"
+#include "../common/managed_slots.hpp"
 #if defined(STRATA_Q36_CPU_POOL)
 #include "strata/kernels/cpu/native_expert.hpp"
 #include "strata/kernels/cpu/pool.hpp"
@@ -63,11 +64,13 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <exception>
 #include <functional>
 #include <iostream>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <random>
 #include <string>
 #include <thread>
@@ -4168,7 +4171,8 @@ struct Engine {
     /// token's logits stay in `logits` (its greedy pick in `pick`), hlast its normed hidden.  With the MTP block the
     /// prompt also runs through it (its K / V for every position: row q reads h_{q-1} and token q).  on_chunk(done) runs
     /// after every chunk; false ends the read there (a cancelled request): the tokens processed are returned.
-    template <class F> int64_t process(const int32_t* toks, int64_t n, F on_chunk_, ER::Phase phase = ER::prompt) {
+    template <class F> int64_t process(const int32_t* toks, int64_t n, F on_chunk_, ER::Phase phase = ER::prompt,
+                                      bool managed_prompt = false, int64_t boundary = 0) {
         const int N = (int) m->g.n_embd;
         auto on_chunk = [&](int64_t done) -> bool {   // a callback returning void never cancels
             if constexpr (std::is_void_v<decltype(on_chunk_(done))>) {
@@ -4178,7 +4182,9 @@ struct Engine {
                 return on_chunk_(done);
             }
         };
-        if (n == 1) {
+        // A managed prompt must also fill the MTP KV row when a resumed
+        // prompt adds just one token. The decode graph defers that row.
+        if (n == 1 && !(managed_prompt && m->has_mtp && mtp_d > 0)) {
             CK(cudaStreamSynchronize(st));   // the pinned staging is free again
             hpin[0] = toks[0];
             hpin[1] = (int32_t) pos;
@@ -4201,8 +4207,8 @@ struct Engine {
             on_chunk(1);
             return 1;
         }
-        for (int64_t i = 0; i < n; i += tmax) {
-            const int T = (int) std::min<int64_t>(tmax, n - i);
+        for (int64_t i = 0; i < n;) {
+            const int T = (int) std::min<int64_t>(tmax, (i < boundary ? boundary : n) - i);
             CK(cudaStreamSynchronize(st));
             hpin[1] = (int32_t) pos;
             CK(cudaMemcpyAsync(tok, toks + i, (size_t) T * 4, cudaMemcpyHostToDevice, st));
@@ -4232,6 +4238,7 @@ struct Engine {
                 if (m->hybrid) rebalance(hybrid_swaps_after_prompt);
                 return i + T;
             }
+            i += T;
         }
         if (m->hybrid) rebalance(hybrid_swaps_after_prompt);
         return n;
@@ -5239,6 +5246,8 @@ std::string build_images(const std::string& path, const std::vector<int32_t>& id
 }
 
 // ------------------------------------------------------------------------------------------------ serve
+
+#include "q36_managed.cuh"
 /// A batch slot: a session decoding (its next token is `x`, not yet in the state).
 struct Slot {
     bool active = false, stop = false;
@@ -5302,6 +5311,7 @@ static std::string device_lines(const Engine& E) {
 /// control lines.
 struct Serve {
     Engine& E;
+    ManagedPrompt managed;
     std::mutex mu;
     std::condition_variable cv;
     std::deque<std::string> lines;
@@ -5610,6 +5620,7 @@ struct Serve {
         const long long max_new = std::strtoll(p, &p, 10);
         Sampling smp;
         std::string_view rid;
+        std::string tag;
         std::vector<uint64_t> img_keys;
         for (;;) {
             while (*p == ' ') ++p;
@@ -5629,6 +5640,15 @@ struct Serve {
             else if (key == "penalty_freq") smp.freq = std::strtof(v, nullptr);
             else if (key == "penalty_present") smp.present = std::strtof(v, nullptr);
             else if (key == "seed") smp.seed = std::strtoull(v, nullptr, 10);
+            else if (key == "session" && managed.enabled(E)) {
+                if (!tag.empty() || tk.size() - eq - 1 != 32 ||
+                    tk.find_first_not_of("0123456789abcdef", eq + 1) != std::string::npos) {
+                    std::printf("ERR malformed or duplicate session\n");
+                    std::fflush(stdout);
+                    return;
+                }
+                tag = v;
+            }
             else if (key == "rid") {
                 const std::string_view value(st0 + eq + 1, tk.size() - eq - 1);
                 if (!rid.empty() || !ER::valid_request_id(value)) {
@@ -5684,10 +5704,11 @@ struct Serve {
             if (!ve.empty()) { std::printf("ERR %s\n", ve.c_str()); std::fflush(stdout); return; }
         }
         stop.store(false);
+        if (managed.enabled(E)) managed.begin(E, tag, ids, ir);
         // ---- the session: the held state continues when the request extends it (or resumes from a GDN checkpoint)
         const int s = adm ? slot : pick_session(ids, ir.imgs);
         Engine::Sess& ss = E.sess[(size_t) s];
-        size_t reuse = resume_len(ss, ids, ir.imgs);
+        size_t reuse = managed.owned && managed.cells ? managed.cells : resume_len(ss, ids, ir.imgs);
         if (adm) {   // another session holding more of this prompt (the conversation was read alone): copy its state
             int src = -1;
             size_t best = reuse;
@@ -5729,7 +5750,12 @@ struct Serve {
         const int64_t fresh = (int64_t) (ids.size() - reuse);
         if (E.expert_record) E.expert_record->request_begin(s, rid, int(ids.size()));
         bool cancelled = false;
+        const size_t boundary = managed.owned ? ManagedPrompt::boundary(ir, ids.size()) : 0;
+        const int64_t split = boundary > reuse ? int64_t(boundary - reuse) : 0;
+        // A restored mark may still be the best cut for a short extension.
+        if (managed.owned && managed.cells) managed.capture(E, ir, managed.cells, false);
         const int64_t got = E.process(ids.data() + reuse, fresh, [&](int64_t done) -> bool {
+            if (done == split) managed.capture(E, ir, boundary, true);
             std::printf("PP %lld %lld %.0f %.1f\n", (long long) done, (long long) fresh, ms_since(t0),
                         (double) done / std::max(1e-9, ms_since(t0) / 1000.0));
             std::fflush(stdout);
@@ -5742,7 +5768,7 @@ struct Serve {
             }
             if (stop.load() && done < fresh) { cancelled = true; return false; }
             return true;
-        });
+        }, ER::prompt, managed.owned, split);
         if (E.expert_record) E.expert_record->prompt_done(s, int(got));
         ss.live.insert(ss.live.end(), ids.begin() + (long) reuse, ids.begin() + (long) reuse + (long) got);
         ss.imgs.clear();
@@ -5756,6 +5782,7 @@ struct Serve {
             ss.imgs.clear();
         }
         E.sess[(size_t) E.cur].pos = E.pos;
+        if (managed.owned && cancelled && (cut || managed.cells > ss.live.size())) managed.cells = 0;
         const double prompt_ms = ms_since(t0);
         if (cancelled) {
             std::printf("DONE 0 %zu %.1f 0.0 cancel 0 0 %zu 0 0 0 0 0.0 %lld 0\n", ids.size(), prompt_ms, reuse, (long long) got);
@@ -5878,15 +5905,18 @@ struct Serve {
     }
 
     int run() {
+        const bool managing = managed.enabled(E);
+        if (managing) std::printf("INFO managed_sessions=1\n");
         if (E.n_sess > 1) std::printf("INFO batch_slots=%d slot_cache=1\n", E.n_sess);
         if (E.expert_info.experts > 0) std::fputs(strata::qwen35::expert_info_line(E.expert_info).c_str(), stdout);   // #5012
         if (strata::core::device_evidence::measuring()) std::fputs(device_lines(E).c_str(), stdout);   // T14: measurement off prints nothing new
         std::printf("READY %d stop rid\n", E.ctx);
         std::fflush(stdout);
-        std::thread reader([&] {
+        std::thread reader([&, managing] {
             std::string l;
             while (std::getline(std::cin, l)) {
                 if (!l.empty() && l.back() == '\r') l.pop_back();
+                if (managing && l == "QUIT") break;   // drain queued commands before saving at EOF
                 if (l == "STOP") { stop.store(true); continue; }
                 std::lock_guard<std::mutex> lk(mu);
                 lines.push_back(l);
@@ -5908,6 +5938,8 @@ struct Serve {
                     lines.pop_front();
                     have = true;
                 } else if (n_active == 0) {
+                    lk.unlock();
+                    if (managing) managed.save(E);
                     return 0;
                 }
             }

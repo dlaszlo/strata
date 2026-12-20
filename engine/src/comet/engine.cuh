@@ -254,6 +254,49 @@ struct Engine {
         check(cudaMemset(previous,0,4096*4));
         for (auto s:state) if (s) check(cudaMemset(s,0,state_size*4));
     }
+    template<class Stream>
+    bool transfer_boundary(Stream& io,int count,bool writing) {
+        size_t bytes_needed=4096*sizeof(float);
+        for (auto* saved:boundary) if (saved) bytes_needed+=state_size*sizeof(float);
+        for (int i=0;i<89;i++) if (cache[i]) bytes_needed+=kv_bytes(count,i==88);
+        if (writing ? bytes_needed>io.remaining() : bytes_needed!=io.remaining()) return false;
+        placement->require_restored();
+        placement->end_decode();
+        check(cudaSetDevice(0));
+        if (writing) {
+            if (count>pos) return false;
+            check(cudaStreamSynchronize(nullptr));
+        } else {
+            reset();
+            // Reclaim target rows before overwriting any borrowed expert.
+            if (opts.kv_lend) placement->reserve_kv(kv_bytes(count,false)/2);
+        }
+        std::vector<unsigned char> buffer(4u<<20);
+        auto copy_rows=[&](void* data,size_t bytes) {
+            auto* p=static_cast<unsigned char*>(data);
+            while (bytes) {
+                if (control) control(0);
+                const auto n=std::min(bytes,buffer.size());
+                if (writing) check(cudaMemcpy(buffer.data(),p,n,cudaMemcpyDeviceToHost));
+                if (!io.bytes(buffer.data(),n)) return false;
+                if (!writing) check(cudaMemcpy(p,buffer.data(),n,cudaMemcpyHostToDevice));
+                p+=n;
+                bytes-=n;
+            }
+            return true;
+        };
+        if (!copy_rows(saved_hidden,4096*sizeof(float))) return false;
+        for (auto* saved:boundary)
+            if (saved && !copy_rows(saved,state_size*sizeof(float))) return false;
+        // K and V are separate planes with capacity stride. Exclude all
+        // generated rows, including the speculative tail of the F16 draft.
+        for (int i=0;i<89;i++) if (cache[i]) {
+            const auto used=kv_bytes(count,i==88)/2;
+            auto* v=static_cast<unsigned char*>(cache[i])+kv_bytes(opts.ctx,i==88)/2;
+            if (!copy_rows(cache[i],used) || !copy_rows(v,used)) return false;
+        }
+        return true;
+    }
     void trace(const std::string& name,const float* data,int n=4096) {
         if (opts.trace.empty()) return;
         std::vector<float> values(n);
@@ -472,20 +515,25 @@ struct Engine {
         reset();
         return 0;
     }
-    void checkpoint(const std::vector<int>& prompt,const float* last) {
-        if (control) control(0);
-        timing={};
-        draft_window={};
-        if (opts.adapt) placement->begin_decode(opts.adapt);
-        if (opts.prompt.enabled() || opts.adapt) decode_start=placement->stats();
+    void save_boundary(const std::vector<int>& prompt,size_t n,const float* last) {
         if (!saved_hidden) return;
         boundary_valid=false;
         for (int i=0;i<88;i++)
             if (state[i]) copy(boundary[i],state[i],state_size);
         copy(saved_hidden,previous,4096);
         if (last!=saved_logits.data()) saved_logits.assign(last,last+131072);
-        saved_prompt=history=prompt;
+        saved_prompt.assign(prompt.begin(),prompt.begin()+n);
         boundary_valid=true;
+    }
+    void checkpoint(const std::vector<int>& prompt,const float* last,bool keep_boundary=false) {
+        if (control) control(0);
+        timing={};
+        draft_window={};
+        if (opts.adapt) placement->begin_decode(opts.adapt);
+        if (opts.prompt.enabled() || opts.adapt) decode_start=placement->stats();
+        if (!saved_hidden) return;
+        if (!keep_boundary || !boundary_valid) save_boundary(prompt,prompt.size(),last);
+        history=prompt;
     }
     void finish(bool ok) {
         valid=ok && saved_hidden && history.size()==size_t(pos);

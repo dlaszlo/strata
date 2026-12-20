@@ -12,6 +12,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 namespace strata::comet {
@@ -36,6 +37,7 @@ struct Request {
     int hold_after = 0, hold_end = -1;
     Sampling sampling;
     std::vector<int> prompt;
+    std::string session;
 };
 
 template<class Number>
@@ -75,7 +77,8 @@ inline void set_sampling(Sampling& sampling, std::string_view key, std::string_v
     if (key == "min_p") sampling.min_p = number;
 }
 
-inline Request parse_request(std::istream& fields, int capacity, bool supports_hold=false) {
+inline Request parse_request(std::istream& fields, int capacity, bool supports_hold=false,
+                             bool managed=false) {
     Request request;
     std::string argument;
     if (!(fields >> argument)) throw std::invalid_argument("GEN needs a token limit and a prompt");
@@ -85,6 +88,14 @@ inline Request parse_request(std::istream& fields, int capacity, bool supports_h
         const std::string_view word(argument);
         const auto equal = word.find('=');
         if (equal != std::string_view::npos) {
+            if (managed && word.substr(0, equal) == "session") {
+                const auto tag = word.substr(equal + 1);
+                if (!request.session.empty() || tag.size() != 32 ||
+                    tag.find_first_not_of("0123456789abcdef") != std::string_view::npos)
+                    throw std::invalid_argument("invalid session");
+                request.session = tag;
+                continue;
+            }
             if (supports_hold && word.substr(0, equal) == "hold") {
                 const auto value = word.substr(equal + 1);
                 const auto colon = value.find(':');
@@ -191,16 +202,21 @@ inline auto elapsed_ms(Clock::time_point from) {
 }
 
 template<class Engine>
-void run_request(Engine& engine, const Request& request, std::ostream& out, bool supports_hold=false) {
+bool run_request(Engine& engine, const Request& request, std::ostream& out, bool supports_hold=false, bool owned=false) {
     const auto prefill_start = Clock::now();
     Sampler sampler(request.sampling);
     const float* logits = nullptr;
     const size_t reused = engine.begin(request.prompt, logits);
+    // A chat template can rewrite the assistant opening on the next turn.
+    // Keep a small tail live so the saved state ends before that opening.
+    const size_t end = request.prompt.size();
+    const size_t cut = owned && end >= 16 ? end - 8 : end;
     auto last_progress = prefill_start;
     for (std::size_t first = reused; first < request.prompt.size();) {
-        const int n = int(std::min<std::size_t>(engine.tile_size(), request.prompt.size() - first));
-        logits = engine.prefill(request.prompt.data() + first, n, true, first+n == request.prompt.size());
+        const int n = int(std::min<std::size_t>(engine.tile_size(), (first < cut ? cut : end) - first));
+        logits = engine.prefill(request.prompt.data() + first, n, true, first+n == end || first+n == cut);
         first += n;
+        if (first == cut && cut < end) engine.save_boundary(request.prompt, cut, logits);
         const auto i = first - 1;
         const auto now = Clock::now();
         if (i == 0 || i + 1 == request.prompt.size() || now - last_progress >= std::chrono::seconds(1)) {
@@ -208,7 +224,7 @@ void run_request(Engine& engine, const Request& request, std::ostream& out, bool
             last_progress = now;
         }
     }
-    engine.checkpoint(request.prompt, logits);
+    engine.checkpoint(request.prompt, logits, cut < end);
     const auto prefill_ms = elapsed_ms(prefill_start);
     const auto decode_start = Clock::now();
     int generated = 0, predicted = 0, matched = 0;
@@ -254,14 +270,17 @@ void run_request(Engine& engine, const Request& request, std::ostream& out, bool
     // Count only proposals reached by the sampler, excluding discarded suffixes.
     out << "DONE " << generated << ' ' << request.prompt.size() << ' ' << prefill_ms << ' '
         << decode_ms << ' ' << finish << ' ' << matched << ' ' << predicted << ' ' << reused << std::endl;
+    // STOP and hold may still be continued in memory. Neither completes the turn on disk.
+    return out.good() && (std::string_view(finish) == "eos" || std::string_view(finish) == "length");
 }
 
 } // namespace pipe
 
-template<class Engine>
+template<class Engine, class Sessions = void>
 void serve(Engine& engine, int capacity, std::istream& in = std::cin, std::ostream& out = std::cout,
-           bool supports_stop = false, bool supports_hold = false) {
+           bool supports_stop = false, bool supports_hold = false, Sessions* sessions = nullptr) {
     if (capacity <= 0) throw std::invalid_argument("Comet context capacity must be positive");
+    if (sessions) out << "INFO managed_sessions=1" << std::endl;
     out << "READY " << capacity << (supports_stop ? " stop" : "")
         << (supports_hold ? " hold" : "") << std::endl;
     for (std::string line; std::getline(in, line);) {
@@ -271,7 +290,17 @@ void serve(Engine& engine, int capacity, std::istream& in = std::cin, std::ostre
         if (command == "QUIT") return;
         try {
             if (command != "GEN") throw std::invalid_argument("unknown command " + command);
-            pipe::run_request(engine, pipe::parse_request(fields, capacity, supports_hold), out, supports_hold);
+            const auto request = pipe::parse_request(fields, capacity, supports_hold, sessions != nullptr);
+            bool owned = false;
+            if constexpr (!std::is_void_v<Sessions>) {
+                if (sessions) {
+                    sessions->select(engine, request.session, request.prompt);
+                    owned = sessions->owned();
+                }
+            }
+            const bool complete = pipe::run_request(engine, request, out, supports_hold, owned);
+            if constexpr (!std::is_void_v<Sessions>)
+                if (sessions) sessions->complete(complete);
         } catch (const std::exception& error) {
             std::string message(error.what());
             std::replace(message.begin(), message.end(), '\n', ' ');

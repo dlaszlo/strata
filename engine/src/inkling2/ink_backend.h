@@ -148,6 +148,13 @@ public:
     // Whether this load can park a conversation at all (park_slot / unpark_slot do something): the CUDA backend without a layer split, the mock. The serve loop reports and uses a
     // --slot-cache-mib budget only when it can: the host asks the title only when the engine says it keeps the chat (a load that cannot answers slot_cache_mib=0).
     virtual bool can_park() const { return false; }
+    // Launcher-managed session slots (STRATA_SESSION_DIR, ink_serve.h): called once before the first request when they are on. A backend that can park only some loads by
+    // default may enable the rest here (the CUDA backend: a layer split, whose RAM park cache and conversation files stay off). True: park_slot, unpark_slot, serialize,
+    // parked_from_bytes and conversation_identity now work for this load.
+    virtual bool enable_managed_parking() { return can_park() && !conversation_identity().empty(); }
+    // The size serialize() would give for park_slot(slot, seq_len) now, without copying anything: ink_serve.h refuses a managed save by it (slot file cap, host RAM)
+    // before the state leaves the GPU. 0 = not known here (the serve loop then checks the parked state's bytes() before serializing it).
+    virtual uint64_t park_payload_bytes(int slot, int seq_len) const { (void)slot; (void)seq_len; return 0; }
     virtual std::unique_ptr<ParkedState> park_slot(int slot, int seq_len) {
         (void)slot; (void)seq_len;
         return nullptr;

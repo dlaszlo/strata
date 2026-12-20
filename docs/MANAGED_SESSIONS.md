@@ -1,0 +1,75 @@
+# Conversation checkpoints across engine restarts
+
+A Linux launcher can save prompt processing time when it unloads a model
+and later returns to the same conversation. The caller still sends the
+complete conversation, including pictures. A cold read is always possible.
+The model router still decides which engine runs.
+
+## Supported paths
+
+Use one active engine per private run directory. The table describes
+the single-request CUDA paths. Check the actual engine's startup response
+before sending a session key.
+
+| Engine | Family key | Checkpoint |
+| --- | --- | --- |
+| Native NemoChonk | [Native mode](NEMOCHONK_NATIVE_STATE.md#multiple-conversations-within-one-launcher-run) | Deterministic prefill cut with exact projected image rows when present |
+| Qwen4 main engine | `qwen4`, `qwen4one` | Text history, KV and turn checkpoint. Single stage, optionally a peer with `--peer-prefill-rows 0` |
+| Inkling 2 and Tess | `inkling`, `tess` | Prompt checkpoint and KV, including picture digests when supported. One slot, including CUDA layer splits. The elastic 1M tiers are excluded |
+| Qwen 3.5 backend for Ornith | `ornith` | Prompt KV, recurrent and speculative state, projected image rows and positions |
+| Hy4 Flash | `hy4` | Text prompt checkpoint with sliding window and sparse attention state |
+| Comet | `comet` | Text prompt checkpoint and final prompt logits with `--reuse 1` |
+
+Different models keep separate records, even for the same conversation.
+A match can cover less than the entire prompt. For example, Inkling
+normally checkpoints one position before the end and skips prompts
+shorter than its parking threshold. Comet and Ornith generally leave
+eight tokens for the next turn to read again because rendering the
+assistant opening can change the prompt suffix. Ornith keeps pictures
+whole and reads the final token again even on a retry.
+Some requests, including interrupted
+turns, may leave no reusable checkpoint. A changed execution layout
+can invalidate a previous file. A cache hit alone does not guarantee
+bitwise reproducibility across batch shapes, numerical modes or hardware.
+
+## Launcher contract
+
+1. Create a fresh private directory (mode 0700) for this run on local
+   storage. Use a filesystem that supports anonymous temporary files
+   and atomic publication. Keep the directory out of backups. Files
+   contain unencrypted text tokens, model state and sometimes image data.
+2. Start the server with `STRATA_SESSION_DIR` set to the absolute path
+   computed by the launcher and `STRATA_SESSION_ENGINE` set to the family
+   key above. For native NemoChonk use its own `--park-dir` option.
+   The server computes `STRATA_SESSION_IDENTITY` for the other engines
+   from the executable, model files, arguments and environment. Use
+   dedicated application directories for pack arguments. Keep the model,
+   runtime and libraries fixed for the duration of a run.
+3. Give each independent conversation one of four private leases.
+   Under an exclusive flock on the directory, retire any previous grant
+   and its records with `serve.nc_sessions.retire`, then write a fresh
+   random 32-character lowercase hex string into `N.lease` with mode 0600.
+   The launcher owns the grants. Do not accept paths or grants supplied
+   by untrusted clients. One agent can return while others remain parked.
+   Additional agents without a grant can still send their full prompts.
+4. Send `prompt_cache_key` equal to `nc-` followed by the grant on local
+   Chat Completions requests. For the new backends the server forwards
+   `session=` on the single-request protocol only after the engine reports
+   `INFO managed_sessions=1`. No grant is required for ordinary requests.
+5. On a model change send a graceful shutdown and wait for engine exit
+   before starting its successor. The engine holds `engine.lock` and
+   serializes filesystem transfers with the directory lock. Allow at
+   least the server's 60-second graceful shutdown plus its escalation
+   and request drain time in the outer supervisor.
+6. Revoke each grant as soon as its conversation is discarded. At run
+   end revoke all grants, stop the router and engines, then remove the
+   dedicated directory. A launcher must also recover its own abandoned
+   runs after a crash, verifying ownership and inactivity before removal.
+
+The shared checkpoint budget is 7.5 GiB. The remaining 512 MiB of an
+8 GiB allowance covers transient data, projections and metadata. A
+writer also reserves disk space for other applications. A record that
+does not fit is skipped. Restoring a record consumes it. A mismatch or
+corrupt payload normally triggers fresh prefill. A device failure can
+require restarting the engine. Conversation history must be kept
+separately by the caller.

@@ -1441,8 +1441,12 @@ public:
     bool kv_park_io(bool to_host, int slot, int n, uint8_t* buf) {
         KvPark a[4];
         size_t off = 0;
-        cudaSetDevice(gpu_id_);
-        INK_CK(cudaStreamSynchronize(runner_->st));
+        if (model_.ls_active) {
+            ckpt_sync();                                 // every stage stream idle; the copies below address each stage's K/V by its unified address
+        } else {
+            cudaSetDevice(gpu_id_);
+            INK_CK(cudaStreamSynchronize(runner_->st));
+        }
         for (int v = 0; v < strata::ink::kInkVisits; ++v) {
             const int na = kv_park_arrays(v, a);
             if (na == 0) continue;
@@ -1466,8 +1470,22 @@ public:
         return true;
     }
     bool can_park() const override { return initialized_ && !model_.ls_active; }
+    // Launcher-managed session slots (ink_serve.h, STRATA_SESSION_DIR): a layer split parks too. Its checkpoint already copies per visit on the owning stage
+    // (save_checkpoint), and kv_park_io's copies address every stage's K/V through unified addressing after all stage streams are idle. The RAM park cache and
+    // the conversation files keep asking can_park(), so they stay off on a split.
+    bool enable_managed_parking() override {
+        if (!initialized_ || !runner_) return false;
+        if (model_.ls_active) ls_park_ = true;
+        return !conversation_identity().empty();
+    }
+    uint64_t park_payload_bytes(int slot, int seq_len) const override {
+        if (!initialized_ || (model_.ls_active && !ls_park_) || slot < 0 || slot >= max_slots_ || seq_len <= 0 || slot >= (int)prompt_ckpts_.size()) return 0;
+        const auto& ck = prompt_ckpts_[slot];
+        if (!ck.valid || ck.seq_len != seq_len) return 0;
+        return CudaParked::kHeadBytes + kv_park_bytes(seq_len) + CudaParked::ck_bytes(ck);   // exactly what serialize() writes for that state
+    }
     std::unique_ptr<ParkedState> park_slot(int slot, int seq_len) override {
-        if (!initialized_ || model_.ls_active || slot < 0 || slot >= max_slots_ || seq_len <= 0 || slot >= (int)prompt_ckpts_.size()) return nullptr;
+        if (!initialized_ || (model_.ls_active && !ls_park_) || slot < 0 || slot >= max_slots_ || seq_len <= 0 || slot >= (int)prompt_ckpts_.size()) return nullptr;
         auto& ck = prompt_ckpts_[slot];
         if (!ck.valid || ck.seq_len != seq_len) return nullptr;
         auto parked = std::make_unique<CudaParked>();
@@ -1484,7 +1502,7 @@ public:
     // 0.2.25 item 1: a parked state read back from a conversation file. The layout checks beyond the file's identity string: the K/V bytes must be exactly what this engine's
     // kv_park_io writes for that many positions, and the checkpoint arrays must have the sizes save_checkpoint gives (ShortConv for 48 visits, the same K/V formats).
     std::unique_ptr<ParkedState> parked_from_bytes(const uint8_t* p, size_t n) override {
-        if (!initialized_ || model_.ls_active || !runner_) return nullptr;
+        if (!initialized_ || (model_.ls_active && !ls_park_) || !runner_) return nullptr;
         auto cp = CudaParked::from_bytes(p, n);
         if (!cp) return nullptr;
         if (cp->ck.seq_len > eff_max_ctx_ || cp->kv.size() != kv_park_bytes(cp->ck.seq_len)) return nullptr;
@@ -1496,7 +1514,7 @@ public:
     // "" (no file is written or read) with a layer split, with the elastic 1M tiers (their K/V layout is not exported), or on a big-endian host.
     std::string conversation_identity() const override {
         // LS_TC and LS_PF_PIPE only affect a layer split, which has no disk cache.
-        if (!initialized_ || model_.ls_active || !runner_) return std::string();
+        if (!initialized_ || (model_.ls_active && !ls_park_) || !runner_) return std::string();
         const uint16_t one = 1;
         if (*reinterpret_cast<const uint8_t*>(&one) != 1) return std::string();
         if (strata::ink::ink_elastic_1m_enabled(gpu_id_)) return std::string();
@@ -1521,10 +1539,29 @@ public:
         if (n < 0 || static_cast<size_t>(n) >= sizeof b) return {};
         return b + math + ";placement=" + std::to_string(model_.initial_placement_hash)
              + ";tier=" + std::to_string(hybrid.tier_on) + "," + std::to_string(hybrid.tier_round_rows)
-             + "," + std::to_string(hybrid.tier_swaps_per_round) + "," + std::to_string(hybrid.n_promo_slots);
+             + "," + std::to_string(hybrid.tier_swaps_per_round) + "," + std::to_string(hybrid.n_promo_slots) + split_identity();
+    }
+    // A layer split (managed slots only): which card owns which layer, each stage card's compute capability, and the split's own switches. "" without a split,
+    // so the identity of a single-card load is exactly what it was.
+    std::string split_identity() const {
+        if (!model_.ls_active) return std::string();
+        std::string out = ";ls=" + std::to_string(model_.n_stages);
+        for (int s = 0; s < model_.n_stages && s < strata::ink::InkCudaModel::kMaxStages; ++s) {
+            int major = 0, minor = 0;
+            cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, model_.stage_gpu[s]);
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, model_.stage_gpu[s]);
+            out += "," + std::to_string(model_.stage_gpu[s]) + ":" + std::to_string(major * 10 + minor);
+        }
+        out += ";owner=";
+        for (int il = 0; il < 24; ++il) out += std::to_string(model_.layer_owner[il]);
+        auto flag = [](const char* name) { const char* e = std::getenv(name); return std::string(e && *e ? e : "-"); };
+        out += ";lsdraft=" + std::to_string(runner_->ls_draft ? 1 : 0) + ";lsvmm=" + std::to_string(runner_->ls_kv_vmm ? 1 : 0)
+             + ";lstc=" + flag("STRATA_INK_LS_TC") + ";lspipe=" + flag("STRATA_INK_LS_PF_PIPE") + ";lspack=" + flag("STRATA_INK_LS_PACK")
+             + ";lsgraph=" + flag("STRATA_INK_LS_GRAPH");
+        return out;
     }
     bool unpark_slot(int slot, int seq_len, ParkedState& st) override {
-        if (!initialized_ || model_.ls_active || slot < 0 || slot >= max_slots_ || slot >= (int)prompt_ckpts_.size()) return false;
+        if (!initialized_ || (model_.ls_active && !ls_park_) || slot < 0 || slot >= max_slots_ || slot >= (int)prompt_ckpts_.size()) return false;
         auto* parked = dynamic_cast<CudaParked*>(&st);
         if (!parked || !parked->ck.valid || parked->ck.seq_len != seq_len || parked->kv.size() != kv_park_bytes(seq_len)) return false;
         // The global K/V grows with the context: an engine that has just started (a conversation read back from a file) has not grown it to this conversation yet; the session that parked
@@ -3434,10 +3471,12 @@ private:
     struct CudaParked final : ParkedState {
         PromptCkpt ck;
         std::vector<uint8_t> kv;
-        size_t bytes() const override {
-            return kv.size() + ck.sconv.size() * sizeof(float) + ck.swa_k.size() + ck.swa_v.size() + ck.swa_ksc.size() + ck.swa_vsc.size()
-                 + ck.dspark_k.size() + ck.dspark_v.size() + ck.dspark_frnn.size() * sizeof(float);
+        static constexpr size_t kHeadBytes = 4 + 4 * 4 + 9 * 8;   // serialize(): magic, four int32, nine uint64 counts
+        static size_t ck_bytes(const PromptCkpt& c) {
+            return c.sconv.size() * sizeof(float) + c.swa_k.size() + c.swa_v.size() + c.swa_ksc.size() + c.swa_vsc.size()
+                 + c.dspark_k.size() + c.dspark_v.size() + c.dspark_frnn.size() * sizeof(float);
         }
+        size_t bytes() const override { return kv.size() + ck_bytes(ck); }
         // 0.2.25 item 1 (--conversation-cache-dir): the file payload. Little-endian host layout: "CPK1", {seq_len, swa_start, swa_len, has_dspark} as int32, nine uint64 element counts
         // (sconv floats, swa_k, swa_v, swa_ksc, swa_vsc bytes, dspark_k, dspark_v bytes, dspark_frnn floats, kv bytes), then the nine arrays in that order. The identity string of the file
         // (conversation_identity) decides whether the bytes mean the same on the engine that reads them; from_bytes() only checks that they are well formed.
@@ -3460,7 +3499,7 @@ private:
             return true;
         }
         static std::unique_ptr<CudaParked> from_bytes(const uint8_t* p, size_t n) {
-            constexpr size_t kHead = 4 + 4 * 4 + 9 * 8;
+            constexpr size_t kHead = kHeadBytes;
             uint32_t magic = 0;
             int32_t hdr[4];
             uint64_t cnt[9];
@@ -3528,6 +3567,7 @@ private:
     std::vector<PromptCkpt> prompt_ckpts_;
     std::vector<PromptCkpt> shared_ckpts_;
     std::vector<std::vector<PromptCkpt>> rewind_ckpts_;   // per slot: the STRATA_INK_REWIND_CKPTS entries (ink_serve.h chooses the entry)
+    bool ls_park_ = false;           // managed session slots enabled parking on a layer split (enable_managed_parking)
     bool split_lookup_ = false, lookup_reported_ = false;
     bool tree_snap_ready_ = false;
     int tree_snap_p0_ = 0;

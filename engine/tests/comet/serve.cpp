@@ -15,7 +15,8 @@ struct StubEngine {
     std::vector<int> input;
 
     size_t begin(const std::vector<int>&, const float*&) { ++resets; return 0; }
-    void checkpoint(const std::vector<int>&, const float*) {}
+    void save_boundary(const std::vector<int>&, size_t, const float*) {}
+    void checkpoint(const std::vector<int>&, const float*, bool) {}
     void finish(bool) {}
     int tile_size() const { return 1; }
     const float* prefill(const int* tokens, int, bool, bool) { return advance(*tokens, 1); }

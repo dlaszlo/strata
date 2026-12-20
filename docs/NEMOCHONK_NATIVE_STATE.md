@@ -133,6 +133,8 @@ this much time. A second stop signal can force an immediate exit.
 
 ## Multiple conversations within one launcher run
 
+See [managed sessions](MANAGED_SESSIONS.md) for other supported engines and the shared storage budget.
+
 On Linux, use `--park-dir DIR` instead of `--park FILE` with the same
 deterministic serve settings. This mode requires a local launcher with
 a private, dedicated directory. Without a launcher use the single-file

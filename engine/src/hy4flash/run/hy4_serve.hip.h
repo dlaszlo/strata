@@ -26,6 +26,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
+#include <exception>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -134,6 +135,7 @@ public:
 struct GenReq {
     int max_new = 0;
     std::string rid;
+    std::string session;
     SampleOpts s;
     std::vector<int32_t> ids;
     bool prefill_only = false;
@@ -141,7 +143,7 @@ struct GenReq {
     std::vector<std::string> images;  // HY4-VISION: image=<path> keys (percent-decoded), one per picture in prompt order (protocol 1.6b)
 };
 
-inline bool parse_gen(const std::string& line, GenReq& r, std::string& err) {
+inline bool parse_gen(const std::string& line, GenReq& r, std::string& err, bool managed = false) {
     // "GEN <max_new> [k=v ...] <ids>"
     std::vector<std::string> w;
     size_t i = 0;
@@ -170,6 +172,14 @@ inline bool parse_gen(const std::string& line, GenReq& r, std::string& err) {
             return false;
         }
         std::string key = w[k].substr(0, eq), val = w[k].substr(eq + 1);
+        if (managed && key == "session") {
+            if (!r.session.empty() || val.size() != 32 || val.find_first_not_of("0123456789abcdef") != std::string::npos) {
+                err = "malformed or duplicate session";
+                return false;
+            }
+            r.session = std::move(val);
+            continue;
+        }
         if (key == "rid") {
             if (!r.rid.empty() || !er::valid_request_id(val)) {
                 err = "malformed or duplicate rid";
@@ -460,11 +470,33 @@ inline int hy4_serve_main(const ServeOpts& o) {
         else fprintf(stderr, "[vision] disabled: %s\n", verr.c_str());
     }
     ConvCache cc;
-    if (!o.cc_dir.empty() && !cc.init(r, o.cc_dir, o.cc_gib, o.cc_min)) fprintf(stderr, "[convcache] off: cannot use %s\n", o.cc_dir.c_str());
+    strata::sessions::Slots leases;
+    const bool managed = leases.enabled();
+    if (managed) {
+        if (!cc.init(r, {}, 0, 0, true)) {
+            proto("ERR cannot initialize Hy4 managed checkpoint geometry");
+            return 1;
+        }
+        proto("INFO managed_sessions=1");
+    } else if (!o.cc_dir.empty() && !cc.init(r, o.cc_dir, o.cc_gib, o.cc_min)) {
+        fprintf(stderr, "[convcache] off: cannot use %s\n", o.cc_dir.c_str());
+    }
+    const bool disk_cache = cc.on && !managed;
     const bool reuse = o.session_reuse || cc.on;
-    bool dirty = false;
+    bool dirty = false, owned = false;
+    auto save_managed = [&]() {
+        if (!owned || !dirty || cc.ck_pos <= 0 || fwd < cc.ck_pos) return;
+        bool ok = false;
+        try {
+            ok = leases.save([&](strata::sessions::Stream& io) { return cc.save_managed(io, r, tok, fwd); });
+        } catch (const std::exception&) {
+            // A failed save must not block a switch or shutdown.
+        }
+        if (ok) fprintf(stderr, "[hy4] saved %d prompt tokens\n", cc.ck_pos);
+        else fprintf(stderr, "[hy4] skipping session save\n");
+    };
     proto("INFO engine=hy4-serve-0 arch=hy4flash backend=hip model=%s layers=%d vocab=%d chunk=%d session_reuse=%d drafter=%s images=%d conversation_cache=%d", base.c_str(), r.c.n_layers, V, r.Tc,
-          reuse ? 1 : 0, use_spec ? "dfly2" : "none", images_ok ? 1 : 0, cc.on ? cc.parked() : -1);
+          reuse ? 1 : 0, use_spec ? "dfly2" : "none", images_ok ? 1 : 0, disk_cache ? cc.parked() : -1);
     const bool measuring = std::getenv("STRATA_MANIFEST") != nullptr;
     if (measuring) {
         std::vector<int> selected{o.primary_gpu};
@@ -495,7 +527,7 @@ inline int hy4_serve_main(const ServeOpts& o) {
         if (line.empty()) continue;
         GenReq q;
         std::string perr;
-        if (!parse_gen(line, q, perr)) {
+        if (!parse_gen(line, q, perr, managed)) {
             proto("ERR %s", perr.c_str());
             continue;
         }
@@ -575,6 +607,30 @@ inline int hy4_serve_main(const ServeOpts& o) {
         // KV reuse: pure extension, resident rewind (live or prompt-end ring copy), or parked SSD sequence
         int start = 0;
         bool from_ck = false;
+        if (managed && (owned || !q.session.empty()) && (!owned || has_images || !leases.same(q.session))) {
+            save_managed();
+            // Discard both resident candidates before loading even a single
+            // row. A short read or rejected lease must leave no usable prefix.
+            fwd = 0;
+            cc.ck_pos = -1;
+            dirty = false;
+            // Image token runs do not identify their pixels. Never load or
+            // publish an image request under the text-only format.
+            owned = leases.select(has_images ? std::string{} : q.session);
+            if (owned) {
+                bool ok = false;
+                try {
+                    ok = leases.restore([&](strata::sessions::Stream& io) {
+                        start = cc.load_managed(io, r, q.ids);
+                        return start > 0;
+                    });
+                } catch (const std::exception&) {
+                    // Rebuild every attended row and every completed pool group.
+                }
+                if (!ok) start = 0;
+                else fprintf(stderr, "[hy4] restored %d prompt tokens\n", start);
+            }
+        }
         if (!has_images && reuse && fwd > 0 && (int)tok.size() >= fwd) {
             const int n = cc_common(tok.data(), fwd, q.ids);
             // an exact extension reads only the new tokens; a prompt that is exactly the resident tokens (a DFly2 window stopped inside its
@@ -591,12 +647,12 @@ inline int hy4_serve_main(const ServeOpts& o) {
             }
         }
         CcPick pk;
-        if (cc.on && !has_images) {
+        if (disk_cache && !has_images) {
             pk = cc.best(q.ids);
             if (pk.start - start <= 256) pk = {};
         }
         const bool same_conv = start > 0 && (cc.ck_pos > 0 ? start >= cc.ck_pos - 64 : fwd - start <= 512);
-        if (cc.on && dirty && fwd >= cc.min_tokens && (pk || !same_conv)) {
+        if (disk_cache && dirty && fwd >= cc.min_tokens && (pk || !same_conv)) {
             cc.park(r, tok, fwd, pk);
             dirty = false;
             if (!has_images) {
@@ -623,7 +679,9 @@ inline int hy4_serve_main(const ServeOpts& o) {
             }
         }
         if (from_ck) cc.restore_checkpoint(r);
-        if (start == 0) cc.ck_pos = -1;
+        // A divergent prompt rewrites sparse rows in the previous cut.
+        // STOP before the next checkpoint must never pair them with its old ring.
+        if (start == 0 || start < cc.ck_pos) cc.ck_pos = -1;
         tok.assign(q.ids.begin(), q.ids.end());
         fwd = 0;
         if (start > 0) proto("RESUME %d", start);
@@ -824,6 +882,7 @@ inline int hy4_serve_main(const ServeOpts& o) {
         }
         if (r.expert_trace) r.trace_end_request(made);
         if (nonfinite) finish = "nonfinite";
+        if (managed && nonfinite) drop_conversation();
         if (!reuse || has_images) fwd = 0;
         r.drain_engram();
         r.vis = nullptr;
@@ -880,7 +939,8 @@ inline int hy4_serve_main(const ServeOpts& o) {
     }
     save_profile("end of input");
     r.drain_engram();
-    if (cc.on && dirty && fwd >= cc.min_tokens) cc.park(r, tok, fwd);
+    if (managed) save_managed();
+    else if (disk_cache && dirty && fwd >= cc.min_tokens) cc.park(r, tok, fwd);
     HCK(hipDeviceSynchronize());
     return 0;
 }

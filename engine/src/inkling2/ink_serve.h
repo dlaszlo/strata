@@ -28,10 +28,12 @@
 #include "ink_batch.h"
 #include "ink_conv_disk.h"
 #include "ink_gov.h"
+#include "ink_managed.h"
 #include "ink_manifest.h"
 #include "ink_pic_reuse.h"
 #include "ink_vision.h"
 #include "ink_vision_policy.h"
+#include "../common/managed_slots.hpp"
 
 namespace ink2 {
 
@@ -300,6 +302,7 @@ struct ParsedGen {
     bool prefill_only = false;
     bool slot_read = false;
     bool no_ckpt = false; // ckpt=0: save no prompt-end checkpoint for this request and keep the slot's (a continuation pass)
+    std::string session;  // GEN session=<32 lowercase hex>: the launcher's lease of a managed session slot (only when they are on)
 };
 
 inline bool parse_id_list(const std::string& s, std::vector<int32_t>& out, std::string& err) {
@@ -319,7 +322,7 @@ inline bool parse_id_list(const std::string& s, std::vector<int32_t>& out, std::
     return !out.empty();
 }
 
-inline bool parse_gen_cmd(const std::string& line, ParsedGen& r, std::string& err) {
+inline bool parse_gen_cmd(const std::string& line, ParsedGen& r, std::string& err, bool managed_sessions = false) {
     std::vector<std::string> w;
     size_t i = 0;
     while (i < line.size()) {
@@ -391,6 +394,13 @@ inline bool parse_gen_cmd(const std::string& line, ParsedGen& r, std::string& er
             r.req_id = val;
         }
         else if (key == "ckpt") r.no_ckpt = (d == 0.0);
+        else if (managed_sessions && r.cmd == "GEN" && key == "session") {
+            if (!r.session.empty() || val.size() != 32 || val.find_first_not_of("0123456789abcdef") != std::string::npos) {
+                err = "bad session";
+                return false;
+            }
+            r.session = val;
+        }
         else if (key == "image") r.images.push_back(pct_decode(val));
         else if (key == "hold") {
             size_t col = val.find(':');
@@ -697,6 +707,54 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
         std::fprintf(stderr, "[ink-serve] --slot-cache-mib %lld: this load cannot park a conversation (layer split over several cards, or a backend without the hooks): off\n",
                      static_cast<long long>(cfg.slot_cache_bytes / 1048576));
     const int64_t slot_cache_eff = slot_cache_usable ? cfg.slot_cache_bytes : 0;
+    // What the bytes of a saved conversation depend on besides the backend's layout: this engine build and the model file (name, size, build string, a hash of its
+    // first and last MiB). The conversation files (--conversation-cache-dir) and the managed session slots below share it.
+    auto model_identity = [&]() -> std::string {
+        uint64_t fp = 0;
+        uint64_t fsz = 0;
+        {
+            std::error_code fec;
+            fsz = static_cast<uint64_t>(std::filesystem::file_size(mf.path, fec));
+            if (FILE* mfp = std::fopen(mf.path.c_str(), "rb")) {
+                std::vector<uint8_t> chunk(1u << 20);
+                size_t got = std::fread(chunk.data(), 1, chunk.size(), mfp);
+                fp = conv_hash64(chunk.data(), got);
+                if (fsz > (2u << 20) && std::fseek(mfp, -static_cast<long>(1u << 20), SEEK_END) == 0) {
+                    got = std::fread(chunk.data(), 1, chunk.size(), mfp);
+                    fp = conv_hash64(chunk.data(), got, fp);
+                }
+                std::fclose(mfp);
+            }
+        }
+        char idb[512];
+        std::snprintf(idb, sizeof idb, "strata-inkling-%s;model=%s;size=%llu;build=%s;fp=%016llx;", cfg.version.c_str(), base.c_str(), static_cast<unsigned long long>(fsz),
+                      mf.m.build.c_str(), static_cast<unsigned long long>(fp));
+        return std::string(idb);
+    };
+    // Launcher-managed session slots (opt-in: STRATA_SESSION_DIR, ../common/managed_slots.hpp). One GEN stream (parallel 1): GEN session=<lease> names the conversation.
+    // Before another conversation takes the slot, the slot's prompt-end checkpoint and K/V go to the owner's slot file; a request whose lease owns a file that it
+    // continues exactly reads it back; the engine stopping saves the last one. The helper owns locks, paths, quota, identity and publication; ink_managed.h the record.
+    // Requested but unusable (several slots, the RAM park cache or conversation files configured, a load that cannot export): said on stderr and in INFO
+    // (managed_sessions=0), and the engine serves as without it. Without STRATA_SESSION_DIR nothing here runs and INFO is as before.
+    const bool managed_requested = std::getenv("STRATA_SESSION_DIR") != nullptr;
+    strata::sessions::Slots managed_slots;
+    bool managed_on = false;
+    std::string managed_id;      // the record identity: model_identity() + the backend's conversation_identity()
+    std::string managed_owner;   // the lease the slot's conversation belongs to ("" = none: not saved)
+    if (managed_requested) {
+        const char* why = nullptr;
+        if (!managed_slots.enabled()) why = "the session directory, engine name, identity or lock is not usable";
+        else if (P != 1) why = "they need --parallel 1";
+        else if (!cfg.conv_cache_dir.empty() || cfg.slot_cache_bytes > 0) why = "--conversation-cache-dir or --slot-cache-mib is also set";
+        else if (!backend.enable_managed_parking()) why = "this load cannot export a conversation (the elastic 1M tiers, or a backend without the hooks)";
+        if (why) {
+            std::fprintf(stderr, "[ink-serve] managed session slots requested (STRATA_SESSION_DIR) but off: %s\n", why);
+        } else {
+            managed_id = model_identity() + backend.conversation_identity();
+            managed_on = true;
+            std::fprintf(stderr, "[ink-serve] managed session slots on (%s)\n", backend.backend_name());
+        }
+    }
     const int eff_max_ctx = (backend.effective_max_ctx() > 0) ? backend.effective_max_ctx() : cfg.bopts.max_ctx;
     const auto kv_str = [&]() -> const char* {
         const KvDtype kd = backend.stats().kv_dtype;
@@ -705,12 +763,13 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
         if (kd == KvDtype::K8V4)     return "k8v4";
         return "fp16";
     }();
-    proto("INFO engine=strata-inkling-%s arch=inkling2_loop backend=%s model=%s layers=%d visits=%d vocab=%d chunk=%d batch_slots=%d slot_read=1 shared_prefix=%d kv_dtype=%s drafter=%s drafting=%s images=%d image_pad=%d parallel=%d ckpt_key=1 vision_reader=%s slot_cache_mib=%d",
+    proto("INFO engine=strata-inkling-%s arch=inkling2_loop backend=%s model=%s layers=%d visits=%d vocab=%d chunk=%d batch_slots=%d slot_read=1 shared_prefix=%d kv_dtype=%s drafter=%s drafting=%s images=%d image_pad=%d parallel=%d ckpt_key=1 vision_reader=%s slot_cache_mib=%d%s",
           cfg.version.c_str(), backend.backend_name(), base.c_str(), c.n_phys, c.n_visits, V, chunk_sz,
           P, backend.supports_shared_checkpoint() ? 1 : 0, kv_str,
           (mf.m.dspark.present || backend.dspark_ready()) ? "dspark" : "none",
           use_dspark ? "dspark" : "off",
-          images_ok ? 1 : 0, c.image_token_id, kMaxParallelSlots, images_ok ? (vision_gpu ? "gpu" : "cpu") : "off", static_cast<int>(std::max<int64_t>(0, slot_cache_eff) / 1048576));
+          images_ok ? 1 : 0, c.image_token_id, kMaxParallelSlots, images_ok ? (vision_gpu ? "gpu" : "cpu") : "off", static_cast<int>(std::max<int64_t>(0, slot_cache_eff) / 1048576),
+          managed_requested ? (managed_on ? " managed_sessions=1" : " managed_sessions=0") : "");
     if (strata::core::device_evidence::measuring()) {
         // T14: a measured run must show which cards the engine uses (server_parts/buildcheck.runtime_devices); measurement off prints nothing new
         const std::string ev = strata::core::device_evidence::info_lines(backend.device_report());
@@ -753,27 +812,8 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
         if (bid.empty()) {
             std::fprintf(stderr, "[ink-serve] --conversation-cache-dir: this load cannot export a conversation (layer split, the elastic 1M tiers, or a backend without the hooks): no file is written or read\n");
         } else {
-            uint64_t fp = 0;
-            uint64_t fsz = 0;
-            {
-                std::error_code fec;
-                fsz = static_cast<uint64_t>(std::filesystem::file_size(mf.path, fec));
-                if (FILE* mfp = std::fopen(mf.path.c_str(), "rb")) {
-                    std::vector<uint8_t> chunk(1u << 20);
-                    size_t got = std::fread(chunk.data(), 1, chunk.size(), mfp);
-                    fp = conv_hash64(chunk.data(), got);
-                    if (fsz > (2u << 20) && std::fseek(mfp, -static_cast<long>(1u << 20), SEEK_END) == 0) {
-                        got = std::fread(chunk.data(), 1, chunk.size(), mfp);
-                        fp = conv_hash64(chunk.data(), got, fp);
-                    }
-                    std::fclose(mfp);
-                }
-            }
-            char idb[512];
-            std::snprintf(idb, sizeof idb, "strata-inkling-%s;model=%s;size=%llu;build=%s;fp=%016llx;", cfg.version.c_str(), base.c_str(), static_cast<unsigned long long>(fsz),
-                          mf.m.build.c_str(), static_cast<unsigned long long>(fp));
             std::string derr;
-            disk_on = conv_disk.open(cfg.conv_cache_dir, static_cast<uint64_t>(cfg.conv_cache_bytes), std::string(idb) + bid, derr);
+            disk_on = conv_disk.open(cfg.conv_cache_dir, static_cast<uint64_t>(cfg.conv_cache_bytes), model_identity() + bid, derr);
             if (!disk_on) std::fprintf(stderr, "[ink-serve] --conversation-cache-dir: %s: not used\n", derr.c_str());
             else std::fprintf(stderr, "[ink-serve] conversation cache on: %s, %zu conversation file(s), %.0f of %.0f MiB (%zu of another build / damaged removed)\n", cfg.conv_cache_dir.c_str(),
                               conv_disk.count(), conv_disk.total_bytes() / 1048576.0, conv_disk.cap() / 1048576.0, conv_disk.dropped());
@@ -835,6 +875,130 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
         std::fprintf(stderr, "[ink-serve] slot %d: conversation of %d tokens parked in host RAM (%.0f MiB; %zu parked, %.0f of %.0f MiB)\n", rq.slot, n, b / 1048576.0,
                      parked.size(), parked_bytes / 1048576.0, park_budget / 1048576.0);
         return true;
+    };
+    // Managed session slots: the slot's conversation (its prompt-end checkpoint and the K/V below it) to the owner's slot file. Nothing when the slot holds no
+    // owned conversation, the checkpoint is shorter than --park-min-tokens, or the backend has none at that length. The slot's checkpoint is taken out (park_slot):
+    // the callers overwrite or leave the slot next. The helper decides whether the lease still owns a file and whether the quota allows it.
+    // Before anything is copied, a state whose file would pass the helper's cap on one file (kManagedMaxFile) is refused, and so is one whose copies would leave
+    // less than kManagedRamKeep of host RAM available: the K/V copy out of the GPU and the serialized payload are both in RAM until the write ends (2 x the
+    // payload, as an upper bound). A backend that cannot say the size beforehand is checked on the parked state, before the payload copy.
+    auto managed_save = [&](ActiveReq& rq, const char* why) {
+        if (!managed_on || managed_owner.empty()) return;
+        const int n = static_cast<int>(rq.prompt_ckpt_prefix.size());
+        if (n < kParkMinTokens) return;
+        const uint64_t pics_inside = static_cast<uint64_t>(std::count_if(rq.ckpt_pics.begin(), rq.ckpt_pics.end(), [&](const PicSpan& sp) { return sp.start < n; }));
+        auto refused = [&](uint64_t payload_bytes, uint64_t ram_need) -> const char* {
+            if (managed_file_bytes(managed_id.size(), static_cast<uint64_t>(n), pics_inside, payload_bytes) > kManagedMaxFile) return "larger than a session slot file may be";
+            if (!managed_ram_admit(ram_need, managed_host_available())) return "the copy would leave less than 8 GiB of RAM available";
+            return nullptr;
+        };
+        try {
+            std::vector<uint8_t> payload;
+            {
+                if (const uint64_t est = backend.park_payload_bytes(rq.slot, n)) {
+                    if (const char* no = refused(est, est > UINT64_MAX / 2 ? UINT64_MAX : 2 * est)) {
+                        std::fprintf(stderr, "[ink-serve] slot %d: conversation of %d tokens not saved to its session slot (%s): %.0f MiB, %s\n", rq.slot, n, why, est / 1048576.0, no);
+                        return;
+                    }
+                }
+                auto st = backend.park_slot(rq.slot, n);
+                const uint64_t parked = st ? static_cast<uint64_t>(st->bytes()) + 128 : 0;   // + the serialized header
+                if (const char* no = st ? refused(parked, parked) : nullptr) {
+                    std::fprintf(stderr, "[ink-serve] slot %d: conversation of %d tokens not saved to its session slot (%s): %.0f MiB, %s\n", rq.slot, n, why, parked / 1048576.0, no);
+                    return;
+                }
+                if (!st || !st->serialize(payload)) {
+                    std::fprintf(stderr, "[ink-serve] slot %d: conversation of %d tokens not saved to its session slot (%s): no exportable state\n", rq.slot, n, why);
+                    return;
+                }
+            }
+            const double t0 = now_s();
+            const bool saved = managed_slots.save([&](strata::sessions::Stream& io) -> bool {
+                return managed_write(io, managed_id, rq.prompt_ckpt_prefix, rq.ckpt_pics, payload);
+            });
+            std::fprintf(stderr, "[ink-serve] slot %d: conversation of %d tokens %s its session slot (%s; %.0f MiB, %.2f s)\n", rq.slot, n,
+                         saved ? "saved to" : "not saved to", why, payload.size() / 1048576.0, now_s() - t0);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[ink-serve] slot %d: conversation of %d tokens not saved to its session slot (%s): %s\n", rq.slot, n, why, e.what());
+        }
+    };
+    // Before a request on the slot: a request of another owner (or none) saves the slot's conversation and empties the slot, so no other lease reads it; its own
+    // lease's file comes back when this prompt continues it exactly (same identity, token prefix and pictures; the helper's checksum over the whole record), and
+    // is consumed. The state becomes live only after the helper accepted the record; a state the backend refuses leaves the slot empty (the prompt is read cold).
+    auto managed_switch = [&](ActiveReq& rq, const std::string& tag, bool may_restore) {
+        if (!managed_on) return;
+        if (tag == managed_owner) {
+            bool same = tag.empty();
+            try {
+                same = same || managed_slots.same(tag);
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "[ink-serve] slot %d: session lease not checked: %s\n", rq.slot, e.what());
+            }
+            if (same) return;
+        }
+        managed_save(rq, "another conversation takes the slot");
+        backend.reset_slot(rq.slot);
+        rq.cached_prefix.clear();
+        rq.cached_pics.clear();
+        rq.prompt_ckpt_prefix.clear();
+        rq.ckpt_pics.clear();
+        rq.shared_prefix.clear();
+        for (auto& rc : rq.rewind) rc.pos = 0;
+        managed_owner.clear();
+        bool valid = false;
+        try {
+            valid = managed_slots.select(tag);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[ink-serve] slot %d: session lease not selected: %s\n", rq.slot, e.what());
+            valid = false;
+        }
+        if (!valid) {
+            if (!tag.empty()) std::fprintf(stderr, "[ink-serve] slot %d: session lease not valid: this conversation is not saved\n", rq.slot);
+            return;
+        }
+        managed_owner = tag;
+        ManagedRecord rec;
+        bool got = false;
+        const double t0 = now_s();
+        try {
+            // restore() consumes the lease's file whatever the callback answers: a prompt with pictures and STRATA_INK_PIC_REUSE=0 (read whole, as without
+            // managed slots) still clears it, so the next save of this lease is not refused by an old file
+            got = managed_slots.restore([&](strata::sessions::Stream& io) -> bool {
+                if (!may_restore) return false;
+                try {
+                    // the payload and the state the backend builds from it are both in RAM until the K/V is back on the GPU: refused before either is allocated
+                    return managed_read(io, managed_id, rq.prompt_ids, rq.prompt_pics, rec, [&](uint64_t pl) {
+                        const bool ok = managed_ram_admit(pl > UINT64_MAX / 2 ? UINT64_MAX : 2 * pl, managed_host_available());
+                        if (!ok) std::fprintf(stderr, "[ink-serve] slot %d: session slot not read: %.0f MiB would leave less than 8 GiB of RAM available\n", rq.slot, pl / 1048576.0);
+                        return ok;
+                    });
+                } catch (const std::bad_alloc&) {
+                    return false;
+                }
+            });
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[ink-serve] slot %d: session slot not read: %s\n", rq.slot, e.what());
+            got = false;
+        }
+        if (!got) return;
+        const int n = static_cast<int>(rec.tokens.size());
+        std::unique_ptr<InkBackend::ParkedState> st;
+        try {
+            st = backend.parked_from_bytes(rec.payload.data(), rec.payload.size());
+        } catch (const std::exception&) {
+            st.reset();
+        }
+        std::vector<uint8_t>().swap(rec.payload);
+        if (st && n > 0 && n < rq.prompt_len && backend.unpark_slot(rq.slot, n, *st)) {
+            rq.cached_prefix = rec.tokens;
+            rq.prompt_ckpt_prefix = rec.tokens;            // the checkpoint came back with it: the next request of this lease can use it again
+            rq.cached_pics = rec.pics;
+            rq.ckpt_pics = rec.pics;
+            std::fprintf(stderr, "[ink-serve] slot %d: conversation of %d tokens read from its session slot (%.2f s)\n", rq.slot, n, now_s() - t0);
+        } else {
+            backend.reset_slot(rq.slot);                   // the K/V may be half written: read from the start
+            std::fprintf(stderr, "[ink-serve] slot %d: the session slot's conversation of %d tokens could not be put back (layout or room): the prompt is read whole\n", rq.slot, n);
+        }
     };
 
     auto is_stop_tok = [&](int32_t tok) -> bool {
@@ -959,6 +1123,8 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
             rq.active = false;
             return false;
         }
+        // Managed session slots: the slot belongs to this request's lease from here on (GEN session=; any other request has none)
+        if (managed_on && rq.slot == 0) managed_switch(rq, pg.cmd == "GEN" ? pg.session : std::string(), pg.images.empty() || pic_reuse);
         // Prefix reuse check (#6627): prefer full cached_prefix match, else restore prompt-end checkpoint!
         // Because prompt_ckpt_prefix is saved at prompt_len - 1 before generation, BOTH multi-turn follow-ups
         // (even if hidden thinking or stop tokens differed) AND exact repeats reuse the full prior prompt!
@@ -1181,6 +1347,11 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                 std::vector<int32_t> cids;
                 std::string cerr;
                 if (s >= 0 && s < P && !reqs[s].active && parse_id_list(line.substr(sp + 1), cids, cerr)) {
+                    if (managed_on && s == 0 && !managed_owner.empty()) {   // a pre-read overwrites the slot: its owned conversation is saved first, the slot has no owner after
+                        managed_save(reqs[s], "a pre-read takes the slot");
+                        try { managed_slots.select(std::string()); } catch (const std::exception&) {}
+                        managed_owner.clear();
+                    }
                     backend.reset_slot(s);
                     reqs[s].cached_prefix.clear();
                     reqs[s].prompt_ckpt_prefix.clear();
@@ -1202,7 +1373,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
         if (line.rfind("GEN ", 0) == 0 || line.rfind("BGEN ", 0) == 0 || line.rfind("GENERATE ", 0) == 0) {
             ParsedGen pg;
             std::string perr;
-            if (!parse_gen_cmd(line, pg, perr)) {
+            if (!parse_gen_cmd(line, pg, perr, managed_on)) {
                 proto("ERR %s", perr.c_str());
                 return true;
             }
@@ -1935,6 +2106,9 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
             }
         }
     }
+    // Managed session slots: the engine is stopping (QUIT or the client closed): the slot's owned conversation goes to its slot file when no request is running
+    // on it (a running request's prompt-end checkpoint is not taken out mid-request).
+    if (managed_on && !reqs[0].active) managed_save(reqs[0], "engine stopping");
     // 0.2.25 item 1: the engine is stopping (QUIT or the client closed): every slot's conversation that is not running goes to the conversation cache, so the first turn after the restart reads
     // it back instead of the prompt. (A hard kill leaves nothing new: the files written at a park stay.)
     // At most one cap's worth is written in this pass: with many slots the later files would only evict the earlier ones (a 128K conversation is about 2.4 GB).

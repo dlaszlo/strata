@@ -7,6 +7,7 @@
 
 #include "hy4_convcache_store.h"
 #include "hy4_graph.hip.h"
+#include "../../common/managed_slots.hpp"
 
 #if defined(HY4_CUDA) && HY4_CUDA && !defined(hipMemcpyDefault)
 #define hipMemcpyDefault cudaMemcpyDefault
@@ -28,9 +29,9 @@ public:
         if (ckbuf_) (void)hipHostFree(ckbuf_);
     }
 
-    bool init(Runner& r, const std::string& dir, double gib, int min_tok) {
+    bool init(Runner& r, const std::string& dir, double gib, int min_tok, bool managed = false) {
         const double bytes = gib * 1073741824.0;
-        if (!std::isfinite(bytes) || bytes < 1 || bytes >= (double)std::numeric_limits<uint64_t>::max()) return false;
+        if (!managed && (!std::isfinite(bytes) || bytes < 1 || bytes >= (double)std::numeric_limits<uint64_t>::max())) return false;
         min_tokens = std::max(64, min_tok);
         geom_.n_layers = r.c.n_layers;
         if (geom_.n_layers <= 0 || geom_.n_layers > 64) return false;
@@ -113,12 +114,17 @@ public:
             if (std::strlen(kernel) >= sizeof a.cpu_kernel) return false;
             std::strcpy(a.cpu_kernel, kernel);
         }
-        if (!store_.init(dir, (uint64_t)bytes, geom_, r.max_ctx)) return false;
+        if (managed) {
+            // Same device layout and checkpoint buffers, no second store or directory scan.
+            if (!cc_valid_geometry(geom_) || r.max_ctx <= 0) return false;
+            cc_set_format(geom_);
+        } else if (!store_.init(dir, (uint64_t)bytes, geom_, r.max_ctx)) return false;
 
         HCK(hipHostMalloc((void**)&stg_, STG, hipHostMallocDefault));
         const size_t checkpoint_bytes = CcLayout{geom_}.ring_set_bytes();
         if (checkpoint_bytes) HCK(hipHostMalloc((void**)&ckbuf_, checkpoint_bytes, hipHostMallocDefault));
         on = true;
+        if (managed) return true;
         fprintf(stderr, "[convcache] %s: %d parked conversation(s), %.2f of %.1f GiB, ring %d, rewind up to %d tokens, parks sequences of %d+ tokens\n",
                 dir.c_str(), parked(), store_.total() / 1073741824.0, gib, r.ring, cc_rewind_limit(r.ring, r.c.window), min_tokens);
         return true;
@@ -159,13 +165,7 @@ public:
             for (int l = 0; l < h.n_layers; ++l)
                 if (layout.swa(l) && !d2f(fd, r.kcache[l], layout.ring_bytes())) return false;
             if (h.nring == 2 && !cc_disk::wr(fd, ckbuf_, layout.ring_set_bytes())) return false;
-            for (int l = 0; l < h.n_layers; ++l) {
-                if (layout.swa(l)) continue;
-                if (!d2f(fd, r.kcache[l], layout.kv_bytes(fwd)) ||
-                    !d2f(fd, r.ivg[l], layout.ivg_bytes(fwd)) ||
-                    !d2f(fd, r.pooled[l], layout.pool_bytes(fwd))) return false;
-            }
-            return true;
+            return write_sparse(fd, r, h, false);
         }, keep);
     }
 
@@ -180,27 +180,54 @@ public:
             }
             HCK(hipDeviceSynchronize());
 
-            const CcLayout layout{h};
-            uint64_t off = layout.rings_offset() + (uint64_t)pick.set * layout.ring_set_bytes();
-            for (int l = 0; l < h.n_layers; ++l)
-                if (layout.swa(l)) {
-                    if (!f2d(fd, off, r.kcache[l], layout.ring_bytes())) return CcRestore::partial;
-                    off += layout.ring_bytes();
-                }
-            off = layout.sparse_offset();
-            for (int l = 0; l < h.n_layers; ++l) {
-                if (layout.swa(l)) continue;
-                if (!f2d(fd, off, r.kcache[l], layout.kv_bytes(s)) ||
-                    !f2d(fd, off + layout.kv_bytes(h.ntok), r.ivg[l], layout.ivg_bytes(s)) ||
-                    !f2d(fd, off + layout.kv_bytes(h.ntok) + layout.ivg_bytes(h.ntok), r.pooled[l], layout.pool_bytes(s)))
-                    return CcRestore::partial;
-                off += layout.sparse_layer_bytes(h.ntok);
-            }
+            if (!read_payload(fd, r, h, s, pick.set)) return CcRestore::partial;
             ck_pos = -1;
             fprintf(stderr, "[convcache] restored %d of %d parked tokens (ring set at %d) in %.0f ms\n",
                     s, h.ntok, h.ring_pos[pick.set], (now_s() - t0) * 1000.0);
             return CcRestore::restored;
         });
+    }
+
+    // The managed file contains one prompt-end checkpoint. Generation can
+    // wrap the live SWA ring, but the sparse prompt rows stay in place.
+    bool save_managed(strata::sessions::Stream& io, Runner& r, const std::vector<int32_t>& tok, int fwd) {
+        if (!on || ck_pos <= 0 || ck_pos > fwd || (size_t)ck_pos > tok.size() ||
+            !CcLayout::copy_fits(ck_pos, r.max_ctx, r.slots_sparse, r.kv_alloc_pos)) return false;
+        CcHeader h = geom_;
+        h.ntok = h.ring_pos[0] = ck_pos;
+        h.nring = 1;
+        h.ring_pos[1] = -1;
+        const CcLayout layout{h};
+        if (layout.file_bytes() > io.remaining()) return false;
+        const std::vector<int32_t> prefix(tok.begin(), tok.begin() + ck_pos);
+        h.token_hash = cc_token_hash(prefix);
+        if (!io.pod(h) || !io.bytes(prefix.data(), prefix.size() * sizeof(int32_t))) return false;
+        HCK(hipDeviceSynchronize());
+        // A short prompt only wrote [0,ck_pos). Do not export old ring
+        // contents from another lease in the unused space.
+        if (ck_pos < h.ring && layout.ring_set_bytes()) {
+            const size_t used = layout.kv_bytes(ck_pos);
+            for (size_t off = 0; off < layout.ring_set_bytes(); off += layout.ring_bytes())
+                std::memset(ckbuf_ + off + used, 0, layout.ring_bytes() - used);
+        }
+        if (!io.bytes(ckbuf_, layout.ring_set_bytes()) || !write_sparse(io.fd(), r, h, true)) return false;
+        uint64_t written = 0;
+        return cc_disk::size(io.fd(), written) && written == layout.file_bytes();
+    }
+
+    int load_managed(strata::sessions::Stream& io, Runner& r, const std::vector<int32_t>& ids) {
+        const uint64_t bytes = io.remaining();
+        CcHeader h{};
+        if (!on || !io.pod(h) || !cc_valid_header(h, geom_, r.max_ctx) || h.nring != 1 ||
+            (size_t)h.ntok > ids.size() || CcLayout{h}.file_bytes() != bytes) return 0;
+        std::vector<int32_t> prefix((size_t)h.ntok);
+        if (!io.bytes(prefix.data(), prefix.size() * sizeof(int32_t)) || cc_token_hash(prefix) != h.token_hash ||
+            !std::equal(prefix.begin(), prefix.end(), ids.begin())) return 0;
+        // An identical prompt must re-read its last row for logits and DFly2.
+        const int start = cc_live_start(h.ntok, h.ntok, (int)ids.size(), r.ring, r.c.window);
+        if (start <= 0 || !r.kv_ensure(start) || !CcLayout::copy_fits(start, r.max_ctx, r.slots_sparse, r.kv_alloc_pos)) return 0;
+        HCK(hipDeviceSynchronize());
+        return read_payload(io.fd(), r, h, start, 0) ? start : 0;
     }
 
 private:
@@ -212,6 +239,54 @@ private:
 
     static bool has_digest(const uint8_t (&sha)[32]) {
         return std::any_of(sha, sha + 32, [](uint8_t b) { return b != 0; });
+    }
+
+    bool write_sparse(int fd, Runner& r, const CcHeader& h, bool managed) {
+        const CcLayout layout{h};
+        for (int l = 0; l < h.n_layers; ++l) {
+            if (layout.swa(l)) continue;
+            if (!d2f(fd, r.kcache[l], layout.kv_bytes(h.ntok))) return false;
+            if (managed && !r.index_on) {
+                if (!write_zeros(fd, layout.ivg_bytes(h.ntok) + layout.pool_bytes(h.ntok))) return false;
+                continue;
+            }
+            // Only completed groups of four belong to the prompt. Padding
+            // the extra boundary row avoids persisting later decode data.
+            const size_t pad = managed ? CcLayout::POOL_B : 0;
+            if (!d2f(fd, r.ivg[l], layout.ivg_bytes(h.ntok)) ||
+                !d2f(fd, r.pooled[l], layout.pool_bytes(h.ntok) - pad) || (pad && !write_zeros(fd, pad))) return false;
+        }
+        return true;
+    }
+
+    bool write_zeros(int fd, size_t n) {
+        std::memset(stg_, 0, std::min(n, STG));
+        while (n) {
+            const size_t k = std::min(n, STG);
+            if (!cc_disk::wr(fd, stg_, k)) return false;
+            n -= k;
+        }
+        return true;
+    }
+
+    bool read_payload(int fd, Runner& r, const CcHeader& h, int s, int set) {
+        const CcLayout layout{h};
+        uint64_t off = layout.rings_offset() + (uint64_t)set * layout.ring_set_bytes();
+        for (int l = 0; l < h.n_layers; ++l)
+            if (layout.swa(l)) {
+                if (!f2d(fd, off, r.kcache[l], layout.ring_bytes())) return false;
+                off += layout.ring_bytes();
+            }
+        off = layout.sparse_offset();
+        for (int l = 0; l < h.n_layers; ++l) {
+            if (layout.swa(l)) continue;
+            if (!f2d(fd, off, r.kcache[l], layout.kv_bytes(s)) ||
+                !f2d(fd, off + layout.kv_bytes(h.ntok), r.ivg[l], layout.ivg_bytes(s)) ||
+                !f2d(fd, off + layout.kv_bytes(h.ntok) + layout.ivg_bytes(h.ntok), r.pooled[l], layout.pool_bytes(s)))
+                return false;
+            off += layout.sparse_layer_bytes(h.ntok);
+        }
+        return true;
     }
 
     bool d2f(int fd, const void* src, size_t n) {

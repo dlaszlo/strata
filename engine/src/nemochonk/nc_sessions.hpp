@@ -2,6 +2,7 @@
 // Ownership selects a candidate. NcEngine::park_load still checks every row.
 #pragma once
 #include "nc_engine.hpp"
+#include "../common/managed_slots.hpp"
 #include <cstdio>
 #include <algorithm>
 #include <cerrno>
@@ -48,32 +49,11 @@ class NcSessions {
         return {};
     }
 
-    uint64_t room() const {
-        // Leave 512 MiB within the shared 8 GiB for projections, transient
-        // image data and metadata. One anonymous writer under the same lock.
-        uint64_t left = 7680ULL << 20;
-        for (int i = 0; i < 4; ++i) {
-            struct stat st{};
-            auto name = std::to_string(i) + ".ncp";
-            if (::fstatat(dir_, name.c_str(), &st, AT_SYMLINK_NOFOLLOW)) {
-                if (errno == ENOENT) continue;
-                return 0;
-            }
-            if (!private_file(st) || (uint64_t)st.st_size >= left) return 0;
-            left -= (uint64_t)st.st_size;
-        }
-        struct statvfs v{};
-        if (::fstatvfs(dir_, &v)) return 0;
-        uint64_t free = v.f_bavail * (uint64_t)v.f_frsize;
-        constexpr uint64_t floor = (4ULL << 30) + (512ULL << 20);
-        return free <= floor ? 0 : std::min(left, free - floor);
-    }
-
     bool store(NcEngine& eng, int pos, std::string& err) {
         if (pos <= 0) return true;
         const auto name = slot(live_);
         if (name.empty()) return true; // retired or one-shot
-        const auto available = room();
+        const auto available = strata::sessions::Slots::room(dir_);
         if (available && eng.park_save(root_ + "/" + name, pos, err, available)) {
             std::fprintf(stderr, "[nc] parked %d prompt tokens in %s\n", pos, name.c_str());
             return true;

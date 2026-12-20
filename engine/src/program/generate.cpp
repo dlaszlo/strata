@@ -65,6 +65,10 @@
 #include "strata/core/session_save_reclaim.hpp"
 #include "strata/core/conversation_memory.hpp"
 #include "strata/core/conversation_spill.hpp"
+#if defined(STRATA_Q4_OPT) && defined(STRATA_WITH_LOOP) && defined(__linux__) && !defined(STRATA_USE_HIP)
+#define STRATA_MANAGED_QWEN4
+#include "qwen4_sessions.hpp"
+#endif
 #include "strata/core/park_pool_policy.hpp"
 #include "strata/core/auto_cache.hpp"
 #include "strata/core/ple_residency.hpp"
@@ -17080,6 +17084,24 @@ int main(int argc, char** argv) {
             strata::kernels::loop_adapter().num_passes, strata::kernels::loop_adapter().cd_omega,
             strata::kernels::loop_adapter().cd_thinking);   // looped execution mode the live session and checkpoints were read with
 #endif
+#ifdef STRATA_MANAGED_QWEN4
+        // A managed slot owns the whole live history, including turn checkpoints.
+        // Never allow the unscoped RAM cache or its spill directory to bypass it.
+        std::optional<strata::program::qwen4_sessions::Storage> managed;
+        if (const char* family = std::getenv("STRATA_SESSION_ENGINE");
+            family && (std::strcmp(family, "qwen4") == 0 || std::strcmp(family, "qwen4one") == 0) &&
+            std::getenv("STRATA_SESSION_DIR") && !multi_gpu && stages.empty() && o.batch == 0 &&
+            o.prompt_cache > 0 && (!peer.valid() || o.peer_prefill_rows == 0)) {
+            managed.emplace();
+            if (!managed->slots.enabled()) {
+                std::fprintf(stderr, "strata serve: managed Qwen4 session directory unavailable\n");
+                return 1;
+            }
+            managed->ram_floor = uint64_t(o.conversation_cache_min_free_mib) << 20;
+            managed->disk_floor = uint64_t(o.session_min_free_mib) << 20;
+            o.conversation_cache_mib = 0;
+        }
+#endif
         // without --mtp the conversation cache stays on: a parked image carries the draft layer's K/V only when there is one
         // (the snapshots accept a null draft)
         // #3493: no --conversation-cache-mib given: size the cache for agent use from the RAM that is free now that the model is
@@ -19808,6 +19830,9 @@ int main(int argc, char** argv) {
                               lad.num_passes, (double) lad.cd_omega, lad.cd_thinking ? 1 : 0);
                 loop_info_s = lbuf;
             }
+#ifdef STRATA_MANAGED_QWEN4
+            if (managed) loop_info_s += " managed_sessions=1";
+#endif
 #endif
             // (#5012: experts = every routed (layer, expert) pair, so the Monitor shows "slots / experts" as a share)
             std::printf("INFO logit_bias=1 context=%lld kv=%s kv_resident=%lld expert_slots=%lld experts=%lld expert_cache_mib=%lld "
@@ -23981,6 +24006,43 @@ int main(int argc, char** argv) {
             return pmtp_settle();
         };
         const bool file_tier = srcp == &src;
+#ifdef STRATA_MANAGED_QWEN4
+        auto managed_identity = [&](strata::core::SessionFileIdentity& id, std::string& why) {
+            return session_identity(id, why, [] { strata::core::progress_beat(); }) &&
+                   strata::program::qwen4_sessions::bind_identity(id, managed->owner, primary_device,
+                       peer.valid() ? peer.device() : -1, use_mtp, use_df2, o.draft_tap_block);
+        };
+        // Never serialize the peer's expert cache. Join both devices before
+        // reading the primary's state, including adaptive copies and the last
+        // verifier commit. A failed transfer invalidates this engine.
+        auto finish_managed_turn = [&]() -> bool {
+            strata::core::conversation_checkpoint_join(nullptr);
+            strata::core::conversation_park_join();
+            if (!ver.wait_commit(err) || cudaDeviceSynchronize() != cudaSuccess) return false;
+            adapt_quiesce();
+            if (a_err.load() || cudaDeviceSynchronize() != cudaSuccess) return false;
+            if (peer.valid()) {
+                if (cudaSetDevice(peer.device()) != cudaSuccess) return false;
+                const auto status = cudaDeviceSynchronize();
+                if (cudaSetDevice(primary_device) != cudaSuccess || status != cudaSuccess) return false;
+            }
+            if (!managed->publishable || !live_ok || live.empty() || !live_imgs.empty() || nan_flush ||
+                managed->owner.empty()) return true;
+            bool device_error = false;
+            try {
+                strata::core::SessionFileIdentity id;
+                std::string why;
+                const strata::core::ConversationView view{live, live_imgs, checks, cvec_cached, loop_key_cached};
+                const bool saved = managed_identity(id, why) &&
+                    managed->save(id, view, ss, g, use_mtp ? &mtp.kv_state() : nullptr, device_error, why);
+                std::fprintf(stderr, "strata serve: managed Qwen4 session %s (%zu tokens)\n",
+                             saved ? "saved" : "save skipped", live.size());
+            } catch (const std::exception&) {
+                std::fprintf(stderr, "strata serve: managed Qwen4 session save unavailable\n");
+            }
+            return !device_error && cudaPeekAtLastError() == cudaSuccess;
+        };
+#endif
         const bool tag_storage = file_tier && o.batch <= 0 && std::getenv("STRATA_MEASURE_STORAGE") != nullptr;
         const bool cold_log = std::getenv("STRATA_COLD_OVERLAP") != nullptr || std::getenv("STRATA_IO_STATS") != nullptr;
         struct ColdReads {
@@ -24117,6 +24179,12 @@ int main(int argc, char** argv) {
                 Clock::now() - profile_saved_at >= std::chrono::duration<double>(o.expert_profile_save_min * 60.0))
                 save_profile("periodic");
             if (line == "QUIT") {
+#ifdef STRATA_MANAGED_QWEN4
+                if (managed && managed->publishable && !finish_managed_turn()) {
+                    std::fprintf(stderr, "strata serve: GPU error saving managed Qwen4 session on exit\n");
+                    return 1;
+                }
+#endif
                 if (ss.shared_kv && ss.shared_kv->arena) {
                     const auto st_info = ss.shared_kv->arena->stats();
                     std::fprintf(stderr, "strata serve: shared KV pool stats: peak_pages=%lld/%lld (%.1f%%), used=%lld, allocs=%llu, frees=%llu, cow_copies=%llu, prefix_shares=%llu (%llu pages shared), evicts=%llu (%llu pages)\n",
@@ -24255,6 +24323,9 @@ int main(int argc, char** argv) {
                 strata::core::conversation_checkpoint_join(nullptr);
                 strata::core::conversation_park_join();   // (STRATA_PARK_ASYNC: the last park's K/V)
                 if (path.empty()) { refuse("missing path"); continue; }
+#ifdef STRATA_MANAGED_QWEN4
+                if (managed) { refuse("manual session files unavailable in managed mode"); continue; }
+#endif
                 if (!stages.empty() || multi_gpu) { refuse("session files do not support --layer-split"); continue; }
                 if (o.peer_device >= 1) { refuse("session files do not support --peer-device"); continue; }
                 if (o.batch > 0) { refuse("session files do not support --batch (parallel requests)"); continue; }
@@ -24508,6 +24579,10 @@ int main(int argc, char** argv) {
             int req_penalty_last_n = 0;
             long long req_pen_from = -1;   // pen_from=N: this request continues one that began at token N (the last token of the original prompt): the penalty window starts there
             std::string req_bias_text, req_trace_id;
+#ifdef STRATA_MANAGED_QWEN4
+            std::string req_session;
+            bool session_seen = false;
+#endif
             bool req_bad_trace_id = false;
             bool req_bias_present = false;
             int req_cvec = 1;   // cvec=0|1: a loaded control vector for this request (on when absent)
@@ -24577,6 +24652,13 @@ int main(int argc, char** argv) {
                         if (!req_trace_id.empty() || !trace::valid_request_id(value)) req_bad_trace_id = true;
                         else req_trace_id.assign(value);
                     }
+#ifdef STRATA_MANAGED_QWEN4
+                    else if (key == "session" && managed) {
+                        // Missing, malformed and duplicate tags are unowned.
+                        req_session = session_seen || geni ? std::string{} : tok.substr(eq + 1);
+                        session_seen = true;
+                    }
+#endif
                     else if (key == "logit_bias") { req_bias_text = tok.substr(eq + 1); req_bias_present = true; }
                     else if (key == "pen_from") req_pen_from = std::atoll(tok.c_str() + eq + 1);
                     else if (key == "cvec") req_cvec = std::atoi(tok.c_str() + eq + 1);
@@ -24897,6 +24979,39 @@ int main(int argc, char** argv) {
                 std::printf("ERR %s\n", err.c_str());
                 return 1;
             }
+#ifdef STRATA_MANAGED_QWEN4
+            bool read_managed = false;
+            if (managed) {
+                // A hold continues in another GEN under the same lease.
+                // Keep valid live state even if the last turn cannot be published.
+                if (!live_ok || !managed->slots.same(req_session)) {
+                    if (!finish_managed_turn()) {
+                        std::printf("ERR fatal GPU error: switching managed Qwen4 sessions\n");
+                        std::fflush(stdout);
+                        return 1;
+                    }
+                    // This must precede any K/V growth, local prefix search or
+                    // overwrite. An unowned request always starts with no keys.
+                    live_ok = false;
+                    live.clear();
+                    live_imgs.clear();
+                    checks.clear();
+                    tail_ckpt_len = -1;
+                    conversations.clear();
+#ifdef STRATA_HAVE_DFLASH2
+                    if (use_df2) df2.reset();   // the ring and its saved lineages belong to the outgoing owner
+#endif
+                    managed->owner.clear();
+                    if (managed->slots.select(req_session)) {
+                        managed->owner = req_session;
+                        read_managed = !nan_flush;
+                    }
+                }
+                // Only DONE can authorize a write. Early returns, cancellation
+                // and non-finite logits cannot make a partial session durable.
+                managed->publishable = false;
+            }
+#endif
             // STRATA_MTP_ROOM_MIN: this request points the prompt path's ring at the drafter's experts, if it reads
             // enough new tokens and the room applies here.  The open is below, once `read_from` is known: the
             // threshold counts the tokens the request reads, not the whole prompt (a reused conversation prefix buys
@@ -25400,6 +25515,28 @@ int main(int argc, char** argv) {
             // and the RAM tier's choice stands.  Never borrowed from (it comes back whole).
             bool from_ssd = false;
             strata::core::ConversationCache::Match taken = parked;   // the match whose image is restored: RAM's, or the SSD tier's
+#ifdef STRATA_MANAGED_QWEN4
+            if (read_managed && !stop_req.load()) {
+                try {
+                    strata::core::SessionFileIdentity id;
+                    strata::core::SavedConversation image;
+                    std::string why;
+                    if (managed_identity(id, why) &&
+                        managed->read(id, ss, g, use_mtp ? &mtp.kv_state() : nullptr, o.max_context, image, why)) {
+                        const auto match = strata::core::conversation_image_prefix(image, ids, req_imgs,
+                                                                                    want_cvec, want_loop_key);
+                        if (match.first > 0 && !stop_req.load()) {
+                            taken.tokens = match.first;
+                            taken.live = match.second;
+                            incoming.emplace(std::move(image));
+                            from_ssd = true;
+                        }
+                    }
+                } catch (const std::exception&) {
+                    std::fprintf(stderr, "strata serve: managed Qwen4 session read unavailable\n");
+                }
+            }
+#endif
             // 2c: a conversation the background writer still holds is still in RAM: when it serves this prompt best it is taken
             // back as it is (waiting for the one write in flight, if it is that one) and its SSD copy dropped - no read.
             if (spill_writer && stages.empty()) {
@@ -31731,6 +31868,12 @@ int main(int argc, char** argv) {
                             (long long) req_offload, chain_txt, (long long) req_chunk,
                             (long long) (sp.chain_experts_streamed() - streamed0), storage_txt);
                 std::fflush(stdout);
+#ifdef STRATA_MANAGED_QWEN4
+                if (managed) {
+                    managed->publishable = live_ok && !managed->owner.empty() && !cancelled && !nf_hit &&
+                        (std::strcmp(finish, "stop") == 0 || std::strcmp(finish, "length") == 0);
+                }
+#endif
             };
             if (!clone_admission) publish_done();
             if (admit_slot >= 0) {   // --batch: BADM <slot> <1 = continues in the batch windows | 0 = done>

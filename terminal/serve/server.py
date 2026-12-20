@@ -442,8 +442,8 @@ NEMOCHONK_PARK_QUIT_WAIT_S = 60
 def _owner_grace(cfg, drain):
     # The parent-loss watchdog must outlive close() and its escalation.
     budget = 40
-    if nemochonk_kind.is_nemochonk(cfg) and any(
-            {"--park", "--park-dir"}.intersection(cfg.get(key) or ()) for key in ("args", "user_args")):
+    if os.environ.get("STRATA_SESSION_DIR") or (nemochonk_kind.is_nemochonk(cfg) and any(
+            {"--park", "--park-dir"}.intersection(cfg.get(key) or ()) for key in ("args", "user_args"))):
         budget = NEMOCHONK_PARK_QUIT_WAIT_S + ENGINE_TERM_WAIT_S + ENGINE_KILL_WAIT_S + 5
     return (drain or 0) + budget
 
@@ -955,6 +955,8 @@ class StrataEngine:
         if measurement_run:
             args = measurement_cache_args(measurement_run, args,
                                           lambda flag: engine_has_text(exe, flag.encode()) is True)
+        if (env or {}).get("STRATA_SESSION_DIR") and self._measurement_role == "main":
+            env = nc_sessions.engine_env(exe, args, cwd, env)
         self.spawn = (exe, list(args), cwd, log, env, False, cpus)   # to start it again after it died (issue #27)
         # the all-cards split engine (sFNX, strata-split-N[-arch]): its GEN parser accepts fewer keys than Strata's engine (tests/split/test_split_gen_keys.py pins them)
         self.split_engine = os.path.basename(str(exe)).startswith("strata-split")
@@ -965,7 +967,7 @@ class StrataEngine:
         self.comet_engine = comet or getattr(self, "comet_engine", False)
         self.nemochonk_engine = nemochonk_kind.is_nemochonk_exe(exe)   # NemoChonk-Nano-95B-A7B (serve/nemochonk_kind.py): one request at a time, a memory tier, no logprobs, no logit bias, no penalties; min_p is taken
         self.nemochonk_sessions = self.nemochonk_engine and "--park-dir" in args
-        self.nc_session_dir = args[args.index("--park-dir") + 1] if self.nemochonk_sessions else None
+        self.nc_session_dir = args[args.index("--park-dir") + 1] if self.nemochonk_sessions else (env or {}).get("STRATA_SESSION_DIR")
         self.nemochonk_image_rows = self.nemochonk_engine and "--image-rows" in args
         self.stat = {}                   # the last request's STAT line (Ling / NemoChonk: lookahead hit rate, bytes per token, tok/s), see ling32_kind.parse_stat
         self.session_save_reclaim = '--session-save-reclaim' in args
@@ -1246,6 +1248,10 @@ class StrataEngine:
         # it runs (INFO batch_slots=N: it may have fewer than asked, or none, when they do not fit)
         asked = next((int(args[args.index(k) + 1]) for k in ("--batch", "--slots", "--parallel") if k in args), 0)
         self.batch = int(self.info.get("batch_slots") or 0)
+        if self.nc_session_dir and self.info.get("managed_sessions") == 1 and self.batch == 1:
+            # One leased conversation at a time. Even a one-token request must
+            # use GEN, never the untagged BGEN path for the same physical slot.
+            self.batch = asked = 0
         if asked and self.batch != asked:
             print(f"[strata] parallel requests: {asked} asked, the engine runs {self.batch or 'one at a time'} "
                   "(its log says why)", flush=True)
@@ -3160,7 +3166,8 @@ class StrataEngine:
                 if not getattr(self, "nemochonk_image_rows", False) or nemochonk_kind.image_rows_problem(self.info):
                     raise ValueError("NemoChonk needs nano_vision and image_rows=1 to accept projected pictures")
                 keys += " vision=" + os.fsencode(embeddings).hex()
-        if getattr(self, "nemochonk_sessions", False) and (ticket := nc_sessions.ticket(sampling)):
+        managed = getattr(self, "nc_session_dir", None) and self.info.get("managed_sessions") == 1
+        if (managed or getattr(self, "nemochonk_sessions", False)) and (ticket := nc_sessions.ticket(sampling)):
             keys += " session=" + ticket
         projected = getattr(self, "nano_engine", False) or getattr(self, "nemochonk_image_rows", False)
         head = f"GENI {int(max_new)}{keys} {embeddings}" if embeddings and not projected else f"GEN {int(max_new)}{keys}"
@@ -3519,6 +3526,7 @@ class StrataEngine:
                     self.proc.stdin.flush()
                     self.proc.stdin.close()  # Windows' detached stdin reader must see EOF before shutdown
                     parking = getattr(self, "nemochonk_engine", False) and bool({"--park", "--park-dir"}.intersection(self.spawn[1]))
+                    parking = parking or getattr(self, "nc_session_dir", None)
                     self.proc.wait(timeout=NEMOCHONK_PARK_QUIT_WAIT_S if parking else ENGINE_QUIT_WAIT_S)
                 except (OSError, ValueError, subprocess.TimeoutExpired):
                     self.proc.terminate()
@@ -4522,6 +4530,13 @@ def conversation_cache_budget_args(args: list[str], exe: str | None, announce: b
     only when N is above 8 GiB (strata_control/conversation_cache_size.py).  STRATA_NO_AUTO_CONVERSATION_CACHE=1 leaves it to the engine."""
     if not exe or engine_has_text(exe, b"--conversation-cache-mib") is not True:
         return args
+    if os.environ.get("STRATA_SESSION_DIR") and os.environ.get("STRATA_SESSION_ENGINE") == "ornith":
+        # The Qwen 3.5 backend shares the binary but ignores the general engine's budget.
+        return args
+    if os.environ.get("STRATA_SESSION_DIR") and os.environ.get("STRATA_SESSION_ENGINE") in ("qwen4", "qwen4one"):
+        # The managed engine disables the unscoped cache. Its free-RAM
+        # dependent launch budget would otherwise change the identity.
+        return args if "--conversation-cache-mib" in args else [*args, "--conversation-cache-mib", "0"]
     from strata_control import conversation_cache_size
     return conversation_cache_size.args_with_budget(args, say=(lambda text: print(f"[strata] {text}", flush=True)) if announce else None)
 
@@ -4972,6 +4987,8 @@ def vision_env(cfg: dict, env: dict, archs: dict[int, str] | None = None) -> dic
     top-level "env" reaches the encoder too, so a setting meant only for it (#4668: {"GPU_MAX_HW_QUEUES": "1"}, when the encoder
     shares a gfx1030 card with the engine and their compute queues together exceed the 8 the kernel gives that card) would
     otherwise cap the engine as well.  Without either, nothing changes."""
+    if "STRATA_SESSION_DIR" in env:
+        env = {k: v for k, v in env.items() if not k.startswith("STRATA_SESSION_")}
     vision = cfg.get("vision") or {}
     dev = vision.get("cuda_device")
     if dev is None and cfg.get("backend") == "hip":
@@ -9569,7 +9586,7 @@ def make_handler(svc: Service):
                 key = nc_sessions.resumed_child(root, self.headers)
                 if key:
                     req = {**req, "prompt_cache_key": key}
-            ck = req.get("prompt_cache_key")                  # OpenAI: optional routing hint for locally leased Nano slots. The engine verifies the prefix.
+            ck = req.get("prompt_cache_key")                  # OpenAI: optional routing hint for locally leased engine slots. The engine verifies the prefix.
             if ck is not None and (not isinstance(ck, str) or len(ck) > 1024):
                 raise ValueError("prompt_cache_key must be a string of at most 1024 characters")
             bias_api.normalize(req.get("logit_bias"), len(getattr(svc.tok, "tokens", ())) or None)

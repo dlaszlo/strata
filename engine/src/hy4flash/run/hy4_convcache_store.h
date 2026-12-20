@@ -67,6 +67,12 @@ struct CcHeader {
 };
 static_assert(sizeof(CcHeader) == 512, "CcHeader is 512 bytes");
 
+inline void cc_set_format(CcHeader& h) {
+    std::memcpy(h.magic, CC_MAGIC, sizeof h.magic);
+    h.hdr_bytes = sizeof(CcHeader);
+    h.kv_format_version = CC_KV_FORMAT_VERSION;
+}
+
 // CPU and GPU experts round differently. Bind to the profile actually loaded,
 // even if --expert-profile-save subsequently replaces the file at the same path.
 inline uint64_t cc_placement_hash(const std::vector<uint32_t>& order, const std::vector<uint8_t>& tiers,
@@ -338,9 +344,7 @@ public:
         dir_ = dir;
         budget_ = budget;
         geometry_ = geometry;
-        std::memcpy(geometry_.magic, CC_MAGIC, sizeof geometry_.magic);
-        geometry_.hdr_bytes = sizeof(CcHeader);
-        geometry_.kv_format_version = CC_KV_FORMAT_VERSION;
+        cc_set_format(geometry_);
         const auto* fingerprint = reinterpret_cast<const unsigned char*>(&geometry_);
         fingerprint_hash_ = 1469598103934665603ull;
         for (size_t i = 0; i < sizeof geometry_; ++i)

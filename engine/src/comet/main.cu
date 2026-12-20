@@ -1,5 +1,6 @@
 #include "engine.cuh"
 #include "serve.hpp"
+#include "checkpoints.hpp"
 #include <poll.h>
 #include <unistd.h>
 
@@ -53,7 +54,12 @@ int main(int argc,char** argv) try {
             std::ios::sync_with_stdio(false);
             engine.control=check_control;
         }
-        strata::comet::serve(engine,opts.ctx,std::cin,std::cout,engine.control!=nullptr,opts.hold);
+        strata::comet::Checkpoints checkpoints;
+        if (checkpoints.enabled() && !opts.reuse)
+            throw std::invalid_argument("managed Comet sessions require --reuse 1");
+        strata::comet::serve(engine,opts.ctx,std::cin,std::cout,engine.control!=nullptr,opts.hold,
+                             checkpoints.enabled() ? &checkpoints : nullptr);
+        if (checkpoints.enabled()) checkpoints.save(engine);
     }
     else generate(engine);
     strata::comet::check(cudaDeviceSynchronize());
