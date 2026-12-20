@@ -2,6 +2,7 @@
 // kernels of the trunk (trunk_card.hpp), the attention mixer (attn.hpp) and the router (join_dev.hpp); the medium and
 // long paths add the wide kernels of prompt_dev.hpp.
 #include "prompt.hpp"
+#include "expert_list.hpp"
 
 #include "attn.hpp"
 #include "prompt_dev.hpp"
@@ -153,7 +154,8 @@ struct Reader::Impl {
                              extra(probs_h, r * xp::kExperts) + extra(sel_h, r * xp::kExperts) +
                              extra(out_h, r * xp::kUsed * xp::kIn) + extra(codes_h, r * xp::kInBlocks) + extra(emb_h, r * kW);
         // the tensor-core experts' pair list and chunks (reserved: stage_tile fills them without reallocating)
-        const size_t np = r * xp::kUsed, nc = (np / 64 + xp::kExperts + 1) * 4;
+        const size_t np = xp::prompt_list::capacity(r * xp::kUsed);
+        const size_t nc = (r * xp::kUsed / 64 + xp::kExperts + 1) * 4;
         const uint64_t add_tc = (np > plist_h.capacity() ? (np - plist_h.capacity()) * 4 : 0) +
                                 (nc > chunks_h.capacity() ? (nc - chunks_h.capacity()) * 4 : 0);
         if (!add && !add_tc) return;
@@ -418,7 +420,7 @@ struct Reader::Impl {
             a.push_back(al(arena, uint64_t(L.slots) * xp::kExpertBytes));
             a.push_back(al(t_hid, R * xp::kUsed * xp::kHidCodeBytes));
             a.push_back(al(t_home, uint64_t(xp::kExperts)));
-            a.push_back(al(t_plist, R * xp::kUsed));
+            a.push_back(al(t_plist, xp::prompt_list::capacity(R * xp::kUsed)));
             a.push_back(al(t_chunks, (R * xp::kUsed / 64 + xp::kExperts + 1) * 4));
         }
         return a;
@@ -626,8 +628,18 @@ struct Reader::Impl {
             if (count) {
                 open_staging();
                 constexpr size_t readers = 4;
+                // First-touch the cache pages alongside the reads. Only the
+                // caller can admit a batch, mutate the LRU or publish buffers.
+                std::unique_ptr<uint8_t[]> copies[kPinExperts];
+                const size_t keep = P.seed_count(count);
                 auto part = [&](size_t k) {
-                    for (; k < count; k += readers) read_one(misses[k]);
+                    for (; k < count; k += readers) {
+                        read_one(misses[k]);
+                        if (k < keep) {
+                            copies[k].reset(new uint8_t[xp::kExpertBytes]);
+                            std::memcpy(copies[k].get(), pinned + misses[k] * xp::kExpertBytes, xp::kExpertBytes);
+                        }
+                    }
                 };
                 // On an exception, destruction joins every async task before
                 // the pinned buffer can be reused or the descriptor closed.
@@ -641,7 +653,7 @@ struct Reader::Impl {
                 point("stage-read");
                 for (size_t k = 0; k < count; ++k) {
                     const size_t j = misses[k];
-                    if (P.seed_cached) P.seed_cached(r, need[i + j], pinned + j * xp::kExpertBytes);
+                    P.seed_cached(r, need[i + j], std::move(copies[k]));
                 }
             }
             for (size_t j = 0; j < n; ++j) {
@@ -803,7 +815,19 @@ struct Reader::Impl {
                 const bool on_card = card_experts_on();
                 if (on_card) {
                     stage_tile(r, blk, T, peer ? remote : nullptr);
-                    if (P.plain_card)
+                    if (P.plain_card && P.prompt1) {
+                        // Reuse the tensor-core list buffers. A packed list contains
+                        // only this card's pairs, with their original result indices.
+                        const size_t pairs = size_t(T) * xp::kUsed;
+                        plist_h.resize(xp::prompt_list::capacity(pairs));
+                        const auto batch = xp::prompt_list::pack(home_h.data(), 0, picks_h.data(), pairs,
+                                                                 reinterpret_cast<uint32_t*>(plist_h.data()));
+                        if (batch.groups) {
+                            put(t_plist, plist_h.data(), batch.groups * xp::prompt_list::width * sizeof(uint32_t));
+                            launches += join::dev::plain_batch(arena, {}, reinterpret_cast<uint32_t*>(t_plist),
+                                                               batch.groups, t_codes, t_hid, t_rhost, nullptr);
+                        }
+                    } else if (P.plain_card)
                         launches += join::dev::plain_prompt_experts(arena, t_home, t_picks, T, t_codes, t_hid, t_rhost);
                     else
                         launches += opt.expert_tensor_cores

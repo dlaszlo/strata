@@ -23,6 +23,9 @@ struct ExpertBank {
 };
 void experts(const ExpertBank& bank, const uint16_t* home, const int32_t* picks, int rows, const uint8_t* latent,
              uint8_t* hid, uint8_t* half_out, float* out, void* stream, bool plain = false);
+// Exactly one weight source, either contiguous prompt staging or a slot table.
+int plain_batch(const uint8_t* arena, const ExpertBank& bank, const uint32_t* list, int groups,
+                const uint8_t* latent, uint8_t* hid, float* out, void* stream);
 int plain_prompt_experts(const uint8_t* arena, const uint16_t* home, const int32_t* picks, int rows,
                          const uint8_t* latent, uint8_t* hid, float* out);
 // Card 1's result of one routed block for the fused schedule: copies the ten rows `out` (10 x 768, card memory) into

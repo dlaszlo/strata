@@ -10,6 +10,7 @@
 //               against expert_ref, result rows and hidden codes byte for byte
 //   plain       AVX2 against an independent scalar sum, including split ownership and shared experts
 #include "expert_plain_ref.hpp"
+#include "expert_list.hpp"
 #include "experts_cpu.hpp"
 #include "router.hpp"
 
@@ -58,6 +59,37 @@ std::vector<float> random_latent(int n, uint64_t salt, float scale = 1.f) {
     std::vector<float> x(static_cast<size_t>(n));
     for (auto& v : x) v = nd(g);
     return x;
+}
+
+void test_prompt_list() {
+    constexpr size_t pairs = 65530;
+    uint16_t home[512];
+    for (int i = 0; i < 512; ++i) home[i] = make_home(Place::Card1, 8191 - i);
+    std::vector<int32_t> picks(pairs);
+    for (size_t i = 0; i < pairs; ++i) picks[i] = i % 512;
+    std::vector<uint32_t> list(prompt_list::capacity(pairs) + 1, 0xabcdefu);
+    CHECK(!prompt_list::pack(home, 0, picks.data(), pairs, list.data()).groups, "no local pairs");
+    const auto batch = prompt_list::pack(home, 1, picks.data(), pairs, list.data());
+    CHECK(batch.hits == int(pairs) && list.back() == 0xabcdefu, "pair count and bound");
+    size_t index = 0;
+    for (int e = 0; e < 512; ++e) {
+        for (size_t p = e; p < pairs; p += 512) {
+            const uint32_t expected = (uint32_t(8191 - e) << 16) | uint32_t(p);
+            CHECK(list[index++] == expected, "stable order and slot");
+        }
+        while (index % 4) CHECK(list[index++] == 0xffffu, "tail padding");
+    }
+    CHECK(index == size_t(batch.groups) * 4, "packed size");
+    for (const int invalid : {-1, 512}) {
+        picks.back() = invalid;
+        bool refused = false;
+        try {
+            prompt_list::pack(home, 1, picks.data(), pairs, list.data());
+        } catch (const std::out_of_range&) {
+            refused = true;
+        }
+        CHECK(refused, "invalid expert");
+    }
 }
 
 void test_placement() {
@@ -419,6 +451,7 @@ void test_router_spec() {
 }  // namespace
 
 int main() {
+    test_prompt_list();
     test_placement();
     test_coding();
     test_activation();

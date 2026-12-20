@@ -272,6 +272,13 @@ int main(int argc, char** argv) {
         run_case("extreme", Scales::Extreme, false, 300);
         run_case("wrap", Scales::Moderate, true, 400);
         down_case(500);
+        Fixture repeated = make(Scales::Moderate, true, 600);
+        repeated.rows = 9;
+        repeated.picks.resize(repeated.rows * kUsed);
+        for (size_t i = 0; i < repeated.picks.size(); ++i) repeated.picks[i] = 1 + i % kUsed;
+        repeated.latent = coded(repeated.rows * kInBlocks, 1600, Scales::Moderate, true);
+        const auto ref = reference(repeated);
+        for (int card = 0; card < 2; ++card) compare("two groups plus tail", repeated, ref, card, false);
     } catch (const std::exception& e) {
         std::printf("nano-experts-plain: %s\n", e.what());
         return 1;

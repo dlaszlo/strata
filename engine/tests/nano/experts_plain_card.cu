@@ -2,7 +2,10 @@
 // experts_cuda.cuh for that executable.
 #include "experts_plain_card.hpp"
 
-#include "experts_plain.cuh"
+#include "expert_list.hpp"
+#include "experts_batch.cuh"
+
+#include <cstring>
 
 #include <cuda_runtime.h>
 
@@ -69,6 +72,27 @@ std::string run(int device, int card, const uint8_t* full, int slots, const uint
     if (half_out) cudaMemcpy(half_out, d_half, hid_bytes, cudaMemcpyDeviceToHost);
     cudaMemcpy(out, d_out, pairs * kIn * sizeof(float), cudaMemcpyDeviceToHost);
     if (dump) cudaMemcpy(dump, d_dump, pairs * kHid * sizeof(float), cudaMemcpyDeviceToHost);
+    if ((err = cudaGetLastError()) != cudaSuccess) return cudaGetErrorString(err);
+    if (!down_only) {
+        std::vector<uint32_t> list(prompt_list::capacity(pairs));
+        const auto batch = prompt_list::pack(home, card, picks, pairs, list.data());
+        const size_t bytes = list.size() * sizeof(uint32_t);
+        auto* d_list = b.alloc<uint32_t>(bytes);
+        if (!d_list) return "cudaMalloc list failed";
+        cudaMemcpy(d_list, list.data(), bytes, cudaMemcpyHostToDevice);
+        cudaMemset(d_hid, kPoison, hid_bytes);
+        cudaMemset(d_out, kPoison, pairs * kIn * sizeof(float));
+        if ((err = cudaGetLastError()) != cudaSuccess) return cudaGetErrorString(err);
+        cuda::launch_plain_batch(bank, d_list, batch.groups, d_latent, d_hid, d_out, nullptr);
+        if ((err = cudaDeviceSynchronize()) != cudaSuccess) return cudaGetErrorString(err);
+        std::vector<uint8_t> batch_hid(hid_bytes);
+        std::vector<float> batch_out(pairs * kIn);
+        cudaMemcpy(batch_hid.data(), d_hid, hid_bytes, cudaMemcpyDeviceToHost);
+        cudaMemcpy(batch_out.data(), d_out, pairs * kIn * sizeof(float), cudaMemcpyDeviceToHost);
+        if ((err = cudaGetLastError()) != cudaSuccess) return cudaGetErrorString(err);
+        if (std::memcmp(batch_hid.data(), hid, hid_bytes)) return "batched hidden codes differ";
+        if (std::memcmp(batch_out.data(), out, pairs * kIn * sizeof(float))) return "batched outputs differ";
+    }
     err = cudaGetLastError();
     return err == cudaSuccess ? std::string() : cudaGetErrorString(err);
 }

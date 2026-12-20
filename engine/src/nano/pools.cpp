@@ -1,5 +1,6 @@
 // Expert slots on both cards (pools.hpp). Host code; the kernels are step 5's (join_dev.cu launches them).
 #include "pools.hpp"
+#include "expert_list.hpp"
 
 #include <cuda_runtime_api.h>
 
@@ -141,8 +142,7 @@ struct Pools::Impl {
     // experts on card 0. No second arena of expert weights is needed.
     struct Prompt {
         static constexpr int rows = Pools::kPromptRows;
-        uint16_t* home = nullptr;
-        int32_t* picks = nullptr;
+        uint32_t* list = nullptr;
         uint8_t *codes = nullptr, *hid = nullptr;
         float* out = nullptr;
     } remote, mirror;
@@ -362,7 +362,7 @@ Pools::~Pools() {
     if (m.c[1].dev >= 0) {
         cudaSetDevice(m.c[1].dev);
         void* ps[] = {m.d1_picks, m.d1_codes, m.d1_hid, m.d1_half, m.d1_out,
-                      m.remote.home, m.remote.picks, m.remote.codes, m.remote.hid, m.remote.out};
+                      m.remote.list, m.remote.codes, m.remote.hid, m.remote.out};
         for (void* p : ps) if (p) cudaFree(p);
     }
     cudaSetDevice(m.o.device0);
@@ -669,13 +669,12 @@ void Pools::enable_prompt1() try {
     constexpr size_t n = Impl::Prompt::rows, pairs = n * xp::kUsed;
     auto& a = m.remote;
     auto& h = m.mirror;
-    a.home = static_cast<uint16_t*>(dmalloc(d, xp::kExperts * 2, "prompt homes"));
-    a.picks = static_cast<int32_t*>(dmalloc(d, pairs * 4, "prompt picks"));
+    constexpr size_t list_bytes = xp::prompt_list::capacity(pairs) * sizeof(uint32_t);
+    a.list = static_cast<uint32_t*>(dmalloc(d, list_bytes, "prompt pairs"));
     a.codes = static_cast<uint8_t*>(dmalloc(d, n * xp::kInCodeBytes, "prompt codes"));
     a.hid = static_cast<uint8_t*>(dmalloc(d, pairs * xp::kHidCodeBytes, "prompt scratch"));
     a.out = static_cast<float*>(dmalloc(d, pairs * xp::kIn * 4, "prompt results"));
-    h.home = static_cast<uint16_t*>(m.host(xp::kExperts * 2, cudaHostAllocPortable));
-    h.picks = static_cast<int32_t*>(m.host(pairs * 4, cudaHostAllocPortable));
+    h.list = static_cast<uint32_t*>(m.host(list_bytes, cudaHostAllocPortable));
     h.codes = static_cast<uint8_t*>(m.host(n * xp::kInCodeBytes, cudaHostAllocPortable));
     h.out = static_cast<float*>(m.host(pairs * xp::kIn * 4, cudaHostAllocPortable));
     m.dev0();
@@ -701,22 +700,16 @@ const float* Pools::prompt1(int r, int rows, const int32_t* picks, const uint8_t
             homes[e] = place;
     }
     const size_t pairs = size_t(rows) * xp::kUsed;
-    uint64_t hits = 0;
-    for (size_t i = 0; i < pairs; ++i) {
-        if (picks[i] < 0 || picks[i] >= xp::kExperts) throw std::out_of_range("prompt: card 1 pick");
-        hits += xp::home_place(homes[picks[i]]) == xp::Place::Card1;
-    }
+    const auto [groups, hits] = xp::prompt_list::pack(homes, 1, picks, pairs, h.list);
     if (!hits) return nullptr;
     const size_t bytes = size_t(rows) * xp::kInCodeBytes;
-    std::memcpy(h.picks, picks, pairs * 4);
-    std::memcpy(h.home, homes, xp::kExperts * 2);
     ck(cudaMemcpy(h.codes, codes0, bytes, cudaMemcpyDeviceToHost), "prompt codes from card 0");
     ck(cudaSetDevice(c.dev), "prompt card 1");
     ck(cudaMemcpyAsync(a.codes, h.codes, bytes, cudaMemcpyHostToDevice, c.work), "prompt codes");
-    ck(cudaMemcpyAsync(a.home, h.home, xp::kExperts * 2, cudaMemcpyHostToDevice, c.work), "prompt homes");
-    ck(m.fault == kCard1Fail ? m.fire() : cudaMemcpyAsync(a.picks, h.picks, pairs * 4, cudaMemcpyHostToDevice, c.work),
+    const size_t list_bytes = groups * xp::prompt_list::width * sizeof(uint32_t);
+    ck(m.fault == kCard1Fail ? m.fire() : cudaMemcpyAsync(a.list, h.list, list_bytes, cudaMemcpyHostToDevice, c.work),
        "prompt card 1 picks");
-    dev::experts(bank(1), a.home, a.picks, rows, a.codes, a.hid, nullptr, a.out, c.work, true);
+    dev::plain_batch(nullptr, bank(1), a.list, groups, a.codes, a.hid, a.out, c.work);
     ck(cudaMemcpyAsync(h.out, a.out, pairs * xp::kIn * 4, cudaMemcpyDeviceToHost, c.work), "prompt results");
     m.dev0();
     m.st.prompt1_pairs += hits;

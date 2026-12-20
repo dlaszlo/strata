@@ -161,12 +161,16 @@ public:
     // Prompt order is a scan, not a measure of decode recency. Never evict or
     // refresh existing entries for that scan. Prefer these copies as victims.
     uint64_t prompt_host = 0, prompt_device = 0, prompt_disk = 0, prompt_seeded = 0;
-    void seed(int r, int e, const uint8_t* src) {
-        if (bytes_ + xp::kExpertBytes > budget_ || peek(r, e) ||
-            mem_.now() < int64_t(12 * kGiB + xp::kExpertBytes)) return;
+    size_t seed_count(size_t n) {
+        const size_t slots = (budget_ - bytes_) / xp::kExpertBytes;
+        if (!slots) return 0;
+        const int64_t room = mem_.now() - int64_t(12 * kGiB);
+        return room <= 0 ? 0 : std::min({n, slots, size_t(room) / xp::kExpertBytes});
+    }
+    void seed(int r, int e, std::unique_ptr<uint8_t[]> buf) {
+        if (!buf || bytes_ + xp::kExpertBytes > budget_ || peek(r, e) || mem_.now() < int64_t(12 * kGiB)) return;
         Entry en;
-        en.buf.reset(new uint8_t[xp::kExpertBytes]);
-        std::memcpy(en.buf.get(), src, xp::kExpertBytes);
+        en.buf = std::move(buf);
         const uint32_t key = uint32_t(r) * xp::kExperts + uint32_t(e);
         en.pos = lru_.insert(lru_.end(), key);
         try {
@@ -1832,15 +1836,19 @@ Parts Session::parts() {
                 ++s.cache.prompt_device;
                 // Card 0 evicts its profile entries during promotions and
                 // gives loans back to history. Keep a copy while space permits.
-                if (xp::home_place(s.pools->placement().at(r, e)) == xp::Place::Card0)
-                    s.cache.seed(r, e, dst);
+                if (xp::home_place(s.pools->placement().at(r, e)) == xp::Place::Card0 && s.cache.seed_count(1)) {
+                    std::unique_ptr<uint8_t[]> buf(new uint8_t[xp::kExpertBytes]);
+                    std::memcpy(buf.get(), dst, xp::kExpertBytes);
+                    s.cache.seed(r, e, std::move(buf));
+                }
                 return true;
             }
             return false;
         };
-        p.seed_cached = [&s](int r, int e, const uint8_t* src) {
+        p.seed_count = [&s](size_t n) { return s.cache.seed_count(n); };
+        p.seed_cached = [&s](int r, int e, std::unique_ptr<uint8_t[]> buf) {
             ++s.cache.prompt_disk;
-            s.cache.seed(r, e, src);
+            s.cache.seed(r, e, std::move(buf));
         };
     }
     p.reserve_history = [this](int n) { reserve_history(n); };

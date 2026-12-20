@@ -50,7 +50,7 @@ __device__ __forceinline__ uint16_t f16_rn(float f) { return __half_as_ushort(__
 // ------------------------------------------------------------------------------------------------- wide product
 // CTA: 256 threads, a tile of 32 rows x 16 outputs; warp w the 8 x 8 sub-tile (rows 8 (w & 3), outputs 8 (w >> 2));
 // lane j the partial sums of positions j, j + 32, j + 64, ... of its 64 (row, output) pairs. K runs in chunks of 128
-// positions (4 per lane), staged in shared memory as 4 BF16 values per (row, lane) in position order.
+// positions (4 per lane). The BF16 vectors keep their global layout in shared memory, eight values per store.
 constexpr int kBM = 32, kBN = 16, kKC = 128;
 
 struct WideArgs {
@@ -64,13 +64,22 @@ struct WideArgs {
     EpiTargets t;
 };
 
-__device__ __forceinline__ void scatter8(uint16_t* base, int row, int k_in_chunk, uint4 v) {
-    const int c = k_in_chunk >> 5, j0 = k_in_chunk & 31;
-    const uint32_t w[4] = {v.x, v.y, v.z, v.w};
+// A transposed weight vector contains eight consecutive outputs. Swap the two vectors of every other group
+// of four K positions so lanes reading the same output group at eight consecutive positions hit distinct banks.
+__device__ __forceinline__ int cm_vector(int v) { return v ^ ((v >> 3) & 1); }
+
+// Keep just the butterfly results needed by this lane. At each step, the lane owns the outputs matching its
+// higher bits. For each pair differing in bit OFF, send the partner's output and keep ours, adding the local
+// value first just as in a full XOR reduction. Compact the two rows of partial results in place.
+template <int OFF>
+__device__ __forceinline__ void fold_wide(float (&acc)[64], int lane) {
+    const bool high = lane & OFF;
 #pragma unroll
-    for (int e = 0; e < 8; ++e) {
-        const uint16_t h = uint16_t(e & 1 ? w[e >> 1] >> 16 : w[e >> 1] & 0xffffu);
-        base[((row * 32 + j0 + e) << 2) + c] = h;
+    for (int i = 0; i < 2 * OFF; ++i) {
+        const int j = i < OFF ? i : i + OFF;
+        const float lo = acc[j], hi = acc[j + OFF];
+        const float other = __shfl_xor_sync(kFull, high ? lo : hi, OFF);
+        acc[i] = __fadd_rn(high ? hi : lo, other);
     }
 }
 
@@ -105,8 +114,9 @@ __device__ __forceinline__ void epilogue(const WideArgs& a, int m, int n, float 
 
 template <int EPI, bool CM>
 __global__ void __launch_bounds__(256) k_wide(WideArgs a) {
-    __shared__ __align__(16) uint2 xs[2][kBM][32];
-    __shared__ __align__(16) uint2 ws[2][kBN][32];
+    static_assert(kBM == 32 && kBN == 16 && kKC == 128);
+    __shared__ uint4 xs[2][kBM * kKC / 8];
+    __shared__ uint4 ws[2][kBN * kKC / 8];
     __shared__ const uint16_t* wrow[kBN];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int wr = warp & 3, wc = warp >> 2;
@@ -142,28 +152,11 @@ __global__ void __launch_bounds__(256) k_wide(WideArgs a) {
         }
     };
     auto store = [&](int buf) {
-        uint16_t* xb = reinterpret_cast<uint16_t*>(&xs[buf][0][0]);
-        uint16_t* wb = reinterpret_cast<uint16_t*>(&ws[buf][0][0]);
-#pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            const int v = tid + 256 * i;
-            scatter8(xb, v >> 4, (v & 15) * 8, xv[i]);
-        }
-        if constexpr (CM) {
-            const int k = tid >> 1, nn = (tid & 1) * 8;
-            const int c = k >> 5, j = k & 31;
-            const uint32_t w[4] = {wv.x, wv.y, wv.z, wv.w};
-#pragma unroll
-            for (int e = 0; e < 8; ++e) wb[(((nn + e) * 32 + j) << 2) + c] = uint16_t(e & 1 ? w[e >> 1] >> 16 : w[e >> 1] & 0xffffu);
-        } else {
-            scatter8(wb, tid >> 4, (tid & 15) * 8, wv);
-        }
+        xs[buf][tid] = xv[0];
+        xs[buf][tid + 256] = xv[1];
+        ws[buf][CM ? cm_vector(tid) : tid] = wv;
     };
-    float acc[8][8];
-#pragma unroll
-    for (int r = 0; r < 8; ++r)
-#pragma unroll
-        for (int o = 0; o < 8; ++o) acc[r][o] = 0.0f;
+    float acc[64] = {};
     const int nch = a.K / kKC;
     load(0);
     store(0);
@@ -171,48 +164,44 @@ __global__ void __launch_bounds__(256) k_wide(WideArgs a) {
     for (int ch = 0; ch < nch; ++ch) {
         const int buf = ch & 1;
         if (ch + 1 < nch) load((ch + 1) * kKC);
-        uint2 xw[8], ww[8];
-#pragma unroll
-        for (int r = 0; r < 8; ++r) xw[r] = xs[buf][wr * 8 + r][lane];
-#pragma unroll
-        for (int o = 0; o < 8; ++o) ww[o] = ws[buf][wc * 8 + o][lane];
+        const auto* xb = reinterpret_cast<const uint16_t*>(xs[buf]);
 #pragma unroll
         for (int c = 0; c < 4; ++c) {
+            const int k = 32 * c + lane;
             float xf[8], wf[8];
 #pragma unroll
-            for (int r = 0; r < 8; ++r) {
-                const uint32_t u = c < 2 ? xw[r].x : xw[r].y;
-                xf[r] = __uint_as_float(c & 1 ? (u & 0xffff0000u) : (u << 16));
-            }
+            for (int r = 0; r < 8; ++r) xf[r] = K::bf(xb[(wr * 8 + r) * kKC + k]);
+            if constexpr (CM) {
+                const uint4 v = ws[buf][cm_vector(2 * k + wc)];
+                const uint32_t w[4] = {v.x, v.y, v.z, v.w};
 #pragma unroll
-            for (int o = 0; o < 8; ++o) {
-                const uint32_t u = c < 2 ? ww[o].x : ww[o].y;
-                wf[o] = __uint_as_float(c & 1 ? (u & 0xffff0000u) : (u << 16));
+                for (int o = 0; o < 8; ++o) {
+                    const uint32_t u = w[o >> 1];
+                    wf[o] = __uint_as_float(o & 1 ? (u & 0xffff0000u) : (u << 16));
+                }
+            } else {
+                const auto* wb = reinterpret_cast<const uint16_t*>(ws[buf]);
+#pragma unroll
+                for (int o = 0; o < 8; ++o) wf[o] = K::bf(wb[(wc * 8 + o) * kKC + k]);
             }
 #pragma unroll
             for (int r = 0; r < 8; ++r)
 #pragma unroll
-                for (int o = 0; o < 8; ++o) acc[r][o] = __fmaf_rn(xf[r], wf[o], acc[r][o]);
+                for (int o = 0; o < 8; ++o) acc[8 * r + o] = __fmaf_rn(xf[r], wf[o], acc[8 * r + o]);
         }
         if (ch + 1 < nch) store(buf ^ 1);
         __syncthreads();
     }
-    // the oracle's combination 16, 8, 4, 2, 1 (as a butterfly: lane l and lane l ^ off add the same two values, and an
-    // addition does not depend on the order of its operands, so every lane ends with the tree's result)
+    fold_wide<16>(acc, lane);
+    fold_wide<8>(acc, lane);
+    fold_wide<4>(acc, lane);
+    fold_wide<2>(acc, lane);
+    fold_wide<1>(acc, lane);
 #pragma unroll
-    for (int r = 0; r < 8; ++r)
-#pragma unroll
-        for (int o = 0; o < 8; ++o) {
-            float v = acc[r][o];
-#pragma unroll
-            for (int off = 16; off > 0; off >>= 1) v = __fadd_rn(v, __shfl_xor_sync(kFull, v, off));
-            acc[r][o] = v;
-        }
-#pragma unroll
-    for (int q = 0; q < 64; ++q) {
-        if ((q & 31) != lane) continue;
+    for (int i = 0; i < 2; ++i) {
+        const int q = lane + 32 * i;
         const int m = m0 + wr * 8 + (q >> 3), n = n0 + wc * 8 + (q & 7);
-        if (m < a.R && n < a.N) epilogue<EPI>(a, m, n, acc[q >> 3][q & 7]);
+        if (m < a.R && n < a.N) epilogue<EPI>(a, m, n, acc[i]);
     }
 }
 

@@ -5,7 +5,7 @@
 // of the trunk's and step 5's device bodies. Compiled with -fmad=false, without fast math.
 #include "join_dev.hpp"
 
-#include "experts_plain.cuh"
+#include "experts_batch.cuh"
 #define STRATA_NANO_TRUNK_BODIES_ONLY
 #include "trunk_kernels.cuh"
 
@@ -83,6 +83,15 @@ void experts(const ExpertBank& bank, const uint16_t* home, const int32_t* picks,
     else
         xp::cuda::launch_experts(bank_of(bank), home, picks, rows, latent, hid, half_out, out, nullptr, st(stream));
     check(cudaGetLastError(), "experts launch");
+}
+
+int plain_batch(const uint8_t* arena, const ExpertBank& bank, const uint32_t* list, int groups,
+                const uint8_t* latent, uint8_t* hid, float* out, void* stream) {
+    if (!groups) return 0;
+    const auto b = arena ? xp::cuda::Bank{arena, nullptr, 0} : bank_of(bank);
+    xp::cuda::launch_plain_batch(b, list, groups, latent, hid, out, st(stream));
+    check(cudaGetLastError(), "plain prompt batch");
+    return 2;
 }
 
 int plain_prompt_experts(const uint8_t* arena, const uint16_t* home, const int32_t* picks, int rows,

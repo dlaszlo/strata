@@ -14,6 +14,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 
 namespace strata::nano::join {
 
@@ -45,7 +46,10 @@ struct Parts {
     std::function<void(int r, const int32_t* picks, int rows, const xp::BlockQ8* codes, float* out)> host_experts;
     // Optional prompt reuse. A hit copies a whole expert to dst. On a miss offer the complete read back.
     std::function<bool(int r, int e, uint8_t* dst)> stage_cached;
-    std::function<void(int r, int e, const uint8_t* src)> seed_cached;
+    // Limit speculative copies to available cache space. The caller publishes
+    // them in staging order only after all positional reads have completed.
+    std::function<size_t(size_t)> seed_count;
+    std::function<void(int r, int e, std::unique_ptr<uint8_t[]>)> seed_cached;
     std::function<const float*(int, int, const int32_t*, const uint8_t*, uint16_t*)> prompt1;
     std::function<void()> wait1;
     std::function<int64_t()> untouched;        // the memory nothing touches (join::Session::untouched)
