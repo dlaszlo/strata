@@ -32,6 +32,49 @@ void allow_smem(const void* f, size_t bytes, int dev) {
     done.insert({f, dev});
 }
 
+// Single-row, width-3072 form of k_prod. Keep the four 16-byte loads of the next group in flight while
+// consuming the current four. A lane still updates its eight position sums in increasing K order.
+template <int PRO, int EPI>
+__global__ void __launch_bounds__(256, 2) k_prod_3072(kern::Segs g, int, kern::ProArgs pa, kern::EpiArgs ea) {
+    using namespace kern;
+    constexpr int groups = kW / 32, U = 4;
+    static_assert(groups % (2 * U) == 0);
+    extern __shared__ __align__(16) unsigned char smem[];
+    __shared__ double red[33];
+    auto* xsm = reinterpret_cast<uint16_t*>(smem);
+    auto* tmp = reinterpret_cast<float*>(xsm + kW);
+    prologue<PRO>(pa, 1, kW, xsm, tmp, red);
+    const int t = threadIdx.x & 3, per_block = blockDim.x / 4;
+    const auto* x = reinterpret_cast<const uint4*>(xsm) + t;
+    for (int base = blockIdx.x * per_block; base < g.total; base += gridDim.x * per_block) {
+        const int o = base + int(threadIdx.x / 4);
+        // Keep all lanes in combine4 even on a partial final warp.
+        int oo = o < g.total ? o : 0;
+        const int seg = seg_of(g, oo);
+        const Seg& sg = g.s[seg];
+        const auto* w = reinterpret_cast<const uint4*>(sg.w + size_t(oo) * kW) + t;
+        float s[8] = {};
+        uint4 a[U], b[U];
+#pragma unroll
+        for (int u = 0; u < U; ++u) a[u] = __ldg(w + 4 * u);
+#pragma unroll 1
+        for (int k = 0; k < groups; k += 2 * U) {
+#pragma unroll
+            for (int u = 0; u < U; ++u) b[u] = __ldg(w + 4 * (k + U + u));
+#pragma unroll
+            for (int u = 0; u < U; ++u) fma8(s, a[u], x[4 * (k + u)]);
+            if (k + 2 * U < groups) {
+#pragma unroll
+                for (int u = 0; u < U; ++u) a[u] = __ldg(w + 4 * (k + 2 * U + u));
+            }
+#pragma unroll
+            for (int u = 0; u < U; ++u) fma8(s, b[u], x[4 * (k + U + u)]);
+        }
+        const float val = combine4(s, t);
+        if (o < g.total && t == 0) epilogue<EPI>(ea, sg.y, sg.ys, 0, oo, val);
+    }
+}
+
 template <int R, int PRO, int EPI>
 const void* pick_prod(int form, int unroll) {
     using namespace kern;
@@ -87,7 +130,9 @@ struct TrunkLaunch {
             e.dbg_mixed = at(e.dbg_mixed, (long long) r0 * kStreams);
             e.dbg_written = at(e.dbg_written, (long long) r0 * kStreams);
             e.dbg_f = at(e.dbg_f, (long long) r0 * kW);
-            const void* f = n == 8 ? pick_prod<8, PRO, EPI>(c.cfg_.form, c.cfg_.unroll)
+            const bool pipeline = n == 1 && n_in == kW && c.cfg_.form == kForm16 && c.cfg_.unroll == 4;
+            const void* f = pipeline ? reinterpret_cast<const void*>(&k_prod_3072<PRO, EPI>)
+                          : n == 8 ? pick_prod<8, PRO, EPI>(c.cfg_.form, c.cfg_.unroll)
                           : n == 4 ? pick_prod<4, PRO, EPI>(c.cfg_.form, c.cfg_.unroll)
                           : n == 2 ? pick_prod<2, PRO, EPI>(c.cfg_.form, c.cfg_.unroll)
                                    : pick_prod<1, PRO, EPI>(c.cfg_.form, c.cfg_.unroll);
