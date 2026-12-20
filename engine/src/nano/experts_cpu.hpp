@@ -28,6 +28,7 @@
 #include <immintrin.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstddef>
@@ -65,6 +66,8 @@ struct Options {
     int up_chunk = 512;     // up rows per job (a multiple of 32)
     int down_tiles = 4;     // 32-row tiles of the down product per job
     quant::DotFn plain_dot = nullptr;  // null means block-sum, including Down::RmDense
+
+    bool fast_plain = false;  // alternate single-input implementation, same AVX2 reduction order
 
     // Resolve once on the caller, outside the worker pool. T2 uses Placement::all_host and the original
     // row-major banks. A mixed placement only changes the host products, never the card arithmetic.
@@ -161,6 +164,91 @@ inline __m256i dot_us_acc(__m256i acc, __m256i a, __m256i w) {
     const __m256i aw = _mm256_sign_epi8(w, w);
     const __m256i sa = _mm256_sign_epi8(a, w);
     return _mm256_add_epi32(acc, _mm256_madd_epi16(_mm256_maddubs_epi16(aw, sa), _mm256_set1_epi16(1)));
+}
+
+// The same scales as the plain AVX2 dot, including the two subnormal E8M0 values.
+inline const std::array<float, 256> kPlainScale = [] {
+    std::array<float, 256> v{};
+    for (size_t i = 0; i < v.size(); ++i) v[i] = e8m0_half_ref(uint8_t(i));
+    return v;
+}();
+
+// One coded input shared by a range of output rows. Keep the four-product groups, two alternating
+// FMA chains and final sum of quant/x86/x86_dots.inc dot_mxfp4_q8_0.
+template <int Width>
+inline void plain_eight(quant::DotFn dot, const uint8_t* w, int r0, int r1, const BlockQ8* a, float* out) {
+    constexpr bool up = Width == kIn;
+    constexpr int nb = Width / kQK;
+    constexpr size_t stride = nb * kMxBlock;
+    static_assert((up || Width == kHid) && nb % 2 == 0);
+    __m256i y[nb], bias[up ? nb : 1];
+    __m256 dy[nb];
+    const __m256i zero = _mm256_setzero_si256();
+    const __m256i offset = _mm256_set1_epi8(12);
+    __m256i bad = zero;
+    int max_d = 0;
+    for (int b = 0; b < nb; ++b) {
+        max_d = std::max(max_d, a[b].d & 0x7fff);
+        dy[b] = _mm256_set1_ps(h2f(a[b].d));
+        y[b] = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a[b].qs));
+        if constexpr (up) {
+            // Use unsigned weights w+12 and subtract 12 * sum(y) per four-product group.
+            bad = _mm256_or_si256(bad, _mm256_cmpeq_epi8(y[b], _mm256_set1_epi8(-128)));
+            bias[b] = _mm256_sub_epi32(zero, dot_us_acc<Int::Vnni>(zero, offset, y[b]));
+        } else {
+            // The coded activation is normally nonnegative, so it can be the unsigned operand.
+            bad = _mm256_or_si256(bad, y[b]);
+        }
+    }
+    // Preserve the oracle's signed-byte wrap at -128 and the original handling of NaN payloads.
+    if ((r1 - r0) % 8 || max_d >= 0x7c00 || _mm256_movemask_epi8(bad)) {
+        for (int r = r0; r < r1; ++r) dot(Width, out + (r - r0), w + size_t(r) * stride, a);
+        return;
+    }
+    __m256i lut = _mm256_broadcastsi128_si256(_mm_load_si128(reinterpret_cast<const __m128i*>(kValuesFp4)));
+    if constexpr (up) lut = _mm256_add_epi8(lut, offset);
+    const __m256i shift = _mm256_setr_epi32(0, 0, 0, 0, 4, 4, 4, 4);
+    __m256 sums[8];
+    for (int r = r0; r < r1; ++r) {
+        const uint8_t* row = w + size_t(r) * stride;
+        __m256 acc[2] = {_mm256_setzero_ps(), _mm256_setzero_ps()};
+#if defined(__GNUC__)
+#pragma GCC unroll 12
+#endif
+        for (int k = 0; k < nb; k += 2) {
+            for (int j = 0; j < 2; ++j) {
+                const int b = k + j;
+                const uint8_t* p = row + b * kMxBlock;
+                const __m128i q = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 1));
+                const __m256i n = _mm256_srlv_epi32(_mm256_broadcastsi128_si256(q), shift);
+                const __m256i x = _mm256_shuffle_epi8(lut, _mm256_and_si256(n, _mm256_set1_epi8(15)));
+                __m256i prod;
+                if constexpr (up) prod = dot_us_acc<Int::Vnni>(bias[b], x, y[b]);
+                else prod = dot_us_acc<Int::Vnni>(zero, y[b], x);
+                const __m256 scale = _mm256_mul_ps(dy[b], _mm256_set1_ps(kPlainScale[p[0]]));
+                acc[j] = _mm256_fmadd_ps(scale, _mm256_cvtepi32_ps(prod), acc[j]);
+            }
+        }
+        sums[(r - r0) % 8] = _mm256_add_ps(acc[0], acc[1]);
+        if ((r - r0) % 8 != 7) continue;
+
+        // Pair rows i and i+4. As in hsum_float_8, add the high and low halves, then
+        // lanes two apart, then adjacent lanes. Every add stays within one output row.
+        __m256 s[4];
+        for (int i = 0; i < 4; ++i) {
+            const __m256 lo = _mm256_permute2f128_ps(sums[i], sums[i + 4], 0x20);
+            const __m256 hi = _mm256_permute2f128_ps(sums[i], sums[i + 4], 0x31);
+            s[i] = _mm256_add_ps(hi, lo);
+        }
+        __m256 z[2];
+        for (int i = 0; i < 2; ++i) {
+            const __m256 u = s[2 * i], v = s[2 * i + 1];
+            z[i] = _mm256_add_ps(_mm256_shuffle_ps(u, v, 0x44), _mm256_shuffle_ps(u, v, 0xee));
+        }
+        const __m256 even = _mm256_shuffle_ps(z[0], z[1], 0x88);
+        const __m256 odd = _mm256_shuffle_ps(z[0], z[1], 0xdd);
+        _mm256_storeu_ps(out + (r - r0 - 7), _mm256_add_ps(even, odd));
+    }
 }
 
 inline __m256i reduce8_i32(const __m256i p[8]) {  // lane i = horizontal sum of p[i] (exact integer sums)
@@ -536,7 +624,11 @@ private:
     // The oracle accumulates four-product groups into alternating AVX2 vectors. Preserve the whole
     // row in one dot, including zero blocks. Job partitions split output coordinates only.
     template <int NR, int Width>
-    static void plain_rows(quant::DotFn dot, const uint8_t* w, int r0, int r1, const BlockQ8* const* a, float* const* out) {
+    static void plain_rows(const Options& opt, const uint8_t* w, int r0, int r1, const BlockQ8* const* a, float* const* out) {
+        const auto dot = opt.plain_dot;
+        if constexpr (NR == 1) {
+            if (opt.fast_plain) return plain_eight<Width>(dot, w, r0, r1, a[0], out[0]);
+        }
         constexpr size_t stride = Width / kQK * kMxBlock;
         for (int r = r0; r < r1; ++r)
             for (int k = 0; k < NR; ++k)
@@ -552,7 +644,7 @@ private:
         for (int k = 0; k < NR; ++k) { o[k] = tmp[k]; x[k] = c.latent + size_t(g.row[k]) * kInBlocks; }
         for (int s = r0; s < r1; s += 512) {
             const int e = std::min(r1, s + 512);
-            if (c.opt.plain_dot) plain_rows<NR, kIn>(c.opt.plain_dot, w, s, e, x, o);
+            if (c.opt.plain_dot) plain_rows<NR, kIn>(c.opt, w, s, e, x, o);
             else up_bs<NR, IP>(w, s, e, x, o);
             for (int k = 0; k < NR; ++k) {
                 const size_t p = g.pair[k];
@@ -576,7 +668,7 @@ private:
         }
         const size_t at = c.tier->at(c.b, g.expert);
         if (c.opt.plain_dot) {
-            plain_rows<NR, kHid>(c.opt.plain_dot, c.tier->down_rm[at], t0 * kTile, t1 * kTile, a, o);
+            plain_rows<NR, kHid>(c.opt, c.tier->down_rm[at], t0 * kTile, t1 * kTile, a, o);
             return;
         }
         switch (c.opt.down) {

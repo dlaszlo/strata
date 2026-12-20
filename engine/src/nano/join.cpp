@@ -242,7 +242,11 @@ private:
 
 // The host experts' options for an arithmetic (Options::arith).
 xp::cpu::Options expert_options(int arith) {
-    if (arith == kPlain || arith == kPlainCard) return xp::cpu::Options::plain_avx2();
+    if (arith == kPlain || arith == kPlainCard) {
+        auto opt = xp::cpu::Options::plain_avx2();
+        opt.fast_plain = arith == kPlainCard && xp::cpu::kHaveVnni;
+        return opt;
+    }
     if (arith != kBlockSum) throw std::invalid_argument("join: invalid expert arithmetic");
     xp::cpu::Options o;                 // block-sum (plan item 3): AVX-VNNI where the CPU has it, tanh only above zero
     o.down = xp::cpu::Down::RmSkip;     // the host keeps the file's row-major down matrices (column-major copies wait
@@ -1463,6 +1467,7 @@ void Session::step(int token, float* logits, const Probe& probe, sampling::CardF
         if (probe) probe(v);
         std::swap(s_in, s_out);
     }
+    const bool promote_during_output = s.pools && logits && s.out1 && s.opt.arith == kPlainCard;
     if (logits && s.out1) {
         const int first = s.first_rows();
         // Like capture(), publish the normalized input before the two independent
@@ -1474,6 +1479,13 @@ void Session::step(int token, float* logits, const Probe& probe, sampling::CardF
         if (overlap) s.card.output_from_x(s.x0, s.w_out, first, s.logits, Dims::vocab, 1);
         try {
             s.out1_launch(s.x_h.data(), logits + first);
+            // All routed blocks are finished. Start transfers while the two
+            // projections run, after queuing the input on card 1. Select once
+            // per token and still drain before the next placement commit.
+            if (promote_during_output) {
+                s.pools->select();
+                s.pools->pump([] { return true; });
+            }
             if (overlap) s.card.sync();
             if (!filter) s.card.get(logits, s.logits, uint64_t(first) * 4);
             s.out1_wait();
@@ -1495,8 +1507,8 @@ void Session::step(int token, float* logits, const Probe& probe, sampling::CardF
         s.card.sync();
     }
     s.launches = s.card.launches() + own;
-    if (s.pools) {   // promotion: chosen now, uploaded at once (the control schedule has no idle window to use)
-        s.pools->select();
+    if (s.pools) {
+        if (!promote_during_output) s.pools->select();
         s.pools->drain();
     }
     s.info = Session::StepInfo{};
