@@ -138,16 +138,17 @@ __global__ void k_embed_live(const HostIn* __restrict__ in, float* __restrict__ 
         s[j * 3 + 2] = v;
     }
     if (blockIdx.x == 0 && threadIdx.x == 0) {
+        desc->error = 0;
         desc->pos = *(const volatile int32_t*) &in->pos;
         desc->gen = *(const volatile uint32_t*) &in->gen;
     }
 }
 
-// the status is mapped host memory: plain volatile stores (no atomics across the bus); the first failure's block is
-// kept as well as the stores allow (the host treats any nonzero error as the step's failure)
-__device__ __forceinline__ bool failed(const RouteArgs& a) { return a.status->error != 0; }
+// Keep the frequent status checks on the device. Only the first failing
+// CTA publishes the error to the host. No atomic operation crosses PCIe.
+__device__ __forceinline__ bool failed(const RouteArgs& a) { return atomicAdd(&a.desc->error, 0) != 0; }
 __device__ void fail(const RouteArgs& a, int code) {
-    if (a.status->error == 0) {
+    if (atomicCAS(&a.desc->error, 0, code) == 0) {
         a.status->block = a.block;
         a.status->error = code;
     }
@@ -254,8 +255,10 @@ __global__ void __launch_bounds__(256) k_route(RouteArgs a) {
         // mapped packets. The rest still participate in every grid barrier.
         const bool combine = !a.x_plain || cta * blockDim.x < kLat;
         if (threadIdx.x == 0 && !combine) go = 0;
+        unsigned long long packet_start = 0;
         if (threadIdx.x == 0 && combine) {
-            const unsigned long long t0 = now_ns();
+            packet_start = now_ns();
+            const auto t0 = packet_start;
             unsigned ns = 32;
             int good = 0;
             for (;;) {
@@ -268,12 +271,25 @@ __global__ void __launch_bounds__(256) k_route(RouteArgs a) {
             }
             __threadfence_system();
             if (good && *(const volatile int32_t*) &rp->error) { fail(a, 4); good = 0; }
+            go = good;
+        }
+        // Only fetch from the mapped packet once the generation and error
+        // checks pass. Read adjacent sources and weights together per warp.
+        __syncthreads();
+        if (go && threadIdx.x < kUsed) {
+            srcsh[threadIdx.x] = __ldcv(&rp->src[threadIdx.x]);
+            wsh[threadIdx.x] = __ldcv(&rp->weights[threadIdx.x]);
+        }
+        __syncthreads();
+        if (threadIdx.x == 0 && go) {
+            const auto t0 = packet_start;
+            unsigned ns;
+            int good = 1;
             // the sources of the ten ranks: a card 0 rank needs this kernel's own results (never on a flagged
             // route), a card 1 rank its packet of this generation (a bounded wait)
             bool need1 = false;
             for (int k = 0; good && k < kUsed; ++k) {
-                const int sk = *(const volatile int32_t*) &rp->src[k];
-                srcsh[k] = sk;
+                const int sk = srcsh[k];
                 if (sk < 0 || sk > 2 || (sk == 1 && (!a.x_on || *(const volatile int32_t*) a.tie)) || (sk == 2 && !a.c1)) {
                     fail(a, 5);
                     good = 0;
@@ -299,8 +315,6 @@ __global__ void __launch_bounds__(256) k_route(RouteArgs a) {
         // J: rank 0's weighted result, then the nine others in rank order (k_combine's order; all host results). The
         // packet is read only after its stamp matched and its error is clear; a failed CTA writes nothing.
         if (go) {
-            if (threadIdx.x < kUsed) wsh[threadIdx.x] = __ldcv(&rp->weights[threadIdx.x]);
-            __syncthreads();
             for (int i = cta * blockDim.x + threadIdx.x; i < kLat; i += ncta * blockDim.x) {
                 float v[kUsed];
 #pragma unroll

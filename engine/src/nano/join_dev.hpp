@@ -88,6 +88,7 @@ struct ResultPacket {
 struct Desc {
     int32_t pos;
     uint32_t gen;
+    int error;  // sticky per graph launch, tested locally by route CTAs
 };
 // Status words in mapped host memory, written by the card (sticky): 1 a wait ran out of time, 2 aborted by the host,
 // 3 a grid barrier ran out of time, 4 the host's result packet carried an error. After a failure the kernel computes
@@ -145,7 +146,7 @@ struct RouteArgs {
     float* x_att = nullptr;
     const HostIn* in = nullptr;          // abort word (mapped)
     Status* status = nullptr;            // mapped
-    const Desc* desc = nullptr;
+    Desc* desc = nullptr;
     unsigned* bar = nullptr;             // grid barrier: 2 words, zero at the start
     unsigned* done = nullptr;            // last-CTA ticket, zero at the start (the last CTA resets it)
     unsigned long long* norm_redo = nullptr;

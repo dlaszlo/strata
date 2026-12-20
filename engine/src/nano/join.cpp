@@ -29,6 +29,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <future>
 #include <list>
 #include <memory>
 #include <stdexcept>
@@ -46,27 +47,43 @@ constexpr uint64_t kRecBytes = (16896ull * 3 + 24ull * 64 * 128) * 4;   // one r
 
 // Memory the engine never touches (memory.hpp Guard::quantity): MemAvailable minus the model's resident mapped pages
 // (the GGUF is mapped; its header and stream constants are read through the mapping). The mapped count is a mincore
-// walk, refreshed at most every 5 s.
+// walk. During prompt reuse, start the next walk a second early to keep
+// the full model scan off the token path. At five seconds we still wait
+// for a fresh count. Every call reads current system memory.
 class Untouched {
 public:
-    explicit Untouched(const Model& m) : m_(m) {}
+    Untouched(const Model& m, bool background) : m_(m), background_(background) {}
     int64_t now() {
-        const auto t = std::chrono::steady_clock::now();
-        if (!have_ || t - at_ > std::chrono::seconds(5)) {
-            uint64_t r = 0;
-            for (const Tensor& tt : m_.tensors()) r += resident_bytes(m_.data(tt), tt.bytes);
-            mapped_ = r;
+        using namespace std::chrono;
+        const auto t = steady_clock::now();
+        if (next_.valid() && (t - at_ >= seconds(5) || next_.wait_for(seconds(0)) == std::future_status::ready)) {
+            mapped_ = next_.get();
+            at_ = started_;
+        }
+        // A completed background scan may itself be stale after user input.
+        if (!have_ || t - at_ >= seconds(5)) {
+            mapped_ = scan(m_);
             at_ = t;
             have_ = true;
+        } else if (background_ && !next_.valid() && t - at_ >= seconds(4)) {
+            started_ = t;
+            next_ = std::async(std::launch::async, &Untouched::scan, std::cref(m_));
         }
         return Guard::quantity(read_meminfo(), mapped_);
     }
 
 private:
+    static uint64_t scan(const Model& m) {
+        uint64_t bytes = 0;
+        for (const Tensor& tt : m.tensors()) bytes += resident_bytes(m.data(tt), tt.bytes);
+        return bytes;
+    }
     const Model& m_;
+    bool background_;
     uint64_t mapped_ = 0;
     bool have_ = false;
-    std::chrono::steady_clock::time_point at_{};
+    std::chrono::steady_clock::time_point at_{}, started_{};
+    std::future<uint64_t> next_;  // joins before the model can be released
 };
 
 // Host copies of expert matrices (up then down, row-major, as in the file), read with pread on demand and kept
@@ -80,7 +97,7 @@ struct CacheFull : std::runtime_error {
 
 class ExpertCache {
 public:
-    ExpertCache(const Model& m, uint64_t budget) : m_(m), mem_(m), budget_(budget) {
+    ExpertCache(const Model& m, uint64_t budget, bool background) : m_(m), mem_(m, background), budget_(budget) {
         fd_ = ::open(m.file().path().c_str(), O_RDONLY | O_CLOEXEC);
         if (fd_ < 0) throw std::runtime_error("cannot open " + m.file().path() + " for expert reads");
         if (budget_ < uint64_t(xp::kUsed) * xp::kExpertBytes) throw std::runtime_error("expert cache below ten experts");
@@ -379,7 +396,7 @@ struct Session::Impl {
     }
 
     Impl(const Model& model, const Options& o)
-        : m(model), opt(o), card(o.device, o.trunk, 1), cache(model, o.expert_cache_bytes),
+        : m(model), opt(o), card(o.device, o.trunk, 1), cache(model, o.expert_cache_bytes, o.reuse_experts),
           cpu(o.expert_workers, true), xopt(expert_options(o.arith)),
           placement(xp::Placement::all_host(int(model.routed_blocks().size()))),
           tier(int(model.routed_blocks().size())), out_h(size_t(xp::kUsed) * xp::kIn),

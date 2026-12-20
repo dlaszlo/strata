@@ -1,7 +1,6 @@
 // Routed experts on a card in the plain arithmetic of the CPU control (xp::cpu::Options::plain_avx2): every product is
 // Strata's AVX2 MXFP4 x Q8_0 dot (quant x86/x86_dots.inc dot_mxfp4_q8_0, the oracle's ggml-cpu form) bit for bit,
-// instead of the block-sum steps of experts_cuda.cuh. Opt-in: the control schedule's plain card path. Nothing here
-// changes launch_experts or any fused kernel.
+// instead of the block-sum steps of experts_cuda.cuh. Used by both plain-card schedules.
 //
 // The AVX2 dot, per output (n = 768 or 4,096, an even number of blocks, so its scalar tail never runs):
 //   two accumulators of 8 lanes, accum1 for even blocks, accum2 for odd blocks, in block order;
@@ -35,18 +34,13 @@ constexpr int kPlainDownRows = 16;             // down rows per CTA
 
 // Lane j (0..7) of block blk's AVX2 vector: the integer sum of elements 4j .. 4j+3 against the input codes a32
 // (8 words of 4 int8 codes, element order), with sign_epi8's wrap of -128.
-__device__ __forceinline__ int plain_lane_isum(const uint8_t* __restrict__ blk, int j, const int* a32) {
-    const int k = j & 3;
-    const uint32_t q = uint32_t(__ldg(blk + 1 + 4 * k)) | (uint32_t(__ldg(blk + 2 + 4 * k)) << 8) |
-                       (uint32_t(__ldg(blk + 3 + 4 * k)) << 16) | (uint32_t(__ldg(blk + 4 + 4 * k)) << 24);
+__device__ __forceinline__ int plain_lane_isum(uint32_t q, int j, const int* a32) {
     const uint32_t nib = j < 4 ? (q & 0x0F0F0F0Fu) : ((q >> 4) & 0x0F0F0F0Fu);
-    const uint32_t x = mx_lut4(nib);
     const int y = a32[j];
-    int s = __dp4a(int(x), y, 0);
-    // bytes where y == -128 and x < 0 (codes 9..15; code 8 is -0, value 0): dp4a gave +128 |x|, AVX2 gives -128 |x|
-    const uint32_t wrap = __vcmpeq4(uint32_t(y), 0x80808080u) & __vcmpgtu4(nib, 0x08080808u);
-    if (wrap) s -= 256 * __dp4a(int(__vabs4(x) & wrap), 0x01010101, 0);
-    return s;
+    // AVX2 sign_epi8 leaves -128 unchanged even for a negative weight.
+    // Use the magnitude nibble in those bytes, preserving both encodings of zero.
+    const uint32_t clear = __vcmpeq4(uint32_t(y), 0x80808080u) & 0x08080808u;
+    return __dp4a(int(mx_lut4(nib & ~clear)), y, 0);
 }
 
 // One output of the AVX2 dot over nb blocks (nb even), by the 16 lanes of a half warp: lane l = 8a + j holds
@@ -58,8 +52,20 @@ __device__ __forceinline__ float plain_dot(const uint8_t* __restrict__ row, cons
     float acc = 0.f;
     for (int ib = a; ib < nb; ib += 2) {
         const uint8_t* blk = row + (size_t) ib * kMxBlock;
-        const int isum = plain_lane_isum(blk, j, reinterpret_cast<const int*>(aq + ib * kQK));
-        const float d = __fmul_rn(ad[ib], e8m0_half(__ldg(blk)));
+        // A 17-byte block starts at byte ib % 4 of an aligned word.
+        // Five words cover it, including the scale. Both row lengths
+        // are multiples of four, so even the last read stays in the row.
+        static_assert(kMxBlock == 17 && kUpRowBytes % 4 == 0 && kDownRowBytes % 4 == 0);
+        const int off = ib & 3, k = j & 3;
+        const auto* words = reinterpret_cast<const uint32_t*>(blk - off);
+        const uint32_t v = __ldg(words + (j < 5 ? j : 0));
+        const uint32_t lo = __shfl_sync(kFull, v, k, 8);
+        const uint32_t hi = __shfl_sync(kFull, v, k + 1, 8);
+        // Clamp (not modulo) so a 32-bit shift returns hi for offset 3.
+        const uint32_t q = __funnelshift_rc(lo, hi, 8 * (off + 1));
+        const uint8_t e = uint8_t(__shfl_sync(kFull, v, 0, 8) >> (8 * off));
+        const int isum = plain_lane_isum(q, j, reinterpret_cast<const int*>(aq + ib * kQK));
+        const float d = __fmul_rn(ad[ib], e8m0_half(e));
         acc = __fmaf_rn(d, __int2float_rn(isum), acc);
     }
     float v = __fadd_rn(acc, __shfl_down_sync(kFull, acc, 8));  // lanes 8a+j, a = 0: accum1 + accum2
