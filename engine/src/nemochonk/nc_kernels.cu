@@ -5020,18 +5020,23 @@ __global__ void __launch_bounds__(1, 1) k_wait_flag_ge(
     uint32_t want_val,
     const volatile uint32_t* __restrict__ d_abort_dev,
     uint64_t timeout_ns,
-    uint32_t* __restrict__ d_timed_out) {
+    uint32_t* __restrict__ d_timed_out,
+    uint32_t* __restrict__ d_failed_local) {
+    // Sticky until engine destruction. Never wait again on a failed ring.
+    if (d_failed_local && *d_failed_local) return;
     const uint64_t t0 = nc_globaltimer_ns();
     uint64_t iters = 0;
     constexpr uint64_t kMaxSpinIters = 100000000ULL;
     while (nc_ld_acquire_sys_u32(d_flag_dev) < want_val) {
         if (d_abort_dev && nc_ld_acquire_sys_u32(d_abort_dev) != 0u) {
+            if (d_failed_local) *d_failed_local = 2u;
             if (d_timed_out) nc_st_release_sys_u32(d_timed_out, 2u);
             return;
         }
         if (timeout_ns > 0ULL) {
             const uint64_t now = nc_globaltimer_ns();
             if ((now >= t0 && (now - t0) >= timeout_ns) || (++iters >= kMaxSpinIters)) {
+                if (d_failed_local) *d_failed_local = 1u;
                 if (d_timed_out) nc_st_release_sys_u32(d_timed_out, 1u);
                 return;
             }
@@ -5056,8 +5061,22 @@ void nc_peer_copy_and_signal(const float* src, float* dst_mapped, int n_floats,
 }
 
 void nc_wait_flag_ge(const volatile uint32_t* d_flag_dev, uint32_t want_val, cudaStream_t stream,
-                     const volatile uint32_t* d_abort_dev, uint64_t timeout_ns, uint32_t* d_timed_out) {
-    k_wait_flag_ge<<<1, 1, 0, stream>>>(d_flag_dev, want_val, d_abort_dev, timeout_ns, d_timed_out);
+                     const volatile uint32_t* d_abort_dev, uint64_t timeout_ns, uint32_t* d_timed_out,
+                     uint32_t* d_failed_local) {
+    k_wait_flag_ge<<<1, 1, 0, stream>>>(d_flag_dev, want_val, d_abort_dev, timeout_ns, d_timed_out, d_failed_local);
+}
+
+// Check device-local status on the same stream before touching the mapped slot.
+// The host copy is only for reporting errors at the next synchronization.
+__global__ void k_add_peer_f32(float* dst, const float* src, int64_t n, const uint32_t* failed) {
+    if (*failed) return;
+    int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] += src[i];
+}
+
+void nc_add_peer_f32(float* dst, const float* src, int64_t n, cudaStream_t stream,
+                     const uint32_t* d_failed_local) {
+    k_add_peer_f32<<<(int)((n + 255) / 256), 256, 0, stream>>>(dst, src, n, d_failed_local);
 }
 
 __global__ void k_rollback_copy(const NcRollbackDesc* __restrict__ desc, int accepted) {

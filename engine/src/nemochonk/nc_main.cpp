@@ -279,6 +279,9 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
     });
 
     for (;;) {
+        // ERR was flushed by the failed GEN. A late peer may still be writing
+        // mapped buffers. Do not serve another request or wait for stdin/teardown.
+        if (eng.peer_timed_out()) std::_Exit(EXIT_FAILURE);
         ServeCmd cmd;
         {
             std::unique_lock<std::mutex> lk(sq.mu);
@@ -887,6 +890,18 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "ERROR loading engine: %s\n", err.c_str());
         return 1;
     }
+
+    // A stalled peer may still own mapped memory. On a fatal error the
+    // one-shot and benchmark paths must not block draining it in ~NcEngine.
+    struct ExitOnPeerTimeout {
+        const NcEngine& engine;
+        ~ExitOnPeerTimeout() {
+            if (engine.peer_timed_out()) {
+                std::fflush(stderr);
+                std::_Exit(EXIT_FAILURE);
+            }
+        }
+    } exit_on_timeout{eng};
 
     if (do_serve) return run_serve(eng, opts);
     if (http_port > 0) {

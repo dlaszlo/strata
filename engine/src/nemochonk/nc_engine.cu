@@ -571,6 +571,14 @@ struct PeerCtx {
     volatile uint32_t* h_done_flag = nullptr;
     uint32_t* d_done_flag_peer = nullptr;
     uint32_t* d_done_flag_main = nullptr;
+    // Word 0 is the peer sequence. Only the main GPU writes word 1, on failure.
+    uint32_t* d_failed_local = nullptr;
+    bool timed_out() const { return h_done_flag && h_done_flag[1] != 0; }
+    bool check(std::string& err) const {
+        if (!timed_out()) return true;
+        err = "peer_wait_timeout: engine reload required";
+        return false;
+    }
     uint32_t seq = 0;
 
     bool active() const { return dev_id >= 0; }
@@ -2360,7 +2368,7 @@ struct NcEngine::Impl {
     }
 
     // Phase 2: sync ONLY ev_router (GPU is busy with mixer + shared FFN!), build plan, kick off CPU pool + single H2D packet
-    void sync_and_dispatch_moe(GpuCtx& g, MoeLayerWeights& m, const NcConfig& cfg,
+    bool sync_and_dispatch_moe(GpuCtx& g, MoeLayerWeights& m, const NcConfig& cfg,
                                int T, bool overlap_cpu, int promote_thresh, NcStats& stats,
                                MoeDispatchPlan& plan) {
         const int L = cfg.expert_latent_dim;
@@ -2368,6 +2376,8 @@ struct NcEngine::Impl {
         const int K = cfg.num_experts_per_tok;
 
         cudaEventSynchronize(g.ev_router);
+        // A previous join may have failed. Do not recycle its ring buffers.
+        if (peer.timed_out()) return false;
 
         plan.cpu_groups.clear();
         plan.cold_pcie.clear();
@@ -2822,6 +2832,7 @@ struct NcEngine::Impl {
                 plan.cpu_async_started = true;
             }
         }
+        return true;
     }
 
     // Phase 3: run GPU routed experts, merge CPU cold experts, latent RMSNorm -> up_proj, async LRU promotion
@@ -2947,8 +2958,11 @@ struct NcEngine::Impl {
             const int n_lat = T * L;
             const int oslot = plan.peer_out_slot;
             if (peer_direct_signal) {
-                nc_wait_flag_ge(peer.d_done_flag_main, plan.peer_wait_seq, g.stream);
-                nc_add_f32(g.d_latent_accum, peer.d_latent_out_main[oslot], (int64_t)n_lat, g.stream);
+                // Keep outside graph capture: the expected sequence changes on every launch.
+                nc_wait_flag_ge(peer.d_done_flag_main, plan.peer_wait_seq, g.stream, nullptr,
+                                5000000000ULL, peer.d_done_flag_main + 1, peer.d_failed_local);
+                nc_add_peer_f32(g.d_latent_accum, peer.d_latent_out_main[oslot], n_lat,
+                                g.stream, peer.d_failed_local);
             } else {
                 cudaEventSynchronize(peer.done_ev);
                 cudaMemcpyAsync(g.d_latent_cpu_in, peer.h_latent_out_ring[oslot], (size_t)n_lat * sizeof(float),
@@ -3069,7 +3083,7 @@ struct NcEngine::Impl {
             queue_moe_router(gl, m.moe, cfg, gl.d_ffn_in, T);
         }
         queue_moe_shared(gl, m.moe, cfg, gl.d_ffn_in, gl.d_shared_out, T);
-        sync_and_dispatch_moe(gl, m.moe, cfg, T, has_sc && overlap_cpu, promote_thresh, stats, plan);
+        if (!sync_and_dispatch_moe(gl, m.moe, cfg, T, has_sc && overlap_cpu, promote_thresh, stats, plan)) return;
         finish_moe_routed(gl, m.moe, cfg, gl.d_routed_out, T, stats, plan);
 
         nc_add_bf16(gl.d_routed_out, gl.d_shared_out, gl.d_ffn_out, (int64_t)T * H, gl.stream);
@@ -3991,9 +4005,10 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                                         cudaHostAllocPortable | cudaHostAllocMapped));
             NC_CUDA_CHECK(cudaHostGetDevicePointer(&p.d_latent_out_peer[ri], (void*)p.h_latent_out_ring[ri], 0));
         }
-        NC_CUDA_CHECK(cudaHostAlloc((void**)&p.h_done_flag, sizeof(uint32_t),
+        NC_CUDA_CHECK(cudaHostAlloc((void**)&p.h_done_flag, 2 * sizeof(uint32_t),
                                     cudaHostAllocPortable | cudaHostAllocMapped));
         *p.h_done_flag = 0;
+        p.h_done_flag[1] = 0;
         p.seq = 0;
         NC_CUDA_CHECK(cudaHostGetDevicePointer(&p.d_done_flag_peer, (void*)p.h_done_flag, 0));
 
@@ -4003,6 +4018,12 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             NC_CUDA_CHECK(cudaEventCreateWithFlags(&p.main_read_ev[ri], cudaEventDisableTiming));
         }
         NC_CUDA_CHECK(cudaHostGetDevicePointer(&p.d_done_flag_main, (void*)p.h_done_flag, 0));
+        if (impl_->peer_direct_signal) {
+            auto& main = impl_->gpus[0];
+            p.d_failed_local = main.dev_alloc<uint32_t>(1, err);
+            if (!p.d_failed_local) return false;
+            NC_CUDA_CHECK(cudaMemsetAsync(p.d_failed_local, 0, sizeof(uint32_t), main.stream));
+        }
 
         NC_CUDA_CHECK(cudaSetDevice(p.dev_id));
         size_t p_free = 0, p_tot = 0;
@@ -4258,7 +4279,10 @@ void NcEngine::reset_state() {
     }
 }
 
+bool NcEngine::peer_timed_out() const { return impl_->peer.timed_out(); }
+
 bool NcEngine::save_prefix_checkpoint() {
+    if (peer_timed_out()) return false;
     std::string err;
     if (cur_pos_ <= 0 || (int)active_tokens_.size() != cur_pos_) return false;
     if ((int)impl_->prefix_kv.kv_tokens.size() < cur_pos_) return false;
@@ -4327,7 +4351,7 @@ bool NcEngine::save_prefix_checkpoint() {
 }
 
 int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& err) {
-    (void)err;
+    if (!impl_->peer.check(err)) return -1;
     if (!token_ids || prompt_len <= 1) {
         reset_state();
         return 0;
@@ -4529,6 +4553,7 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
                                   std::vector<float>* out_last_logits,
                                   int* out_greedy_id,
                                   std::string& err) {
+    if (!impl_->peer.check(err)) return false;
     if (T <= 0) return true;
     if (!token_ids && !emb_bf16) {
         err = "forward_input_impl: both token_ids and emb_bf16 are null";
@@ -4678,9 +4703,9 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
                 }
 
                 if (spec.ffn == FfnKind::MOE) {
-                    impl_->sync_and_dispatch_moe(g, bw.moe, cfg_, chunk,
-                                                 opts_.shortcut_overlap, opts_.promote_thresh,
-                                                 stats_, moe_plan);
+                    if (!impl_->sync_and_dispatch_moe(g, bw.moe, cfg_, chunk,
+                                                      opts_.shortcut_overlap, opts_.promote_thresh,
+                                                      stats_, moe_plan)) return impl_->peer.check(err);
                     impl_->finish_moe_routed(g, bw.moe, cfg_, g.d_routed_out, chunk, stats_, moe_plan);
                     nc_wide_write(g.d_streams, g.d_routed_out, g.d_shared_out,
                                   bw.ffn_conn.d_write_logit, bw.ffn_conn.d_ret_logit,
@@ -4764,7 +4789,7 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
             }
         }
     }
-    return true;
+    return impl_->defer_final_sync || impl_->peer.check(err);
 }
 
 bool NcEngine::step_mtp_greedy(int last_token, int depth, std::vector<int>& out_tokens, std::string& err) {
@@ -4781,6 +4806,7 @@ bool NcEngine::step_mtp_sample(int last_token, int depth, const NcSamplingParams
 bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* sp, std::mt19937_64* rng,
                              std::vector<int>& out_tokens, std::string& err) {
     out_tokens.clear();
+    if (!impl_->peer.check(err)) return false;
     depth = std::min(depth, std::min(5, std::max(0, opts_.max_ctx - cur_pos_ - 1))); // history holds up to 1 + 5 = 6 positions
     const bool have_lookup = (impl_->suffix_drafter && opts_.lookup_min_match > 0 &&
                               nc_max_verify_drafts(opts_.lookup_max_t, opts_.max_chunk) >= 1);
@@ -4860,7 +4886,8 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
             nc_argmax_f32(gl.d_logits, cfg_.vocab_size, gl.d_argmax_id, gl.d_argmax_val, gl.stream);
             int pred = 0;
             cudaMemcpyAsync(&pred, gl.d_argmax_id, sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream);
-            cudaStreamSynchronize(gl.stream);
+            NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
+            if (!impl_->peer.check(err)) return false;
             draft_ids.push_back(pred);
             cur_tok = pred;
         }
@@ -4900,6 +4927,7 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
         // Also the trunk's error check: forward_tokens left its final sync to this one (defer_final_sync).
         NC_CUDA_CHECK(cudaMemcpyAsync(target_ids.data(), gl.d_argmax_id, (size_t)Vlen * sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream));
         NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
+        if (!impl_->peer.check(err)) return false;
 
         for (int d = 0; d < (int)draft_ids.size(); ++d) {
             if (target_ids[(size_t)d] == draft_ids[(size_t)d]) {
@@ -4925,6 +4953,7 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
                                              cudaMemcpyDeviceToHost, gl.stream);
             if (ce == cudaSuccess) ce = cudaStreamSynchronize(gl.stream);
             if (ce != cudaSuccess) { copy_err = cudaGetErrorString(ce); return nullptr; }
+            if (!impl_->peer.check(copy_err)) return nullptr;
             return row.data();
         };
         accepted = nc_spec_verify_drafts(draft_ids, V, *sp, target_logits, *rng, out_tokens);
@@ -5035,6 +5064,11 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
                                     gl.d_mtp_x, false, 0, stats_);
             }
         }
+    }
+    // MTP catch-up can itself run another peer join after verification.
+    if (impl_->mtp.loaded && impl_->peer.active() && impl_->peer_direct_signal) {
+        NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
+        if (!impl_->peer.check(err)) { out_tokens.clear(); return false; }
     }
     return true;
 }

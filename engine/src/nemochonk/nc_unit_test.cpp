@@ -1054,11 +1054,42 @@ static bool test_peer_direct_signal_mxfp4() {
         cudaHostGetDevicePointer(&d_abort, (void*)h_abort, 0);
         cudaHostGetDevicePointer(&d_to,    (void*)h_to,    0);
 
-        // Timeout test (5 ms) with unsignaled flag -> must exit with *h_to == 1
+        uint32_t* d_failed = nullptr;
+        float *d_input = nullptr, *d_output = nullptr;
+        cudaMalloc((void**)&d_failed, sizeof(uint32_t));
+        cudaMalloc((void**)&d_input, sizeof(float));
+        cudaMalloc((void**)&d_output, sizeof(float));
+        const float input = 3.0f;
+        float output = 0.0f;
+        cudaMemcpy(d_input, &input, sizeof(float), cudaMemcpyHostToDevice);
+        cudaMemsetAsync(d_output, 0, sizeof(float), s);
+        cudaMemsetAsync(d_failed, 0, sizeof(uint32_t), s);
+        *h_flag = 1; *h_abort = 0; *h_to = 0;
+        nc_wait_flag_ge(d_flag, 1u, s, d_abort, 5000000ULL, d_to, d_failed);
+        nc_add_peer_f32(d_output, d_input, 1, s, d_failed);
+        if (cudaStreamSynchronize(s) != cudaSuccess || *h_to ||
+            cudaMemcpy(&output, d_output, sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess ||
+            output != input) ok = false;
+
+        // A missing sequence must skip the stale add and poison later joins.
         *h_flag = 0; *h_abort = 0; *h_to = 0;
-        nc_wait_flag_ge(d_flag, 1u, s, d_abort, 5000000ULL, d_to);
-        cudaStreamSynchronize(s);
+        nc_wait_flag_ge(d_flag, 1u, s, d_abort, 5000000ULL, d_to, d_failed);
+        nc_add_peer_f32(d_output, d_input, 1, s, d_failed);
+        if (cudaStreamSynchronize(s) != cudaSuccess) ok = false;
+        *h_flag = 2;
+        nc_wait_flag_ge(d_flag, 2u, s, d_abort, 5000000ULL, d_to, d_failed);
+        nc_add_peer_f32(d_output, d_input, 1, s, d_failed);
+        if (cudaStreamSynchronize(s) != cudaSuccess) ok = false;
         const uint32_t to_res = *h_to;
+        uint32_t device_status = 0;
+        if (cudaMemcpy(&device_status, d_failed, sizeof(uint32_t), cudaMemcpyDeviceToHost) != cudaSuccess ||
+            device_status != 1u) ok = false;
+        if (cudaMemcpy(&output, d_output, sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess ||
+            output != input) ok = false;
+        std::printf("[PASS/CHECK] Peer join: one valid add, timeout, late signal: sum=%g\n", output);
+        cudaFree(d_input);
+        cudaFree(d_output);
+        cudaFree(d_failed);
 
         // Immediate abort test -> must exit with *h_to == 2
         *h_flag = 0; *h_abort = 1; *h_to = 0;
@@ -1168,8 +1199,11 @@ static bool test_peer_direct_signal_mxfp4() {
         cudaHostGetDevicePointer(&d_flag_main, (void*)h_flag, 0);
         cudaHostGetDevicePointer(&d_to_main, (void*)h_to, 0);
 
-        nc_wait_flag_ge(d_flag_main, 1u, main_stream, nullptr, 5000000000ULL, d_to_main);
-        nc_add_f32(d_main_accum, d_out_main, L, main_stream);
+        uint32_t* d_failed_main = nullptr;
+        cudaMalloc((void**)&d_failed_main, sizeof(uint32_t));
+        cudaMemsetAsync(d_failed_main, 0, sizeof(uint32_t), main_stream);
+        nc_wait_flag_ge(d_flag_main, 1u, main_stream, nullptr, 5000000000ULL, d_to_main, d_failed_main);
+        nc_add_peer_f32(d_main_accum, d_out_main, L, main_stream, d_failed_main);
 
         cudaSetDevice(1);
         nc_mxfp4_experts_gpu_batched(p_x, p_p1, p_ps1, p_p2, p_ps2, p_tok, p_wt, p_inter, p_accum, 1, L, I, 16.0f, peer_stream);
@@ -1194,6 +1228,7 @@ static bool test_peer_direct_signal_mxfp4() {
                     L, blocks, cos_sim, max_diff, (unsigned)final_flag, (unsigned)to_flag);
         if (!(cos_sim > 0.99999 && final_flag == 1u && to_flag == 0u)) ok = false;
 
+        cudaFree(d_failed_main);
         cudaFree(d_main_accum);
         cudaStreamDestroy(main_stream);
         cudaSetDevice(1);

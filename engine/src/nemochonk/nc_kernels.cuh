@@ -71,6 +71,8 @@ void nc_add_bf16(const __nv_bfloat16* a, const __nv_bfloat16* b,
                  __nv_bfloat16* out, int64_t n, cudaStream_t stream);
 
 void nc_add_f32(float* dst, const float* src, int64_t n, cudaStream_t stream);
+void nc_add_peer_f32(float* dst, const float* src, int64_t n, cudaStream_t stream,
+                     const uint32_t* d_failed_local);
 
 void nc_bf16_to_f32(const __nv_bfloat16* in, float* out, int64_t n, cudaStream_t stream,
                     uint8_t* out_act_q8 = nullptr, int K_per_tok = 0);
@@ -381,7 +383,8 @@ void nc_rollback_copy(const NcRollbackDesc* d_desc, int n_desc, int accepted, si
 void nc_wait_flag_ge(const volatile uint32_t* d_flag_dev, uint32_t want_val, cudaStream_t stream,
                      const volatile uint32_t* d_abort_dev = nullptr,
                      uint64_t timeout_ns = 5000000000ULL,
-                     uint32_t* d_timed_out = nullptr);
+                     uint32_t* d_timed_out = nullptr,
+                     uint32_t* d_failed_local = nullptr);
 
 // sp-trunk: fused T == 1 kernels of the MoE routed branch (nc_trunk_fused.inc); bit-identical to the unfused chains
 void nc_route_down_fused(const float* streams, const float* read_param, const __nv_bfloat16* norm_w, const __nv_bfloat16* Wg, const __nv_bfloat16* Wd,
