@@ -134,7 +134,8 @@ public:
         std::vector<uint8_t> live;
         if (pos && mark == snaps_.end()) live = s_.snapshot();
         if (last && n == 1) reader_.reset();
-        if (!reader_) {
+        const bool tail_step = last && n == 1 && s_.reuse_experts() && !win_;
+        if (!reader_ && !tail_step) {
             auto opt = options_;
             opt.path = last && n == 1 ? prompt::Path::Short : path_;
             if (last && n == 1) opt.short_max = 1;
@@ -145,7 +146,14 @@ public:
             reader_ = std::make_unique<prompt::Reader>(s_, opt);
         }
         try {
-            reader_->read(tokens, n, last ? logits_.data() : nullptr);
+            if (tail_step) {
+                // A short reader computes every expert on the host. For the
+                // final row use the live placement and still return full logits.
+                if (stop()) throw serve::RequestStopped();
+                s_.step(tokens[0], logits_.data());
+            } else {
+                reader_->read(tokens, n, last ? logits_.data() : nullptr);
+            }
         } catch (const serve::RequestStopped&) {
             // A stopped reader may already have updated some layers. Its
             // history writes started at pos. Only the earlier prefix survives.

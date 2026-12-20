@@ -42,7 +42,7 @@ void record(const Args& a, join::Session& s) {
     }
     out.close();
     check(bool(out) && s.position() == sample, "T8 incomplete");
-    if (a.mode == "plain-card") {
+    if (a.mode == "plain-card" || a.mode == "plain-card-fused") {
         const auto hits = s.stats().pools;
         check(hits.hits0 && hits.hits1 && hits.misses && !hits.half_hits, "T8 missing mixed placement");
         std::printf("T8 plain-card ranks %llu %llu host %llu\n", static_cast<unsigned long long>(hits.hits0),
@@ -162,14 +162,14 @@ int growth(const Args& a, join::Session& s, Segment& segment) {
     return 0;
 }
 int run(const Args& a) {
-    const bool plain_card = a.mode == "plain-card" || a.mode == "plain-prompt";
+    const bool plain_card = a.mode == "plain-card-fused" || a.mode == "plain-card" || a.mode == "plain-prompt";
     const bool plain = a.mode == "plain" || plain_card;
     check(plain || a.mode == "control" || a.mode == "fused" || a.mode == "prompt" || a.mode == "pools", "bad schedule");
     check(!a.long_run || (a.mode != "prompt" && a.mode != "plain-prompt"), "verify rows are T8 only");
     Segment segment(6);
     Model m(a.model);
     join::Options o;
-    o.schedule = plain || a.mode == "control" ? join::kControl : join::kFused;
+    o.schedule = (plain && a.mode != "plain-card-fused") || a.mode == "control" ? join::kControl : join::kFused;
     o.expert_cache_bytes = join::admit(m, 16 * kGiB, 6 * kGiB);
     o.capacity = a.long_run ? capacity : 4096;
 #if __has_include("pools.hpp")

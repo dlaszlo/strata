@@ -111,6 +111,7 @@ struct Row {
 
 int main(int argc, char** argv) {
     std::string model_path, dir, sched = "fused";
+    bool plain_card = false;
     int to = 72, capacity = 6592;
     double minutes = 7.0, wait_minutes = 120.0, cache_gib = 16.0;
     join::PoolOptions po;
@@ -128,6 +129,7 @@ int main(int argc, char** argv) {
             return argv[++i];
         };
         if (a == "--model") model_path = next();
+        else if (a == "--plain-card") plain_card = true;
         else if (a == "--rows") dir = next();
         else if (a == "--to") to = std::stoi(next());
         else if (a == "--schedule") sched = next();
@@ -181,7 +183,7 @@ int main(int argc, char** argv) {
         join::Options opt;
         opt.capacity = capacity;
         opt.expert_cache_bytes = cache_bytes;
-        opt.arith = join::kBlockSum;
+        opt.arith = plain_card ? join::kPlainCard : join::kBlockSum;
         opt.pools = po;
         opt.schedule = fused ? join::kFused : join::kControl;
 

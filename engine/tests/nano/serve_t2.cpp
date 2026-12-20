@@ -134,10 +134,10 @@ void test(join::Session& session, const std::vector<int>& ids, bool split) {
 } // namespace
 
 int main(int argc, char** argv) try {
-    check(argc == 5, "usage: nano-serve-t2 MODEL TOKENS control|fused plain|split|plain-card");
+    check(argc == 5 || argc == 6, "usage: nano-serve-t2 MODEL TOKENS control|fused plain|split|plain-card [PROFILE]");
     const bool plain_card = std::string(argv[4]) == "plain-card";
+    check(argc == 5 || plain_card, "profile test needs plain-card");
     bool split = plain_card || std::string(argv[4]) == "split", fused = std::string(argv[3]) == "fused";
-    check(!plain_card || !fused, "plain-card requires control");
     check((split || std::string(argv[4]) == "plain") && (fused || std::string(argv[3]) == "control"), "bad mode");
     std::ifstream input(argv[2]);
     std::vector<int> ids(145);
@@ -151,6 +151,9 @@ int main(int argc, char** argv) try {
     if (split) {
         o.arith = plain_card ? join::kPlainCard : join::kBlockSum;
         if (plain_card) {
+            o.reuse_experts = argc == 6;
+            o.prompt_device1 = o.reuse_experts;
+            if (o.reuse_experts) o.pools.profile = argv[5];
             o.pools.promote0 = 8;
             o.pools.promote1 = 4;
         }
@@ -164,10 +167,31 @@ int main(int argc, char** argv) try {
     auto fetch = join::pread_fetch(m);
     join::Session session(m, fetch, o);
     if (plain_card) {
-        bool refused = false;
-        try { session.set_schedule(join::kFused); }
-        catch (const std::invalid_argument&) { refused = true; }
-        check(refused, "plain-card accepted a fused schedule change");
+        session.set_schedule(fused ? join::kControl : join::kFused);
+        session.set_schedule(o.schedule);
+    }
+    if (o.reuse_experts) {
+        // Start cold, before the token-step reference scan can mask the device and disk paths.
+        auto medium = [&] {
+            std::vector<float> logits(Dims::vocab);
+            prompt::Reader reader(session, prompt::Options{});
+            reader.read(ids.data(), 120, logits.data());
+            return std::pair{logits, state(session)};
+        };
+        const auto cold = medium();
+        const auto a = session.stats();
+        check(a.pools.prompt1_pairs > 0, "no card 1 prompt work");
+        check(a.prompt_device && a.prompt_disk && a.prompt_seeded, "missing cold staging source");
+        session.reset();
+        const auto hot = medium();
+        const auto b = session.stats();
+        check(b.prompt_host > a.prompt_host, "no reuse of the prompt cache");
+        check(cold.second == hot.second && !std::memcmp(cold.first.data(), hot.first.data(), Dims::vocab * 4),
+              "warm prompt changed history or logits");
+        std::printf("T2 prompt reuse: %llu GPU hits, %llu seeded, %llu host hits, cold and hot EQUAL\n",
+                    (unsigned long long)a.prompt_device, (unsigned long long)a.prompt_seeded,
+                    (unsigned long long)(b.prompt_host - a.prompt_host));
+        session.reset();
     }
     test(session, ids, split);
     return 0;

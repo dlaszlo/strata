@@ -94,7 +94,6 @@ int main(int argc, char** argv) {
     if (model_path.empty() || dir.empty() || from < 0 || warm < 1 || to <= from || warm >= to - from)
         usage("needs --model, --rows, --to, and --warm W with 1 <= W < to - from");
     if (from > 0 && state.empty()) usage("--from needs --state");
-    if (arith == join::kPlainCard && schedule != join::kControl) usage("plain-card needs --schedule control");
     if (to > capacity) usage("--to beyond --capacity");
     if ((po.slots1 || out_rows1) && po.device1 < 0) usage("card 1 slots and output rows need --device1");
     if (out_rows1 < 0 || out_rows1 >= Dims::vocab) usage("--out-rows1 must be in 0..262143");

@@ -137,6 +137,15 @@ struct Pools::Impl {
     int32_t* d1_picks = nullptr;
     uint8_t *d1_codes = nullptr, *d1_hid = nullptr, *d1_half = nullptr;
     float* d1_out = nullptr;
+    // Separate from the token packets. A larger tile simply stages all
+    // experts on card 0. No second arena of expert weights is needed.
+    struct Prompt {
+        static constexpr int rows = 1024;
+        uint16_t* home = nullptr;
+        int32_t* picks = nullptr;
+        uint8_t *codes = nullptr, *hid = nullptr;
+        float* out = nullptr;
+    } remote, mirror;
     struct Disp {
         int32_t picks[xp::kUsed];
         uint8_t codes[xp::kInCodeBytes];
@@ -352,7 +361,8 @@ Pools::~Pools() {
     }
     if (m.c[1].dev >= 0) {
         cudaSetDevice(m.c[1].dev);
-        void* ps[] = {m.d1_picks, m.d1_codes, m.d1_hid, m.d1_half, m.d1_out};
+        void* ps[] = {m.d1_picks, m.d1_codes, m.d1_hid, m.d1_half, m.d1_out,
+                      m.remote.home, m.remote.picks, m.remote.codes, m.remote.hid, m.remote.out};
         for (void* p : ps) if (p) cudaFree(p);
     }
     cudaSetDevice(m.o.device0);
@@ -642,6 +652,90 @@ void Pools::set_placement(const xp::Placement& np) try {
     card0_rethrow(impl_->o.device0);
 }
 
+void Pools::enable_prompt1() try {
+    Impl& m = *impl_;
+    const int d = m.c[1].dev;
+    if (d < 0 || !m.o.plain || !m.c[1].arena || m.remote.out)
+        throw std::invalid_argument("pools: prompt card 1 needs plain-card slots");
+    constexpr size_t n = Impl::Prompt::rows, pairs = n * xp::kUsed;
+    auto& a = m.remote;
+    auto& h = m.mirror;
+    a.home = static_cast<uint16_t*>(dmalloc(d, xp::kExperts * 2, "prompt homes"));
+    a.picks = static_cast<int32_t*>(dmalloc(d, pairs * 4, "prompt picks"));
+    a.codes = static_cast<uint8_t*>(dmalloc(d, n * xp::kInCodeBytes, "prompt codes"));
+    a.hid = static_cast<uint8_t*>(dmalloc(d, pairs * xp::kHidCodeBytes, "prompt scratch"));
+    a.out = static_cast<float*>(dmalloc(d, pairs * xp::kIn * 4, "prompt results"));
+    h.home = static_cast<uint16_t*>(m.host(xp::kExperts * 2, cudaHostAllocPortable));
+    h.picks = static_cast<int32_t*>(m.host(pairs * 4, cudaHostAllocPortable));
+    h.codes = static_cast<uint8_t*>(m.host(n * xp::kInCodeBytes, cudaHostAllocPortable));
+    h.out = static_cast<float*>(m.host(pairs * xp::kIn * 4, cudaHostAllocPortable));
+    m.dev0();
+} catch (...) {
+    card0_rethrow(impl_->o.device0);
+}
+
+const float* Pools::prompt1(int r, int rows, const int32_t* picks, const uint8_t* codes0, uint16_t* homes) try {
+    Impl& m = *impl_;
+    auto& a = m.remote;
+    auto& h = m.mirror;
+    if (!a.out || rows < 1 || rows > Impl::Prompt::rows) return nullptr;
+    const auto& c = m.c[1];
+    // Use the committed host placement. The decode tables may still reflect
+    // an eviction whose replacement has not finished uploading.
+    for (int e = 0; e < xp::kExperts; ++e) {
+        homes[e] = xp::make_home(xp::Place::Host);
+        const auto place = m.pl.at(r, e);
+        if (xp::home_place(place) != xp::Place::Card1) continue;
+        const int s = xp::home_slot(place);
+        const int key = Impl::key(r, e);
+        if (s >= 0 && s < c.arena && !c.pending[s] && c.owner[s] == key && c.content[s] == key)
+            homes[e] = place;
+    }
+    const size_t pairs = size_t(rows) * xp::kUsed;
+    uint64_t hits = 0;
+    for (size_t i = 0; i < pairs; ++i) {
+        if (picks[i] < 0 || picks[i] >= xp::kExperts) throw std::out_of_range("prompt: card 1 pick");
+        hits += xp::home_place(homes[picks[i]]) == xp::Place::Card1;
+    }
+    if (!hits) return nullptr;
+    const size_t bytes = size_t(rows) * xp::kInCodeBytes;
+    std::memcpy(h.picks, picks, pairs * 4);
+    std::memcpy(h.home, homes, xp::kExperts * 2);
+    ck(cudaMemcpy(h.codes, codes0, bytes, cudaMemcpyDeviceToHost), "prompt codes from card 0");
+    ck(cudaSetDevice(c.dev), "prompt card 1");
+    ck(cudaMemcpyAsync(a.codes, h.codes, bytes, cudaMemcpyHostToDevice, c.work), "prompt codes");
+    ck(cudaMemcpyAsync(a.home, h.home, xp::kExperts * 2, cudaMemcpyHostToDevice, c.work), "prompt homes");
+    ck(cudaMemcpyAsync(a.picks, h.picks, pairs * 4, cudaMemcpyHostToDevice, c.work), "prompt picks");
+    dev::experts(bank(1), a.home, a.picks, rows, a.codes, a.hid, nullptr, a.out, c.work, true);
+    ck(cudaMemcpyAsync(h.out, a.out, pairs * xp::kIn * 4, cudaMemcpyDeviceToHost, c.work), "prompt results");
+    m.dev0();
+    m.st.prompt1_pairs += hits;
+    return h.out;
+} catch (...) {
+    if (impl_->remote.out) cudaStreamSynchronize(impl_->c[1].work);
+    card0_rethrow(impl_->o.device0);
+}
+
+bool Pools::stage_resident(int r, int e, uint8_t* dst) try {
+    Impl& m = *impl_;
+    const auto home = m.pl.at(r, e);
+    const auto place = xp::home_place(home);
+    if (place != xp::Place::Card0 && place != xp::Place::Card1) return false;
+    const int card = place == xp::Place::Card0 ? 0 : 1;
+    const auto& c = m.c[card];
+    const int slot = xp::home_slot(home);
+    const int key = Impl::key(r, e);
+    // A queued upload or a reclaimed history loan must never supply stale bytes.
+    if (slot < 0 || slot >= c.slots() || c.pending[slot] || c.owner[slot] != key || c.content[slot] != key ||
+        (slot >= c.arena && !m.lvalid.at(size_t(slot - c.arena)))) return false;
+    ck(cudaSetDevice(c.dev), "prompt source device");
+    ck(cudaMemcpy(dst, c.ptr_h[slot], kSlot, cudaMemcpyDeviceToHost), "prompt resident expert");
+    m.dev0();
+    return true;
+} catch (...) {
+    card0_rethrow(impl_->o.device0);
+}
+
 dev::ExpertBank Pools::bank(int card) const {
     const Impl& m = *impl_;
     dev::ExpertBank b;
@@ -661,7 +755,6 @@ const dev::Card1Packet* Pools::c1_host(int r) const { return impl_->c1 ? impl_->
 
 void Pools::dispatch1(int r, const int32_t* picks, const uint8_t* codes, uint32_t gen) try {
     Impl& m = *impl_;
-    if (m.o.plain) throw std::logic_error("pools: plain-card requires control");
     if (m.c[1].dev < 0) throw std::logic_error("pools: no card 1");
     Impl::Disp& d = m.disp[r];
     std::memcpy(d.picks, picks, sizeof d.picks);
@@ -671,8 +764,9 @@ void Pools::dispatch1(int r, const int32_t* picks, const uint8_t* codes, uint32_
     ck(m.fault == kCard1Fail ? m.fire() : cudaMemcpyAsync(m.d1_picks, d.picks, sizeof d.picks, cudaMemcpyHostToDevice, s),
        "card 1 picks");   // T11
     ck(cudaMemcpyAsync(m.d1_codes, d.codes, sizeof d.codes, cudaMemcpyHostToDevice, s), "card 1 codes");
-    dev::experts(bank(1), homes(1, r), m.d1_picks, 1, m.d1_codes, m.d1_hid, m.d1_half, m.d1_out, s);
-    dev::publish1(m.d1_out, m.c1 + r, gen, s);
+    dev::experts(bank(1), homes(1, r), m.d1_picks, 1, m.d1_codes, m.d1_hid, m.d1_half, m.d1_out, s, m.o.plain);
+    if (gen) dev::publish1(m.d1_out, m.c1 + r, gen, s);
+    else ck(cudaMemcpyAsync(m.c1[r].out, m.d1_out, sizeof m.c1[r].out, cudaMemcpyDeviceToHost, s), "card 1 results");
     m.dev0();
 } catch (...) {
     card0_rethrow(impl_->o.device0);

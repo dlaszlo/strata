@@ -141,6 +141,26 @@ public:
         auto it = map_.find(uint32_t(r) * xp::kExperts + uint32_t(e));
         return it == map_.end() ? nullptr : it->second.buf.get();
     }
+    // Prompt order is a scan, not a measure of decode recency. Never evict or
+    // refresh existing entries for that scan. Prefer these copies as victims.
+    uint64_t prompt_host = 0, prompt_device = 0, prompt_disk = 0, prompt_seeded = 0;
+    void seed(int r, int e, const uint8_t* src) {
+        if (bytes_ + xp::kExpertBytes > budget_ || peek(r, e) ||
+            mem_.now() < int64_t(12 * kGiB + xp::kExpertBytes)) return;
+        Entry en;
+        en.buf.reset(new uint8_t[xp::kExpertBytes]);
+        std::memcpy(en.buf.get(), src, xp::kExpertBytes);
+        const uint32_t key = uint32_t(r) * xp::kExperts + uint32_t(e);
+        en.pos = lru_.insert(lru_.end(), key);
+        try {
+            map_.emplace(key, std::move(en));
+        } catch (...) {
+            lru_.pop_back();
+            throw;
+        }
+        bytes_ += xp::kExpertBytes;
+        ++prompt_seeded;
+    }
     void read_expert(int r, int e, uint8_t* dst) {
         if (mem_.now() < int64_t(8 * kGiB)) throw std::runtime_error("expert read: below the owner's 8 GiB memory floor");
         const Block& blk = m_.blocks()[size_t(m_.routed_blocks().at(size_t(r)))];
@@ -392,6 +412,7 @@ struct Session::Impl {
     void clear_sync_words() {
         broken = true;
         if (stream) cuda_ok_(cudaStreamSynchronize(stream), "stream");
+        if (pools) pools->card1_wait();   // before reusing a dispatch packet after an exception
         if (bar) cuda_ok_(cudaMemset(bar, 0, 2 * sizeof(unsigned)), "cudaMemset");
         if (rdone) cuda_ok_(cudaMemset(rdone, 0, sizeof(unsigned)), "cudaMemset");
         card.sync();
@@ -514,8 +535,12 @@ struct Session::Impl {
 
 Session::Session(const Model& m, const Fetch& fetch, const Options& o) : impl_(new Impl(m, o)) {
     Impl& s = *impl_;
-    if (o.arith == kPlainCard && (o.schedule != kControl || o.l2_preload || o.pools.half0 || o.pools.half1))
-        throw std::invalid_argument("join: plain-card requires control, full slots and no preload");
+    if (o.arith == kPlainCard && (o.l2_preload || o.pools.half0 || o.pools.half1))
+        throw std::invalid_argument("join: plain-card requires full slots and no preload");
+    if (o.prompt_device1 && (o.arith != kPlainCard || o.pools.slots1 <= 0))
+        throw std::invalid_argument("join: prompt card 1 requires plain-card with slots1");
+    if (o.reuse_experts && o.arith != kPlainCard)
+        throw std::invalid_argument("join: expert reuse needs plain-card");
     if (o.capacity < 1) throw std::runtime_error("join: capacity must be positive");
     const auto& routed = m.routed_blocks();
     s.rec_of.fill(-1);
@@ -650,6 +675,7 @@ Session::Session(const Model& m, const Fetch& fetch, const Options& o) : impl_(n
             }
             s.pools->add_loans(plan_loans(o.capacity, int(s.hist.size())), base);
         }
+        if (o.prompt_device1) s.pools->enable_prompt1();
         if (!po.profile.empty()) s.pools->initial(Profile::load(po.profile, int(routed.size())), 0);
     }
     set_schedule(o.schedule);   // the fused schedule's buffers only when it is chosen
@@ -826,6 +852,7 @@ void Session::Impl::capture(Graph& G, bool indexed, bool with_logits, int p) {
                     ra.r_this = r;
                     if (x_on()) {   // card 0's own experts of this block, inside the boundary (no kernel node more)
                         ra.x_on = 1;
+                        ra.x_plain = opt.arith == kPlainCard;
                         ra.x_bank = pools->bank(0);
                         ra.x_home = pools->homes(0, r);
                         ra.x_hid = pools->x_hid();
@@ -1082,7 +1109,12 @@ void Session::Impl::x_control(int r, const int32_t* pk, float* all, int32_t* src
     const bool on1 = !w.up[int(xp::Exec::Card1)].empty() || !w.down[int(xp::Exec::Card1)].empty();
     if (on0) pools->run0(r, picks, codes, nullptr);
     std::vector<xp::BlockQ8> half1;
-    if (on1) {
+    const bool overlap = on1 && opt.arith == kPlainCard;
+    if (overlap) {
+        // Full slots have no half-pair dependency on card 1. Its pinned
+        // packet is consumed after the CPU work, with an explicit stream wait.
+        pools->dispatch1(r, pk, reinterpret_cast<const uint8_t*>(codes_h.data()), 0);
+    } else if (on1) {
         half1.resize(size_t(xp::kUsed) * xp::kHidBlocks);
         pools->run1(r, pk, reinterpret_cast<const uint8_t*>(codes_h.data()), out1_h.data(), reinterpret_cast<uint8_t*>(half1.data()));
         card.put(r_c1, out1_h.data(), out1_h.size() * 4);
@@ -1109,7 +1141,14 @@ void Session::Impl::x_control(int r, const int32_t* pk, float* all, int32_t* src
         cpu.run(w, tier, r, 1, codes_h.data(), halves ? half_h.data() : nullptr, out_h.data(), nullptr, xopt);
         cache.forget_tier(r, need.data(), int(need.size()), tier);
     }
-    card.put(r_host, out_h.data(), out_h.size() * 4);
+    if (overlap) {
+        pools->card1_wait();
+        const auto* packet = pools->c1_host(r);
+        card.put(r_c1, packet->out, sizeof packet->out);
+        if (all) std::memcpy(out1_h.data(), packet->out, sizeof packet->out);
+    }
+    if (!need.empty()) card.put(r_host, out_h.data(), out_h.size() * 4);
+    if (!all) return;  // combine reads card 0's buffer directly. Only probes need a host copy.
     std::vector<float> o0;
     if (on0) {
         o0.resize(size_t(xp::kUsed) * xp::kIn);
@@ -1252,8 +1291,6 @@ int Session::capacity() const { return impl_->opt.capacity; }
 unsigned long long Session::launches() const { return impl_->launches; }
 void Session::set_schedule(int schedule) {
     if (schedule != kControl && schedule != kFused) throw std::invalid_argument("join: schedule must be control or fused");
-    if (schedule == kFused && impl_->opt.arith == kPlainCard)
-        throw std::invalid_argument("join: plain-card requires control");
     if (schedule == kFused) impl_->fused_init(impl_->opt);   // its own buffers (about 25 MiB of card memory at 262,144)
     impl_->schedule = schedule;
 }
@@ -1405,7 +1442,7 @@ void Session::step(int token, float* logits, const Probe& probe, sampling::CardF
             // X (while the card runs the mixer and the shared expert): the ten experts where their homes are (all on
             // the host in plain arithmetic)
             float* all = s.out_all.data() + size_t(r) * xp::kUsed * xp::kIn;
-            s.x_control(r, picks_h, all, s.src_r[size_t(r)].data());
+            s.x_control(r, picks_h, probe ? all : nullptr, s.src_r[size_t(r)].data());
             if (s.pools) s.pools->observe(r, picks_h, xp::kUsed);
             // J: the results by rank, each from the device that computed it, then the routed tail with the one FFN
             // stream write
@@ -1426,14 +1463,27 @@ void Session::step(int token, float* logits, const Probe& probe, sampling::CardF
         if (probe) probe(v);
         std::swap(s_in, s_out);
     }
-    if (logits && s.out1) {   // split: card 0's rows and the input, then card 1's rows from that input
+    if (logits && s.out1) {
         const int first = s.first_rows();
-        s.card.output_from_streams(s.head_read, s.out_norm, s_in, s.w_out, first, s.logits, Dims::vocab, 1, s.x0);
+        // Like capture(), publish the normalized input before the two independent
+        // projections. Queue card 0 first as card 1 may copy to pageable memory.
+        const bool overlap = s.opt.arith == kPlainCard;
+        s.card.output_from_streams(s.head_read, s.out_norm, s_in, s.w_out, overlap ? 0 : first, s.logits, Dims::vocab, 1, s.x0);
         s.card.sync();
         s.card.get(s.x_h.data(), s.x0, uint64_t(kW) * 4);
-        s.out1_launch(s.x_h.data(), logits + first);
-        if (!filter) s.card.get(logits, s.logits, uint64_t(first) * 4);
-        s.out1_wait();
+        if (overlap) s.card.output_from_x(s.x0, s.w_out, first, s.logits, Dims::vocab, 1);
+        try {
+            s.out1_launch(s.x_h.data(), logits + first);
+            if (overlap) s.card.sync();
+            if (!filter) s.card.get(logits, s.logits, uint64_t(first) * 4);
+            s.out1_wait();
+        } catch (...) {
+            // The tail copy targets the caller's memory. Finish it even if
+            // the other device failed before we reached out1_wait().
+            cudaStreamSynchronize(s.stream1);
+            cudaSetDevice(s.opt.device);
+            throw;
+        }
         if (filter && !filter->collect({s.logits, first, s.opt.device}, {s.lg1, s.out1, s.opt.pools.device1}))
             s.card.get(logits, s.logits, uint64_t(first) * 4);
     } else if (logits) {   // the output step only when the logits are wanted (a prompt row before the last needs none)
@@ -1455,9 +1505,15 @@ void Session::step(int token, float* logits, const Probe& probe, sampling::CardF
     s.broken = false;
 }
 
+bool Session::reuse_experts() const { return impl_->opt.reuse_experts; }
+
 Session::Stats Session::stats() {
     Impl& s = *impl_;
     Stats st;
+    st.prompt_host = s.cache.prompt_host;
+    st.prompt_device = s.cache.prompt_device;
+    st.prompt_disk = s.cache.prompt_disk;
+    st.prompt_seeded = s.cache.prompt_seeded;
     st.expert_hits = s.cache.hits();
     st.expert_misses = s.cache.misses();
     st.expert_bytes_read = s.cache.bytes_read();
@@ -1730,6 +1786,30 @@ Parts Session::parts() {
     p.device = s.opt.device;
     p.blocksum = s.opt.arith == kBlockSum;
     p.plain_card = s.opt.arith == kPlainCard;
+    if (s.opt.prompt_device1) {
+        p.prompt1 = [&s](int r, int rows, const int32_t* picks, const uint8_t* codes, uint16_t* homes) {
+            return s.pools->prompt1(r, rows, picks, codes, homes);
+        };
+        p.wait1 = [&s] { s.pools->card1_wait(); };
+    }
+    if (s.opt.reuse_experts) {
+        p.stage_cached = [&s](int r, int e, uint8_t* dst) {
+            if (const auto* data = s.cache.peek(r, e)) {
+                std::memcpy(dst, data, xp::kExpertBytes);
+                ++s.cache.prompt_host;
+                return true;
+            }
+            if (s.pools && s.pools->stage_resident(r, e, dst)) {
+                ++s.cache.prompt_device;
+                return true;
+            }
+            return false;
+        };
+        p.seed_cached = [&s](int r, int e, const uint8_t* src) {
+            ++s.cache.prompt_disk;
+            s.cache.seed(r, e, src);
+        };
+    }
     p.reserve_history = [this](int n) { reserve_history(n); };
     p.trunk = s.opt.trunk;
     // Rows go in groups of at most 512 whose distinct experts the cache holds at once; a group that still does not fit

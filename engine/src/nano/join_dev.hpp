@@ -162,6 +162,7 @@ struct RouteArgs {
     // (mapped: the host may then overwrite card 0's slots). Skipped when the route is flagged (the host computes
     // every rank then). The combination takes each rank from the source the result packet names.
     int x_on = 0;
+    bool x_plain = false;  // full slots, AVX2 reduction order on both devices
     ExpertBank x_bank;
     const uint16_t* x_home = nullptr;           // this block's 512 homes (card 0)
     uint8_t* x_hid = nullptr;                   // 10 x 4,352 scratch

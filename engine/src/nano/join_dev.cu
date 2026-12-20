@@ -158,7 +158,7 @@ __device__ void fail(const RouteArgs& a, int code) {
 // the barrier are fenced (device scope) before it arrives; the last CTA resets the counter and advances the
 // generation. The wait is bounded: on time out the status is set and the CTA goes on (the words are then stale and
 // cleared by the host before the next launch).
-__device__ __forceinline__ void grid_barrier(const RouteArgs& a) {
+__device__ __forceinline__ void grid_barrier(const RouteArgs& a, long long slack_ns = 0) {
     __syncthreads();
     if (threadIdx.x == 0) {
         unsigned* bar = a.bar;
@@ -172,7 +172,7 @@ __device__ __forceinline__ void grid_barrier(const RouteArgs& a) {
         } else {
             const unsigned long long t0 = now_ns();
             while (*gen == g) {   // bounded: on time out the status is set and no later phase does work
-                if ((long long) (now_ns() - t0) > a.timeout_ns) { fail(a, 3); break; }
+                if ((long long) (now_ns() - t0) > a.timeout_ns + slack_ns) { fail(a, 3); break; }
                 __nanosleep(64);
             }
         }
@@ -219,13 +219,30 @@ __global__ void __launch_bounds__(256) k_route(RouteArgs a) {
             if (threadIdx.x == 0) go = !failed(a) && *(const volatile int32_t*) a.tie == 0;
             __syncthreads();
             const xp::cuda::Bank bank = bank_of(a.x_bank);
-            if (go)
-                for (int t = cta; t < kUsed * 128; t += ncta)
-                    xp::cuda::up_tile(bank, a.x_home, a.picks, a.codes, a.x_hid, a.x_half, nullptr, t / 128, t % 128, smraw);
+            static_assert(xp::cuda::kPlainUpSmem <= kSmem && xp::cuda::kPlainDownSmem <= kSmem);
+            // Both grid barriers also run on replayed ties and aborted steps. Each
+            // plain CTA must finish its epilogue before the next tile stages codes.
+            if (go) {
+                for (int t = cta; t < kUsed * 128; t += ncta) {
+                    if (a.x_plain) {
+                        xp::cuda::plain_up_tile(bank, a.x_home, a.picks, a.codes, a.x_hid, nullptr, nullptr, t / 128, t % 128, smraw);
+                        __syncthreads();
+                    } else {
+                        xp::cuda::up_tile(bank, a.x_home, a.picks, a.codes, a.x_hid, a.x_half, nullptr, t / 128, t % 128, smraw);
+                    }
+                }
+            }
             grid_barrier(a);
-            if (go)
+            if (go && a.x_plain) {
+                constexpr int tiles = xp::cuda::kIn / xp::cuda::kPlainDownRows;
+                for (int t = cta; t < kUsed * tiles; t += ncta) {
+                    xp::cuda::plain_down_tile(bank, a.x_home, a.picks, a.x_hid, a.x_out, t / tiles, t % tiles, smraw);
+                    __syncthreads();
+                }
+            } else if (go) {
                 for (int t = cta; t < kUsed * 96; t += ncta)
                     xp::cuda::down_tile(bank, a.x_home, a.picks, a.x_hid, a.x_out, t / 96, t % 96, smraw);
+            }
             grid_barrier(a);
             if (cta == 0 && threadIdx.x == 0) {   // card 0 reads none of its slots after this in the token's block
                 __threadfence_system();
@@ -233,7 +250,11 @@ __global__ void __launch_bounds__(256) k_route(RouteArgs a) {
                 __threadfence_system();
             }
         }
-        if (threadIdx.x == 0) {
+        // Only CTAs that own a slice of the 768-element sum poll the
+        // mapped packets. The rest still participate in every grid barrier.
+        const bool combine = !a.x_plain || cta * blockDim.x < kLat;
+        if (threadIdx.x == 0 && !combine) go = 0;
+        if (threadIdx.x == 0 && combine) {
             const unsigned long long t0 = now_ns();
             unsigned ns = 32;
             int good = 0;
@@ -290,7 +311,9 @@ __global__ void __launch_bounds__(256) k_route(RouteArgs a) {
                 a.moe_sum[i] = xp::cuda::combine_vals(v, wsh);
             }
         }
-        grid_barrier(a);
+        // Idle CTAs can arrive before packet polling starts. Let a missing
+        // packet trip its own timeout before considering the barrier broken.
+        grid_barrier(a, a.x_plain ? 1000000000LL : 0);
         if (threadIdx.x == 0) go = !failed(a);
         __syncthreads();
         // the routed tail: norm of the sum, latent up, + d, the FFN stream write

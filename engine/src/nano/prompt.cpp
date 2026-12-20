@@ -567,13 +567,14 @@ struct Reader::Impl {
 
     // Stages the experts the tile's T rows picked in routed block r (physical block blk) and uploads the homes. The
     // arena holds every expert a tile can pick (fit), so this never falls back to the host.
-    void stage_tile(int r, const Block& blk, int T) {
+    void stage_tile(int r, const Block& blk, int T, const uint16_t* remote) {
         if (!arena || arena_slots < std::min(xp::kExperts, xp::kUsed * T)) throw std::logic_error("prompt: no arena for the tile");
         std::vector<char> in(xp::kExperts, 0);
         int distinct = 0;
         for (size_t k = 0; k < size_t(T) * xp::kUsed; ++k) {
             const int e = picks_h[k];
             if (e < 0 || e >= xp::kExperts) throw std::runtime_error("prompt: a pick outside the experts");
+            if (remote && xp::home_place(remote[e]) == xp::Place::Card1) continue;
             if (!in[size_t(e)]) { in[size_t(e)] = 1; ++distinct; }
         }
         if (distinct > arena_slots) throw std::logic_error("prompt: more experts than slots");
@@ -602,8 +603,10 @@ struct Reader::Impl {
                 const int e = need[i + j];
                 uint8_t* dst = pinned + j * xp::kExpertBytes;
                 point("stage");
+                if (P.stage_cached && P.stage_cached(r, e, dst)) continue;
                 read_matrix(Model::expert_offset(*blk.up_exps, e), dst);
                 read_matrix(Model::expert_offset(*blk.down_exps, e), dst + xp::kMatrixBytes);
+                if (P.seed_cached) P.seed_cached(r, e, dst);
             }
             for (size_t j = 0; j < n; ++j) {
                 const int e = need[i + j];
@@ -617,7 +620,8 @@ struct Reader::Impl {
         }
         staged_block = b_saved;
         for (int e = 0; e < xp::kExperts; ++e)
-            home_h[size_t(e)] = slot_of[size_t(e)] >= 0 ? xp::make_home(xp::Place::Card0, slot_of[size_t(e)])
+            home_h[size_t(e)] = remote && xp::home_place(remote[e]) == xp::Place::Card1 ? remote[e] :
+                                slot_of[size_t(e)] >= 0 ? xp::make_home(xp::Place::Card0, slot_of[size_t(e)])
                                                         : xp::make_home(xp::Place::Host);
         put(t_home, home_h.data(), size_t(xp::kExperts) * 2);
         if (opt.expert_tensor_cores && !P.plain_card) {   // pairs grouped by expert (in pair order), chunks of at most 64 of one expert
@@ -758,14 +762,34 @@ struct Reader::Impl {
                 launches += pd::wide(t_actb, db.hidden, T, db.hidden, &sd, 1, db.down_t, kW, pd::Epi::Store, pd::EpiTargets{});
                 const bool on_card = card_experts_on();
                 if (on_card) {
-                    stage_tile(r, blk, T);
-                    if (P.plain_card)
-                        launches += join::dev::plain_prompt_experts(arena, t_home, t_picks, T, t_codes, t_hid, t_rhost);
-                    else
-                        launches += opt.expert_tensor_cores
-                                    ? pd::experts_tc(arena, t_plist, t_chunks, nchunks, t_codes, t_hid, t_rhost)
-                                    : pd::experts(arena, t_home, t_picks, t_codes, T, t_hid, t_rhost);
-                    join::dev::combine(t_home, t_picks, t_rw, T, t_rhost, nullptr, nullptr, t_msum, nullptr);
+                    // A probe needs every pair in t_rhost. Otherwise let card 1
+                    // work on its residents in parallel with staging and card 0.
+                    uint16_t remote[xp::kExperts];
+                    const float* peer = P.prompt1 && !probe ? P.prompt1(r, T, picks_h.data(), t_codes, remote) : nullptr;
+                    try {
+                        stage_tile(r, blk, T, peer ? remote : nullptr);
+                        if (P.plain_card)
+                            launches += join::dev::plain_prompt_experts(arena, t_home, t_picks, T, t_codes, t_hid, t_rhost);
+                        else
+                            launches += opt.expert_tensor_cores
+                                        ? pd::experts_tc(arena, t_plist, t_chunks, nchunks, t_codes, t_hid, t_rhost)
+                                        : pd::experts(arena, t_home, t_picks, t_codes, T, t_hid, t_rhost);
+                    } catch (...) {
+                        if (peer) P.wait1();
+                        throw;
+                    }
+                    const float* other = nullptr;
+                    if (peer) {
+                        P.wait1();
+                        launches += 2;
+                        // The default stream has finished reading the hidden codes
+                        // before this copy. Combine reads only the ranks owned by 1.
+                        static_assert(xp::kHidCodeBytes >= xp::kIn * sizeof(float));
+                        check(cudaMemcpy(t_hid, peer, size_t(T) * xp::kUsed * xp::kIn * 4,
+                                         cudaMemcpyHostToDevice), "card 1 prompt results");
+                        other = reinterpret_cast<const float*>(t_hid);
+                    }
+                    join::dev::combine(t_home, t_picks, t_rw, T, t_rhost, other, nullptr, t_msum, nullptr);
                     ++launches;
                     st.card_expert_pairs += uint64_t(T) * xp::kUsed;
                 } else {

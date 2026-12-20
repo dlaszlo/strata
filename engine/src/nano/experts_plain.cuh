@@ -72,16 +72,20 @@ __device__ __forceinline__ bool plain_full_here(const Bank& bank, uint16_t hm) {
     return home_place(hm) == 1 + bank.card;
 }
 
+// Shared tile bodies for the standalone kernels and the cooperative token graph.
+// Each active CTA owns one tile at a time. The graph synchronizes before scratch reuse.
+constexpr int kPlainUpSmem = kIn + sizeof(float) * (kInBlocks + kPlainUpRows);
+constexpr int kPlainDownSmem = kHid + sizeof(float) * kHidBlocks;
+
 // grid (128, rows * 10), 256 threads: CTA (h, p) computes hidden units 32h .. 32h+31 of pair p (warp w: units
 // 32h + 4w .. +3, two per pass, one per half warp), then warp 0 applies the activation and codes the block into hid.
-__global__ void __launch_bounds__(256) k_plain_up(Bank bank, const uint16_t* __restrict__ home,
-                                                  const int32_t* __restrict__ picks, const uint8_t* __restrict__ latent,
-                                                  uint8_t* __restrict__ hid, uint8_t* __restrict__ half_out,
-                                                  float* __restrict__ dump) {
-    __shared__ __align__(16) int8_t aq[kIn];
-    __shared__ float ad[kInBlocks];
-    __shared__ float y[kPlainUpRows];
-    const int p = blockIdx.y, h = blockIdx.x;
+__device__ __forceinline__ void plain_up_tile(Bank bank, const uint16_t* __restrict__ home,
+                                             const int32_t* __restrict__ picks, const uint8_t* __restrict__ latent,
+                                             uint8_t* __restrict__ hid, uint8_t* __restrict__ half_out,
+                                             float* __restrict__ dump, int p, int h, unsigned char* scratch) {
+    auto* aq = reinterpret_cast<int8_t*>(scratch);
+    auto* ad = reinterpret_cast<float*>(scratch + kIn);
+    float* y = ad + kInBlocks;
     const int e = picks[p];
     if (e < 0 || e >= kExperts) return;
     const uint16_t hm = home[e];
@@ -110,14 +114,21 @@ __global__ void __launch_bounds__(256) k_plain_up(Bank bank, const uint16_t* __r
     }
 }
 
+__global__ void __launch_bounds__(256) k_plain_up(Bank bank, const uint16_t* __restrict__ home,
+                                                  const int32_t* __restrict__ picks, const uint8_t* __restrict__ latent,
+                                                  uint8_t* __restrict__ hid, uint8_t* __restrict__ half_out,
+                                                  float* __restrict__ dump) {
+    __shared__ __align__(16) unsigned char scratch[kPlainUpSmem];
+    plain_up_tile(bank, home, picks, latent, hid, half_out, dump, blockIdx.y, blockIdx.x, scratch);
+}
+
 // grid (48, rows * 10), 256 threads: CTA (g, p) computes outputs 16g .. 16g+15 of pair p from its 128 coded hidden
 // blocks (warp w: outputs 16g + 2w, 16g + 2w + 1, one per half warp).
-__global__ void __launch_bounds__(256) k_plain_down(Bank bank, const uint16_t* __restrict__ home,
-                                                    const int32_t* __restrict__ picks, const uint8_t* __restrict__ hid,
-                                                    float* __restrict__ out) {
-    __shared__ __align__(16) int8_t aq[kHid];
-    __shared__ float ad[kHidBlocks];
-    const int p = blockIdx.y, g = blockIdx.x;
+__device__ __forceinline__ void plain_down_tile(Bank bank, const uint16_t* __restrict__ home,
+                                               const int32_t* __restrict__ picks, const uint8_t* __restrict__ hid,
+                                               float* __restrict__ out, int p, int g, unsigned char* scratch) {
+    auto* aq = reinterpret_cast<int8_t*>(scratch);
+    auto* ad = reinterpret_cast<float*>(scratch + kHid);
     const int e = picks[p];
     if (e < 0 || e >= kExperts) return;
     const uint16_t hm = home[e];
@@ -129,6 +140,13 @@ __global__ void __launch_bounds__(256) k_plain_down(Bank bank, const uint16_t* _
     const int r = g * kPlainDownRows + warp * 2 + (lane >> 4);
     const float v = plain_dot(W + (size_t) r * kDownRowBytes, aq, ad, kHidBlocks, lane);
     if ((lane & 15) == 0) out[(size_t) p * kIn + r] = v;
+}
+
+__global__ void __launch_bounds__(256) k_plain_down(Bank bank, const uint16_t* __restrict__ home,
+                                                    const int32_t* __restrict__ picks, const uint8_t* __restrict__ hid,
+                                                    float* __restrict__ out) {
+    __shared__ __align__(16) unsigned char scratch[kPlainDownSmem];
+    plain_down_tile(bank, home, picks, hid, out, blockIdx.y, blockIdx.x, scratch);
 }
 
 // Same arguments, buffers and layouts as launch_experts (experts_cuda.cuh); half_out may be null.

@@ -250,7 +250,7 @@ int main(int argc, char** argv) {
             if (a.kind != "host" && a.kind != "profile" && a.kind != "mixed" && a.kind != "half" && a.kind != "promote" &&
                 a.kind != "lend")
                 usage("unknown arm " + t);
-            if (plain_card && (po.half0 || po.half1 || a.fused)) usage("--plain-card requires control and full slots");
+            if (plain_card && (po.half0 || po.half1)) usage("--plain-card requires full slots");
             if (a.kind == "half" && a.fused) usage("the fused schedule has no half-resident experts");
             if (a.kind == "half" && !po.half0 && !po.half1) usage("the half arm needs --half0 or --half1");
             if (a.kind == "profile" && po.profile.empty()) usage("the profile arm needs --profile");

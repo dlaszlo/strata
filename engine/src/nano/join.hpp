@@ -59,10 +59,12 @@ enum Schedule : int { kControl = 0, kFused = 1 };
 // The experts' arithmetic. kPlain: the oracle's plain AVX2 dot, every expert on the host (T2 against the whole-model
 // oracle). kBlockSum: alternative grouping (plan item 3), the same on the host and on both cards, so the experts may live
 // anywhere (step 7: Options::pools); T3 compares placements in it, it is not compared with the plain oracle.
-// kPlainCard: AVX2 reduction order on both cards and the host. Control schedule and full slots only.
+// kPlainCard: AVX2 reduction order on both cards and the host. Full slots only, with either schedule.
 enum Arith : int { kPlain = 0, kBlockSum = 1, kPlainCard = 2 };
 
 struct Options {
+    bool prompt_device1 = false;      // also run resident full slots on card 1 during prompt tiles
+    bool reuse_experts = false;        // share full-slot prompt staging with the bounded host cache
     bool defer_logits = false;           // item 18: copy after the graph only if filtering falls back
     int device = 0;                     // card 0 (the 4070)
     int schedule = kControl;            // kControl: the unfused control path; kFused: one graph per token
@@ -170,9 +172,11 @@ public:
     // memory nothing touches: MemAvailable minus the model file's resident pages (memory.hpp Guard::quantity);
     // step() refuses to start below the owner's 8 GiB floor
     int64_t untouched();
+    bool reuse_experts() const;
 
     struct Stats {
         uint64_t expert_hits = 0, expert_misses = 0, expert_bytes_read = 0, expert_cached_bytes = 0;
+        uint64_t prompt_host = 0, prompt_device = 0, prompt_disk = 0, prompt_seeded = 0;
         uint64_t ties = 0, trunk_norm_redos = 0, trunk_down_redos = 0;
         Pools::Stats pools;             // step 7 (zero without pools)
     };

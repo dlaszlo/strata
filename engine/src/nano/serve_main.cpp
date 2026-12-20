@@ -2,7 +2,7 @@
 // engine/src/nano/serve.hpp), on the joined token of step 6 (join.hpp: the unfused control path, all experts on the
 // host in the oracle's plain arithmetic).
 //
-//   strata-nano --serve --model M.gguf --ctx N --conversation-key HEX [--device 0] [--cache-gib 16]
+//   strata-nano --serve --model M.gguf --ctx N --conversation-key HEX [--device 0] [--cache-gib 16] [--reuse-experts] [--prompt-device1]
 //               [--lock-wait-minutes 60] [--schedule control|fused] [--card-filter] [--l2-preload] [--draft N]
 //
 // --schedule: the joined token's unfused control path (the default) or the fused schedule, one CUDA graph per token
@@ -14,7 +14,7 @@
 //   [--promote0 N] [--promote1 N] [--save-profile FILE] [--device1 D [--out-rows1 N]]
 // --device1 alone (any arithmetic) splits the output step: card 1 computes the last N rows of the output matrix
 // (default 62,976, the plan's 24 %; 0: none) from card 0's normalised input (plan item 8).
-// --arith plain-card: reproduce the host plain arithmetic on either card (control schedule only).
+// --arith plain-card: reproduce the host plain arithmetic on either card (full slots only).
 // --arith blocksum: the block-sum arithmetic, the same bytes on the host and both cards (nano-join-t3; plain is the
 // oracle's, host only). Slots: card 0's and card 1's expert arenas; --lend: also the attention history's free tail,
 // taken back before the context reaches it (M positions ahead). --profile: a recorded pick count (--save-profile
@@ -66,6 +66,7 @@ int main(int argc, char** argv) {
     std::string save_profile;
     bool pool_flags = false;
     int out_rows1 = -1;   // output rows on card 1; -1: the trunk's default share (62,976) when --device1 is given
+    bool reuse_experts = false, prompt_device1 = false;
     int draft_depth = 0;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -75,6 +76,8 @@ int main(int argc, char** argv) {
         else if (a == "--ctx") ctx = std::stoi(next());
         else if (a == "--conversation-key") key = next();
         else if (a == "--device") device = std::stoi(next());
+        else if (a == "--prompt-device1") prompt_device1 = true;
+        else if (a == "--reuse-experts") reuse_experts = true;
         else if (a == "--cache-gib") cache_gib = std::stod(next());
         else if (a == "--lock-wait-minutes") wait = std::stod(next());
         else if (a == "--model-lock-fd") model_fd = std::stoi(next());
@@ -107,9 +110,12 @@ int main(int argc, char** argv) {
         else if (a == "--save-profile") { save_profile = next(); pool_flags = true; }
         else usage("unknown argument " + a);
     }
+    if (prompt_device1 && (arith != join::kPlainCard || pools.slots1 <= 0))
+        usage("--prompt-device1 needs --arith plain-card and --slots1");
+    if (l2_preload && arith == join::kPlainCard) usage("plain-card does not support --l2-preload");
+    if (reuse_experts && arith != join::kPlainCard) usage("--reuse-experts needs --arith plain-card");
     if (draft_depth && card_filter) usage("--card-filter cannot be used with --draft");
     if (pool_flags && arith == join::kPlain) usage("experts on the cards and profiles need --arith blocksum or plain-card");
-    if (arith == join::kPlainCard && schedule != join::kControl) usage("plain-card needs --schedule control");
     if (!save_profile.empty() && !pools.slots0 && !pools.slots1 && !pools.lend && !pools.promote0 && !pools.promote1 &&
         pools.profile.empty())
         usage("--save-profile needs the expert pools (--slots0, --slots1, --lend, --promote0/1 or --profile)");
@@ -139,6 +145,8 @@ int main(int argc, char** argv) {
         opt.device = device;
         opt.capacity = ctx;
         opt.expert_cache_bytes = cache;
+        opt.reuse_experts = reuse_experts;
+        opt.prompt_device1 = prompt_device1;
         opt.schedule = schedule;
         opt.l2_preload = l2_preload;
         opt.defer_logits = card_filter;
@@ -159,7 +167,13 @@ int main(int argc, char** argv) {
         if (!save_profile.empty()) session.save_profile(save_profile);
         {   // the session's expert counters at QUIT (plan M8 reads them)
             const join::Session::Stats st = session.stats();
+            if (reuse_experts)
+                std::fprintf(stderr, "strata-nano: prompt experts: host %" PRIu64 " device %" PRIu64
+                             " disk %" PRIu64 " seeded %" PRIu64 " cache %.2f GiB\n", st.prompt_host,
+                             st.prompt_device, st.prompt_disk, st.prompt_seeded, double(st.expert_cached_bytes) / kGiB);
             const auto& q = st.pools;
+            if (prompt_device1)
+                std::fprintf(stderr, "strata-nano: card 1 prompt pairs %" PRIu64 "\n", q.prompt1_pairs);
             std::fprintf(stderr, "strata-nano: experts: host cache %" PRIu64 " hits, %" PRIu64 " misses, %" PRIu64
                          " bytes read; card 0 %" PRIu64 " hits, card 1 %" PRIu64 ", half %" PRIu64 ", host %" PRIu64
                          "; promotions %" PRIu64 ", uploads %" PRIu64 ", file reads %" PRIu64 ", loans taken back %" PRIu64

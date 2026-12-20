@@ -138,6 +138,12 @@ public:
     // promotion state is kept. Slots must be inside the pools.
     void set_placement(const xp::Placement& pl);
 
+    // Copy a committed full slot into a pinned host staging buffer between token steps.
+    bool stage_resident(int r, int e, uint8_t* dst);
+    // Optional prompt split. The caller waits for card 1 before reading the
+    // returned pinned rows, including on an aborted tile.
+    void enable_prompt1();
+    const float* prompt1(int r, int rows, const int32_t* picks, const uint8_t* codes0, uint16_t* homes);
     // device side
     dev::ExpertBank bank(int card) const;
     const uint16_t* homes(int card, int r) const;   // device: the block's 512 homes on that card
@@ -147,6 +153,8 @@ public:
     volatile uint32_t* x_done() const;               // mapped [routed]
     const dev::Card1Packet* c1_packets() const;      // mapped [routed] (device address)
     const dev::Card1Packet* c1_host(int r) const;    // the same, host address
+    // A nonzero generation publishes a stamp. Generation 0 is reserved for
+    // synchronous host consumption after card1_wait(), without a GPU waiter.
     // Card 1, fused schedule: the block's final picks and codes go to card 1, which runs its pairs and publishes them
     // into its packet with stamp `gen` (asynchronous; the boundary on card 0 waits for the stamp).
     void dispatch1(int r, const int32_t* picks, const uint8_t* codes, uint32_t gen);
@@ -158,6 +166,7 @@ public:
     void run1(int r, const int32_t* picks, const uint8_t* codes, float* out, uint8_t* half);
 
     struct Stats {
+        uint64_t prompt1_pairs = 0;
         uint64_t promotions = 0, uploads = 0, upload_bytes = 0, file_reads = 0, evictions = 0;
         uint64_t loans_taken_back = 0, loans_active = 0, residents0 = 0, residents1 = 0;
         uint64_t hits0 = 0, hits1 = 0, half_hits = 0, misses = 0;   // per pick of observe()

@@ -43,6 +43,11 @@ struct Parts {
     // replay), codes rows x 24 coded latent blocks; out gets rows x 10 x 768 unweighted results in rank order. Reads
     // the picked experts through the session's bounded cache (pread, memory floor checked).
     std::function<void(int r, const int32_t* picks, int rows, const xp::BlockQ8* codes, float* out)> host_experts;
+    // Optional prompt reuse. A hit copies a whole expert to dst. On a miss offer the complete read back.
+    std::function<bool(int r, int e, uint8_t* dst)> stage_cached;
+    std::function<void(int r, int e, const uint8_t* src)> seed_cached;
+    std::function<const float*(int, int, const int32_t*, const uint8_t*, uint16_t*)> prompt1;
+    std::function<void()> wait1;
     std::function<int64_t()> untouched;        // the memory nothing touches (join::Session::untouched)
     std::function<void(uint64_t)> count_ties;  // router rows the host replayed
     // Makes the history hold positions up to the given one before a multi-row write (slot lending can shrink it);
