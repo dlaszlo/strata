@@ -24,6 +24,26 @@ class FakeEngine:
 
 
 class KindTest(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "linux", "Launcher reservations use flock")
+    def test_native_lock_pair(self):
+        import fcntl
+        import os
+        from unittest.mock import patch
+        from serve import nano_kind
+
+        self.assertEqual(nano_kind.native_lock_fds(None), ())
+        for pair in ("", "4", "3,4,5", "x,4"):
+            with self.assertRaises(ValueError):
+                nano_kind.native_lock_fds(pair)
+        with TemporaryDirectory() as folder, patch.dict(os.environ, XDG_RUNTIME_DIR=folder):
+            with (Path(folder) / "nano-model.lock").open("ab") as m, (Path(folder) / "gpu.lock").open("ab") as g:
+                for f in (m, g):
+                    fcntl.flock(f, fcntl.LOCK_EX)
+                a, b = m.fileno(), g.fileno()
+                self.assertEqual(nano_kind.native_lock_fds(f"{a},{b}"), (a, b))
+                with self.assertRaises(ValueError):
+                    nano_kind.native_lock_fds(f"{b},{a}")
+
     def test_quit_grace_for_native_parking_only(self):
         from unittest.mock import Mock
         from serve import server

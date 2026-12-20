@@ -141,6 +141,14 @@ def _lock_file(name: str) -> str:
     return os.path.join(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}", name)
 
 
+def native_lock_fds(pair: str | None) -> tuple[int, ...]:
+    """A local launcher can retain both reservations until the native child exits."""
+    if pair is None:
+        return ()
+    model, gpu = pair.split(",")
+    return held_lock_fds(["--model-lock-fd", model, "--lock-fd", gpu])
+
+
 def held_lock_fds(args: list[str]) -> tuple[int, ...]:
     """inherited_fds, and each descriptor checked: it is that lock file (nano-model.lock, gpu.lock under XDG_RUNTIME_DIR) and this
     process holds its lock (a fresh open of the file cannot get it, flock on the descriptor itself succeeds at once)."""

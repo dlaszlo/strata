@@ -1002,6 +1002,8 @@ class StrataEngine:
         # Nano: the lock pair a launcher holds, handed on to the engine (serve/nano_kind.py LOCK_FD_ARGS); checked to be held
         # before anything of this start happens
         lock_fds = nano_kind.held_lock_fds(list(args)) if self.nano_engine else ()
+        if self.nemochonk_engine:
+            lock_fds = nano_kind.native_lock_fds(os.environ.get("STRATA_NC_LOCK_FDS"))
         observed_launch = None
         if measurement is not None:
             observed_launch = measurement.launch(self._measurement_role, reason=launch_reason or
