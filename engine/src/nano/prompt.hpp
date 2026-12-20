@@ -50,7 +50,8 @@ struct Options {
                                        // as step 5's kernels; false: those kernels, one pair per CTA)
     // Tests only (T11): called at the fault points, which may throw: "pass" before each short pass or span, "tile"
     // before each block of a tile (medium and long), "route" after a routed block's router results reached the host,
-    // "stage" before each expert read of a tile's staging.
+    // "stage" before each expert lookup, "stage-read" after all parallel disk
+    // reads of a batch finish, before their results enter the host cache.
     std::function<void(const char*)> fault;
     // STOP: asked at the same points as `fault`; true ends the pass with "prompt: stopped" (empty: never).
     std::function<bool()> stop;

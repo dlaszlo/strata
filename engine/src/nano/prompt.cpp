@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
+#include <future>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -547,11 +548,13 @@ struct Reader::Impl {
 
     // One expert matrix from the model file through this reader's own descriptor; its page cache is released.
     int sfd = -1;
-    void read_matrix(uint64_t off, uint8_t* dst) {
+    void open_staging() {
         if (sfd < 0) {
             sfd = ::open(P.m->file().path().c_str(), O_RDONLY | O_CLOEXEC);
             if (sfd < 0) throw std::runtime_error("prompt: cannot open the model file for expert staging");
         }
+    }
+    void read_matrix(uint64_t off, uint8_t* dst) const {
         for (size_t got = 0; got < xp::kMatrixBytes;) {
             const ssize_t k = ::pread(sfd, dst + got, xp::kMatrixBytes - got, off_t(off + got));
             if (k < 0 && errno == EINTR) continue;
@@ -601,14 +604,45 @@ struct Reader::Impl {
             // the batch's reads pass through the page cache (released after each read) while the floor is measured
             // with some lag: count the batch and 64 MiB on top
             floor_check(uint64_t(n) * xp::kExpertBytes + (64ull << 20), "while staging experts");
-            for (size_t j = 0; j < n; ++j) {
+            // The caller owns all cache, device and cancellation operations.
+            // Overlap only independent positional reads into this same bounded
+            // batch. The ordinary (no reuse) reader keeps its serial path.
+            auto read_one = [&](size_t j) {
                 const int e = need[i + j];
                 uint8_t* dst = pinned + j * xp::kExpertBytes;
-                point("stage");
-                if (P.stage_cached && P.stage_cached(r, e, dst)) continue;
                 read_matrix(Model::expert_offset(*blk.up_exps, e), dst);
                 read_matrix(Model::expert_offset(*blk.down_exps, e), dst + xp::kMatrixBytes);
-                if (P.seed_cached) P.seed_cached(r, e, dst);
+            };
+            size_t misses[kPinExperts], count = 0;
+            for (size_t j = 0; j < n; ++j) {
+                point("stage");
+                if (!P.stage_cached) {
+                    open_staging();
+                    read_one(j);
+                } else if (!P.stage_cached(r, need[i + j], pinned + j * xp::kExpertBytes)) {
+                    misses[count++] = j;
+                }
+            }
+            if (count) {
+                open_staging();
+                constexpr size_t readers = 4;
+                auto part = [&](size_t k) {
+                    for (; k < count; k += readers) read_one(misses[k]);
+                };
+                // On an exception, destruction joins every async task before
+                // the pinned buffer can be reused or the descriptor closed.
+                std::future<void> tasks[readers - 1];
+                for (size_t k = 1; k < std::min(readers, count); ++k)
+                    tasks[k - 1] = std::async(std::launch::async | std::launch::deferred, part, k);
+                part(0);
+                for (auto& task : tasks) if (task.valid()) task.get();
+                // A STOP during I/O waits for at most this batch. Drop its
+                // pending disk fills before they enter the LRU or reach CUDA.
+                point("stage-read");
+                for (size_t k = 0; k < count; ++k) {
+                    const size_t j = misses[k];
+                    if (P.seed_cached) P.seed_cached(r, need[i + j], pinned + j * xp::kExpertBytes);
+                }
             }
             for (size_t j = 0; j < n; ++j) {
                 const int e = need[i + j];

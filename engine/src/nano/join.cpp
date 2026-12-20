@@ -67,7 +67,7 @@ public:
             have_ = true;
         } else if (background_ && !next_.valid() && t - at_ >= seconds(4)) {
             started_ = t;
-            next_ = std::async(std::launch::async, &Untouched::scan, std::cref(m_));
+            next_ = std::async(std::launch::async | std::launch::deferred, &Untouched::scan, std::cref(m_));
         }
         return Guard::quantity(read_meminfo(), mapped_);
     }

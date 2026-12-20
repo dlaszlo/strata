@@ -188,6 +188,20 @@ int main(int argc, char** argv) try {
         check(failed, "card 1 prompt transfer fault missing");
         session.inject(join::Session::kNoFault, -1);
         session.reset();
+        {
+            const auto before = session.stats().prompt_disk;
+            prompt::Options stopped;
+            bool stop = false, caught = false;
+            stopped.fault = [&](const char* site) {
+                if (!std::strcmp(site, "stage-read")) stop = true;
+            };
+            stopped.stop = [&] { return stop; };
+            prompt::Reader reader(session, stopped);
+            try { reader.read(ids.data(), 120, nullptr); }
+            catch (const std::runtime_error& e) { caught = std::string(e.what()) == "prompt: stopped"; }
+            check(caught && stop && session.stats().prompt_disk == before, "STOP before committing disk reads");
+        }
+        session.reset();
         const auto cold = medium();
         const auto a = session.stats();
         check(a.pools.prompt1_pairs > 0, "no card 1 prompt work");
