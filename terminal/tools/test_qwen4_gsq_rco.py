@@ -174,6 +174,7 @@ class Offering(unittest.TestCase):
                     self.assertIn("needs engine 0.1.76", why)
                     self.assertEqual(why, "This build needs engine 0.1.76 or newer; update Strata first")          # F.ENGINE_TOO_OLD: the same line in the list and in setup
 
+    @mock.patch.object(F, "intel_card_archs", lambda: ["bmg-g31"])
     def test_mac_never_offers_them_and_intel_arc_offers_them_from_0_1_76(self):
         # one engine (owner 2026-12-14, 0.2.32): Intel Arc also lists the .strata tiers (they run on `strata`), after the GGUF builds
         with engine("0.1.74"):

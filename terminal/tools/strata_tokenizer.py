@@ -147,6 +147,22 @@ LING32_PATTERN = (
 )
 
 
+# NemoChonk-Nano-95B-A7B's pre-tokenizer: the Tekken v15 `config.pattern` of the model's own tekken.json (and the one Split of the pack's tokenizer.json), copied as written.  It is the o200k
+# shape WITHOUT the contraction arms, with the digit rule `\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}` (numbers are cut into groups of three from the right) and a `[\r\n/]*` tail on
+# the punctuation arm.  Checked id for id against mistral_common 1.13 (terminal/serve/test_nemochonk_tokenizer.py).  Byte-level BPE, ignore_merges False; ids 0..999 are control tokens.
+NEMOCHONK_PATTERN = (
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"
+    r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*"
+    r"|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))"
+    r"|\p{N}{1,2}"
+    r"| ?[^\s\p{L}\p{N}]+[\r\n/]*"
+    r"|\s*[\r\n]+"
+    r"|\s+(?!\S)"
+    r"|\s+"
+)
+NEMOCHONK_PRES = ("nemochonk",)       # The pack uses BPE merges even for whole pieces. The GGUF's tekken-num3 has its own rule above.
+
+
 def _sequence_findall(patterns, text: str) -> list[str]:
     """llama.cpp's unicode_regex_split: the pieces of `text` after each pattern in turn splits every piece into its
     matches and the unmatched spans between them."""
@@ -171,8 +187,8 @@ class UnknownPreTokenizer(ValueError):
 
 
 def pre_tokenizer_kind(pre) -> str | None:
-    """The splitting rule `pre` (the GGUF's tokenizer.ggml.pre, or a pack's tokenizer.json "pre") stands for: "qwen35", "qwen2", "deepseek3", "o200k", or
-    None for a type this file does not know.  An empty or missing value is the qwen35 default, as it always was."""
+    """Resolve the GGUF's tokenizer.ggml.pre or the pack's tokenizer.json "pre" to its splitting rule.
+    Empty or missing names default to qwen35. Unknown names return None."""
     p = "qwen35" if pre is None or pre == "" else str(pre)
     if p in ("qwen35", "qwen4"):
         # llama.cpp maps "qwen4" to the same LLAMA_VOCAB_PRE_TYPE_QWEN35 rule as "qwen35" (src/llama-vocab.cpp,
@@ -186,6 +202,8 @@ def pre_tokenizer_kind(pre) -> str | None:
         return "tekken-num3"
     if p in TEKKEN_PRES:
         return "tekken"
+    if p in NEMOCHONK_PRES:
+        return "nemochonk"
     if p.startswith("deepseek") or p in DEEPSEEK3_PRES:
         return "deepseek3"
     if p in O200K_PRES:
@@ -257,6 +275,9 @@ class Tokenizer:
             self._split = self._re.findall
         elif pre_tokenizer_kind(pre) == "ling32":
             self._re = regex.compile(LING32_PATTERN)
+            self._split = self._re.findall
+        elif pre_tokenizer_kind(pre) == "nemochonk":
+            self._re = regex.compile(NEMOCHONK_PATTERN)
             self._split = self._re.findall
         elif pre_tokenizer_kind(pre) == "inkling2":
             self._re = regex.compile(O200K_PATTERN)

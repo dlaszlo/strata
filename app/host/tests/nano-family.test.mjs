@@ -20,7 +20,7 @@ test('nano_history is a known true/false key', () => {
 });
 
 test("Nano's reasoning words", () => {
-  for (const word of ['none', 'off', 'low', 'medium', 'high', 'xhigh', 'max']) {
+  for (const word of ['none', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']) {
     assert.deepEqual(problems(nano({ reasoning_effort: word })), [], word);
   }
   assert.ok(problems(nano({ reasoning_effort: 'extreme' })).some(i => i.key === 'reasoning_effort'));
@@ -31,4 +31,13 @@ test("Nano's reasoning words", () => {
 test('the profile draft passes the checker', async () => {
   const text = await readFile(new URL('../../../engine/src/nano/nano-profile.draft.json', import.meta.url), 'utf8');
   assert.deepEqual(problems(text), []);
+});
+
+test('Nano CPU vision needs a reader and weights with a bounded image size', () => {
+  const vision = { python: 'converter/bin/python', weights: 'vision.safetensors' };
+  assert.deepEqual(problems(nano({ nano_vision: vision })), []);
+  assert.deepEqual(problems(nano({ nano_vision: { ...vision, max_edge: 448, threads: 4 } })), []);
+  for (const bad of [false, {}, { ...vision, max_edge: 1541 }, { ...vision, threads: 0 }]) {
+    assert.ok(problems(nano({ nano_vision: bad })).some(i => i.key === 'nano_vision'));
+  }
 });

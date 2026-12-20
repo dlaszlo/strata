@@ -79,7 +79,8 @@ class InklingModelRoutingTest(unittest.TestCase):
         """#6778: another size of the same family (iq3_s while iq3_xxs is loaded) is a different model: 404 naming the
         loaded one, on all three routes - not the loaded model's answer."""
         msgs = [{"role": "user", "content": "hi"}]
-        for asked in ("iq3_s", "q2_0", "UD-Q4_K_XL", "ud-iq4_xs-v31", "sq-15", "iq2_xs"):
+        for asked in ("iq3_s", "q2_0", "UD-Q4_K_XL", "ud-iq4_xs-v31", "sq-15", "iq2_xs",
+                      "mistral-5-nano", "comet-60b-a12b", "nemochonk", "NemoChonk-Nano-95B-A7B", "qwen4-35b-a3b"):
             for path, body in (("/v1/chat/completions", {"messages": msgs, "max_tokens": 8}),
                                ("/v1/messages", {"messages": msgs, "max_tokens": 8}),
                                ("/v1/responses", {"input": "hi", "max_output_tokens": 8})):
@@ -88,6 +89,27 @@ class InklingModelRoutingTest(unittest.TestCase):
                 self.assertEqual(resp["error"]["code"], "model_not_found")
                 self.assertIn(asked, resp["error"]["message"])
                 self.assertIn("iq3_xxs", resp["error"]["message"])
+
+    def test_explicit_families_stay_distinct_even_with_the_same_build_name(self):
+        names = ("mistral-5-nano", "comet-60b-a12b", "nemochonk-ultra", "qwen4-35b-a3b-ultra")
+        for loaded in names:
+            tok = ByteTokenizer()
+            engine = MockEngine(tok, "ok", max_context=CTX)
+            engine.nemochonk_engine = loaded == "nemochonk-ultra"
+            svc = Service(engine, tok, self.svc.template, model_name=loaded)
+            svc.strict_model = False
+            for asked in names:
+                with self.subTest(loaded=loaded, asked=asked):
+                    error = svc.check_model({"model": asked.upper()})
+                    if asked == loaded:
+                        self.assertIsNone(error)
+                    else:
+                        self.assertEqual(error["code"], "model_not_found")
+            self.assertIsNone(svc.check_model({"model": "gpt-4o"}))
+            if engine.nemochonk_engine:
+                for alias in ("nemochonk", "nemochonk-nano-95b-a7b", "nemochonk-nano-95b-a7b-ultra"):
+                    self.assertIsNone(svc.check_model({"model": alias}))
+                self.assertIsNotNone(svc.check_model({"model": "nemochonk-compact"}))
 
     def test_family_prefixed_name_of_the_loaded_size_accepted_6778(self):
         """"qwen3.8-flash-next-iq3_xxs" is the loaded "iq3_xxs" (also when it is not a configured alias)."""

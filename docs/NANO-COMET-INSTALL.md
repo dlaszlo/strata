@@ -4,9 +4,11 @@ Build the CUDA engines in [dlaszlo/strata](https://github.com/dlaszlo/strata) an
 OpenAI-compatible chat API on one or two NVIDIA GPUs. This guide covers **Mistral 5 Nano
 Preview (NemoChonk 95B-A7B)** and **Comet 60B-A12B**.
 
-At revision `9e6deb1ec`, both engines are opt-in [CMake targets](../engine/CMakeLists.txt).
-The `./setup.sh` model picker omits them. Use this fork's source checkout for the steps below.
-The desktop download in the main README points to the upstream release.
+This fork builds `strata-nano` and `strata-comet` as opt-in [CMake targets](../engine/CMakeLists.txt).
+Use this fork's source checkout for the commands below. The upstream Strata 0.2.35
+model picker also offers [NemoChonk](NEMOCHONK.md). That route uses its own engine,
+configuration and image formats. Keep `arch` set to `nano` for the GGUF and
+[optional CPU screenshot reader](#optional-cpu-screenshots) in this guide.
 
 | Model | Input | Build target | API model ID |
 | --- | --- | --- | --- |
@@ -74,8 +76,8 @@ uv venv --relocatable --seed --python 3.12 terminal/.venv
 ```
 
 Keep the checkout root as your working directory for all commands, including those in
-a second terminal. To reproduce the documented revision in a fresh clone, run
-`git switch --detach 9e6deb1ec` before building. Otherwise stay on `main`.
+a second terminal. Use the current `main` branch for image support. The earlier
+text-only revision `9e6deb1ec` lacks the image protocol.
 
 ### CUDA Toolkit
 
@@ -108,6 +110,7 @@ if test -x "$nvcc_file"; then
   export PATH="$CUDA_HOME/bin:$PATH"
   export LD_LIBRARY_PATH="$CUDA_HOME/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 fi
+export CC="$(command -v gcc-13)" CXX="$(command -v g++-13)"
 export CUDAHOSTCXX="$(command -v g++-13)"
 command -v nvcc
 command -v ptxas
@@ -404,6 +407,48 @@ cat > build-cuda/nano.json <<'JSON'
 JSON
 ```
 
+### Optional CPU screenshots
+
+Use this step with any of the Nano configurations above. The GGUF holds the language
+model. Extract the separate BF16 image encoder and adapter once from the same
+original checkpoint. Allow another 3.34 GB on disk and several GiB of RAM while
+processing a picture. The helper uses the conversion environment and runs on CPU.
+
+```bash
+py=build-cuda/converter/bin/python
+uv pip install --python "$py" safetensors Pillow
+"$py" -I -B terminal/tools/nano_vision.py extract \
+  --source models/nano/source --output models/nano/vision.safetensors
+"$py" -I -B terminal/tools/nano_vision.py check --weights models/nano/vision.safetensors
+```
+
+Add the following top-level field to `build-cuda/nano.json` before starting the server.
+Keep a comma between JSON fields. Paths are relative to the engine working directory,
+the checkout root in these examples.
+
+```json
+"nano_vision": {
+  "weights": "models/nano/vision.safetensors",
+  "python": "build-cuda/converter/bin/python",
+  "threads": 4,
+  "max_edge": 448
+}
+```
+
+A larger `max_edge` can help with small text. The range is 28 to 1540 pixels.
+Larger images take more CPU time and context space. The 8192 image vector limit
+applies to the entire prompt, including earlier turns. Each 28 × 28 region of the
+resized image uses one vector. Reduce `max_edge` or start a fresh conversation
+if the prompt exceeds this limit. Remove `nano_vision` to serve text only.
+
+The server reuses up to 16 encoded pictures (96 MiB in total) in memory. Restarting
+the server clears this cache. A launcher that creates a private, per-session
+`nano_park_dir` can set `session_cache` to `true` inside `nano_vision` to reuse
+the image vectors across backend switches. The directory must have an absolute
+path at runtime and owner-only permissions. Treat its contents as sensitive and
+remove it when the session ends. This option is off by default. The engine
+never saves a prompt containing image rows as a text checkpoint.
+
 ### Start Nano
 
 ```bash
@@ -416,6 +461,33 @@ Leave the server running and [test the API](#test-the-api) in another terminal.
 The Python server starts the [Nano executable](../engine/src/nano/serve_main.cpp),
 handles its input and output protocol, and supplies the conversation key and locks.
 Leave `--serve`, `--conversation-key` and lock descriptors out of the JSON.
+
+### Test a screenshot
+
+With `nano_vision` configured, try this from the checkout root in a second terminal.
+The test uses the same OpenAI-compatible endpoint as text chat. The expected code
+in the bundled image is **4217**. To use your own screenshot, change the PNG path.
+
+```bash
+terminal/.venv/bin/python - <<'PY'
+import base64, json, urllib.request
+from pathlib import Path
+
+png = Path("terminal/tools/qwen35/pictures/code4217.png").read_bytes()
+url = "data:image/png;base64," + base64.b64encode(png).decode()
+content = [
+    {"type": "image_url", "image_url": {"url": url}},
+    {"type": "text", "text": "Read the code in the picture. Reply with just the four digits."},
+]
+body = {"model": "mistral-5-nano", "temperature": 0, "max_tokens": 300,
+        "reasoning_effort": "low", "messages": [{"role": "user", "content": content}]}
+request = urllib.request.Request("http://127.0.0.1:8080/v1/chat/completions",
+                                 data=json.dumps(body).encode(),
+                                 headers={"Content-Type": "application/json"})
+with urllib.request.urlopen(request, timeout=360) as response:
+    print(json.load(response)["choices"][0]["message"]["content"])
+PY
+```
 
 ### Tune Nano memory use
 

@@ -125,7 +125,7 @@ def main():
     executable, prefix, mode = sys.argv[1:]
     tool = Path(__file__).resolve().parents[3] / "terminal/tools/replay_cache_policy.py"
     for model, layers, k in (("q4", 40, 8), ("q38", 48, 10)):
-        positive = ("valid", "target-only", "superseded", "batch-context")
+        positive = ("valid", "target-only", "superseded", "batch-context", "batch-drafts")
         negative = ("missing", "unavailable", "missing-ready", "bad-forward", "duplicate-pick", "stage-mismatch",
                     "stray-ready", "no-context")
         for scenario in (*positive, *negative):
@@ -142,7 +142,7 @@ def main():
                 continue
             result.check_returncode()
             totals = json.loads(result.stdout)
-            draft = 0 if scenario == "target-only" else 2
+            draft = {"target-only": 0, "batch-drafts": 6}.get(scenario, 2)
             kept = 0 if scenario == "superseded" else 2
             expected = (layers * k, 6, 2 + draft, (6 * layers + 20 + draft) * k, kept, 5 - kept)
             keys = ("full_row_assignments", "full_rows", "partial_rows", "assignments",
@@ -165,6 +165,15 @@ def main():
                         raise ValueError(f"incorrect verification attribution {c}")
             print(f"{model} {mode} {scenario}: {dict(zip(keys, expected))}")
             if mode == "detailed":
+                if scenario == "batch-drafts":
+                    routes = [e for e in entries if e["type"] == "route" and e["phase"] == "draft"]
+                    if len(routes) != 3:
+                        raise ValueError("missing fused draft step")
+                    for step, route in enumerate(routes):
+                        positions = [(r["slot"], r["position"]) for r in route["row_info"]]
+                        if positions != [(3, 5 + step), (1, 2 + step)] or (
+                                route["rows"] != [list(range(i * k, (i + 1) * k)) for i in (2 * step, 2 * step + 1)]):
+                            raise ValueError("wrong fused draft positions or expert IDs")
                 copies = [row for row in entries if row.get("reason", "").startswith("prompt-stage")]
                 if [row["reason"] for row in copies] != ["prompt-stage", "prompt-stage-unused"] or any(
                         row["sequence"] != 1 or row["ready_ns"] < row["submitted_ns"] for row in copies):

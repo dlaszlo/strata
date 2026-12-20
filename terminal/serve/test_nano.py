@@ -16,6 +16,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 TERMINAL = Path(__file__).resolve().parents[1]
 for p in (TERMINAL, TERMINAL / "tools"):
@@ -25,12 +26,13 @@ for p in (TERMINAL, TERMINAL / "tools"):
 import strata_tokenizer  # noqa: E402
 from gguf_writer import GGUFWriter  # noqa: E402
 
-from serve import nano_dialect, nano_kind  # noqa: E402
-from serve.frontend import literal_tags, unmark_think_literals  # noqa: E402
+from serve import nano_dialect, nano_kind, nano_pictures  # noqa: E402
+from serve.frontend import ChatTemplate, RENDER_CALLS, literal_tags, unmark_think_literals  # noqa: E402
 
 TEMPLATE = TERMINAL / "tests" / "data" / "nano" / "chat_template.jinja"
 SPECIALS = {0: "<unk>", 1: "<s>", 2: "</s>", 3: "[INST]", 4: "[/INST]", 5: "[AVAILABLE_TOOLS]", 6: "[/AVAILABLE_TOOLS]",
-            7: "[TOOL_RESULTS]", 8: "[/TOOL_RESULTS]", 9: "[TOOL_CALLS]", 10: "[IMG]", 11: "<pad>", 17: "[SYSTEM_PROMPT]",
+            7: "[TOOL_RESULTS]", 8: "[/TOOL_RESULTS]", 9: "[TOOL_CALLS]", 10: "[IMG]", 11: "<pad>",
+            12: "[IMG_BREAK]", 13: "[IMG_END]", 17: "[SYSTEM_PROMPT]",
             18: "[/SYSTEM_PROMPT]", 32: "[ARGS]", 33: "[CALL_ID]", 34: "[THINK]", 35: "[/THINK]", 36: "[MODEL_SETTINGS]",
             37: "[/MODEL_SETTINGS]"}
 MERGES = (("a", "b"), ("o", "k"))
@@ -75,6 +77,162 @@ def assets(tmp: Path):
     return nano_kind.load_assets(write_nano_gguf(tmp / "nano.gguf"))
 
 
+class ProjectionCache(Tmp):
+    def setUp(self):
+        super().setUp()
+        self.calls = []
+        self.weights = self.tmp / "weights"
+        self.weights.touch()
+        self.cfg = {"nano_vision": {"weights": str(self.weights), "python": sys.executable}}
+        self.tok, _ = assets(self.tmp)
+        self.projections = self.tmp / "projections"
+
+        def encode(command, *args, cancel=None):
+            if command == "check":
+                return {}
+            options = dict(zip(args[::2], args[1::2]))
+            data = options["--input"].read_bytes()
+            self.calls.append(data)
+            options["--output"].write_bytes(data[:1] * nano_pictures.ROW_BYTES)
+            return {"rows": 1, "cols": 1, "ids": [10, 13]}
+
+        helper = patch.object(nano_pictures.NanoPictures, "_run", side_effect=encode)
+        helper.start()
+        self.addCleanup(helper.stop)
+        self.restart()
+
+    def restart(self):
+        with patch.dict(os.environ, XDG_RUNTIME_DIR=str(self.tmp)):
+            self.reader = nano_pictures.NanoPictures(self.cfg, self.tok)
+
+    def enable_session(self):
+        self.cfg["nano_vision"]["session_cache"] = True
+        self.cfg["nano_park_dir"] = str(self.tmp)
+        self.restart()
+
+    def picture(self, data, *, success=True):
+        ids, path, pending = self.reader.build([10], ["same path"], lambda _: data)
+        try:
+            self.assertEqual(ids, [-1, 13])
+            self.assertEqual(Path(path).read_bytes(), data[:1] * nano_pictures.ROW_BYTES)
+            if success:
+                self.reader.remember(path, pending)
+        finally:
+            Path(path).unlink()
+
+    def test_only_success_is_cached_and_content_weights_and_settings_must_match(self):
+        self.picture(b"a", success=False)
+        self.picture(b"a")
+        self.picture(b"a")
+        self.picture(b"b")
+        replacement = self.tmp / "replacement"
+        replacement.touch()
+        replacement.replace(self.weights)
+        self.picture(b"b")
+        self.reader.threads += 1
+        self.picture(b"b")
+        self.assertEqual(self.calls, [b"a", b"a", b"b", b"b", b"b"])
+
+    def test_byte_and_entry_limits_evict_least_recently_used(self):
+        for limit in ({"CACHE_ENTRIES": 2}, {"CACHE_BYTES": 2 * nano_pictures.ROW_BYTES}):
+            self.reader._cache.clear()
+            self.calls.clear()
+            with self.subTest(limit=limit), patch.multiple(nano_pictures, **limit):
+                for data in (b"a", b"b", b"a", b"c", b"a", b"b"):
+                    self.picture(data)
+                self.assertEqual(self.calls, [b"a", b"b", b"c", b"b"])
+                self.assertEqual(len(self.reader._cache), 2)
+
+    def test_cache_hit_rechecks_row_budget_and_cleans_up(self):
+        self.picture(b"a")
+        with patch.object(nano_pictures, "MAX_ROWS", 1), self.assertRaisesRegex(ValueError, "at most"):
+            self.reader.build([10, 10], [b"a", b"a"], bytes)
+        self.assertEqual(self.calls, [b"a"])
+        self.assertFalse(list(self.tmp.glob("*.f32")))
+
+    def test_session_needs_flag_and_private_park_folder(self):
+        self.cfg["nano_park_dir"] = str(self.tmp)
+        self.restart()
+        self.picture(b"a")
+        self.assertFalse(self.projections.exists())
+        self.cfg.pop("nano_park_dir")
+        self.cfg["nano_vision"]["session_cache"] = True
+        self.restart()
+        self.picture(b"a")
+        self.assertFalse(self.projections.exists())
+        self.tmp.chmod(0o755)
+        self.enable_session()
+        self.picture(b"a")
+        self.assertFalse(self.projections.exists())
+        self.tmp.chmod(0o700)
+        elsewhere = self.tmp / "elsewhere"
+        elsewhere.mkdir(mode=0o700)
+        self.projections.symlink_to(elsewhere, target_is_directory=True)
+        self.restart()
+        self.picture(b"a")
+        self.assertFalse(list(elsewhere.iterdir()))
+
+    def test_session_survives_restart_but_invalidates_on_config_weights_or_helper_changes(self):
+        self.enable_session()
+        image = b"a private screenshot"
+        self.picture(image, success=False)
+        self.assertFalse(list(self.projections.glob("*.f32")))
+        self.picture(image)
+        self.restart()
+        self.picture(image)
+        self.assertEqual(self.calls, [image, image])
+        entry, = self.projections.iterdir()
+        self.assertNotIn(image, entry.read_bytes())
+        self.assertEqual(entry.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.projections.stat().st_mode & 0o777, 0o700)
+        self.cfg["nano_vision"]["max_edge"] = 56
+        self.restart()
+        self.picture(image)
+        self.weights.write_bytes(b"changed")
+        self.restart()
+        self.picture(image)
+        with patch.object(nano_pictures, "HELPER", self.weights):
+            self.restart()
+            self.picture(image)
+        self.assertEqual(self.calls, [image] * 5)
+
+    def test_session_rejects_bad_keys_dimensions_sizes_checksums_and_unsafe_files(self):
+        self.enable_session()
+        self.picture(b"a")
+        entry, = self.projections.iterdir()
+        good = entry.read_bytes()
+        broken_grid = good[:32] + bytes(8) + good[40:]
+        for bad in (b"", bytes(32) + good[32:], broken_grid, good[:-1], good + b"x",
+                    good[:40] + b"b" + good[41:], good[:-1] + bytes([good[-1] ^ 1])):
+            entry.write_bytes(bad)
+            self.restart()
+            self.picture(b"a")
+            self.assertEqual(entry.read_bytes(), good)
+        entry.chmod(0o644)
+        self.restart()
+        self.picture(b"a")
+        self.assertEqual(len(self.calls), 9)
+        entry.chmod(0o600)
+        entry.rename(self.tmp / "target")
+        entry.symlink_to(self.tmp / "target")
+        self.restart()
+        self.picture(b"a")
+        self.assertEqual(len(self.calls), 10)
+        self.assertTrue(entry.is_symlink())
+        self.assertEqual((self.tmp / "target").read_bytes(), good)
+
+    def test_session_limits_include_headers(self):
+        self.enable_session()
+        with patch.object(nano_pictures, "CACHE_ENTRIES", 2):
+            for data in (b"a", b"b", b"c"):
+                self.picture(data)
+            self.assertEqual(len(list(self.projections.iterdir())), 2)
+        with patch.object(nano_pictures, "CACHE_BYTES", 2 * nano_pictures.ROW_BYTES):
+            self.picture(b"d")
+            self.assertEqual(len(list(self.projections.iterdir())), 1)
+            self.assertLessEqual(sum(p.stat().st_size for p in self.projections.iterdir()), nano_pictures.CACHE_BYTES)
+
+
 # ---------------------------------------------------------------------------------------------------- run config
 
 class EngineArgs(Tmp):
@@ -102,6 +260,33 @@ class EngineArgs(Tmp):
     def test_history_switch(self):
         self.assertTrue(nano_kind.history_on(self.cfg()))
         self.assertFalse(nano_kind.history_on(self.cfg(nano_history=False)))
+
+    def test_cpu_vision_settings(self):
+        opts = {"python": "python", "weights": "vision.safetensors"}
+        cfg = self.cfg()
+        self.assertEqual(nano_kind.engine_args({**cfg, "nano_vision": opts}), cfg["args"])
+        for bad in (None, True, {}, {"python": "p"}, {**opts, "max_edge": 27}, {**opts, "max_edge": 1541},
+                    {**opts, "threads": 0}, {**opts, "threads": True}, {**opts, "image": "untrusted"},
+                    {**opts, "session_cache": 1}):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "nano_vision"):
+                nano_kind.engine_args({**cfg, "nano_vision": bad})
+
+    def test_cpu_vision_matches_sources_in_template_order(self):
+        calls = [{"role": "assistant", "tool_calls": [{"id": key, "function": {"name": key}} for key in ("a", "b")]}]
+        results = [{"role": "tool", "tool_call_id": key, "content": [{"type": "text", "text": key or "missing"},
+                                                                      {"type": "image", "source": key or "missing"}]}
+                   for key in ("unknown", "b", None, "a")]
+        ordered = nano_pictures.ordered_sources(calls + results, [10] * len(results))
+        self.assertEqual(ordered, ["a", "b", "unknown", "missing"])
+        _, template = assets(self.tmp)
+        actual = template.render(calls + results, **template.nano_specials)
+        self.assertTrue(actual.endswith("".join(f"[TOOL_RESULTS]{key}[IMG][/TOOL_RESULTS]" for key in ordered)))
+        with self.assertRaisesRegex(ValueError, "ambiguous"):
+            nano_pictures.ordered_sources(calls * 2 + results, [10] * len(results))
+        with self.assertRaisesRegex(ValueError, "do not match"):
+            nano_pictures.ordered_sources(calls + results, [10])
+        with self.assertRaisesRegex(ValueError, "at most"):
+            nano_pictures.ordered_sources(results * (nano_pictures.MAX_ROWS // len(results) + 1), [])
 
     def test_the_conversation_key_covers_every_arithmetic_switch(self):
         cfg = self.cfg()
@@ -230,6 +415,23 @@ class Template(Tmp):
     def setUp(self):
         super().setUp()
         self.tok, self.template = assets(self.tmp)
+
+    def test_nano_and_nemochonk_keep_their_own_settings_for_the_same_tags(self):
+        pack = ChatTemplate(TERMINAL / "tests" / "data" / "nemochonk" / "chat_template.jinja")
+        messages = [{"role": "user", "content": "q"}]
+        schema = {"type": "object"}
+        calls = []
+        token = RENDER_CALLS.set(calls)
+        try:
+            nano = render(self.template, messages, reasoning_effort="none", json_schema=schema)
+            nemo = pack.render(messages, reasoning_effort="none", json_schema=schema)
+        finally:
+            RENDER_CALLS.reset(token)
+        self.assertEqual(nano, '<s>[MODEL_SETTINGS]{"json_schema": {"type": "object"}, "reasoning_effort": "low"}[/MODEL_SETTINGS][INST]q[/INST]')
+        self.assertEqual(nemo, '<s>[MODEL_SETTINGS]{"json_schema": {"type": "object"}}[/MODEL_SETTINGS][INST]q[/INST][THINK][/THINK]')
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0]["json_schema"], schema)
+        self.assertEqual(json.loads(calls[1]["model_settings"]), {"json_schema": schema})
 
     def test_one_bos_and_the_settings(self):
         text = render(self.template, [{"role": "user", "content": "hi"}])

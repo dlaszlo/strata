@@ -6,8 +6,10 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <deque>
 #include <functional>
+#include <limits>
 #include <mutex>
 #include <streambuf>
 #include <thread>
@@ -83,7 +85,7 @@ struct ScriptSampler {
 
 static Request parse(const std::string& line, int capacity = 64, bool hold = true) {
     std::istringstream in(line);
-    return parse_request(in, capacity, hold);
+    return parse_request(in, capacity, hold, true);
 }
 
 static bool refused(const std::string& line, int capacity = 64, bool hold = true) {
@@ -118,6 +120,133 @@ static void test_parse() {
     CHECK(refused("62 1,2,3"));                                 // prompt and limit over the capacity
     CHECK(!refused("61 1,2,3"));
     CHECK(refused("4"));
+}
+
+static void test_vision() {
+    namespace vision = strata::nano::vision;
+    struct Temp {
+        char path[40] = ".nano image.XXXXXX";
+        int fd = ::mkstemp(path);
+        ~Temp() { if (fd >= 0) { ::close(fd); ::unlink(path); } }
+    } file;
+    if (file.fd < 0) throw std::runtime_error("cannot create test rows");
+    const char* digits = "0123456789abcdef";
+    std::string hex;
+    for (unsigned char c : std::string(file.path)) {
+        hex += digits[c >> 4];
+        hex += digits[c & 15];
+    }
+    const std::string arg = "1 vision=" + hex;
+    const std::string line = arg + " 1,3,-1,12,-1,5";
+    CHECK(refused("1 1,-1,5"));
+    CHECK(refused("1 vision= 1,-1"));
+    CHECK(refused("1 vision=0 1,-1"));
+    CHECK(refused("1 vision=zz 1,-1"));
+    CHECK(refused("1 vision=00 1,-1"));
+    CHECK(refused(line));  // empty file
+
+    std::array<vision::Row, 2> rows{};
+    rows[0][0] = 1.00000011920928955078125f;
+    rows[1].back() = -2.00001f;
+    auto publish = [&] {
+        if (::pwrite(file.fd, rows.data(), sizeof(rows), 0) != ssize_t(sizeof(rows)))
+            throw std::runtime_error("cannot write test rows");
+    };
+    publish();
+    CHECK(::fchmod(file.fd, 0640) == 0);
+    CHECK(refused(line));
+    CHECK(::fchmod(file.fd, 0600) == 0);
+    const auto alias = std::string(file.path) + ".link";
+    if (::link(file.path, alias.c_str()) == 0) {
+        CHECK(refused(line));
+        CHECK(::unlink(alias.c_str()) == 0);
+    } else CHECK(false);
+    if (::symlink(file.path, alias.c_str()) == 0) {
+        CHECK(refused(arg + "2e6c696e6b 1,-1,-1"));  // ".link"
+        CHECK(::unlink(alias.c_str()) == 0);
+    } else CHECK(false);
+    std::string many = arg + " 1";
+    for (int i = 0; i <= 8192; ++i) many += ",-1";
+    CHECK(refused(many, 16384));
+    CHECK(refused(arg + " 1,5"));
+    CHECK(refused(arg + " 1,-1"));
+    CHECK(refused(arg + " 1,-1,-1,-1"));
+    CHECK(refused(arg + " 1,-2,-1,-1"));
+    CHECK(refused(arg + " vision=" + hex + " 1,-1,-1"));
+    std::istringstream disabled(line);
+    try {
+        parse_request(disabled, 64, true);
+        CHECK(false);
+    } catch (const std::invalid_argument& exc) { CHECK(std::string(exc.what()) == "image rows disabled"); }
+    const auto r = parse(line);
+    bool denied = false;
+    try {
+        std::istringstream input(line);
+        parse_request(input, 64, true, true, [&](std::size_t bytes) {
+            CHECK(bytes == sizeof(rows) + r.prompt.size() * sizeof(int));
+            throw std::runtime_error("insufficient memory");
+        });
+    } catch (const std::runtime_error&) { denied = true; }
+    CHECK(denied);
+    CHECK(r.images && !r.images->at(0) && !r.images->at(3) && !r.images->at(6));
+    CHECK(*r.images->at(2) == rows[0] && *r.images->at(4) == rows[1]);
+    std::array<float, 3 * vision::width> expanded;
+    vision::expand(*r.images->at(2), expanded.data());
+    for (std::size_t i = 0; i < expanded.size(); ++i) CHECK(expanded[i] == rows[0][i / 3]);
+
+    FakeSession s;
+    Committed c(2);
+    auto expect = [&](const Request& req, int keep) {
+        ScriptSampler sampler{{end_token}};
+        std::ostringstream out;
+        run_request(s, sampler, c, req, out, never);
+        CHECK(fields(lines_of(out.str()).back(), 8) == std::to_string(keep));
+    };
+    expect(r, 0);
+    expect(parse(line), 5);  // identical data in a new allocation
+    rows[1].back() = -2.f;
+    publish();
+    expect(parse(line), 4);  // changed data under the same name
+    rows[0][0] = 1.f;
+    publish();
+    expect(parse(line), 2);  // even a low mantissa bit changes reuse
+    expect(parse("1 1,3,7,12,8,5"), 2);
+    expect(r, 2);
+    s.fail_prefill = 0;
+    bool failed = false;
+    try { expect(r, 5); }
+    catch (const std::runtime_error&) { failed = true; }
+    CHECK(failed && s.invalidations == 1 && c.tokens().empty() && c.checkpoints().empty());
+    s.fail_prefill = -1;
+    expect(r, 0);
+
+    // Neither text parking nor a previous successful GEN may save image checkpoints.
+    auto pipe = [](FakeSession& fake, const std::string& commands) {
+        std::istringstream in(commands + "QUIT\n");
+        std::ostringstream out;
+        serve(fake, [](const Sampling&) { return ScriptSampler{{end_token}}; },
+              32, "ab12", in, out, 2, "ab12.nck", true);
+        CHECK(lines_of(out.str()).front() == "INFO conversation_key=ab12 images=1");
+        CHECK(lines_of(out.str()).back().starts_with("DONE "));
+    };
+    const auto image = "GEN " + line + "\n";
+    const std::string text = "GEN 1 1,3,7,12,8,5\n";
+    FakeSession first, last, edited;
+    first.parked = {1, 3};
+    pipe(first, image);
+    CHECK(first.loads == 0 && first.saves == 0);
+    pipe(last, text + image);
+    CHECK(last.loads == 1 && last.saves == 0);
+    pipe(edited, image + text);
+    CHECK(edited.loads == 0 && edited.saves == 1 && edited.parked == std::vector<int>({1,3,7,12,8}));
+
+    rows[0][0] = std::numeric_limits<float>::infinity();
+    publish();
+    CHECK(refused(line));
+    rows[0][0] = std::numeric_limits<float>::quiet_NaN();
+    publish();
+    CHECK(refused(line));
+    expect(r, 5);  // immutable snapshot survives replacement of the file
 }
 
 static void test_reply_lines() {
@@ -487,6 +616,7 @@ static void test_live_stop() {
 
 int main() {
     test_parse();
+    test_vision();
     test_reply_lines();
     test_hold();
     test_stop();

@@ -58,6 +58,8 @@ struct Forward {
     uint64_t window = 0;
 
     static constexpr int max_rows = 32768;
+    // The widest verify build packs 128 rows from at most 64 distinct slots.
+    static constexpr int max_verify_rows = 128;
 
     template<class Lane>
     void route(int visit, int stage, int device, int first, int n, const int32_t* ids, Lane lane) {
@@ -127,7 +129,7 @@ public:
              int draft_layer = -1, const er::StrataPolicyState& policy = {}, int draft_stage = -1)
         : file_(file), layers_(layers), top_k_(top_k), draft_layer_(draft_layer), draft_stage_(draft_stage), stages_(std::move(stage_ends)),
           detailed_(detailed), writer_(file, detailed, experts, top_k, schedule(layers, draft_layer),
-                                         std::move(bytes), std::move(pools), 64, draft_layer) {
+                                         std::move(bytes), std::move(pools), Forward::max_verify_rows, draft_layer) {
         writer_.header("strata", model, {}, &policy);
         drain_ = std::thread([this] {
             while (Packet* p = queue_.take()) {
@@ -494,7 +496,7 @@ struct RequestContext {
 inline std::shared_ptr<Forward> batch(int n, const int* slots, const int64_t* pos) {
     auto* recorder = get_recorder();
     if (!recorder || attached_forward) return {};
-    if (n <= 0 || n > 64) { recorder->drop(); return {}; }
+    if (n <= 0 || n > Forward::max_verify_rows || !slots || !pos) { recorder->drop(); return {}; }
     auto f = recorder->forward(n, 0, er::decode, get_recorder()->batch_slot(slots[0]));
     if (!f) return {};
     std::array<int, 64> branches{};
@@ -512,6 +514,26 @@ inline std::shared_ptr<Forward> batch(int n, const int* slots, const int64_t* po
         first = end;
     }
     return f;
+}
+
+// Each fused draft step dispatches one row per slot in the same canonical order.
+// The pinned IDs are packed by step, with no padding after a short final chunk.
+template<class SlotPosition>
+void batch_drafts(Recorder& recorder, int device, int rows, int steps, const int32_t* ids, SlotPosition slot_position) {
+    if (rows < 1 || !ids || !recorder.has_draft()) { recorder.drop(); return; }
+    for (int step = 0; step < steps; ++step) {
+        auto f = recorder.forward(rows, 0, er::draft, slot_position(0).first);
+        if (!f) return;
+        for (int i = 0; i < rows; ++i) {
+            const auto [slot, pos] = slot_position(i);
+            f->rows[i].slot = slot;
+            f->rows[i].position = pos + step;
+            ++f->work(f->first_visit, slot)[er::EngineWork::drafts];
+        }
+        f->route(f->first_visit, recorder.draft_stage(), device, 0, rows, ids + size_t(step) * rows * f->top_k,
+                 [](int, int) { return er::card; });
+        recorder.submit(std::move(f));
+    }
 }
 
 // A prompt chunk owns its DMA observations until its issuer has joined.

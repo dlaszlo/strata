@@ -7,13 +7,16 @@
 //   start   strata-nano --serve --model M.gguf --ctx N --conversation-key HEX [options]
 //   engine  INFO ... conversation_key=HEX ...      the key it was given, echoed (the server checks it)
 //           READY <ctx> stop hold
-//   server  GEN <max_new> [temperature=T] [top_p=P] [min_p=M] [top_k=K] [seed=S] [hold=N:ID] <id,id,...>
+//   server  GEN <max_new> [temperature=T] [top_p=P] [min_p=M] [top_k=K] [seed=S] [hold=N:ID] [vision=HEX] <id,id,...>
 //   engine  PP <read> <total> <ms>
 //           T <id>                                  one per generated token; the last may be the end token 2
 //           DONE <generated> <prompt> <prompt_ms> <decode_ms> <finish> <accepted> <offered> <reused>
 //           ERR <message>                           instead of DONE; the engine stays ready
 //   server  STOP                                    ends the running request before its next token (finish "stop")
 //           QUIT
+//
+// --image-rows adds images=1 to INFO and permits vision=HEX, a private file path in hexadecimal bytes. One 3072-wide little-endian F32 row
+// per -1 in prompt order. All other IDs (including row breaks) use ordinary text embeddings. The server owns the file.
 //
 // finish: eos (token 2), length, hold, stop, nonfinite. Padding (11) is never an end. `reused` counts the prompt tokens taken
 // from the committed state instead of being read.
@@ -32,16 +35,26 @@
 // cut, not recomputed), restores the recurrent state from that checkpoint, and reads the rest again; checkpoints past it are
 // dropped, because the branch they belong to is gone. A request that fails (an exception in the forward pass, non-finite logits)
 // leaves no committed state: the next one reads from position 0. A STOP keeps what was committed before it. With --park,
-// the launcher's conversation key names one checkpoint. Only the first request can restore it, after checking its tokens.
+// the launcher's conversation key names one text checkpoint. Only the first request can restore it, after checking its
+// tokens. Image requests use in-memory checkpoints and compare the actual row bytes, never the temporary filename.
 //
 // STOP is read while a request runs: serve() reads the input on its own thread, and run_request checks the flag before every
 // prompt tile and every generated token.
 #pragma once
 
+#include "vision.hpp"
+
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include <algorithm>
 #include <atomic>
+#include <bit>
+#include <cerrno>
 #include <condition_variable>
 #include <deque>
+#include <functional>
 #include <iterator>
 #include <mutex>
 #include <thread>
@@ -50,6 +63,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <iostream>
 #include <set>
 #include <sstream>
@@ -82,6 +96,7 @@ struct Request {
     int hold_after = 0, hold_end = -1;
     Sampling sampling;
     std::vector<int> prompt;
+    vision::Input images;
 };
 
 template<class Number>
@@ -107,18 +122,61 @@ inline void set_sampling(Sampling& s, std::string_view key, std::string_view val
     (key == "temperature" ? s.temperature : key == "top_p" ? s.top_p : s.min_p) = x;
 }
 
-inline Request parse_request(std::istream& fields, int capacity, bool supports_hold) {
+using VisionGuard = std::function<void(std::size_t)>;
+
+inline vision::Input read_vision(std::string_view hex, const std::vector<int>& prompt, const VisionGuard& guard = {}) {
+    static_assert(std::endian::native == std::endian::little);
+    const auto count = std::count(prompt.begin(), prompt.end(), vision::placeholder);
+    if (!count || count > 8192) throw std::invalid_argument("vision requires 1..8192 image rows");
+    if (hex.empty() || hex.size() % 2) throw std::invalid_argument("invalid vision path");
+    std::string path;
+    for (std::size_t i = 0; i < hex.size(); i += 2) {
+        unsigned byte;
+        const char* p = hex.data() + i;
+        const auto [end, error] = std::from_chars(p, p + 2, byte, 16);
+        if (error != std::errc{} || end != p + 2 || !byte) throw std::invalid_argument("invalid vision path");
+        path.push_back(char(byte));
+    }
+    struct File {
+        int fd;
+        ~File() { if (fd >= 0) ::close(fd); }
+    } file{::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)};
+    struct stat st{};
+    const auto bytes = std::size_t(count) * sizeof(vision::Row);
+    if (file.fd < 0 || ::fstat(file.fd, &st) || !S_ISREG(st.st_mode) || st.st_uid != ::geteuid() ||
+        st.st_nlink != 1 || (st.st_mode & 0077) || st.st_size != off_t(bytes))
+        throw std::invalid_argument("expected a private vision file of exactly one row per placeholder");
+    if (guard) guard(bytes + prompt.size() * sizeof(int));
+    std::vector<vision::Row> rows(static_cast<std::size_t>(count));
+    auto* dst = reinterpret_cast<char*>(rows.data());
+    for (std::size_t done = 0; done < bytes;) {
+        const auto n = ::read(file.fd, dst + done, bytes - done);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) throw std::invalid_argument("cannot read vision rows");
+        done += std::size_t(n);
+    }
+    return std::make_shared<const vision::Rows>(prompt, std::move(rows));
+}
+
+inline Request parse_request(std::istream& fields, int capacity, bool supports_hold, bool image_rows = false, const VisionGuard& guard = {}) {
     Request r;
     std::string word;
     if (!(fields >> word)) throw std::invalid_argument("GEN needs a token limit and a prompt");
     r.limit = parse_number<int>(word, "token limit");
     if (r.limit < 0) throw std::invalid_argument("token limit must be nonnegative");
     bool prompt_seen = false;
+    std::string vision_path;
     while (fields >> word) {
         if (prompt_seen) throw std::invalid_argument("unexpected argument after prompt");
         const std::string_view w(word);
         const auto eq = w.find('=');
         if (eq != std::string_view::npos) {
+            if (w.substr(0, eq) == "vision") {
+                if (!image_rows) throw std::invalid_argument("image rows disabled");
+                if (!vision_path.empty() || eq + 1 == w.size()) throw std::invalid_argument("invalid vision argument");
+                vision_path = w.substr(eq + 1);
+                continue;
+            }
             if (w.substr(0, eq) == "hold") {
                 const auto v = w.substr(eq + 1);
                 const auto colon = v.find(':');
@@ -135,7 +193,8 @@ inline Request parse_request(std::istream& fields, int capacity, bool supports_h
         while (true) {
             const auto comma = ids.find(',');
             const int t = parse_number<int>(ids.substr(0, comma), "prompt token");
-            if (t < 0 || t >= vocabulary) throw std::invalid_argument("prompt token outside vocabulary");
+            if ((t < 0 && (t != vision::placeholder || vision_path.empty())) || t >= vocabulary)
+                throw std::invalid_argument("prompt token outside vocabulary");
             if (r.prompt.size() == static_cast<std::size_t>(capacity)) throw std::invalid_argument("prompt exceeds context capacity");
             r.prompt.push_back(t);
             if (comma == std::string_view::npos) break;
@@ -146,6 +205,7 @@ inline Request parse_request(std::istream& fields, int capacity, bool supports_h
     if (r.prompt.empty()) throw std::invalid_argument("GEN needs a nonempty prompt");
     if (r.limit > capacity - static_cast<int>(r.prompt.size()))
         throw std::invalid_argument("prompt and token limit exceed context capacity");
+    if (!vision_path.empty()) r.images = read_vision(vision_path, r.prompt, guard);
     return r;
 }
 
@@ -179,9 +239,16 @@ public:
         if (every <= 0) throw std::invalid_argument("the checkpoint interval must be positive");
     }
 
-    ReusePlan plan(const std::vector<int>& prompt) const {
+    ReusePlan plan(const std::vector<int>& prompt, const vision::Input& images = {}) const {
         std::size_t n = 0;
-        while (n < tokens_.size() && n < prompt.size() && tokens_[n] == prompt[n]) ++n;
+        while (n < tokens_.size() && n < prompt.size() && tokens_[n] == prompt[n]) {
+            if (tokens_[n] == vision::placeholder) {
+                const auto* old = images_ ? images_->at(n) : nullptr;
+                const auto* row = images ? images->at(n) : nullptr;
+                if (!old || !row || std::memcmp(old, row, sizeof(*row))) break;
+            }
+            ++n;
+        }
         n = std::min(n, prompt.empty() ? 0 : prompt.size() - 1);   // the last prompt token is always read: it gives the logits
         if (n == tokens_.size()) return {n, false};                // the live state at the end of the committed tokens
         std::size_t best = 0;
@@ -223,9 +290,12 @@ public:
     }
 
     // After a request that ended well (eos, length, hold, stop): the tokens the state now stands for.
-    void commit(std::vector<int> tokens) { tokens_ = std::move(tokens); }
+    void commit(std::vector<int> tokens, vision::Input images = {}) {
+        tokens_ = std::move(tokens);
+        images_ = std::move(images);
+    }
 
-    void invalidate() noexcept { tokens_.clear(); marks_.clear(); extra_.clear(); }
+    void invalidate() noexcept { tokens_.clear(); images_.reset(); marks_.clear(); extra_.clear(); }
 
     const std::vector<int>& tokens() const { return tokens_; }
     const std::set<std::size_t>& checkpoints() const { return marks_; }
@@ -234,6 +304,7 @@ public:
 private:
     std::size_t every_;
     std::vector<int> tokens_;
+    vision::Input images_;
     std::set<std::size_t> marks_;
     std::deque<std::size_t> extra_;          // prompt marks, oldest first
 };
@@ -267,7 +338,7 @@ inline long long elapsed_ms(Clock::time_point from) {
 template<class Session, class Sampler, class Stopped>
 bool run_request(Session& session, Sampler& sampler, Committed& committed, const Request& request, std::ostream& out,
                  const Stopped& stopped_by_client, Clock::time_point t0 = Clock::now()) {
-    const ReusePlan plan = committed.plan(request.prompt);
+    const ReusePlan plan = committed.plan(request.prompt, request.images);
     std::vector<int> state;          // the tokens the session's state stands for, as the request goes on
     std::size_t reused = 0;
     std::vector<int> generated;
@@ -348,7 +419,7 @@ bool run_request(Session& session, Sampler& sampler, Committed& committed, const
         const bool ok = std::string_view(finish) != "nonfinite";
         if (!ok) committed.invalidate();
         session.finish(ok);
-        if (ok) committed.commit(std::move(state));
+        if (ok) committed.commit(std::move(state), request.images);
     } catch (...) {
         committed.invalidate();
         try { session.finish(false); } catch (...) {}       // cleanup never replaces the first error
@@ -389,7 +460,7 @@ void unpark(Session& session, Committed& committed, const std::string& file, con
 // sent); with no request unanswered it is ignored, so it can never end a later request.
 template<class Session, class MakeSampler>
 void serve(Session& session, MakeSampler make_sampler, int capacity, const std::string& conversation_key, std::istream& in,
-           std::ostream& out, int every = checkpoint_every, const std::string& park = {}) {
+           std::ostream& out, int every = checkpoint_every, const std::string& park = {}, bool image_rows = false) {
     if (capacity <= 0) throw std::invalid_argument("Nano context capacity must be positive");
     Committed committed(every);
     std::mutex mu;
@@ -398,7 +469,7 @@ void serve(Session& session, MakeSampler make_sampler, int capacity, const std::
     bool eof = false;
     long gens_read = 0, gens_done = 0;   // GEN lines read by the reader / answered by the loop (under mu)
     std::atomic<long> stop_for{0};        // the number of the GEN a STOP was sent for
-    out << "INFO conversation_key=" << conversation_key << '\n' << "READY " << capacity << " stop hold\n" << std::flush;
+    out << "INFO conversation_key=" << conversation_key << (image_rows ? " images=1" : "") << "\nREADY " << capacity << " stop hold\n" << std::flush;
     std::thread reader([&] {
         for (std::string line; std::getline(in, line);) {
             std::istringstream fields(line);
@@ -439,15 +510,17 @@ void serve(Session& session, MakeSampler make_sampler, int capacity, const std::
         try {
             if (command != "GEN") throw std::invalid_argument("unknown command " + command);
             save_at = 0;
-            const Request request = parse_request(fields, capacity, true);
+            const Request request = parse_request(fields, capacity, true, image_rows, [&](std::size_t bytes) {
+                if constexpr (requires { session.check_vision_space(bytes); }) session.check_vision_space(bytes);
+            });
             auto sampler = make_sampler(request.sampling);
             const auto stopped = [&] { return stop_for.load() == mine; };
             const auto t0 = Clock::now();  // count restore time in prompt_ms
             if (try_load) {
                 try_load = false;
-                if (!stopped()) unpark(session, committed, park, request.prompt);
+                if (!request.images && !stopped()) unpark(session, committed, park, request.prompt);
             }
-            if (run_request(session, sampler, committed, request, out, stopped, t0) && !park.empty()) {
+            if (run_request(session, sampler, committed, request, out, stopped, t0) && !park.empty() && !request.images) {
                 // A client can rewrite the generated suffix. Keep the last checkpoint strictly before the prompt
                 // end so the same prompt can be sent again. An extension can start on an unmarked live position.
                 const auto& marks = committed.checkpoints();

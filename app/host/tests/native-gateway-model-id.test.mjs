@@ -14,6 +14,20 @@ test('which names are Strata catalog ids (#6778)',()=>{
   assert.equal(sameModelName('iq3_s','iq2_xs'),false);
 });
 
+test('explicit families stay distinct even with the same build name', () => {
+  const names = ['mistral-5-nano', 'comet-60b-a12b', 'nemochonk-ultra', 'qwen4-35b-a3b-ultra'];
+  for (const asked of names) {
+    assert.equal(looksLikeStrataModelId(asked.toUpperCase()), true, asked);
+    for (const loaded of names) {
+      assert.equal(sameModelName(asked.toUpperCase(), loaded), asked === loaded, asked + ' vs ' + loaded);
+    }
+  }
+  for (const alias of ['nemochonk', 'nemochonk-nano-95b-a7b', 'nemochonk-nano-95b-a7b-ultra']) {
+    assert.equal(sameModelName(alias, 'nemochonk-ultra'), true, alias);
+  }
+  assert.equal(sameModelName('nemochonk-compact', 'nemochonk-ultra'), false);
+});
+
 test('a request for another Strata size is a 404 naming the loaded model, on all three routes; placeholders and the loaded name still work (#6778)',{timeout:10000},async()=>{
   const received=[];const engine=http.createServer(async(req,res)=>{let text='';for await(const chunk of req)text+=chunk;received.push(JSON.parse(text));res.writeHead(200,{'content-type':'application/json'});res.end(JSON.stringify({type:'message',content:[{type:'text',text:'Hi'}],usage:{input_tokens:1,output_tokens:1}}));});
   const port=await listen(engine);const records=[];
@@ -26,8 +40,15 @@ test('a request for another Strata size is a 404 naming the loaded model, on all
   try{
     for(const [path,extra] of [['/v1/chat/completions',{messages:[]}],['/v1/messages',{messages:[],max_tokens:5}],['/v1/responses',{input:'Hi'}]]){
       const before=received.length;
-      const r=await call(path,{model:'iq3_s',...extra});assert.equal(r.status,404,path);
-      const e=(await r.json()).error;assert.equal(e.code,'model_not_found');assert.equal(e.param,'model');assert.match(e.message,/"iq3_s" is not loaded/);assert.match(e.message,/"iq2_xs"/);
+      for (const model of ['iq3_s', 'mistral-5-nano', 'comet-60b-a12b', 'nemochonk', 'NemoChonk-Nano-95B-A7B', 'qwen4-35b-a3b']) {
+        const r = await call(path, {model, ...extra});
+        assert.equal(r.status, 404, path + ' ' + model);
+        const e = (await r.json()).error;
+        assert.equal(e.code, 'model_not_found');
+        assert.equal(e.param, 'model');
+        assert.ok(e.message.includes('"' + model + '" is not loaded'));
+        assert.match(e.message, /"iq2_xs"/);
+      }
       assert.equal(received.length,before,'nothing reached the engine');
     }
     let r=await call('/v1/chat/completions',{model:'gpt-4o',messages:[]});assert.equal(r.status,200);await r.text();assert.equal(received.at(-1).model,'iq2_xs');

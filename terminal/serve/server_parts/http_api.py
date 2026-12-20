@@ -333,7 +333,7 @@ SHARED_KEYS = ("reasoning_effort", "reasoning_budget_tokens", "temperature", "to
                "experimental_speed_projection")
 
 
-def load_shared_settings(path, warn=print, *, hy4: bool = False, nano: bool = False) -> dict:
+def load_shared_settings(path, warn=print, *, hy4: bool = False, nano: bool = False, nemochonk: bool = False) -> dict:
     """The Chat settings kept next to a config between starts, read so that one bad key cannot erase the others.
 
     The strict reader below belongs to POST /settings, where a client is there to be told which key is wrong and can
@@ -358,13 +358,13 @@ def load_shared_settings(path, warn=print, *, hy4: bool = False, nano: bool = Fa
     out = {}
     for key, value in doc.items():
         try:
-            out.update(clean_shared_defaults({key: value}, hy4=hy4, nano=nano))
+            out.update(clean_shared_defaults({key: value}, hy4=hy4, nano=nano, nemochonk=nemochonk))
         except ValueError as e:
             warn(f"[strata] one Chat setting in {path} is skipped ({e}); the others still apply")
     return out
 
 
-def clean_shared_defaults(d, hy4: bool = False, qwen4: bool = False, ling32: bool = False, nano: bool = False) -> dict:
+def clean_shared_defaults(d, hy4: bool = False, qwen4: bool = False, ling32: bool = False, nano: bool = False, nemochonk: bool = False) -> dict:
     """The Chat settings other apps get (POST /settings): only known keys, each checked; ValueError names a bad one."""
     if d is None:
         return {}
@@ -384,14 +384,14 @@ def clean_shared_defaults(d, hy4: bool = False, qwen4: bool = False, ling32: boo
         elif key == "reasoning_effort":
             if value is False or (isinstance(value, str) and value.strip().lower() in ("off", "false", "disabled")):
                 value = "none"                                  # Off in the words a config or a client writes (the run-config check of the app accepts off): the one word the server keeps is none
-            elif hy4 and value == "xhigh":
+            elif (hy4 or nemochonk) and value == "xhigh":
                 value = "max"
             elif hy4 and value == "no_think":
                 value = "none"
             elif qwen4 and value == "max":
                 value = "xhigh"                                 # (the app's check accepts max for Qwen4; the request side maps it the same way, qwen4_dialect.EFFORT)
-            if value not in ("none", "low", "medium", "high") + (("max",) if hy4 or ling32 else ()) + (("xhigh",) if qwen4 else ()):    # Hy4's template also has max (so does Ling's config check), Qwen4-35B-A3B's thinking effort has xhigh
-                raise ValueError("reasoning_effort: none, off, low, medium, high or max" if hy4 or ling32
+            if value not in ("none", "low", "medium", "high") + (("max",) if hy4 or ling32 or nemochonk else ()) + (("xhigh",) if qwen4 else ()):    # Hy4's template also has max (so does Ling's config check), Qwen4-35B-A3B's thinking effort has xhigh
+                raise ValueError("reasoning_effort: none, off, low, medium, high or max" if hy4 or ling32 or nemochonk
                                  else "reasoning_effort: none, off, low, medium, high or xhigh" if qwen4
                                  else "reasoning_effort: none, off, low, medium or high")
         elif key == "temperature":
@@ -655,7 +655,8 @@ def check_request_sampling(req) -> None:
 
 
 # the API's model name per model family (the GGUF architecture, "arch" in the config) when the config names none
-FAMILY_MODEL_NAMES = {"qwen4exp": "qwen3.8-flash-next", "qwen35moe": "qwen3.6-35b-a3b", "hy4-flash": "hy4-flash", "qwen4exp_q4_lite": "qwen4-35b-a3b", "comet": "comet-60b-a12b", "nano": "mistral-5-nano"}
+FAMILY_MODEL_NAMES = {"qwen4exp": "qwen3.8-flash-next", "qwen35moe": "qwen3.6-35b-a3b", "hy4-flash": "hy4-flash", "qwen4exp_q4_lite": "qwen4-35b-a3b",
+                      "comet": "comet-60b-a12b", "nano": "mistral-5-nano", "nemochonk": "nemochonk-nano-95b-a7b"}
 
 
 # The sampling each model card recommends ("Best Practices"), used when neither the request, the Chat settings nor the
@@ -675,6 +676,9 @@ MODEL_CARD_SAMPLING = {
     "ling32": {"thinking": {"temperature": 0.6, "top_p": 0.95, "top_k": 20},
                "instruct": {"temperature": 0.6, "top_p": 0.95, "top_k": 20}},
 }
+# NemoChonk-Nano-95B-A7B: the model card's own contract (generation_config.json: temperature 1.0, top_p 1.0, min_p 0.005; repetition penalty STRICTLY off: it crushes the structural tokens), the same
+# in every reasoning effort.  top_p 1.0 is the engine's own "off".  (strata_control/nemochonk_family.py SAMPLING_DEFAULTS)
+MODEL_CARD_SAMPLING["nemochonk"] = {"thinking": {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005}, "instruct": {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005}}
 # Qwen4-35B-A3B (arch qwen4exp_q4_lite; serve/qwen4_dialect.py SAMPLING_THINKING / SAMPLING_NON_THINKING): thinking 1.0 / 0.95 / 20, non-thinking 0.7 / 0.8 / 20 with presence penalty 1.5
 MODEL_CARD_SAMPLING["qwen4exp_q4_lite"] = {"thinking": {"temperature": 1.0, "top_p": 0.95, "top_k": 20},
                                            "instruct": {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "presence_penalty": 1.5}}

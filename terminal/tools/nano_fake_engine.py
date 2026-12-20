@@ -22,6 +22,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import stat
 import sys
 import threading
 import time
@@ -38,7 +39,7 @@ def parse_args(argv):
     opts, extra, i = {}, [], 0
     while i < len(argv):
         a = argv[i]
-        if a == "--serve":
+        if a in ("--serve", "--image-rows"):
             opts[a] = True
             i += 1
             continue
@@ -62,7 +63,7 @@ def parse_args(argv):
     return opts, extra
 
 
-def parse_gen(line: str, ctx: int, can_hold: bool):
+def parse_gen(line: str, ctx: int, can_hold: bool, images=False):
     """-> (limit, sampling dict, hold (after, end) or None, prompt ids); ValueError with the engine's message."""
     parts = line.split()
     if len(parts) < 3:
@@ -71,11 +72,16 @@ def parse_gen(line: str, ctx: int, can_hold: bool):
     if limit < 0:
         raise ValueError("token limit must be nonnegative")
     sampling, hold = {}, None
+    path = None
     for word in parts[2:-1]:
         key, eq, value = word.partition("=")
         if not eq:
             raise ValueError("unexpected argument after prompt")
-        if key == "hold":
+        if key == "vision":
+            if not images or path is not None:
+                raise ValueError("invalid vision argument")
+            path = os.fsdecode(bytes.fromhex(value))
+        elif key == "hold":
             if not can_hold or hold is not None:
                 raise ValueError("invalid hold")
             after, _, end = value.partition(":")
@@ -92,12 +98,26 @@ def parse_gen(line: str, ctx: int, can_hold: bool):
         else:
             raise ValueError(f"unsupported sampling option {key}")
     prompt = [int(x) for x in parts[-1].split(",")]
-    if not prompt or any(t < 0 for t in prompt):
+    if not prompt or any(t < 0 and not (t == -1 and path) for t in prompt):
         raise ValueError("GEN needs a nonempty prompt")
     if len(prompt) > ctx:
         raise ValueError("prompt exceeds context capacity")
     if limit > ctx - len(prompt):
         raise ValueError("prompt and token limit exceed context capacity")
+    if path:
+        count = prompt.count(-1)
+        if not 1 <= count <= 8192:
+            raise ValueError("bad Nano image count")
+        try:
+            with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as f:
+                info = os.fstat(f.fileno())
+                if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077
+                        or info.st_nlink != 1 or info.st_size != count * 3072 * 4):
+                    raise ValueError("invalid Nano image file")
+                # Compare the actual row bytes for reuse, including on a second GEN after a hold.
+                prompt = [f.read(3072 * 4) if t == -1 else t for t in prompt]
+        except OSError as e:
+            raise ValueError("missing Nano image file") from e
     return limit, sampling, hold, prompt
 
 
@@ -176,7 +196,9 @@ def main(argv=None) -> int:
     key_file = os.environ.get("NANO_FAKE_KEY_FILE")
     if key_file and os.path.exists(key_file):        # read at each start: a test changes what a restarted process says
         told = open(key_file, encoding="utf-8").read().strip()
-    say(f"INFO engine=nano-fake ctx={ctx}" + (f" conversation_key={told}" if told != "none" else "") + f" options={len(extra)}")
+    images = "--image-rows" in opts and os.environ.get("NANO_FAKE_IMAGES", "1") == "1"
+    say(f"INFO engine=nano-fake ctx={ctx}" + (f" conversation_key={told}" if told != "none" else "") +
+        f" options={len(extra)} images={int(images)}")
     say(f"READY {ctx}" + (" stop" if can_stop else "") + (" hold" if can_hold else ""))
     lines: list[str] = []
     cv = threading.Condition()
@@ -225,7 +247,7 @@ def main(argv=None) -> int:
                 record.write(line)
                 record.flush()
             try:
-                limit, _sampling, hold, prompt = parse_gen(line, ctx, can_hold)
+                limit, _sampling, hold, prompt = parse_gen(line, ctx, can_hold, images)
             except ValueError as e:
                 say(f"ERR {e}")
                 continue

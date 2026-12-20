@@ -57,6 +57,7 @@ void publish_x(const float* x, XPacket* pkt, const Desc* desc, void* stream);
 // graph's first kernel copies them to the card's descriptor), and the abort word that releases every wait.
 struct HostIn {
     uint16_t emb[3072];
+    float image[3072];        // used only for the projected row (token == -1)
     int32_t pos;
     uint32_t gen;
     int32_t token;

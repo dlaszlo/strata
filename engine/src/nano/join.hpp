@@ -44,6 +44,7 @@
 #include "model.hpp"
 #include "pools.hpp"
 #include "trunk.hpp"
+#include "vision.hpp"
 
 #include <cstdint>
 #include <functional>
@@ -125,10 +126,13 @@ public:
     // then advances.
     // If filter is given, consume filter->take() first. Only an empty
     // result leaves the full row in logits. A probe always gets normal logits.
-    void step(int token, float* logits, const Probe& probe = {}, sampling::CardFilter* filter = nullptr);
+    // A vision::placeholder requires the corresponding projected row.
+    void step(int token, float* logits, const Probe& probe = {}, sampling::CardFilter* filter = nullptr,
+              const vision::Row* image = nullptr);
 
     // Checkpoint of the session state (position, recurrent states, attention histories below the position), with
     // the model's and the arithmetic options' identity, the input tokens of the positions and a payload hash.
+    // Disk checkpoints only support text. Image prefixes use in-memory snapshots bound to serve::Committed.
     // save: `tokens` holds the position's input tokens. load: refuses another model, other options, a corrupt file
     // or a token prefix that differs from tokens[0..count); returns the position.
     void save(const std::string& path, const int* tokens);

@@ -58,6 +58,7 @@ struct Options {
     // Tests only (T4): called with the session's position after each short pass or span completed (all blocks), the
     // points inside a call where the whole state must equal the token step's.
     std::function<void(int)> boundary;
+    vision::Input images;   // projected rows indexed by absolute prompt position
 
     // Select on the whole unread suffix, before a server splits it at checkpoints.
     Path path_for(int n) const {

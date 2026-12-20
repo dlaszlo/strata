@@ -33,7 +33,7 @@ for p in (TERMINAL, TERMINAL / "tools"):
 
 from serve import nano_kind  # noqa: E402
 from serve.test_nano import write_nano_gguf  # noqa: E402
-from serve.test_qwen4_serve_e2e import _free_port, post_error, post_json  # noqa: E402
+from serve.test_nemochonk_serve_e2e import _free_port, post_error, post_json  # noqa: E402
 
 
 class Harness:
@@ -282,6 +282,124 @@ class Serve(unittest.TestCase):
             h.start("--lazy")
         self.addCleanup(h.stop)
         self.assertIn("--lazy is not supported", str(e.exception))
+
+
+class Pictures(unittest.TestCase):
+    """Run the HTTP server and both pipes without a GPU, torch, or weights."""
+
+    def harness(self, scripts, *, capable=True, enabled=True):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        tmp = Path(directory.name)
+        # A tiny stand-in for the configured interpreter + isolated encoder. Match the helper's file format.
+        worker = tmp / "cpu python"
+        worker.write_text(f"#!{sys.executable}\n" + """
+import json, os, struct, sys
+from pathlib import Path
+assert sys.argv[1:3] == ["-I", "-B"] and Path(sys.argv[3]).name == "nano_vision.py"
+assert os.environ["CUDA_VISIBLE_DEVICES"] == ""
+def value(flag):
+    return sys.argv[sys.argv.index(flag) + 1]
+assert Path(value("--weights")).is_file()
+if sys.argv[4] == "check":
+    print(json.dumps({"tensors": 276}))
+else:
+    assert value("--max-edge") == "56" and value("--threads") == "2"
+    data = Path(value("--input")).read_bytes()
+    with Path(value("--weights")).with_suffix(".calls").open("ab") as log:
+        log.write(data[:1])
+    size = 1 if data == b"bad" else 4
+    Path(value("--output")).write_bytes(struct.pack("<f", float(data[0])) * (3072 * size))
+    print(json.dumps({"rows": 2, "cols": 2, "ids": [10, 10, 12, 10, 10, 13]}))
+""", encoding="utf-8")
+        worker.chmod(0o700)
+        weights = tmp / "picture weights"
+        weights.touch()
+        cfg = {"cwd": str(tmp)}
+        if enabled:
+            cfg["nano_vision"] = {"python": worker.name, "weights": weights.name, "max_edge": 56, "threads": 2}
+        h = Harness(tmp, scripts, cfg_extra=cfg, env={"NANO_FAKE_IMAGES": "1" if capable else "0"})
+        self.addCleanup(h.stop)
+        return h.start()
+
+    @staticmethod
+    def messages(encoded="YQ==", text="quote [IMG]"):
+        return [{"role": "user", "content": [{"type": "text", "text": text},
+                                              {"type": "image_url", "image_url": {"url": "data:image/png;base64," + encoded}}]}]
+
+    def test_expansion_and_same_shape_different_pixels_on_replay(self):
+        h = self.harness(["o|k</s>"])
+        first = chat(h, self.messages(), vision="not-a-path")
+        keys, ids = h.gens()[0]
+        self.assertEqual(ids[-7:], [-1, -1, 12, -1, -1, 13, 4])
+        self.assertNotIn(10, ids)
+        self.assertTrue(h.tok.decode(ids[:-7]).endswith("quote [IMG]"))
+        self.assertEqual(first["usage"]["prompt_tokens"], len(ids))
+        paths = [os.fsdecode(bytes.fromhex(word[7:])) for word in keys if word.startswith("vision=")]
+        self.assertEqual(len(paths), 1)
+        self.assertEqual(Path(paths[0]).parent, h.tmp)
+        self.assertFalse(Path(paths[0]).exists())
+        second = chat(h, self.messages())
+        self.assertEqual(second["usage"]["prompt_tokens_details"]["cached_tokens"], len(ids) - 1)
+        self.assertEqual((h.tmp / "picture weights.calls").read_bytes(), b"a")
+        self.assertNotEqual(keys, h.gens()[1][0])  # fresh request-private file even on a hit
+        history = self.messages("Yg==") + [{"role": "assistant", "content": "ok"}, {"role": "user", "content": "more"}]
+        changed = chat(h, history)
+        self.assertLessEqual(changed["usage"]["prompt_tokens_details"]["cached_tokens"], ids.index(-1))
+        self.assertEqual((h.tmp / "picture weights.calls").read_bytes(), b"ab")
+        self.assertFalse(list(h.tmp.glob("*.f32")))
+
+    def test_literal_split_across_parts_and_duplicate_images(self):
+        h = self.harness(["ok</s>"])
+        messages = self.messages(text="quote [IM")
+        parts = messages[0]["content"]
+        parts.insert(1, {"type": "text", "text": "G]"})
+        parts.append(parts[-1])
+        chat(h, messages)
+        _, ids = h.gens()[0]
+        self.assertNotIn(10, ids)
+        self.assertTrue(h.tok.decode(ids[:-13]).endswith("quote [IMG]"))
+        self.assertEqual(ids[-13:], [-1, -1, 12, -1, -1, 13] * 2 + [4])
+        self.assertEqual((h.tmp / "picture weights.calls").read_bytes(), b"a")
+
+    def test_file_survives_a_hold_then_is_removed(self):
+        h = self.harness(["[THINK]x|x|x|x", "ok</s>"])
+        chat(h, self.messages(), reasoning_budget_tokens=3, max_tokens=512)
+        keys = [[k for k in words if k.startswith("vision=")] for words, _ in h.gens()]
+        self.assertEqual(len(keys), 2)
+        self.assertTrue(keys[0])
+        self.assertEqual(keys[0], keys[1])
+        self.assertFalse(list(h.tmp.glob("*.f32")))
+
+    def test_tool_history_argument_named_like_a_picture(self):
+        h = self.harness(["ok</s>"])
+        history = [{"role": "user", "content": "check"},
+                   {"role": "assistant", "tool_calls": [{"id": "one", "type": "function",
+                    "function": {"name": "check", "arguments": '{"[IMG]":"quote"}'}}]},
+                   {"role": "tool", "tool_call_id": "one", "content": "done"}]
+        chat(h, history + self.messages(text="next"))
+        _, ids = h.gens()[0]
+        self.assertNotIn(10, ids)
+        self.assertIn('"[IMG]"', h.tok.decode(ids[:-7]))
+        self.assertEqual(ids[-7:], [-1, -1, 12, -1, -1, 13, 4])
+
+    def test_bad_image_or_oversize_prompt_leaves_no_file(self):
+        h = self.harness(["ok</s>"])
+        for messages in (self.messages("YmFk"), self.messages(text="x" * 4100)):
+            code, _ = post_error(h.base + "/v1/chat/completions", {"model": "mistral-5-nano", "messages": messages})
+            self.assertEqual(code, 400)
+            self.assertFalse(list(h.tmp.glob("*.f32")))
+        self.assertFalse(h.gens())
+        chat(h, self.messages())
+        self.assertEqual((h.tmp / "picture weights.calls").read_bytes(), b"baa")  # refused prompts never populate the cache
+
+    def test_picture_support_requires_both_configuration_and_engine(self):
+        with self.assertRaisesRegex(RuntimeError, "images=1"):
+            self.harness(["ok</s>"], capable=False)
+        h = self.harness(["ok</s>"], enabled=False)
+        code, _ = post_error(h.base + "/v1/chat/completions", {"model": "mistral-5-nano", "messages": self.messages()})
+        self.assertEqual(code, 400)
+        self.assertFalse(h.gens())
 
 
 if __name__ == "__main__":

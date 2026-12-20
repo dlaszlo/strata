@@ -4,12 +4,13 @@
 //
 //   strata-nano --serve --model M.gguf --ctx N --conversation-key HEX [--device 0] [--cache-gib 16] [--reuse-experts] [--prompt-device1]
 //               [--expert-workers 5] [--lock-wait-minutes 60] [--schedule control|fused] [--card-filter] [--l2-preload] [--draft N]
-//               [--park FILE]
+//               [--park FILE] [--image-rows]
 //
 // --expert-workers: CPU helpers in addition to the calling thread.
 // --reuse-experts: share prompt reads with the size-limited host cache for plain-card.
 // --prompt-device1: use full expert slots on device 1 for prompt tiles of up to 1024 rows.
-// --park: one <conversation-key>.nck checkpoint in a private directory. Load on the first GEN, save on QUIT.
+// --park: one <conversation-key>.nck text checkpoint in a private directory. Load on the first GEN, save on QUIT.
+// Requests with projected image rows use only the engine's in-memory checkpoints.
 //
 // --schedule: the joined token's unfused control path (the default) or the fused schedule, one CUDA graph per token
 // (join.hpp; the same bytes, checked by nano-join-t2 --schedule fused). --l2-preload: the fused schedule's L2
@@ -66,7 +67,7 @@ int main(int argc, char** argv) {
     std::string model_path, key;
     int ctx = 0, device = 0;
     double cache_gib = 16.0, wait = 60.0;
-    bool serve_mode = false, l2_preload = false, card_filter = false;
+    bool serve_mode = false, image_rows = false, l2_preload = false, card_filter = false;
     int model_fd = -1, gpu_fd = -1, schedule = join::kControl, arith = join::kPlain;
     join::PoolOptions pools;   // step 7: the experts' places (all off: every expert on the host)
     std::string save_profile, park;
@@ -79,6 +80,7 @@ int main(int argc, char** argv) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string { if (i + 1 >= argc) usage("missing value after " + a); return argv[++i]; };
         if (a == "--serve") serve_mode = true;
+        else if (a == "--image-rows") image_rows = true;
         else if (a == "--model") model_path = next();
         else if (a == "--ctx") ctx = std::stoi(next());
         else if (a == "--conversation-key") key = next();
@@ -181,7 +183,7 @@ int main(int argc, char** argv) {
         Engine engine(session, active);
         if (draft_depth > 0) engine.enable_drafting(draft_depth, ctx);
         serve::serve(engine, [active](const serve::Sampling& s) { return Sampler(s, active); }, ctx, key, std::cin, std::cout,
-                     serve::checkpoint_every, park);
+                     serve::checkpoint_every, park, image_rows);
         if (active) std::fprintf(stderr, "strata-nano: card-filter rows %llu\n", (unsigned long long)filter.rows());
         std::fprintf(stderr, "strata-nano: %s\n", engine.draft_summary().c_str());
         if (!save_profile.empty()) session.save_profile(save_profile);

@@ -3,6 +3,7 @@
 #include "accept.hpp"
 #include "serve_engine.hpp"
 #include "join_parts.hpp"
+#include <bit>
 #include <cstdlib>
 #include <sstream>
 
@@ -64,11 +65,28 @@ void test(join::Session& session, const std::vector<int>& ids, bool split, const
     session.reset();
     serving::Engine engine(session, nullptr, opt);
     serve::Committed committed(128);
-    auto request = [&](int n, int keep, Path path) {
+    // Replace selected tokens with the exact F32 expansions of their embedding rows.
+    // A projected prompt must still match the original text-only token-step reference.
+    auto project = [&](serve::Request& req) {
+        const auto& model = *session.parts().m;
+        std::vector<vision::Row> rows;
+        for (const int pos : {1, 15, 16, 31, 32, 63, 64, 118, 119, 127, 128, 143, 144}) {
+            if (pos >= int(req.prompt.size())) break;
+            std::array<uint16_t, Dims::width> row;
+            const auto offset = model.embedding().offset + uint64_t(req.prompt[pos]) * sizeof(row);
+            check(model.file().pread_at(offset, row.data(), sizeof(row)), "cannot read test embedding");
+            auto& projected = rows.emplace_back();
+            for (int j = 0; j < Dims::width; ++j) projected[j] = std::bit_cast<float>(uint32_t(row[j]) << 16);
+            req.prompt[pos] = vision::placeholder;
+        }
+        req.images = std::make_shared<const vision::Rows>(req.prompt, std::move(rows));
+    };
+    auto request = [&](int n, int keep, Path path, bool images = false) {
         serve::Request req;
         req.limit = 1;
         req.prompt.assign(ids.begin(), ids.begin()+n);
-        check(committed.plan(req.prompt).keep == size_t(keep), "unexpected reuse");
+        if (images) project(req);
+        check(committed.plan(req.prompt, req.images).keep == size_t(keep), "unexpected reuse");
         Capture sampler;
         std::ostringstream out;
         routes = 0;
@@ -149,6 +167,21 @@ void test(join::Session& session, const std::vector<int>& ids, bool split, const
         std::puts("T2 serve: parked prefix and retry after corruption ALL EQUAL");
     }
 
+    // Include a projected final token, adjacent rows across tile and checkpoint cuts,
+    // one cancelled continuation, and a return to a text-only conversation.
+    request(17, 0, Path::Short, true);
+    check(*session.parts().first_image == 1, "missing projected state");
+    cancel = true;
+    request(120, 17, Path::Medium, true);
+    cancel = false;
+    request(120, 17, Path::Medium, true);
+    request(120, 119, Path::Short, true);
+    request(17, 0, Path::Short);
+    check(*session.parts().first_image == -1, "stale projected state");
+    request(145, 0, Path::Long, true);
+    request(145, 144, Path::Short, true);
+    std::puts("T2 serve: projected rows across short, medium, long, STOP and rewind ALL EQUAL");
+
     // Exercise the real decode hook (including a split tail) and full-row
     // fallback, with the same seed. The draft's prompt hook runs on reuse.
     for (int top_k : {0, 5}) {
@@ -163,6 +196,7 @@ void test(join::Session& session, const std::vector<int>& ids, bool split, const
             serve::Request req;
             req.limit = 8;
             req.prompt.assign(ids.begin(), ids.begin()+17);
+            if (mode) project(req);
             req.sampling = {1., top_k, 1., .005, 42};
             std::string generated;
             for (int i = 0; i < 2; ++i) {

@@ -40,6 +40,7 @@ namespace strata::nano::join {
 namespace {
 
 constexpr int kW = Dims::width;
+static_assert(kW == vision::width);
 constexpr int kS = 3 * kW;   // floats of one row's three streams
 constexpr uint32_t kCkptMagic = 0x4e4a434bu;   // "NJCK"
 constexpr uint32_t kCkptVersion = 1;
@@ -375,6 +376,7 @@ struct Session::Impl {
     std::vector<float> out_h, probs_h, sel_h;
     std::vector<xp::BlockQ8> codes_h;
     int pos = 0;
+    int first_image = -1;
     unsigned long long launches = 0;
     uint64_t ties = 0;
 
@@ -474,7 +476,7 @@ struct Session::Impl {
     }
     void capture(Graph& G, bool indexed, bool with_logits, int p);
     void count_and_instantiate(Graph& G, bool indexed, int p);
-    void step_fused(int token, float* logits, const Probe& probe, sampling::CardFilter* filter);
+    void step_fused(int token, float* logits, const Probe& probe, sampling::CardFilter* filter, const vision::Row* image);
     void coordinate(int nr, bool logits);
     // T11 (inject kStale, tests only): the previous generation's packets of routed block r, poisoned, visible while
     // the card and the host wait for this one's. The route (before the launch): its picks, weights, codes and tie
@@ -1213,7 +1215,8 @@ void Session::Impl::x_control(int r, const int32_t* pk, float* all, int32_t* src
         }
 }
 
-void Session::Impl::step_fused(int token, float* logits_out, const Probe& probe, sampling::CardFilter* filter) {
+void Session::Impl::step_fused(int token, float* logits_out, const Probe& probe, sampling::CardFilter* filter,
+                               const vision::Row* image) {
     const int p = pos;
     const bool indexed = p + 1 > Dims::idx_top_k;
     Graph& G = graphs[indexed ? 1 : 0][logits_out ? 1 : 0];
@@ -1234,8 +1237,9 @@ void Session::Impl::step_fused(int token, float* logits_out, const Probe& probe,
         G.index_grid = want;
     }
     // the token's input: embedding row, position, generation (mapped; the graph's first kernel reads them)
-    const Tensor& e = m.embedding();
-    if (!m.file().pread_at(e.offset + uint64_t(token) * kW * 2, in_h->emb, size_t(kW) * 2))
+    if (image)
+        std::memcpy(in_h->image, image->data(), sizeof(*image));
+    else if (!m.file().pread_at(m.embedding().offset + uint64_t(token) * kW * 2, in_h->emb, size_t(kW) * 2))
         throw std::runtime_error("join: short read of the embedding row");
     ++gen;
     if (gen == 0) ++gen;   // 0 is the packets' initial stamp
@@ -1279,6 +1283,7 @@ void Session::Impl::step_fused(int token, float* logits_out, const Probe& probe,
         else std::memcpy(logits_out, logits_h, size_t(Dims::vocab) * 4);
     }
     pos = p + 1;
+    if (image && first_image < 0) first_image = p;
     broken = false;
     if (probe) {   // after the commit: the probe reads this token's per-block buffers (a probe error is the caller's)
         for (const Block& blk : m.blocks()) {
@@ -1394,27 +1399,37 @@ void Session::reset() {
     if (s.pools) s.pools->unreserve();
     s.card.sync();
     s.pos = 0;
+    s.first_image = -1;
     s.broken = false;
 }
 
-void Session::step(int token, float* logits, const Probe& probe, sampling::CardFilter* filter) {
+void Session::step(int token, float* logits, const Probe& probe, sampling::CardFilter* filter, const vision::Row* image) {
     if (filter && (probe || !logits)) throw std::invalid_argument("card filter needs a sampling row without probe");
     Impl& s = *impl_;
-    if (token < 0 || token >= Dims::vocab) throw std::out_of_range("join: token outside the vocabulary");
+    if (image ? token != vision::placeholder : token < 0 || token >= Dims::vocab)
+        throw std::out_of_range("join: invalid token or image row");
+    if (image)
+        for (float x : *image)
+            if (!std::isfinite(x)) throw std::invalid_argument("join: nonfinite image row");
     const int p = s.pos;
     if (p >= s.opt.capacity) throw std::runtime_error("join: the history is full");
     if (s.cache.untouched() < int64_t(8 * kGiB)) throw std::runtime_error("join: below the owner's 8 GiB memory floor");
     if (s.broken) throw std::runtime_error("join: a step failed; reset(), load() or restore() first");
     if (s.schedule == kFused) {
-        s.step_fused(token, logits, probe, filter);
+        s.step_fused(token, logits, probe, filter, image);
         return;
     }
     s.broken = true;   // until the control step completes (a throwing probe included)
     if (s.pools) s.pools->commit(p, nullptr);   // the token boundary: loans, finished uploads, home tables
     s.card.reset_launches();
     unsigned long long own = 0;
-    // token entry: the embedding row (BF16) widened and repeated into the three streams
-    {
+    // Token entry: repeat the projected F32 row or the widened BF16 text row.
+    if (image) {
+        std::array<float, kS> streams;
+        vision::expand(*image, streams.data());
+        s.card.put(s.s_a, streams.data(), sizeof(streams));
+        if (s.first_image < 0) s.first_image = p;
+    } else {
         std::vector<uint16_t> row(kW);
         const Tensor& e = s.m.embedding();
         if (!s.m.file().pread_at(e.offset + uint64_t(token) * kW * 2, row.data(), size_t(kW) * 2))
@@ -1698,6 +1713,7 @@ void Session::restore(const std::vector<uint8_t>& snap, int position) {
     s.card.sync();
     if (s.pools) s.pools->unreserve();
     s.pos = position;   // history rows past it are cut: the next step overwrites them, nothing reads them before
+    if (s.first_image >= position) s.first_image = -1;
     s.broken = false;
 }
 
@@ -1717,6 +1733,7 @@ static_assert(sizeof(CkptHead) == 48, "checkpoint header layout");
 void Session::save(const std::string& path, const int* tokens) {
     Impl& s = *impl_;
     if (s.broken) throw std::runtime_error("join: no checkpoint of a session whose step failed");
+    if (s.first_image >= 0) throw std::runtime_error("join: disk checkpoints require text-only state");
     s.card.sync();
     const uint64_t pos = uint64_t(s.pos);
     if (s.cache.untouched() - int64_t(payload_bytes(pos)) < int64_t(8 * kGiB))
@@ -1788,7 +1805,7 @@ int Session::load(const std::string& path, const int* tokens, int count) {
     x = Impl::fnv(x, tok.data(), pos * 4);
     if (Impl::fnv(x, pay.data(), pay.size()) != h.hash) throw std::runtime_error("checkpoint corrupt (hash): " + path);
     for (uint64_t i = 0; i < pos; ++i)
-        if (tok[i] != tokens[i]) throw std::runtime_error("checkpoint of another token prefix (position " + std::to_string(i) + "): " + path);
+        if (tok[i] < 0 || tok[i] != tokens[i]) throw std::runtime_error("checkpoint of another token prefix (position " + std::to_string(i) + "): " + path);
     reset();
     s.broken = true;   // until every copy below succeeded
     if (s.pools) s.pools->commit(int(pos), nullptr);   // rows below pos are written now: their loans come back first
@@ -1839,6 +1856,7 @@ Parts Session::parts() {
     p.home = s.home;
     p.aopt = s.aopt;
     p.pos = &s.pos;
+    p.first_image = &s.first_image;
     p.broken = &s.broken;
     p.capacity = s.opt.capacity;
     p.device = s.opt.device;

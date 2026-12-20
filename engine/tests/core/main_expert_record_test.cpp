@@ -50,7 +50,7 @@ int main(int argc, char** argv) {
     trace::instance.store(&recorder);
     recorder.begin(1, "harness-13_a", 3);
     if (scenario == "no-context") {
-        if (trace::target(1, 0) || trace::batch(65, nullptr, nullptr)) return 3;
+        if (trace::target(1, 0) || trace::batch(129, nullptr, nullptr)) return 3;
     }
     {
         trace::RequestContext request(1);
@@ -80,6 +80,15 @@ int main(int argc, char** argv) {
             batch->rows[2].phase != er::prompt || batch->rows[3].phase != er::decode ||
             batch->rows[4].branch != 2 || batch->rows[5].parent != 2 || batch->rows[6].slot != 62 ||
             batch->rows[6].phase != er::decode) return 3;
+        int wide_slots[128];
+        int64_t wide_positions[128];
+        for (int i = 0; i < 128; ++i) {
+            wide_slots[i] = i < 64 ? 1 : 3;
+            wide_positions[i] = 2 + i % 64;
+        }
+        auto wide = trace::batch(128, wide_slots, wide_positions);
+        if (!wide || wide->rows[63].branch != 63 || wide->rows[64].branch != 0 ||
+            wide->rows[127].slot != 3 || wide->rows[127].parent != 62) return 3;
         recorder.end(3);
     }
     auto route = [&](trace::Forward& f, int visit, int first, int n) {
@@ -150,7 +159,15 @@ int main(int argc, char** argv) {
     for (int l = 0; l < 10; ++l) route(*discarded, l, 0, 2);
     recorder.submit_verdict(std::move(discarded), 0);
 
-    if (routed_draft) {
+    if (scenario == "batch-drafts") {
+        recorder.begin(3, "second", 2);
+        std::vector<int32_t> ids(3 * 2 * k);
+        std::iota(ids.begin(), ids.end(), 0);
+        trace::batch_drafts(recorder, 1, 2, 3, ids.data(), [](int i) {
+            return i == 0 ? std::pair{3, 5} : std::pair{1, 2};
+        });
+        recorder.end(3);
+    } else if (routed_draft) {
         auto draft = recorder.forward(2, 2, er::draft, 1);
         route(*draft, layers, 0, 1);
         route(*draft, layers, 1, 1);

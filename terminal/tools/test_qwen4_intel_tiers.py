@@ -59,6 +59,7 @@ class Offer(unittest.TestCase):
     def test_the_flag_is_strata_tiers(self):
         self.assertEqual(FLAG, "strata_tiers")                                  # (still read in an old manifest; no new package writes it)
 
+    @mock.patch.object(F, "intel_card_archs", lambda: ["bmg-g31"])
     def test_the_tiers_are_offered_whatever_the_engine_declares_or_holds(self):
         for version in ("0.1.73", "0.1.74", "0.1.75", "0.1.75.1", "0.1.76", "0.2.0", None):
             for kw in ({"declares": False}, {"declares": True}, {"declares": False, "holds_program": False}, {"windows": False}):
@@ -141,8 +142,9 @@ class Features(unittest.TestCase):
                 self.assertFalse(F.parallel_offered(build, "sycl"), build)
                 self.assertEqual(F.parallel_args(8, build, "sycl"), [])
                 self.assertEqual(F.ram_reserve_args(build, "sycl", 4096), [])
-                self.assertEqual(F.parallel_args(8, build, "hip"), ["--parallel", "8"])           # AMD, the standalone host: as before
-                self.assertEqual(F.ram_reserve_args(build, "hip", 4096), ["--ram-reserve-mib", "4096"])
+                saved = {F.SAVED_Q4LITE_ENV: "1"}                                                  # AMD, a saved config still on the standalone host: as before
+                self.assertEqual(F.parallel_args(8, build, "hip", env=saved), ["--parallel", "8"])
+                self.assertEqual(F.ram_reserve_args(build, "hip", 4096, env=saved), ["--ram-reserve-mib", "4096"])
 
     def test_the_withheld_flags_of_an_intel_tier_are_still_named(self):
         self.assertEqual(set(F.INTEL_TIER_WITHHELD_FLAGS), {"--kv", "--vram-reserve", "--parallel", "--batch", "--slots", "--ram-reserve-mib"})

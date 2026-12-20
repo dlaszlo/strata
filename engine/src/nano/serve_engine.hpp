@@ -84,6 +84,16 @@ struct Proposer {
     std::vector<int32_t> buf;
     void reset() { d.reset(); }
     void append(const int* tokens, int n) {
+        // A projected row cannot be proposed as a vocabulary token. Restart
+        // suffix lookup at the text following the last image row.
+        for (int i = n - 1; i >= 0; --i) {
+            if (tokens[i] != vision::placeholder) continue;
+            d.reset();
+            tokens += i + 1;
+            n -= i + 1;
+            if (!n) return;
+            break;
+        }
         buf.assign(tokens, tokens + n);
         d.append(buf.data(), buf.size());
     }
@@ -121,6 +131,7 @@ public:
             throw std::logic_error("the live state is not at the committed position");
         }
         reader_.reset();
+        options_.images = request.images;
         const int unread = int(request.prompt.size() - plan.keep);
         path_ = options_.path_for(unread);
         if (win_) win_->begin(std::vector<int>(request.prompt.begin(), request.prompt.begin() + std::ptrdiff_t(plan.keep)));
@@ -128,6 +139,11 @@ public:
     }
     int tile_size() const { return serve::checkpoint_every; }
     prompt::Path prompt_path() const { return path_; }
+    // The last committed request can still own its rows during the next read.
+    void check_vision_space(std::size_t bytes) {
+        if (s_.untouched() - int64_t(bytes) < int64_t(8 * kGiB))
+            throw std::runtime_error("memory floor: no room for vision rows");
+    }
 
     // One logical prompt can contain many 8192-row checkpoint intervals.
     // Keep the staging arena between intervals. The final one-token read
@@ -155,7 +171,8 @@ public:
                 // A short reader computes every expert on the host. For the
                 // final row use the live placement and still return full logits.
                 if (stop()) throw serve::RequestStopped();
-                s_.step(tokens[0], logits_.data());
+                const auto* image = options_.images ? options_.images->at(pos) : nullptr;
+                s_.step(tokens[0], logits_.data(), {}, nullptr, image);
             } else {
                 reader_->read(tokens, n, last ? logits_.data() : nullptr);
             }
@@ -189,6 +206,8 @@ public:
     // before allocating Session::save's bounded buffer. The model lock serialises writers in this private directory.
     void save_park(const std::string& path, const std::vector<int>& ids, std::size_t position) {
         if (broken_ || std::size_t(s_.position()) != ids.size()) throw std::logic_error("uncommitted Nano state");
+        if (std::find(ids.begin(), ids.end(), vision::placeholder) != ids.end())
+            throw std::logic_error("Nano parking requires a text-only request");
         private_file(path);
         s_.restore(snaps_.at(position), int(position));
         snaps_.clear();
@@ -204,6 +223,7 @@ public:
     }
     void finish(bool ok) {
         reader_.reset();
+        options_.images.reset();
         if (!ok) {
             broken_ = true;
             if (win_) win_->abandon();

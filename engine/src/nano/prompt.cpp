@@ -178,16 +178,38 @@ struct Reader::Impl {
             throw std::runtime_error(std::string("prompt: below the owner's 8 GiB memory floor (") + what + ")");
     }
 
-    // The embedding rows of `n` tokens (BF16, from the file) widened and repeated into the three streams.
-    void embed_rows(const int* tokens, int n, float* streams) {
+    // Keep the usual BF16 kernels for each contiguous text run. For projected rows
+    // upload the three identical streams directly, preserving every F32 bit.
+    int embed_rows(const int* tokens, int pos, int n, float* streams, uint16_t* scratch, bool tiled) {
         const Tensor& e = P.m->embedding();
-        for (int i = 0; i < n; ++i) {
-            if (tokens[i] < 0 || tokens[i] >= Dims::vocab) throw std::out_of_range("prompt: token outside the vocabulary");
-            if (!P.m->file().pread_at(e.offset + uint64_t(tokens[i]) * kW * 2, emb_h.data() + size_t(i) * kW, size_t(kW) * 2))
-                throw std::runtime_error("prompt: short read of an embedding row");
+        int launches = 0;
+        for (int first = 0; first < n;) {
+            float* dst = streams + size_t(first) * kS;
+            if (tokens[first] == vision::placeholder) {
+                std::array<float, kS> row;
+                vision::expand(*opt.images->at(pos + first), row.data());
+                put(dst, row.data(), sizeof(row));
+                ++first;
+                continue;
+            }
+            int count = 0;
+            while (first + count < n && tokens[first + count] != vision::placeholder) {
+                const uint64_t off = e.offset + uint64_t(tokens[first + count]) * kW * 2;
+                if (!P.m->file().pread_at(off, emb_h.data() + size_t(count) * kW, size_t(kW) * 2))
+                    throw std::runtime_error("prompt: short read of an embedding row");
+                ++count;
+            }
+            put(scratch, emb_h.data(), size_t(count) * kW * 2);
+            if (tiled) {
+                launches += prompt::dev::embed_rows(scratch, count, dst);
+            } else {
+                for (int i = 0; i < count; ++i)
+                    join::dev::embed(scratch + size_t(i) * kW, dst + size_t(i) * kS, kW, nullptr);
+                launches += count;
+            }
+            first += count;
         }
-        put(emb, emb_h.data(), size_t(n) * kW * 2);
-        for (int i = 0; i < n; ++i) join::dev::embed(emb + size_t(i) * kW, streams + size_t(i) * kS, kW, nullptr);
+        return launches;
     }
 
     // The router's picks and weights of R rows on the host, a flagged row replayed there (plan 4.6), and the
@@ -215,8 +237,7 @@ struct Reader::Impl {
         TrunkCard& c = *sc;
         c.reset_launches();
         unsigned long long own_launches = 0;
-        embed_rows(tokens, R, s_a);
-        own_launches += uint64_t(R);
+        own_launches += embed_rows(tokens, p0, R, s_a, emb, false);
         float* s_in = s_a;
         float* s_out = s_b;
         const Model& m = *P.m;
@@ -325,8 +346,14 @@ struct Reader::Impl {
         const int p0 = *P.pos;
         if (int64_t(p0) + n > P.capacity) throw std::runtime_error("prompt: the history is full");
         floor_check(0, "before the prompt");
-        for (int i = 0; i < n; ++i)
-            if (tokens[i] < 0 || tokens[i] >= Dims::vocab) throw std::out_of_range("prompt: token outside the vocabulary");
+        int first_image = -1;
+        for (int i = 0; i < n; ++i) {
+            if (tokens[i] == vision::placeholder && opt.images && opt.images->at(p0 + i)) {
+                if (first_image < 0) first_image = p0 + i;
+            } else if (tokens[i] < 0 || tokens[i] >= Dims::vocab) {
+                throw std::out_of_range("prompt: token outside the vocabulary");
+            }
+        }
         if (opt.all_logits && n > opt.short_max) throw std::invalid_argument("prompt: all_logits takes one short pass");
         Path path = opt.path == Path::Auto ? path_for(n) : opt.path;
         last = path;
@@ -343,6 +370,7 @@ struct Reader::Impl {
         }
         if (P.reserve_history) P.reserve_history(p0 + n);   // before any multi-row history write
         *P.broken = true;
+        if (*P.first_image < 0) *P.first_image = first_image;
         try {
             if (path == Path::Short) {
                 const int R = std::min(n, opt.short_max);
@@ -908,13 +936,7 @@ struct Reader::Impl {
         tc->reset_launches();
         for (int t0 = 0; t0 < n; t0 += T) {
             const int k = std::min(T, n - t0);
-            const Tensor& e = P.m->embedding();
-            for (int i = 0; i < k; ++i)
-                if (!P.m->file().pread_at(e.offset + uint64_t(tokens[t0 + i]) * kW * 2, emb_h.data() + size_t(i) * kW,
-                                          size_t(kW) * 2))
-                    throw std::runtime_error("prompt: short read of an embedding row");
-            put(t_emb, emb_h.data(), size_t(k) * kW * 2);
-            launches += prompt::dev::embed_rows(t_emb, k, sp + size_t(t0) * kS);
+            launches += embed_rows(tokens + t0, *P.pos + t0, k, sp + size_t(t0) * kS, t_emb, true);
         }
         for (const Block& blk : P.m->blocks())
             for (int t0 = 0; t0 < n; t0 += T) {

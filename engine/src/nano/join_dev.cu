@@ -140,8 +140,10 @@ __device__ __forceinline__ unsigned long long now_ns() {
 
 __global__ void k_embed_live(const HostIn* __restrict__ in, float* __restrict__ s, Desc* __restrict__ desc) {
     const volatile uint16_t* e = in->emb;
+    const volatile float* image = in->image;
+    const bool projected = *(const volatile int32_t*) &in->token == -1;
     for (int j = blockIdx.x * blockDim.x + threadIdx.x; j < kW; j += gridDim.x * blockDim.x) {
-        const float v = __uint_as_float(uint32_t(e[j]) << 16);
+        const float v = projected ? image[j] : __uint_as_float(uint32_t(e[j]) << 16);
         s[j * 3] = v;
         s[j * 3 + 1] = v;
         s[j * 3 + 2] = v;

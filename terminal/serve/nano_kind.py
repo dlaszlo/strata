@@ -3,7 +3,7 @@
 What this side owns (plan strata/reviews/NANO-STRATA-PLAN-R4.md, step 10 and rules 13 and 15 of 5.1):
 
 - the run config: `engine_args` checks the engine's arguments (one `--model`, one `--ctx` of at most 262,144, an explicit engine
-  program, one request at a time, text only);
+  program, one request at a time, optional CPU pictures through `nano_vision`);
 - the tokenizer and template: `load_assets` reads both from the same GGUF the engine opens and refuses a file that is not Nano's
   (architecture `nemochonk`, pre-tokenizer `tekken-num3`, BOS 1, end token `</s>` 2, padding `<pad>` 11, the reply's control tokens);
 - the end of a reply: `</s>` (2) only.  Padding (11) is never a stop: Comet's 11 is `<|im_end|>`, Nano's is `<pad>`;
@@ -22,7 +22,7 @@ stand-in terminal/tools/nano_fake_engine.py):
     start   strata-nano --serve --model M.gguf --ctx N --conversation-key HEX [engine options]
     engine  INFO key=value ...              (optional; INFO conversation_key=HEX echoes the key it was given)
             READY <ctx> stop hold           (`stop`: STOP ends a request; `hold`: GEN takes hold=N:ID)
-    server  GEN <max_new> [temperature=T] [top_p=P] [min_p=M] [top_k=K] [seed=S] [hold=N:ID] <id,id,...>
+    server  GEN <max_new> [temperature=T] [top_p=P] [min_p=M] [top_k=K] [seed=S] [hold=N:ID] [vision=HEX] <id,id,...>
     engine  PP <read> <total> <ms>          (prompt progress, at least at the first and last tile)
             T <id>                          (one per generated token; the last one may be </s>)
             DONE <generated> <prompt> <prompt_ms> <decode_ms> <finish> <accepted> <offered> <reused>
@@ -64,7 +64,7 @@ CONTROL_TOKENS = ("<s>", "</s>", "<pad>", "[INST]", "[/INST]", "[SYSTEM_PROMPT]"
                   "[/AVAILABLE_TOOLS]", "[TOOL_RESULTS]", "[/TOOL_RESULTS]", "[TOOL_CALLS]", "[ARGS]", "[THINK]", "[/THINK]",
                   "[MODEL_SETTINGS]", "[/MODEL_SETTINGS]")
 #: run-config keys of this kind (registered in app/host/server/run-config-check.mjs): "nano_history": false turns the history off
-CONFIG_KEYS = ("nano_history",)
+CONFIG_KEYS = ("nano_history", "nano_vision")
 KEY_FLAG = "--conversation-key"
 #: Engine options proven not to change a bit of any result (T3/T4 identity checks of the plan, passed on the engine that has them).
 #: Only these stay out of the conversation key; every other option is in it.  Empty until such a check has passed.
@@ -98,6 +98,8 @@ def engine_args(cfg: dict) -> list[str]:
     ctx = _flag_value(args, "--ctx")
     if not ctx.isascii() or not ctx.isdecimal() or not 1 <= int(ctx) <= MAX_CTX:
         raise ValueError(f"Nano --ctx must be an integer from 1 to {MAX_CTX}")
+    if "--image-rows" in args:
+        raise ValueError("use nano_vision to enable image rows")
     if "--park" in args:
         raise ValueError("use nano_park_dir for a key-bound park file")
     if KEY_FLAG in args:
@@ -106,7 +108,10 @@ def engine_args(cfg: dict) -> list[str]:
     if not isinstance(exe, str) or not exe or exe.startswith("component:"):
         raise ValueError("Nano needs an explicit path to strata-nano in exe")
     if cfg.get("vision") or cfg.get("split_serve") or cfg.get("replicas") or cfg.get("parallel", 1) != 1:
-        raise ValueError("Nano serves text on one engine with one concurrent request")
+        raise ValueError("Nano uses one engine with one concurrent request and takes pictures through nano_vision")
+    if "nano_vision" in cfg:
+        from serve.nano_pictures import settings
+        settings(cfg)
     if cfg.get("lazy_load"):
         raise ValueError("Nano starts its engine at once (lazy_load is not supported): the engine's conversation key is checked at start")
     if "nano_history" in cfg and type(cfg["nano_history"]) is not bool:
@@ -278,8 +283,7 @@ def load_assets(model: Path):
 
 def nano_template(source: str, tok):
     from serve.frontend import ChatTemplate
-    template = ChatTemplate(source=source)
-    template._is_nano = True
+    template = ChatTemplate(source=source, nano=True)
     template.nano_specials = {"bos_token": tok.tokens[BOS_ID], "eos_token": tok.tokens[END_ID]}
     return template
 
@@ -351,6 +355,9 @@ class NanoHistory(AssistantHistory):
         self.markers = frozenset(st[t] for t in ("[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]", "</s>"))
 
     def remember(self, prompt, output):
+        # Expanded image rows use -1. Only the engine can compare their vectors.
+        if -1 in prompt:
+            return
         if not prompt or prompt[-1] not in self.openers:
             return
         start = 0
@@ -411,6 +418,8 @@ def conversation_key(cfg: dict, exe, env: dict) -> str:
 def with_conversation_key(args: list[str], cfg: dict, exe, env: dict) -> list[str]:
     key = conversation_key(cfg, exe, env)
     launch = [*args, KEY_FLAG, key]
+    if "nano_vision" in cfg:
+        launch.append("--image-rows")
     # The caller owns this private, session-scoped directory. It must not be a
     # shared cache across users. A new process still checks every prefix token.
     if cfg.get("nano_park_dir"):
@@ -435,6 +444,8 @@ def key_problem(engine) -> str | None:
     if told is None or str(told).zfill(len(given)) != given:          # (INFO reads an all-digit value as a number)
         return (f"the Nano engine reports conversation key {told}, not the {given} it was started with: its saved conversations "
                 "could be reused by other arithmetic, so it is not used")
+    if getattr(engine, "nano_vision_enabled", False) is True and (getattr(engine, "info", None) or {}).get("images") != 1:
+        return "nano_vision needs a Nano engine that reports images=1"
     return None
 
 
