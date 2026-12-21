@@ -4,15 +4,13 @@ Build the CUDA engines in [dlaszlo/strata](https://github.com/dlaszlo/strata) an
 OpenAI-compatible chat API on one or two NVIDIA GPUs. This guide covers **Mistral 5 Nano
 Preview (NemoChonk 95B-A7B)** and **Comet 60B-A12B**.
 
-This fork builds `strata-nano` and `strata-comet` as opt-in [CMake targets](../engine/CMakeLists.txt).
-Use this fork's source checkout for the commands below. The upstream Strata 0.2.35
-model picker also offers [NemoChonk](NEMOCHONK.md). That route uses its own engine,
-configuration and image formats. Keep `arch` set to `nano` for the GGUF and
-[optional CPU screenshot reader](#optional-cpu-screenshots) in this guide.
+Use this fork's current `main` branch. For Nano, build the native
+[`strata-nemochonk` engine](../engine/src/nemochonk/) and set `arch` to
+`nemochonk`. Clients still send `mistral-5-nano` as the model ID.
 
 | Model | Input | Build target | API model ID |
 | --- | --- | --- | --- |
-| [Nano](#nano) | Mistral SafeTensors → BF16/MXFP4 GGUF | `strata-nano` | `mistral-5-nano` |
+| [Nano](#nano) | Mistral SafeTensors → BF16/MXFP4 GGUF | `strata-nemochonk` | `mistral-5-nano` |
 | [Comet](#comet) | Ready-to-use Q4_K_M GGUF | `strata-comet` | `comet-60b-a12b` |
 
 **First run.** [Prepare Ubuntu](#prepare-ubuntu), [build your engine](#build-the-engines),
@@ -76,8 +74,13 @@ uv venv --relocatable --seed --python 3.12 terminal/.venv
 ```
 
 Keep the checkout root as your working directory for all commands, including those in
-a second terminal. Use the current `main` branch for image support. The earlier
-text-only revision `9e6deb1ec` lacks the image protocol.
+a second terminal.
+
+**Upgrading an existing Nano setup.** You can reuse the BF16/MXFP4 GGUF made
+with the converter below, its matching `tekken.json` and any extracted
+`vision.safetensors`. Rebuild the native target and
+[replace the Nano config](#choose-a-nano-configuration). Leave the old engine's
+flags, expert profiles and checkpoint files out of the new configuration.
 
 ### CUDA Toolkit
 
@@ -130,16 +133,12 @@ LC_ALL=C lscpu | grep '^Flags:'
 uv pip install --python terminal/.venv/bin/python -r terminal/requirements.txt
 ```
 
-Configure once for both engines. The command detects optional AVX-VNNI support.
-The default `native` setting targets the GPUs visible during configuration.
+Configure once for both engines. The default `native` setting targets the
+GPUs visible during configuration.
 For a build without visible GPUs, set `CUDAARCHS` first. For example, compute
 capabilities 8.6 and 8.9 correspond to `export CUDAARCHS='86;89'`.
 
 ```bash
-vnni=OFF
-if LC_ALL=C lscpu | grep -qw avx_vnni; then
-  vnni=ON
-fi
 cuda_bin=$(dirname "$(readlink -f "$(command -v nvcc)")")
 cmake -S engine -B build-cuda -G Ninja \
   -DCMAKE_CUDA_COMPILER="$(command -v nvcc)" \
@@ -151,7 +150,7 @@ cmake -S engine -B build-cuda -G Ninja \
   -DCMAKE_CXX_FLAGS="-ffile-prefix-map=$PWD/engine=engine" \
   -DCMAKE_CUDA_FLAGS="-Xcompiler=-ffile-prefix-map=$PWD/engine=engine" \
   -DSTRATA_ENABLE_CUDA=ON -DSTRATA_GEOMETRY=q4_lite \
-  -DSTRATA_BUILD_NANO=ON -DSTRATA_NANO_VNNI="$vnni" \
+  -DSTRATA_BUILD_NEMOCHONK=ON -DSTRATA_BUILD_NANO=OFF \
   -DSTRATA_BUILD_COMET=ON -DSTRATA_BUILD_INKLING=OFF \
   -DSTRATA_BUILD_INKLING2=OFF -DSTRATA_BUILD_TESTS=OFF
 ```
@@ -160,7 +159,7 @@ Run just the build command for your model, or both for llama-swap.
 
 ```bash
 # Mistral 5 Nano
-cmake --build build-cuda --target strata-nano --parallel 2
+cmake --build build-cuda --target strata-nemochonk --parallel 2
 
 # Comet
 cmake --build build-cuda --target strata-comet --parallel 2
@@ -169,7 +168,7 @@ cmake --build build-cuda --target strata-comet --parallel 2
 Check your executable. For Comet, set `exe=build-cuda/strata-comet` on the first line.
 
 ```bash
-exe=build-cuda/src/nano/strata-nano
+exe=build-cuda/nemochonk/strata-nemochonk
 readelf -d "$exe" | grep -E 'NEEDED|RPATH|RUNPATH'
 ldd "$exe"
 ```
@@ -248,164 +247,114 @@ sha256sum models/nano/nano-bf16-mxfp4.gguf
 
 The large shared matrices stay BF16 and the routed expert weights retain MXFP4.
 Some small tensors use F32. `--no-mtp` omits the multi-token prediction head.
-The text GGUF includes the tokenizer and chat template. Its expected size is about
-58 GB. The [Nano model reader](../engine/src/nano/model.hpp) validates the tensor layout.
+Expect a GGUF of about 58 GB.
 
 ### Choose a Nano configuration
 
-The examples below write the same file, `build-cuda/nano.json`. Pick **one** for your
-first run. Save any local edits before replacing a configuration.
+**Prepare the tokenizer even if you already have the GGUF.** Put the matching
+`tekken.json` beside the GGUF. Skip the copy if it is already there.
 
-| Hardware | Start with | Context | Host expert cache limit |
-| --- | --- | ---: | ---: |
-| One 16 GB GPU | [Single GPU](#single-gpu) | 32,768 | 16 GiB |
-| 16 GB + 8 GB | [Two GPUs](#two-gpus) | 32,768 | 32 GiB |
-| 16 GB + 8 GB with a local profile | [Preloaded experts](#preloaded-experts) | 262,144 | 32 GiB |
+```bash
+cp models/nano/source/tekken.json models/nano/tekken.json
+```
 
-These are starting points. Check **free** memory on each GPU. Put the larger GPU first
-in `gpu`. If the larger card has index 1 and the smaller card index 0, use `[1, 0]`.
-The engine sees the cards in that order, so `--device1` still takes `1`.
+On first start the [server](../terminal/serve/server.py) builds
+`build-cuda/nano-tokenizer` from that file and the
+[bundled NemoChonk template](../terminal/data/nemochonk-chat_template.jinja).
+Use a fresh tokenizer directory if you change model revisions.
+
+Start with the [single GPU config](#single-gpu). For a 16 GB + 8 GB pair,
+also apply the [two GPU change](#two-gpus) before starting the server.
+Both examples use a 32,768-token context. Plan for **64 GiB of system RAM**
+and check available memory first. The native engine loads the experts that
+do not fit in VRAM into system RAM. A single GPU leaves more work for the CPU.
 
 ### Single GPU
 
+For one 16 GB card, set `gpu` to its index in a one-element list. Keep
+`--gpu-ids` at `0` because the server exposes only that card. Back up
+any local edits before replacing `build-cuda/nano.json`.
+
 ```bash
 cat > build-cuda/nano.json <<'JSON'
 {
-  "arch": "nano",
+  "arch": "nemochonk",
   "backend": "cuda",
   "model_name": "mistral-5-nano",
-  "exe": "build-cuda/src/nano/strata-nano",
+  "exe": "build-cuda/nemochonk/strata-nemochonk",
+  "tokenizer": "build-cuda/nano-tokenizer",
+  "log": "build-cuda/nano-engine.log",
   "gpu": [0],
   "gpu_order": "as_given",
   "parallel": 1,
-  "nano_history": true,
   "fit_max_tokens": true,
   "args": [
     "--model", "models/nano/nano-bf16-mxfp4.gguf",
+    "--gpu-ids", "0",
+    "--peer-auto", "0",
     "--ctx", "32768",
-    "--arith", "plain-card",
-    "--schedule", "control",
-    "--slots0", "64",
-    "--promote0", "8",
-    "--lend",
-    "--cache-gib", "16",
-    "--reuse-experts"
+    "--chunk", "256",
+    "--kv", "bf16",
+    "--elastic", "0",
+    "--promote", "0",
+    "--mtp", "0",
+    "--lookup", "0",
+    "--expert-profile", "off",
+    "--reuse-load-buffers",
+    "--deterministic"
   ]
 }
 JSON
 ```
 
-Continue to [Start Nano](#start-nano).
+This configuration needs no expert profile. It enables deterministic execution
+so you can add [screenshots](#optional-cpu-screenshots) or
+[prompt checkpoints](#optional-nano-checkpoints) later. For text only on one
+card, you can now [start Nano](#start-nano).
 
 ### Two GPUs
 
-The second GPU handles part of the output projection. With no existing profile,
-`--promote1 4` allows up to four expert uploads per generated token on that GPU.
-This example also records a profile for the optional preloaded configuration.
-
-```bash
-cat > build-cuda/nano.json <<'JSON'
-{
-  "arch": "nano",
-  "backend": "cuda",
-  "model_name": "mistral-5-nano",
-  "exe": "build-cuda/src/nano/strata-nano",
-  "gpu": [0, 1],
-  "gpu_order": "as_given",
-  "parallel": 1,
-  "nano_history": true,
-  "fit_max_tokens": true,
-  "args": [
-    "--model", "models/nano/nano-bf16-mxfp4.gguf",
-    "--ctx", "32768",
-    "--arith", "plain-card",
-    "--schedule", "fused",
-    "--slots0", "64",
-    "--promote0", "8",
-    "--lend",
-    "--device1", "1",
-    "--out-rows1", "62976",
-    "--slots1", "1024",
-    "--promote1", "4",
-    "--cache-gib", "32",
-    "--expert-workers", "4",
-    "--reuse-experts",
-    "--prompt-device1",
-    "--card-filter",
-    "--save-profile", "build-cuda/workload.nprf"
-  ]
-}
-JSON
-```
-
-[Start Nano](#start-nano) and [test the API](#test-the-api). To collect a useful profile,
-send several requests typical of your workload through the same running server.
-For a coding assistant, try a code review and a request for tests. Wait for the last
-reply, then press Ctrl+C in the server terminal and wait for shutdown. The engine
-writes the profile on a clean exit.
+Put the larger GPU first. The server exposes the two cards to the engine in
+the order given by `gpu`. For example, if the 16 GB card has index 1 and the
+8 GB card index 0, use `[1, 0]` below. The engine still sees the primary as
+device 0 and the peer as device 1.
 
 ```bash
 terminal/.venv/bin/python - <<'PY'
+import json
 from pathlib import Path
-import struct
-raw = Path("build-cuda/workload.nprf").read_bytes()
-assert len(raw) == 16 + 28 * 512 * 8, "Unexpected profile size"
-counts = struct.unpack_from("<14336Q", raw, 16)
-used = sum(n > 0 for n in counts)
-print("Distinct layer/expert pairs:", used)
-assert used > 0, "Empty profile"
+path = Path("build-cuda/nano.json")
+cfg = json.loads(path.read_text())
+assert "--peer-device" not in cfg["args"], "Peer already configured"
+cfg["gpu"] = [0, 1]
+cfg["args"].extend(["--peer-device", "1", "--peer-direct", "1"])
+path.write_text(json.dumps(cfg, indent=2) + "\n")
 PY
 ```
 
-A profile records how often the engine selected each expert. Keep it private.
-Subsequent runs with `--save-profile` can overwrite it. To keep using this starter
-configuration without recording, remove the final option and its filename, along
-with the preceding comma. Keep `--promote1` enabled.
-
-### Preloaded experts
-
-Use this optional two-GPU configuration **after** creating `build-cuda/workload.nprf`.
-Nano preloads experts from the profile at startup. The second card keeps that placement
-because `--promote1` defaults to zero. Without either a profile or promotions, the
-second GPU's expert slots would stay empty.
-
-At 2,100 slots, the second GPU needs about **6.54 GiB for expert weights alone**.
-Leave room for the output projection, scratch space and CUDA. Try 1,024 slots and
-a 32,768-token context first if memory is tight.
+Keep `--gpu-ids` set to `0`. The primary holds the dense layers and attention
+history. The peer holds additional experts. The first log line can say
+`on 1 GPU(s)` because it counts the primary. After startup, check for both
+`GPU 0` and `Peer GPU 1` and their respective `slots/MoE` counts.
 
 ```bash
-cat > build-cuda/nano.json <<'JSON'
-{
-  "arch": "nano",
-  "backend": "cuda",
-  "model_name": "mistral-5-nano",
-  "exe": "build-cuda/src/nano/strata-nano",
-  "gpu": [0, 1],
-  "gpu_order": "as_given",
-  "parallel": 1,
-  "nano_history": true,
-  "fit_max_tokens": true,
-  "args": [
-    "--model", "models/nano/nano-bf16-mxfp4.gguf",
-    "--ctx", "262144",
-    "--arith", "plain-card",
-    "--schedule", "fused",
-    "--slots0", "64",
-    "--promote0", "8",
-    "--lend",
-    "--device1", "1",
-    "--out-rows1", "62976",
-    "--slots1", "2100",
-    "--profile", "build-cuda/workload.nprf",
-    "--cache-gib", "32",
-    "--expert-workers", "4",
-    "--reuse-experts",
-    "--prompt-device1",
-    "--card-filter"
-  ]
-}
-JSON
+grep 'slots/MoE' build-cuda/nano-engine.log | tail -n 2
 ```
+
+### Optional native expert profile
+
+The engine can use routing counts from a representative workload to put
+frequently used experts on the GPUs. To collect a profile, start from either
+text configuration above, before adding screenshots, fixed slots or checkpoints.
+
+1. In `args`, replace the `off` value after `--expert-profile` with
+   `build-cuda/nano.eprof`. Remove `"--deterministic"` and adjust the comma.
+2. [Start Nano](#start-nano), send several typical requests and wait for the
+   last reply. Stop the server with Ctrl+C and check that `build-cuda/nano.eprof`
+   exists. The engine writes the counts on clean shutdown.
+3. Add `"--deterministic"` back to `args`, keeping the profile path. On the next
+   start, look for `eprof=1` in `build-cuda/nano-engine.log`. Deterministic mode
+   reads the profile without updating it.
 
 ### Optional CPU screenshots
 
@@ -422,17 +371,23 @@ uv pip install --python "$py" safetensors Pillow
 "$py" -I -B terminal/tools/nano_vision.py check --weights models/nano/vision.safetensors
 ```
 
-Add the following top-level field to `build-cuda/nano.json` before starting the server.
-Keep a comma between JSON fields. Paths are relative to the engine working directory,
-the checkout root in these examples.
+Run the following command to add `nano_vision` to the chosen configuration.
+The server keeps the same tokenizer, chat template and reasoning defaults.
 
-```json
-"nano_vision": {
-  "weights": "models/nano/vision.safetensors",
-  "python": "build-cuda/converter/bin/python",
-  "threads": 4,
-  "max_edge": 448
+```bash
+terminal/.venv/bin/python - <<'PY'
+import json
+from pathlib import Path
+path = Path("build-cuda/nano.json")
+cfg = json.loads(path.read_text())
+cfg["nano_vision"] = {
+    "weights": "models/nano/vision.safetensors",
+    "python": "build-cuda/converter/bin/python",
+    "threads": 4,
+    "max_edge": 448
 }
+path.write_text(json.dumps(cfg, indent=2) + "\n")
+PY
 ```
 
 A larger `max_edge` can help with small text. The range is 28 to 1540 pixels.
@@ -441,13 +396,44 @@ applies to the entire prompt, including earlier turns. Each 28 × 28 region of t
 resized image uses one vector. Reduce `max_edge` or start a fresh conversation
 if the prompt exceeds this limit. Remove `nano_vision` to serve text only.
 
-The server reuses up to 16 encoded pictures (96 MiB in total) in memory. Restarting
-the server clears this cache. A launcher that creates a private, per-session
-`nano_park_dir` can set `session_cache` to `true` inside `nano_vision` to reuse
-the image vectors across backend switches. The directory must have an absolute
-path at runtime and owner-only permissions. Treat its contents as sensitive and
-remove it when the session ends. This option is off by default. The engine
-never saves a prompt containing image rows as a text checkpoint.
+The server reuses up to 16 encoded pictures (96 MiB in total) in memory.
+Restarting the server clears this cache.
+
+### Optional Nano checkpoints
+
+For one conversation that switches models with [llama-swap](#optional-llama-swap),
+Nano can save a matching part of the prompt at clean shutdown. This is off
+by default. Use a private directory on a local Linux filesystem that supports
+`O_TMPFILE`. Run this once per conversation, before starting the server.
+
+```bash
+terminal/.venv/bin/python - <<'PY'
+import json, tempfile
+from pathlib import Path
+path = Path("build-cuda/nano.json")
+cfg = json.loads(path.read_text())
+assert "--park" not in cfg["args"], "A checkpoint path is already configured"
+folder = tempfile.mkdtemp(prefix="nano-session-", dir=path.parent.resolve())
+state = Path(folder).relative_to(Path.cwd())
+cfg["args"].extend(["--park", str(state / "prompt.ncp")])
+path.write_text(json.dumps(cfg, indent=2) + "\n")
+print("Private session directory:", state)
+PY
+```
+
+Keep the same config across switches and send the full conversation each time.
+Nano still loads its weights. It checks the engine settings, expert placement,
+prompt tokens and any image rows before restoring a checkpoint. It reads the
+remaining prompt normally. An incompatible checkpoint causes a fresh prompt read.
+To reuse CPU image projections too, set `"session_cache": true` inside
+`nano_vision` while `--park` is enabled.
+
+**The files contain sensitive, unencrypted data.** Allow about 10 KiB per
+saved token plus fixed state and image data. After the conversation ends, stop
+the servers, remove `--park` and its path from `args`, remove `session_cache`
+if set, and delete the printed session directory. See
+[native checkpoints](NEMOCHONK_NATIVE_STATE.md) for placement, recovery and
+launcher-managed sessions.
 
 ### Start Nano
 
@@ -458,9 +444,9 @@ terminal/.venv/bin/python -B terminal/serve/server.py \
 ```
 
 Leave the server running and [test the API](#test-the-api) in another terminal.
-The Python server starts the [Nano executable](../engine/src/nano/serve_main.cpp),
-handles its input and output protocol, and supplies the conversation key and locks.
-Leave `--serve`, `--conversation-key` and lock descriptors out of the JSON.
+The [server adapter](../terminal/serve/nemochonk_kind.py) prepares the arguments
+for the [native engine](../engine/src/nemochonk/nc_main.cpp). The server adds
+`--serve` automatically and enables `--image-rows` when `nano_vision` is set.
 
 ### Test a screenshot
 
@@ -491,18 +477,19 @@ PY
 
 ### Tune Nano memory use
 
-- **GPU 0.** `--ctx` includes both input and output tokens. Attention history uses
-  10,240 bytes per position, or 2.5 GiB at the 262,144-token engine limit. `--lend`
-  temporarily uses spare history space for experts and returns it as the context grows.
-- **GPU 1.** `--out-rows1` moves output rows to the second GPU. `--slots1` controls its
-  expert capacity. `--prompt-device1` lets prompt processing use experts resident there.
-- **System RAM.** `--cache-gib` caps the host expert cache. The engine can admit a
-  smaller cache when RAM is tight. `--reuse-experts` keeps weights read during prompt
-  processing available for generation. Cache misses require reads from the GGUF.
-- **CPU.** `--expert-workers` sets the number of background workers. The calling thread
-  also does work. Try fewer workers when sharing the CPU with other applications.
-
-The two-GPU examples use `--card-filter`, which cannot be combined with `--draft`.
+- **Context.** `--ctx` covers input and output together. Increase it only after
+  checking free VRAM on the primary. With BF16 KV, 262,144 positions use about
+  2.5 GiB for attention history alone.
+- **GPU memory.** Expert placement adapts to free VRAM at startup. Add
+  `"--vram-reserve-gb", "1"` to `args` to leave about 1 GiB per GPU for
+  other applications. More reserved VRAM means more experts in host RAM.
+- **Stable placement.** For repeatable comparisons or frequent model switches,
+  read the resident slot counts from a successful start. Add
+  `"--fixed-expert-slots", "N"` for one GPU or `"--fixed-expert-slots", "N,P"`
+  for two, replacing N and P with primary and peer counts that leave headroom.
+  The engine refuses counts that no longer fit.
+- **CPU.** The worker count is automatic. To limit it, append a pair such as
+  `"--cpu-threads", "4"` to `args`.
 
 ## Comet
 
@@ -599,9 +586,10 @@ curl -fsS "$base/v1/chat/completions" \
 
 Look for `choices[0].message.content`. If `finish_reason` is `length` and the model
 ran out of space before answering, raise `max_tokens` within the context limit.
-For Nano, you can also add `"reasoning_effort": "low"` to the request body.
-The [Nano server](../terminal/serve/nano_kind.py) defaults to `temperature=1.0`,
-`top_p=1.0` and `min_p=0.005`.
+Nano defaults to `high` reasoning effort. For a short test, add
+`"reasoning_effort": "low"` to the request body. The
+[NemoChonk server](../terminal/serve/nemochonk_kind.py) uses `temperature=1.0`,
+`top_p=1.0` and `min_p=0.005` by default.
 
 The first request can take time while weights load and the prompt is processed.
 When comparing performance, measure time to first token separately from the rate
@@ -635,9 +623,9 @@ test -x "$swap"
 
 ### Configure the proxy
 
-First test both servers directly, then stop them. Make sure the Nano config no longer
-contains `--save-profile` if you want to keep an existing profile. Unloading the model
-triggers a clean shutdown.
+First test both servers directly, then stop them. With Nano checkpoints enabled,
+let the response finish before switching models. The 120-second unload timeout
+below allows time for the server's 60-second graceful engine shutdown.
 
 This file uses the two JSON configs created above. Keep `${PORT}` literal so llama-swap
 can allocate a separate backend port for each server.
@@ -676,21 +664,28 @@ Repeat the [chat request](#test-the-api) with `mistral-5-nano` and then
 `comet-60b-a12b`. A model listing verifies the routes. A successful response from
 each model verifies that both backends can start.
 
-These examples leave disk checkpoints off. Clients should send the conversation
-history with each request. The Nano expert profile contains routing counts only.
+Send the full conversation history with each request. To check
+[optional Nano checkpoints](#optional-nano-checkpoints), switch back to Nano
+with the same conversation. Look for a `parked` line followed by a `restored`
+line with the same token count.
+
+```bash
+grep -E 'parked|restored|skipping' build-cuda/nano-engine.log | tail -n 5
+```
+
 For other backends, see [Running Strata behind llama-swap](LLAMA_SWAP.md).
 
 ## Troubleshooting
 
 | Symptom | What to check |
 | --- | --- |
-| Missing `strata-nano` or `strata-comet` target | Confirm the fork and revision, then configure the `engine` directory with both build switches enabled. |
+| Missing `strata-nemochonk` or `strata-comet` target | Confirm the fork and revision, then configure the `engine` directory with both build switches enabled. |
 | Unsupported CUDA architecture | Check `nvcc`, `ptxas`, `CUDA_HOME` and `CUDAARCHS`. After correcting them, repeat the configure command with `cmake --fresh`. |
-| Illegal instruction | Check AVX2, FMA and F16C on the inference CPU. Disable AVX-VNNI with `-DSTRATA_NANO_VNNI=OFF` and rebuild if needed. |
-| Nano waits for a lock | Check for another running server. Shut down your previous instance cleanly. Nano handles its own lock pair. |
-| Rejected model or tokenizer | Verify the model revision, hashes, tensor format and conversion options. Keep the two models' files separate. |
-| GPU out of memory | Reduce context and the affected GPU's expert slots. For Comet reduce `--cache-mib` or `--peer-mib`. |
-| System RAM pressure | Lower Nano's `--cache-gib` and leave room for the rest of the system. |
+| Illegal instruction | Check AVX2, FMA and F16C on the inference CPU. |
+| Missing Nano tokenizer | Check `models/nano/tekken.json`, the `tokenizer` output directory and its write permissions. |
+| Rejected model | Verify the model revision, hashes, tensor format and conversion options. Keep the two models' files separate. |
+| GPU out of memory | Reduce context or remove fixed expert counts. For Comet reduce `--cache-mib` or `--peer-mib`. |
+| System RAM pressure | Close other applications. Check Nano's host memory use and whether both intended GPUs are active. |
 | Unknown model or HTTP 404 | Compare `model` with `/v1/models` and the JSON `model_name`. Test each server directly before debugging the proxy. |
 
 When reporting a problem, include the Git revision, toolchain versions, GPU models,
