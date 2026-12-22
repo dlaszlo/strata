@@ -4,6 +4,7 @@ The end-to-end part drives serve/server.py with tools/nemochonk_mock_engine.py i
 from __future__ import annotations
 
 import base64
+import importlib.util
 import struct
 import sys
 import tempfile
@@ -68,7 +69,7 @@ class Grid(unittest.TestCase):
         self.assertEqual(NI._round(2.4999), 2)
         self.assertEqual(NI._round(0.0), 0)
 
-    @unittest.skipUnless(__import__("importlib").util.find_spec("mistral_common"), "mistral_common is not installed")
+    @unittest.skipUnless(importlib.util.find_spec("mistral_common"), "mistral_common is not installed")
     def test_the_same_grid_as_mistral_commons_image_encoder(self):
         from PIL import Image
         from mistral_common.tokens.tokenizers.image import ImageConfig, ImageEncoder

@@ -110,15 +110,16 @@ test("preview: the page's CSP header is what keeps a link inside the preview fro
   const link = (m) => ({ chat: [turn("user", "x"), turn("assistant", fence("html", `<a id="l" href="${m.url}/exfil-link">go</a>`))] });
   for (const csp of [false, true]) {
     const m = await startMock({ csp });
-    const page = await openPage(browser, m, { seed: link(m) });
-    await page.click("[data-preview-toggle]");
-    await sleep(300);
-    await (await (await page.$("iframe")).contentFrame()).click("#l");
-    await sleep(700);
-    const went = exfil(m).length;
-    assert.equal(went, csp ? 0 : 1, csp ? "with the header the link goes nowhere" : "without it the sandbox alone does let a link load a page (why the header exists)");
-    await page.close();
-    await m.stop();
+    try {
+      const page = await openPage(browser, m, { seed: link(m) });
+      await page.click("[data-preview-toggle]");
+      await sleep(300);
+      await (await (await page.$("iframe")).contentFrame()).click("#l");
+      await sleep(700);
+      const went = exfil(m).length;
+      assert.equal(went, csp ? 0 : 1, csp ? "with the header the link goes nowhere" : "without it the sandbox alone does let a link load a page (why the header exists)");
+      await page.close();
+    } finally { await m.stop(); }                          // a mock left running keeps node from ending
   }
 });
 
@@ -557,7 +558,7 @@ htest("while answering - interrupt: the answer stops where it is and the message
   assert.equal(got[1].i, true); assert.ok(got[1].t.length > 12 && got[1].t.length < 200, "what was written stays: " + got[1].t.length);
   assert.match(got[1].meta, /nterrupted/);
   assert.deepEqual(requestTexts(mock).map((t) => t.slice(0, 10)), ["u:#long fi", "a:This is ", "u:actually"], "the partial answer and the new message go to the model, in that order");
-  assert.equal(requestTexts(mock)[1], "a:" + got[1].t.trim() || true);
+  assert.equal(requestTexts(mock)[1], "a:" + got[1].t, "the model gets exactly what the page kept (the cut can fall after a space)");
   assert.equal(await page.$("#pending"), null);
   assert.equal(await page.$eval(".st-msg--assistant .meta-text", (e) => /nterrupted/.test(e.textContent)), true);
   await page.close();
@@ -653,7 +654,7 @@ htest("language: English until the user picks one; a pick translates the chat an
   await page.select("#lang", "en");
   await page.waitForFunction(() => StrataI18n.lang === "en");
   assert.equal(await page.$eval("#input", (e) => e.placeholder), "Ask anything…");
-  assert.deepEqual(page.errors.filter((e) => !e.includes("404")), [], "(About asks for /config, which the mock does not have)");
+  assert.deepEqual(page.errors.filter((e) => !e.endsWith(` 404 (Not Found) ${mock.url}/config`)), [], "(About asks for /config, which the mock does not have)");
   await page.close();
 });
 

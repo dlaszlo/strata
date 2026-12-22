@@ -4,7 +4,7 @@
 //   import { startMock } from "./mock.mjs";
 //   const mock = await startMock();           // { url, state, stop() }
 //
-// What the page asks and what it gets: GET /health /metrics /mcp /settings /config, POST /load /unload,
+// What the page asks and what it gets: GET /health /metrics /mcp /settings /config /api/expert-heat, POST /load /unload,
 // POST /v1/chat/completions (streamed). The reply depends on a word in the last user message:
 //   #math   inline and display formulas, a price      #svg / #html  a fenced svg / html block     #think  reasoning first
 //   #long   a slow answer (about 6 s) to interrupt    #hold  never ends until the page stops it   #tool   an MCP tool call, then text
@@ -19,8 +19,10 @@ export const WEB = path.resolve(here, "..", "..", "serve", "web");
 const TYPES = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8",
   ".svg": "image/svg+xml", ".json": "application/json; charset=utf-8", ".woff2": "font/woff2" };
 
-// the one header the real server puts on the page (serve/server.py, PAGE_CSP): read from the source so the two cannot drift
-const PAGE_CSP = (/^PAGE_CSP = "(.*)"$/m.exec(fs.readFileSync(path.join(here, "..", "..", "serve", "server.py"), "utf8")) || [])[1] || "";
+// the one header the real server puts on the page (serve/server_parts/engines.py, PAGE_CSP): read from the source so the two cannot
+// drift. Not found is an error: a page served without it would be tested without its protection.
+const PAGE_CSP = (/^PAGE_CSP = "(.+)"$/m.exec(fs.readFileSync(path.join(here, "..", "..", "serve", "server_parts", "engines.py"), "utf8")) || [])[1];
+if (!PAGE_CSP) throw new Error("mock.mjs: no PAGE_CSP in serve/server_parts/engines.py");
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const lastUser = (messages) => {
   for (let i = messages.length - 1; i >= 0; i--) {
@@ -46,13 +48,15 @@ export async function startMock({ port = 0, root = WEB, loaded = true, csp = tru
     state.calls.push(`${req.method} ${p}`);
     const json = (code, body) => { res.writeHead(code, { "Content-Type": "application/json" }); res.end(JSON.stringify(body)); };
     if (req.method === "GET") {
-      if (p === "") return file(res, path.join(root, "index.html"), undefined, csp && PAGE_CSP ? { "Content-Security-Policy": PAGE_CSP } : {});
+      if (p === "") return file(res, path.join(root, "index.html"), undefined, csp ? { "Content-Security-Policy": PAGE_CSP } : {});
       if (p.startsWith("/web/")) return file(res, path.join(root, p.slice(5)), root);
       if (p.startsWith("/fonts/")) return file(res, path.join(root, "fonts", p.slice(7)), root);
       if (p === "/health") return json(200, { status: "ok", max_context: 32768, model: "Mock-Model", images: true, image_generation: false, loaded: state.loaded, service: "strata" });
       if (p === "/metrics") return json(200, metrics(state));
       if (p === "/mcp") return json(200, { servers: [], tools: 0 });
       if (p === "/settings") return json(200, { shared: false, defaults: null });
+      // as the real server for a model that saves no expert profile (serve/expert_heat.py, view)
+      if (p === "/api/expert-heat") return json(404, { error: { message: "this model does not save its expert profile (expert_profile_save in its config)" } });
       return json(404, { error: { message: "not found" } });
     }
     let body = "";

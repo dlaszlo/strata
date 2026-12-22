@@ -24,7 +24,13 @@ export async function openPage(browser, mock, { width = 1280, height = 800, seed
   const page = await context.newPage();
   page.errors = [];
   page.on("pageerror", (e) => page.errors.push("pageerror: " + e.message));
-  page.on("console", (m) => { if (m.type() === "error") page.errors.push("console: " + m.text()); });
+  // Chrome logs every failed request. One is expected: the 404 of a model that saves no expert profile (serve/expert_heat.py).
+  const noProfile = `console: Failed to load resource: the server responded with a status of 404 (Not Found) ${mock.url}/api/expert-heat`;
+  page.on("console", (m) => {
+    if (m.type() !== "error") return;
+    const error = `console: ${m.text()} ${m.location().url || ""}`;
+    if (error !== noProfile) page.errors.push(error);
+  });
   page.on("dialog", async (d) => { page.lastDialog = d.message(); if (dialogs === "accept") await d.accept(); else await d.dismiss(); });
   await page.setViewport({ width, height });
   await page.emulateMediaFeatures([{ name: "prefers-color-scheme", value: dark ? "dark" : "light" }]);
