@@ -10,7 +10,7 @@ debugging and are kept in `terminal/data/settings-register.json`.
 A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`
 puts it in the model's run configuration.
 
-## Switches you can turn on (740)
+## Switches you can turn on (743)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -180,6 +180,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_HY4_RAM_GB` | number | NVIDIA and AMD | - |
 | `STRATA_HY4_TAIL_SKIP` | number | NVIDIA and AMD | - |
 | `STRATA_HY4_VRAM_GB` | number | NVIDIA and AMD | - |
+| `STRATA_HY4_WINDOW_COPIES` | number | NVIDIA and AMD | [MODELS.md](MODELS.md) |
 | `STRATA_I8_DBG` | number | Intel Arc | [INTEL_INT8_EXPERTS.md](INTEL_INT8_EXPERTS.md) |
 | `STRATA_I8_DEFER` | on / off | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md) |
 | `STRATA_I8_GRF` | number | Intel Arc | [INTEL_INT8_EXPERTS.md](INTEL_INT8_EXPERTS.md) |
@@ -197,6 +198,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_INK_ATTN_PROBE_NEEDLE` | on / off | NVIDIA and AMD | - |
 | `STRATA_INK_B70_KERNELS` | text | Intel Arc | - |
 | `STRATA_INK_B70_TURBO` | text | NVIDIA and AMD, Intel Arc | - |
+| `STRATA_INK_DF2_KV_COST` | on / off | NVIDIA and AMD | - |
 | `STRATA_INK_DF2_RING_PLAN` | on / off | NVIDIA and AMD | - |
 | `STRATA_INK_DFLASH2_FORCE` | on / off | NVIDIA and AMD | [MODELS.md](MODELS.md) |
 | `STRATA_INK_DYNAMIC_PINNED_MIB` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
@@ -544,6 +546,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_PREFILL_RAM_RESERVE_MIB` | on / off | NVIDIA and AMD | - |
 | `STRATA_PREFILL_ROUTED_STREAM` | text | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_PREFILL_ROUTED_STREAM_DEPTH` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
+| `STRATA_PREFILL_STREAMED_SHARE` | on / off | NVIDIA and AMD | - |
 | `STRATA_PREFILL_STREAM_ALL` | on / off | Intel Arc | [INTEL.md](INTEL.md) |
 | `STRATA_PREFILL_YIELD_TOKENS` | text | NVIDIA and AMD | - |
 | `STRATA_PREFILL_YIELD_TOKENS_EXACT` | text | NVIDIA and AMD | - |

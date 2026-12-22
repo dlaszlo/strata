@@ -295,6 +295,10 @@ directly from the SSD.
 strata launch --family hy4-flash --model SQ-64
 ```
 
+A prompt that changes the conversation near its end goes on from the text the engine has already read. One that changes it further back is read again from the
+beginning, unless `STRATA_HY4_WINDOW_COPIES=N` is set (NVIDIA and AMD, off by default): the engine then keeps up to N (at most 64) saved states of about 10 MB each
+in RAM and goes on from the last one before the change.
+
 ## Inkling-2-Mini
 
 [Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) from Thinking Machines runs on its dedicated Strata shape
@@ -403,7 +407,19 @@ does not think for minutes. Every other budget a client sends (any other `budget
 thinking with a short wrap-up and the model answers. Whatever `max_tokens` is, a quarter of it (at least 512 tokens, but never more
 than half of it) stays for the answer. A reply that still ends with no text and no tool call is retried once with the answer
 opened, and if nothing visible can be produced the reply says so (`[No answer: ...]`) with `finish_reason` left as it was: never an
-empty string. `"inkling_text_ends_reply": true` (off by default) ends the reply to a request without tools when its first text
+empty string. In a request with tools the server opens only the next message, not its text, so the model can still call a tool; it may
+think again there for at most 512 tokens at a time. After the third such wrap-up the server opens the text as well, so that the model
+answers. If it goes back to thinking even then, the reply ends after at most 512 more tokens and says so. With `tool_choice` `required`
+or a named tool the text is not opened: a model that thinks on to the end gives the same note and no call.
+
+**A tool call is run only when it is whole and in the model's tool channel.** The answer's text never makes a call, whatever it quotes: a
+call shown as an example, in a code block or with other text around it goes to the client as the text it is. A call that `max_tokens` cut
+off, one with broken JSON, and one to a declared tool that the model wrote as its whole answer instead of in the tool channel are not run
+either. When the model had finished its reply, the server asks it once to write such a call again (`tool_markup_retry`) and runs only what
+then comes in the tool channel; otherwise the client gets it as text, marked with `strata_unread_tool_markup`. The request's stop
+strings are not looked for in such a call, only in the model's answer before and after it.
+
+`"inkling_text_ends_reply": true` (off by default) ends the reply to a request without tools when its first text
 message closes, for the rare greedy reply that opens a second message after a finished answer and repeats it. See
 [DETAILS.md](DETAILS.md) for the settings.
 

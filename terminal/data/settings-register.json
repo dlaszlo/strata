@@ -25391,6 +25391,41 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_HY4_WINDOW_COPIES",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash/run/hy4_serve.hip.h",
+     "line": 514,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/MODELS.md:299"
+   ],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "hy4flash/run",
+   "note": "Hy4-Flash: saved sliding windows in RAM (0 = off, at most 64; 9.6 MiB each with Q8 K/V, 615 MiB for 64), so that a prompt edited further back than the rings reach goes on from the last one before the edit. Needs --session-reuse 1 or a conversation cache; fewer or none are kept when they do not fit above the RAM the engine leaves free.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_I8_BISECT",
    "backends": [
     "cuda-hip"
@@ -27018,6 +27053,39 @@
    "status": "default",
    "owner": "inkling2",
    "note": "Fraction of missed MoE experts streamed to GPU over PCIe concurrently with CPU workers during inkling2 decode/verify (-1=auto, 0=off, 0..1=fixed share).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_DF2_KV_COST",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/ink_df2_ctx_rule.h",
+     "line": 25,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "inkling2",
+   "note": "1 = a verify row of the DFlash 2 drafter is priced by where the global K/V is, not by where the drafter's codebooks are, so a split or elastic pool with its K/V on the cards may draft past 24,776 tokens; off by default, speed not measured (ink_df2_ctx_rule.h)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -54618,7 +54686,13 @@
    "reads": [
     {
      "file": "engine/src/nemochonk/nc_engine.cu",
-     "line": 3810,
+     "line": 3514,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/nemochonk/nc_main.cpp",
+     "line": 258,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -54639,7 +54713,7 @@
    "last_date": "2026-12-18",
    "status": "default",
    "owner": "",
-   "note": "NemoChonk engine: 1 (the default) streams cold host-RAM experts over PCIe during a prefill of 32 tokens or more on sm_80+; 0 turns it off.",
+   "note": "NemoChonk engine: unset = chosen at load from the PCIe speed, never with a peer card or fixed placement (--promote 0, --deterministic); 1 = the GPU computes the cold host-RAM experts of prefill chunks of 32 tokens or more, copied over PCIe, on sm_80+ and also with fixed placement (it rounds differently from the CPU path); 0 = off.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -63398,6 +63472,39 @@
    "status": "opt-in",
    "owner": "prefill",
    "note": "[auto] documented for users (docs/DETAILS.md:1137)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PREFILL_STREAMED_SHARE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 13600,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "program",
+   "note": "1 = the prompt path's copy ring and its lend cap follow the page-locked share of the experts a prompt really streams, instead of a share taken over every expert before the RAM copy exists; borrows more cache slots and locks more RAM, off by default, speed and output bits not measured (pinned_share_rule.hpp)",
    "retire_after": "",
    "retired_in": ""
   },
