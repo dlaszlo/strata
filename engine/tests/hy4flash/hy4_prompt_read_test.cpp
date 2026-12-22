@@ -115,6 +115,7 @@ struct Session {
     bool reuse = true;
     int span = 0;  // HY4_LAYER_SPAN
     CcStore* disk = nullptr;
+    bool stopped_prefill = false;
     bool rewound = false, from_disk = false;
     bool disk_breaks = false;  // the next read of a parked file fails halfway
     SpanWindows::Callback span_window;  // the Runner's
@@ -177,8 +178,9 @@ private:
         bool from_ck = false;
         if (!pictures && reuse && fwd > 0) {
             const int n = cc_common(tok.data(), fwd, ids);
-            start = std::max(0, cc_live_start(n, fwd, T0, RING, W, ring_low));
-            if (!rewound && !from_disk) CHECK(start == std::max(0, cc_live_start(n, fwd, T0, RING, W, 0)));  // without a rewind the end alone tells it
+            start = stopped_prefill ? cc_stopped_start(n, fwd, T0, CHUNK, W, ring_low)
+                                    : std::max(0, cc_live_start(n, fwd, T0, RING, W, ring_low));
+            if (!stopped_prefill && !rewound && !from_disk) CHECK(start == std::max(0, cc_live_start(n, fwd, T0, RING, W, 0)));  // without a rewind the end alone tells it
             if (ck_pos <= fwd && start != fwd) {
                 const int s = cc_start_for(n, ck_pos, T0, RING, W, ck_low);
                 if (s > start) {
@@ -193,6 +195,7 @@ private:
             start = window;
             from_ck = false;
         }
+        stopped_prefill = false;
         rewound |= start < fwd || from_window;
         if (disk && !pictures) {
             const CcPick pick = disk->best(ids);
@@ -272,6 +275,7 @@ private:
                 ring_low = cc_ring_low(ring_low, at, RING, W);
                 if (!pictures && !reading.failed() && span_windows.on()) save_window(at, span_windows.chunk(k));
             }
+            const int prefill_low = std::max(ring_low, done - RING);
             ring_low = cc_ring_low(ring_low, done, RING, W);
             if (!pictures && !reading.failed()) save_window(done, nullptr);
             if (done == T0 && !pictures) {
@@ -279,7 +283,10 @@ private:
                 ck_pos = T0;
                 ck_low = ring_low;
             }
-            if (done < T0 && stop) return stopped(reading, pictures);
+            if (done < T0 && stop) {
+                ring_low = prefill_low;
+                return stopped(reading, pictures);
+            }
         }
         if (reading.failed()) windows.cut(0);
         for (int i = 0; i < ev.generate; ++i) tok.push_back(200000 + i);
@@ -301,6 +308,7 @@ private:
     End stopped(const PromptRead& reading, bool pictures) {
         if (reading.failed()) windows.cut(0);
         fwd = reading.keep(reuse, pictures);
+        stopped_prefill = fwd > 0;
         tok.resize((size_t)fwd);
         return End::stopped;
     }
@@ -409,17 +417,26 @@ static void rules() {
 
 static void stopped_between_chunks() {
     const Text a = text(10 * CHUNK + 17, 1);
+    // 924 shared tokens after a STOP at 1024. Re-read the affected block.
+    CHECK(cc_stopped_start(924, 1024, 1436, 512, 512, 0) == 512);
+    CHECK(cc_stopped_start(924, 1024, 1436, 512, 512, 1) == 0);
+    CHECK(cc_stopped_start(512, 1024, 512, 512, 512, 0) == 0);
+    CHECK(cc_stopped_start(1024, 1024, 1024, 512, 512, 0) == 512);
+    CHECK(cc_stopped_start(1024, 1024, 1436, 512, 512, 32) == 1024);
+    CHECK(cc_stopped_start(924, 1074, 1436, 512, 512, 50) == 562);
+    CHECK(cc_stopped_start(924, 1074, 1436, 512, 512, 51) == 0);
     const int kept = 3 * CHUNK;
     struct { const char* what; Text next; int start; } cases[] = {
         {"the same prompt again", a, kept},
         {"the same prompt, longer", branch(a, (int)a.size(), (int)a.size() + 300), kept},
         {"another ending behind the kept part", branch(a, kept + 40, 9 * CHUNK), kept},
-        {"another ending from its last token on", branch(a, kept - 1, 9 * CHUNK), kept - 1},
-        {"another ending as far back as the ring goes", branch(a, kept - LIMIT, 9 * CHUNK), kept - LIMIT},
-        {"one token further back", branch(a, kept - LIMIT - 1, 9 * CHUNK), 0},
+        {"another ending from its last token on", branch(a, kept - 1, 9 * CHUNK), kept - CHUNK},
+        {"another ending as far back as the ring goes", branch(a, kept - LIMIT, 9 * CHUNK), kept - CHUNK},
+        {"at the chunk boundary", branch(a, kept - CHUNK, 9 * CHUNK), kept - CHUNK},
+        {"one token further back", branch(a, kept - CHUNK - 1, 9 * CHUNK), 0},
         {"another text", text(700, 2), 0},
-        {"exactly the kept part", Text(a.begin(), a.begin() + kept), kept - 1},
-        {"less than the kept part", Text(a.begin(), a.begin() + kept - 10), kept - 11},
+        {"exactly the kept part", Text(a.begin(), a.begin() + kept), kept - CHUNK},
+        {"less than the kept part", Text(a.begin(), a.begin() + kept - 10), kept - CHUNK},
     };
     for (const auto& c : cases) {
         Session s;

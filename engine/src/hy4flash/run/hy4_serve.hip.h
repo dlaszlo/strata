@@ -457,6 +457,7 @@ inline int hy4_serve_main(const ServeOpts& o) {
     std::vector<int32_t> tok;
     tok.reserve((size_t)max_ctx + 16);  // a stable host buffer: the Engram prefetch thread reads it
     int fwd = 0;                        // positions whose KV is resident (tok[0, fwd) went through forward_chunk)
+    bool stopped_prefill = false;
     int ring_low = 0;                   // the SWA rings hold the rows [ring_low, fwd) (cc_ring_low)
     std::vector<float> hl((size_t)V);
     size_t f2 = 0, t2 = 0;
@@ -692,7 +693,8 @@ inline int hy4_serve_main(const ServeOpts& o) {
             // accepted rows by STOP, the token limit or a hold, and the request continues from there) reads its last token again for the
             // logits, as a verify step rewrites a position; otherwise the live state is rewound to the common prefix, with or without the
             // disk cache, when the ring still holds it
-            start = std::max(0, cc_live_start(n, fwd, T0, r.ring, r.c.window, ring_low));
+            start = stopped_prefill ? cc_stopped_start(n, fwd, T0, r.Tc, r.c.window, ring_low)
+                                    : std::max(0, cc_live_start(n, fwd, T0, r.ring, r.c.window, ring_low));
             if (cc.on && cc.ck_pos <= fwd && start != fwd) {
                 const int s_ck = cc_start_for(n, cc.ck_pos, T0, r.ring, r.c.window, cc.ck_low);
                 if (s_ck > start) {
@@ -701,6 +703,7 @@ inline int hy4_serve_main(const ServeOpts& o) {
                 }
             }
         }
+        stopped_prefill = false;
         const int saved = has_images ? 0 : windows.find(q.ids);  // also after a STOP inside a layer span, when nothing else is left
         bool from_window = saved > start;
         if (from_window) {
@@ -828,10 +831,14 @@ inline int hy4_serve_main(const ServeOpts& o) {
                 if (save_windows && span_windows.on())
                     windows.save(tok, at, ring_low, [&](uint8_t* host) { std::memcpy(host, span_windows.chunk(k), windows.copy_bytes()); });
             }
+            // This pass wrote exactly through done-1. Retain the previous
+            // low watermark, including any earlier speculative writes.
+            const int prefill_low = std::max(ring_low, done - r.ring);
             ring_low = cc_ring_low(ring_low, done, r.ring, r.c.window);
             if (save_windows) save_window(done);
             if (last && !has_images) cc.checkpoint(r, T0, ring_low);
             if (!last && in.stop.load()) {
+                ring_low = prefill_low;
                 cancelled = true;
                 break;
             }
@@ -873,6 +880,7 @@ inline int hy4_serve_main(const ServeOpts& o) {
             if (cc_test) fprintf(stderr, "[convcache-test] STOP drained %d pending Engram slot(s)\n", discarded);
             // The next request goes on after the finished chunks (tok only shrinks now: the drained fetch was reading it).
             fwd = reading.keep(reuse, has_images);
+            stopped_prefill = fwd > 0;
             tok.resize((size_t)fwd);
             continue;
         }

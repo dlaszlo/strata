@@ -5,8 +5,9 @@ Run with a correctly linked strata-hy4 and a local Hy4 model. No HTTP listener.
 Use --case boundary for a near-limit run at --context 131072 (or the context
 under test). Use --case cancel with the actual --engram shard. Use --case
 partial with the Linux test-only --fault-library built from the sibling .cpp.
-Use --case windows --chunk 2048 --context 32768 on a setup that supports
+Use --case windows --chunk 2048 --context 131072 on a setup that supports
 layer spans to compare two successive edits with a fresh greedy prediction.
+That case starts with KV for the full history to keep placement fixed.
 """
 import argparse
 from contextlib import contextmanager
@@ -374,6 +375,7 @@ def test_cancel_resume(args, work):
     with engine(args, work, "branch") as p:
         p.request(whole, count=0, cancel=True)
         branch = p.request(other)  # how many chunks were finished differs from run to run
+        assert branch.resumed <= kept - 100 and branch.resumed % chunk == 0, branch.resumed
     with engine(args, work, "cold", reuse=False) as p:
         for label, prompt, result in (("same prompt after STOP", whole, same), ("another ending after STOP", other, branch)):
             cold = p.request(prompt)
@@ -409,9 +411,13 @@ def test_windows(args, work):
     start = common // chunk * chunk
     edited = history[:common] + [5000] + tokens(200, 531)  # 5000 is in no history: the branch is exactly here
     again = edited[:start - 1] + [5000] + tokens(200, 532)
+    # Frozen placement stops promotions, but a growing KV can still reclaim
+    # adaptive expert slots. That changes rounding even with identical KV.
+    # Reserve enough for the longest request plus the forward lookahead.
+    fixed_kv = {"HY4_KV_INIT_SLOTS": str(min(args.context, max(32768, n + 16)))}
     results = []
     for name, span in (("chunks", "0"), ("spans", "4")):
-        with engine(args, work, name, settings={"STRATA_HY4_WINDOW_COPIES": "64", "HY4_LAYER_SPAN": span}) as p:
+        with engine(args, work, name, settings={**fixed_kv, "STRATA_HY4_WINDOW_COPIES": "64", "HY4_LAYER_SPAN": span}) as p:
             p.request(history, count=0)
             first, second = p.request(edited), p.request(again)
             assert (first.resumed, second.resumed) == (start, start - chunk), (name, first.resumed, second.resumed)
@@ -421,7 +427,7 @@ def test_windows(args, work):
         assert ("pinned, for the chunk ends inside a layer span" in log) == (name == "spans"), name
         # A pinned buffer alone does not prove that the engine processed a span.
         assert ("[span] prompt:" in log) == (name == "spans"), (name, log[-2000:])
-    with engine(args, work, "off", settings={"STRATA_HY4_WINDOW_COPIES": "0", "HY4_LAYER_SPAN": "0"}) as p:
+    with engine(args, work, "off", settings={**fixed_kv, "STRATA_HY4_WINDOW_COPIES": "0", "HY4_LAYER_SPAN": "0"}) as p:
         p.request(history, count=0)
         cold_first = p.request(edited)
         assert cold_first.resumed == 0, cold_first.resumed

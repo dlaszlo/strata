@@ -117,6 +117,15 @@ inline int cc_start_for(int common, int pos, int prompt, int ring, int window, i
     return start > 0 && pos - start <= cc_rewind_limit(ring, window) && cc_window_held(start, window, low) ? start : -1;
 }
 
+// A stopped prefill ended on a complete chunk. A different suffix can change
+// the expert batches even for the common part of that chunk, so replay it
+// from its actual start. A prefill may itself have started at a nonzero offset.
+inline int cc_stopped_start(int common, int fwd, int prompt, int chunk, int window, int low) {
+    if (common == fwd && fwd < prompt && cc_window_held(fwd, window, low)) return fwd;
+    const int cut = fwd - chunk;
+    return cut > 0 && cut <= common && cut < prompt && cc_window_held(cut, window, low) ? cut : 0;
+}
+
 // Exact extension needs no rewind. Leave one prompt row to rebuild the logits on an exact repeat.
 inline int cc_live_start(int common, int fwd, int prompt, int ring, int window, int low) {
     return common == fwd && fwd < prompt && cc_window_held(fwd, window, low) ? fwd : cc_start_for(common, fwd, prompt, ring, window, low);
