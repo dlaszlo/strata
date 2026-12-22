@@ -204,6 +204,11 @@ if(_nc_standalone)
 endif()
 if(_nc_standalone OR STRATA_BUILD_TESTS)
   add_test(NAME nc_unit_test COMMAND nc_unit_test)
+  # CPU only: the rules of nc_cold_stream.hpp
+  add_executable(nc_cold_stream_test ${_engine_root}/tests/nemochonk/test_nc_cold_stream.cpp)
+  target_include_directories(nc_cold_stream_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${_engine_root}/include)
+  target_compile_features(nc_cold_stream_test PRIVATE cxx_std_20)
+  add_test(NAME nc_cold_stream COMMAND nc_cold_stream_test)
 endif()
 
 # ---- ncx: .strata v3.1 pack runtime (nc-cuda lane): PR kernels + codec-aware routed experts ----

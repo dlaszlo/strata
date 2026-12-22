@@ -58,7 +58,7 @@ class NcSessions {
             std::fprintf(stderr, "[nc] parked %d prompt tokens in %s\n", pos, name.c_str());
             return true;
         }
-        if (err == "copying GPU state" || eng.peer_timed_out()) return false;
+        if (err == "copying GPU state" || eng.gpu_failed()) return false;
         std::fprintf(stderr, "[nc] skipped session save: %s\n", available ? err.c_str() : "storage limit");
         err.clear();
         return true;

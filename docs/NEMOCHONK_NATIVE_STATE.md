@@ -8,7 +8,8 @@ These opt-in switches target the native MXFP4 GGUF backend in
 
 Use the same executable, weights, driver, runtime, libraries, device order,
 context, prompt token IDs, CPU settings, expert profile and sampling options
-on each start. For a greedy comparison use `temperature=0` and a fixed seed.
+on each start. Keep `STRATA_PCIE_COLD_PREFILL` the same too, because the GPU
+rounds the experts it streams differently from the CPU. For a greedy comparison use `temperature=0` and a fixed seed.
 Add the following to the native engine arguments.
 
 ```text

@@ -2,6 +2,7 @@
 #pragma once
 #include <cmath>
 
+#include "nc_cold_stream.hpp"
 #include "nc_config.hpp"
 #include "nc_cpu_mxfp4.hpp"
 #include "nc_kernels.cuh"
@@ -69,12 +70,14 @@ struct NcStats {
     uint64_t lookup_steps = 0;
     uint64_t elastic_borrows = 0;
     uint64_t elastic_returns = 0;
+    NcColdStreamCount cold_streamed;    // part of cpu_expert_misses that the GPU computed after a PCIe copy
 
     void reset() {
         total_expert_lookups = vram_expert_hits = peer_expert_hits = cpu_expert_misses = lru_promotions = 0;
         mtp_drafted = mtp_accepted = mtp_steps = 0;
         lookup_drafted = lookup_accepted = lookup_steps = 0;
         elastic_borrows = elastic_returns = 0;
+        cold_streamed = NcColdStreamCount{};
     }
 };
 
@@ -90,6 +93,7 @@ struct NcPlacementSummary {
     double expert_ram_gib = 0.0;
     int total_vram_experts = 0;
     int total_moe_experts = 0;
+    int cold_stream_layers = 0;        // MoE layers whose cold experts are streamed over PCIe in long prefill chunks
     int peer_device = -1;
     double peer_expert_vram_gib = 0.0;
     int peer_slots_per_moe = 0;
@@ -380,7 +384,7 @@ public:
     const NcPlacementSummary& placement() const { return placement_; }
     const NcStats& stats() const { return stats_; }
     void reset_stats() { stats_.reset(); }
-    bool peer_timed_out() const;
+    bool gpu_failed() const;   // peer time-out or an error in the cold-expert stream: nothing may be saved or continued
     bool park_save(const std::string& path, int position, std::string& err, uint64_t budget = UINT64_MAX);
     int park_load(const std::string& path, const int* ids, int count, std::string& err,
                   const NcImagePrefix* image = nullptr);

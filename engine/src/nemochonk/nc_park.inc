@@ -215,6 +215,7 @@ uint64_t NcEngine::park_identity() const {
     hash.word(placement_.eprof_loaded); hash.vector(impl_->eprof_counts);
     for (const auto& g : impl_->gpus) {
         hash.word(g.dev_id); hash.word(g.sm_version); hash.text(g.dev_name.c_str());
+        hash.word(g.cold.fixed_identity());   // where cold experts are really computed; the variable below is only the wish
     }
     for (const auto& bw : impl_->blocks) {
         hash.word(bw.gpu_slot);
@@ -233,7 +234,7 @@ uint64_t NcEngine::park_identity() const {
 
 bool NcEngine::park_save(const std::string& path, int position, std::string& err, uint64_t budget) try {
     err.clear();
-    if (peer_timed_out() || !loaded_identity_ || loaded_identity_ != park_identity() ||
+    if (gpu_failed() || !loaded_identity_ || loaded_identity_ != park_identity() ||
         position < 1 || position > cur_pos_ || (size_t)position > active_tokens_.size()) {
         err = "engine identity or position changed";
         return false;
@@ -288,7 +289,7 @@ bool NcEngine::park_save(const std::string& path, int position, std::string& err
 int NcEngine::park_load(const std::string& path, const int* ids, int count, std::string& err,
                         const NcImagePrefix* image) try {
     err.clear();
-    if (!impl_->peer.check(err)) return -1;
+    if (!impl_->check_gpu(err)) return -1;
     if (!ids || count <= 1 || count > opts_.max_ctx || cur_pos_ || !active_tokens_.empty() ||
         !impl_->checkpoints.empty() || !impl_->prefix_kv.kv_tokens.empty()) return 0;
     ParkFile file;

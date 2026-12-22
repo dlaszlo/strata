@@ -254,6 +254,8 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts, const std::string& park_p
                 (int)pl.mtp_loaded, (int)(eng.has_mmproj() || image_rows), image_rows ? " image_rows=1" : "");
     std::printf("READY %d stop\n", eng.max_ctx());
     std::fflush(stdout);
+    // One stderr line per prompt pass when streaming is on, or when the setting asked for it (also "0 streamed").
+    const bool log_cold_streams = pl.cold_stream_layers > 0 || std::getenv("STRATA_PCIE_COLD_PREFILL") != nullptr;
 
     struct ServeCmd {
         uint64_t seq = 0;
@@ -313,7 +315,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts, const std::string& park_p
     for (;;) {
         // ERR was flushed by the failed GEN. A late peer may still be writing
         // mapped buffers. Do not serve another request or wait for stdin/teardown.
-        if (eng.peer_timed_out()) std::_Exit(EXIT_FAILURE);
+        if (eng.gpu_failed()) std::_Exit(EXIT_FAILURE);
         ServeCmd cmd;
         {
             std::unique_lock<std::mutex> lk(sq.mu);
@@ -748,6 +750,12 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts, const std::string& park_p
                     std::chrono::steady_clock::now() - t0).count();
             }
 
+            if (log_cold_streams) {
+                const auto& pst = eng.stats();
+                std::fprintf(stderr, "[nc] prompt pass: %llu cold experts streamed over PCIe, for %llu of %llu cold lookups\n",
+                             (unsigned long long)pst.cold_streamed.experts, (unsigned long long)pst.cold_streamed.lookups,
+                             (unsigned long long)pst.cpu_expert_misses);
+            }
             if (!opts.deterministic && !stopped_prefill && !has_images && eng.cur_pos() >= 16) {
                 eng.save_prefix_checkpoint();
             }
@@ -1106,7 +1114,7 @@ int main(int argc, char** argv) {
     struct ExitOnPeerTimeout {
         const NcEngine& engine;
         ~ExitOnPeerTimeout() {
-            if (engine.peer_timed_out()) {
+            if (engine.gpu_failed()) {
                 std::fflush(stderr);
                 std::_Exit(EXIT_FAILURE);
             }
