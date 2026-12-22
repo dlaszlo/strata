@@ -12,7 +12,8 @@
 //                            a continuation that extends prompt + generated tokens reads only its new part
 //
 // Only protocol lines go to stdout. With session reuse, text prompts can resume an extension or a shared prefix
-// still covered by the resident SWA ring. A disk cache additionally enables prompt-end checkpoints and parking.
+// still covered by the resident SWA ring; after STOP while a text prompt was read, its finished chunks count as resident.
+// A disk cache additionally enables prompt-end checkpoints and parking. STRATA_HY4_WINDOW_COPIES keeps windows in RAM for a shared prefix that ends further back.
 //
 // Written against Runner's committed API (init, forward_chunk, head, logits, d_argmax, prefetch_engram, eio); no kernel is touched.
 #pragma once
@@ -25,6 +26,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <exception>
 #include <iostream>
@@ -40,6 +42,8 @@
 #include "hy4_graph.hip.h"
 #include "hy4_spec.hip.h"
 #include "hy4_convcache.h"
+#include "hy4_prompt_read.h"
+#include "hy4_window_copies.h"
 
 namespace hy4 {
 
@@ -453,6 +457,7 @@ inline int hy4_serve_main(const ServeOpts& o) {
     std::vector<int32_t> tok;
     tok.reserve((size_t)max_ctx + 16);  // a stable host buffer: the Engram prefetch thread reads it
     int fwd = 0;                        // positions whose KV is resident (tok[0, fwd) went through forward_chunk)
+    int ring_low = 0;                   // the SWA rings hold the rows [ring_low, fwd) (cc_ring_low)
     std::vector<float> hl((size_t)V);
     size_t f2 = 0, t2 = 0;
     HCK(hipMemGetInfo(&f2, &t2));
@@ -483,6 +488,55 @@ inline int hy4_serve_main(const ServeOpts& o) {
     }
     const bool disk_cache = cc.on && !managed;
     const bool reuse = o.session_reuse || cc.on;
+    // STRATA_HY4_WINDOW_COPIES=N (off by default): a prompt that leaves the resident text further back than the rings reach goes on from a saved window
+    WindowCopies windows;
+    auto window_to_host = [&](int pos, uint8_t* host, int only_layer = -1) {
+        windows.each_piece(pos, [&](int l, int slot, int rows, size_t offset) {
+            if (only_layer >= 0 && l != only_layer) return;
+            HCK(hipMemcpyAsync(host + offset, (const uint8_t*)r.kcache[l] + mla_cache_bytes(slot, r.kv_q8), mla_cache_bytes(rows, r.kv_q8), hipMemcpyDeviceToHost, r.st));
+        });
+    };
+    auto save_window = [&](int pos) {
+        windows.save(tok, pos, ring_low, [&](uint8_t* host) {
+            window_to_host(pos, host);
+            HCK(hipStreamSynchronize(r.st));
+        });
+    };
+    auto restore_window = [&](int pos) {
+        const uint8_t* host = windows.rows(pos);
+        windows.each_piece(pos, [&](int l, int slot, int rows, size_t offset) {
+            HCK(hipMemcpyAsync((uint8_t*)r.kcache[l] + mla_cache_bytes(slot, r.kv_q8), host + offset, mla_cache_bytes(rows, r.kv_q8), hipMemcpyHostToDevice, r.st));
+        });
+        HCK(hipStreamSynchronize(r.st));
+        ring_low = std::max(0, pos - r.c.window);
+    };
+    SpanWindows span_windows;  // declared after r, windows and window_to_host: it goes before them
+    if (const char* wc = std::getenv("STRATA_HY4_WINDOW_COPIES"); wc && atoi(wc) > 0 && !reuse) {
+        fprintf(stderr, "[windows] STRATA_HY4_WINDOW_COPIES needs --session-reuse 1 or a conversation cache; off\n");
+    } else if (wc && atoi(wc) > 0) {
+        WindowCopies::Shape shape{{}, r.ring, r.c.window, mla_cache_bytes(1, r.kv_q8)};
+        for (int l = 0; l < r.c.n_layers; ++l)
+            if (r.c.is_swa[l]) shape.layers.push_back(l);
+        windows.init(shape, atoi(wc), r.cpu.optional_pin_budget());  // what is free above the RAM the engine leaves alone
+        const double mib = windows.copy_bytes() / 1048576.0;
+        if (!windows.on()) fprintf(stderr, "[windows] STRATA_HY4_WINDOW_COPIES=%s: no RAM to spare for a saved window of %.1f MiB; off\n", wc, mib);
+        else fprintf(stderr, "[windows] STRATA_HY4_WINDOW_COPIES=%s: %d saved windows of %.1f MiB (%zu sliding-window layers), %.0f MiB of RAM\n", wc, windows.limit(), mib, shape.layers.size(), windows.limit() * mib);
+        if (windows.on() && r.span_max >= 2) {
+            const double span_mib = r.span_max * mib;
+            const SpanWindows::Memory pinned{
+                [&r](size_t bytes) {
+                    void* p = nullptr;
+                    if (r.cpu.optional_pin_budget() >= bytes && hipHostMalloc(&p, bytes, hipHostMallocDefault) == hipSuccess) return (uint8_t*)p;
+                    (void)hipGetLastError();
+                    return (uint8_t*)nullptr;
+                },
+                [&r] { (void)hipStreamSynchronize(r.st); }, [](uint8_t* p) { (void)hipHostFree(p); }};
+            if (span_windows.open(r.span_window, r.span_max, windows.copy_bytes(), pinned, [&](int layer, int k, int end) { window_to_host(end, span_windows.chunk(k), layer); }))
+                fprintf(stderr, "[windows] %.0f MiB more, pinned, for the chunk ends inside a layer span\n", span_mib);
+            else fprintf(stderr, "[windows] cannot pin %.0f MiB for the chunk ends inside a layer span: a window is saved at the span's end only\n", span_mib);
+        }
+        if (windows.on()) r.cpu.refresh_cold_budget();
+    }
     bool dirty = false, owned = false;
     auto save_managed = [&]() {
         if (!owned || !dirty || cc.ck_pos <= 0 || fwd < cc.ck_pos) return;
@@ -613,6 +667,7 @@ inline int hy4_serve_main(const ServeOpts& o) {
             // row. A short read or rejected lease must leave no usable prefix.
             fwd = 0;
             cc.ck_pos = -1;
+            windows.cut(0);
             dirty = false;
             // Image token runs do not identify their pixels. Never load or
             // publish an image request under the text-only format.
@@ -621,7 +676,7 @@ inline int hy4_serve_main(const ServeOpts& o) {
                 bool ok = false;
                 try {
                     ok = leases.restore([&](strata::sessions::Stream& io) {
-                        start = cc.load_managed(io, r, q.ids);
+                        start = cc.load_managed(io, r, q.ids, ring_low);
                         return start > 0;
                     });
                 } catch (const std::exception&) {
@@ -637,14 +692,20 @@ inline int hy4_serve_main(const ServeOpts& o) {
             // accepted rows by STOP, the token limit or a hold, and the request continues from there) reads its last token again for the
             // logits, as a verify step rewrites a position; otherwise the live state is rewound to the common prefix, with or without the
             // disk cache, when the ring still holds it
-            start = std::max(0, cc_live_start(n, fwd, T0, r.ring, r.c.window));
+            start = std::max(0, cc_live_start(n, fwd, T0, r.ring, r.c.window, ring_low));
             if (cc.on && cc.ck_pos <= fwd && start != fwd) {
-                const int s_ck = cc_start_for(n, cc.ck_pos, T0, r.ring, r.c.window);
+                const int s_ck = cc_start_for(n, cc.ck_pos, T0, r.ring, r.c.window, cc.ck_low);
                 if (s_ck > start) {
                     start = s_ck;
                     from_ck = true;
                 }
             }
+        }
+        const int saved = has_images ? 0 : windows.find(q.ids);  // also after a STOP inside a layer span, when nothing else is left
+        bool from_window = saved > start;
+        if (from_window) {
+            start = saved;
+            from_ck = false;
         }
         CcPick pk;
         if (disk_cache && !has_images) {
@@ -653,7 +714,7 @@ inline int hy4_serve_main(const ServeOpts& o) {
         }
         const bool same_conv = start > 0 && (cc.ck_pos > 0 ? start >= cc.ck_pos - 64 : fwd - start <= 512);
         if (disk_cache && dirty && fwd >= cc.min_tokens && (pk || !same_conv)) {
-            cc.park(r, tok, fwd, pk);
+            cc.park(r, tok, fwd, ring_low, pk);
             dirty = false;
             if (!has_images) {
                 pk = cc.best(q.ids);
@@ -663,10 +724,15 @@ inline int hy4_serve_main(const ServeOpts& o) {
         if (pk) {
             std::string cerr;
             const CcRestore result = cc.restore(r, pk, q.ids, cerr);
+            if (result != CcRestore::unavailable) {  // the sparse rows are the parked text's now, or partly
+                from_window = false;
+                windows.cut(0);
+            }
             if (result == CcRestore::restored) {
                 start = pk.start;
                 from_ck = false;
                 dirty = false;
+                ring_low = pk.low;
             } else {
                 if (result == CcRestore::partial) {
                     // A payload read may already have overwritten the resident ring or sparse rows.
@@ -678,7 +744,16 @@ inline int hy4_serve_main(const ServeOpts& o) {
                 fprintf(stderr, "[convcache] %s: %s\n", cerr.c_str(), start > 0 ? "using resident state" : "reading the prompt instead");
             }
         }
-        if (from_ck) cc.restore_checkpoint(r);
+        if (from_ck) {
+            cc.restore_checkpoint(r);
+            ring_low = cc.ck_low;
+        }
+        if (from_window) {
+            restore_window(start);
+            fprintf(stderr, "[windows] going on from the window saved at %d tokens\n", start);
+        }
+        windows.cut(start);
+        if (start == 0) ring_low = 0;
         // A divergent prompt rewrites sparse rows in the previous cut.
         // STOP before the next checkpoint must never pair them with its old ring.
         if (start == 0 || start < cc.ck_pos) cc.ck_pos = -1;
@@ -700,20 +775,22 @@ inline int hy4_serve_main(const ServeOpts& o) {
         const uint64_t span_n0 = r.span_n, span_c0 = r.span_chunks, span_a0 = r.span_area_bytes, span_ae0 = r.span_area_experts;
         const uint64_t span_x0 = r.span_extra_bytes, span_xe0 = r.span_extra_experts, span_r0 = r.span_restore_bytes, span_b0 = r.span_xbuf_n;
         if (!span_next(done)) r.prefetch_engram(tok.data(), done, std::min(r.Tc, T0 - done));
-        bool cold_retried = false;  // a failed cold expert read is retried once: the reads are idempotent and the chunk rewrites its K/V positions
+        PromptRead reading;  // a failed cold expert read is retried once: the reads are idempotent and the chunk rewrites its K/V positions
         while (done < T0) {
             int T = std::min(r.Tc, T0 - done);
             int step = T;  // tokens read by this pass of the loop
+            reading.begin_pass();
             if (span_next(done)) {
                 bool stopped = false;
-                const int got = r.forward_span(tok.data(), done, std::min((T0 - done) / r.Tc, r.span_max), err, &in.stop, stopped);
+                const int chunks = std::min((T0 - done) / r.Tc, r.span_max);
+                const int got = r.forward_span(tok.data(), done, chunks, err, &in.stop, stopped);
                 if (got <= 0) {
                     if (stopped) {
                         cancelled = true;
                         break;
                     }
-                    if (!cold_retried && Runner::cold_read_error(err)) {
-                        cold_retried = true;
+                    if (!reading.failed() && Runner::cold_read_error(err) && PromptRead::can_repeat(done, chunks * r.Tc, r.ring, r.c.window)) {
+                        reading.read_failed();
                         fprintf(stderr, "[serve] %s; reading the span at %d again\n", err.c_str(), done);
                         continue;
                     }
@@ -723,8 +800,8 @@ inline int hy4_serve_main(const ServeOpts& o) {
                 T = r.Tc;
                 step = got * r.Tc;
             } else if (!r.forward_chunk(tok.data(), done, T, err)) {
-                if (!cold_retried && Runner::cold_read_error(err)) {
-                    cold_retried = true;
+                if (!reading.failed() && Runner::cold_read_error(err)) {
+                    reading.read_failed();
                     fprintf(stderr, "[serve] %s; reading the chunk at %d again\n", err.c_str(), done);
                     continue;
                 }
@@ -744,12 +821,22 @@ inline int hy4_serve_main(const ServeOpts& o) {
             const double ms = (now_s() - t0) * 1000.0;
             proto("PP %d %d %.0f %.1f", done, T0, ms, (done - start) / std::max(1e-9, ms / 1000.0));
             fwd = done;
-            if (last && !has_images) cc.checkpoint(r, T0);
+            reading.end_pass(done);
+            const bool save_windows = !has_images && !reading.failed();
+            for (int k = 0, at = done - step + T; at < done; ++k, at += T) {  // the chunk ends inside a layer span
+                ring_low = cc_ring_low(ring_low, at, r.ring, r.c.window);
+                if (save_windows && span_windows.on())
+                    windows.save(tok, at, ring_low, [&](uint8_t* host) { std::memcpy(host, span_windows.chunk(k), windows.copy_bytes()); });
+            }
+            ring_low = cc_ring_low(ring_low, done, r.ring, r.c.window);
+            if (save_windows) save_window(done);
+            if (last && !has_images) cc.checkpoint(r, T0, ring_low);
             if (!last && in.stop.load()) {
                 cancelled = true;
                 break;
             }
         }
+        if (reading.failed()) windows.cut(0);  // also when the repeated read was good
 #if HY4_CUDA
         skd::measure_cublas_prefill = false;
 #endif
@@ -765,6 +852,7 @@ inline int hy4_serve_main(const ServeOpts& o) {
             fwd = 0;
             dirty = false;
             cc.ck_pos = -1;
+            windows.cut(0);
         };
         if (failed) {
             r.drain_engram();
@@ -783,7 +871,9 @@ inline int hy4_serve_main(const ServeOpts& o) {
             proto("DONE 0 %d %.1f 0.0 cancel", T0, prompt_ms);
             const int discarded = r.drain_engram();
             if (cc_test) fprintf(stderr, "[convcache-test] STOP drained %d pending Engram slot(s)\n", discarded);
-            fwd = 0;
+            // The next request goes on after the finished chunks (tok only shrinks now: the drained fetch was reading it).
+            fwd = reading.keep(reuse, has_images);
+            tok.resize((size_t)fwd);
             continue;
         }
         // decode statistics of this request (printed after DONE): the counters before the first decode step
@@ -884,6 +974,7 @@ inline int hy4_serve_main(const ServeOpts& o) {
         if (nonfinite) finish = "nonfinite";
         if (managed && nonfinite) drop_conversation();
         if (!reuse || has_images) fwd = 0;
+        ring_low = cc_ring_low(ring_low, fwd, r.ring, r.c.window);
         r.drain_engram();
         r.vis = nullptr;
         const double decode_ms = (now_s() - t1) * 1000.0;
@@ -896,6 +987,8 @@ inline int hy4_serve_main(const ServeOpts& o) {
         } else
 #endif
         proto("DONE %d %d %.1f %.1f %s 0 0 %d", made, T0, prompt_ms, decode_ms, finish, start);
+        if (nonfinite) windows.cut(0);
+        else if (fwd > 0 && !reading.failed()) save_window(fwd);  // the next prompt often leaves this text right behind the reply
         // Per step the host's route synchronization and miss handler time,
         // per verified row the routed pairs by the device that computed them, and the SSD reads of the cold experts
         const uint64_t st_steps = r.small_steps - st_steps0, st_rows = r.small_rows - st_rows0;
@@ -940,7 +1033,7 @@ inline int hy4_serve_main(const ServeOpts& o) {
     save_profile("end of input");
     r.drain_engram();
     if (managed) save_managed();
-    else if (disk_cache && dirty && fwd >= cc.min_tokens) cc.park(r, tok, fwd);
+    else if (disk_cache && dirty && fwd >= cc.min_tokens) cc.park(r, tok, fwd, ring_low);
     HCK(hipDeviceSynchronize());
     return 0;
 }

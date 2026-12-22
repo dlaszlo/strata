@@ -33,7 +33,8 @@ namespace hy4 {
 
 constexpr char CC_MAGIC[] = "H4CC0003";  // 0002 stored the row size; 0003 binds the model and settings.
 // Bump when Hy4 changes the stored representation or numerics of KV or IndexPool rows.
-constexpr int32_t CC_KV_FORMAT_VERSION = 1;
+// 2: ring_low. Files of version 1 do not say which ring rows were lost, and rows computed from such ones may be in them.
+constexpr int32_t CC_KV_FORMAT_VERSION = 2;
 // Bind to the resolved arithmetic and routing policy. The chunk is always
 // positive, so older headers (zero padding) count as foreign, not corrupt.
 struct CcArithmetic {
@@ -63,7 +64,7 @@ struct CcHeader {
     int32_t dec_cold_gpu, dec_cold_reserved;  // STRATA_HY4_DEC_COLD_GPU as resolved (Runner::dc_on): decode cold experts on the card round differently
     uint64_t placement_hash;  // zero in older snapshots with unknown expert placement
     CcArithmetic arithmetic;
-    uint8_t pad[184 - sizeof(CcArithmetic)];
+    int32_t ring_low[2];  // ring set i holds the rows [ring_low[i], ring_pos[i]) (cc_ring_low)
 };
 static_assert(sizeof(CcHeader) == 512, "CcHeader is 512 bytes");
 
@@ -104,15 +105,21 @@ inline uint64_t cc_token_hash(const std::vector<int32_t>& tokens) {
 
 inline int cc_rewind_limit(int ring, int window) { return ring - window - 32; }
 
-inline int cc_start_for(int common, int pos, int prompt, int ring, int window) {
+// The first position whose row a ring still holds. Each row takes the slot of the one `ring` positions before it, and a rewind does not bring that one back:
+// after a rewind the ring holds less behind its end than cc_rewind_limit says. So `low` follows every write (end = the end of the text then; the 32 rows of
+// slack in cc_rewind_limit cover rejected drafts) and only a text read from position 0 starts again with low = 0.
+inline int cc_ring_low(int low, int end, int ring, int window) { return std::max(low, end - std::max(0, cc_rewind_limit(ring, window)) - window); }
+inline bool cc_window_held(int start, int window, int low) { return std::max(0, start - window) >= low; }
+
+inline int cc_start_for(int common, int pos, int prompt, int ring, int window, int low) {
     if (pos <= 0 || prompt <= 1) return -1;
     const int start = std::min({common, pos, prompt - 1});
-    return start > 0 && pos - start <= cc_rewind_limit(ring, window) ? start : -1;
+    return start > 0 && pos - start <= cc_rewind_limit(ring, window) && cc_window_held(start, window, low) ? start : -1;
 }
 
 // Exact extension needs no rewind. Leave one prompt row to rebuild the logits on an exact repeat.
-inline int cc_live_start(int common, int fwd, int prompt, int ring, int window) {
-    return common == fwd && fwd < prompt ? fwd : cc_start_for(common, fwd, prompt, ring, window);
+inline int cc_live_start(int common, int fwd, int prompt, int ring, int window, int low) {
+    return common == fwd && fwd < prompt && cc_window_held(fwd, window, low) ? fwd : cc_start_for(common, fwd, prompt, ring, window, low);
 }
 
 struct CcLayout {
@@ -145,11 +152,11 @@ private:
 };
 
 inline bool cc_valid_positions(const CcHeader& h) {
-    if (h.ntok <= 0 || h.ring_pos[0] != h.ntok) return false;
+    if (h.ntok <= 0 || h.ring_pos[0] != h.ntok || h.ring_low[0] < 0 || h.ring_low[0] > h.ntok) return false;
     if (h.nring == 1) {
-        return h.ring_pos[1] == -1;
+        return h.ring_pos[1] == -1 && h.ring_low[1] == 0;
     }
-    return h.nring == 2 && h.ring_pos[1] > 0 && h.ring_pos[1] < h.ntok;
+    return h.nring == 2 && h.ring_pos[1] > 0 && h.ring_pos[1] < h.ntok && h.ring_low[1] >= 0 && h.ring_low[1] <= h.ring_pos[1];
 }
 
 inline bool cc_same_fingerprint(const CcHeader& h, CcHeader expected) {
@@ -157,6 +164,7 @@ inline bool cc_same_fingerprint(const CcHeader& h, CcHeader expected) {
     expected.nring = h.nring;
     expected.token_hash = h.token_hash;
     std::copy_n(h.ring_pos, 2, expected.ring_pos);
+    std::copy_n(h.ring_low, 2, expected.ring_low);
     return std::memcmp(&h, &expected, sizeof h) == 0;
 }
 
@@ -332,8 +340,11 @@ namespace cc_disk {
 struct CcPick {
     uint64_t id = 0;  // never reused within a store, even when a file replaces an older entry
     int start = 0, set = -1;
+    int low = 0;  // ring_low of the set
     explicit operator bool() const { return id != 0; }
 };
+
+struct CcLow { int live = 0, checkpoint = 0; };  // ring_low of the two sets of a park
 
 enum class CcRestore { unavailable, partial, restored };
 
@@ -369,8 +380,8 @@ public:
         for (const Entry& e : entries_) {
             const int common = cc_common(e.toks.data(), e.h.ntok, ids);
             for (int set = 0; set < e.h.nring; ++set) {
-                const int start = cc_start_for(common, e.h.ring_pos[set], (int)ids.size(), e.h.ring, e.h.window);
-                if (start > pick.start) pick = {e.id, start, set};
+                const int start = cc_start_for(common, e.h.ring_pos[set], (int)ids.size(), e.h.ring, e.h.window, e.h.ring_low[set]);
+                if (start > pick.start) pick = {e.id, start, set, e.h.ring_low[set]};
             }
         }
         return pick;
@@ -378,7 +389,7 @@ public:
 
     // The writer supplies only the K/V and IndexPool payload. Publish before removing an older entry.
     template<class WritePayload>
-    bool park(const std::vector<int32_t>& toks, int fwd, int checkpoint, WritePayload write_payload,
+    bool park(const std::vector<int32_t>& toks, int fwd, int checkpoint, CcLow low, WritePayload write_payload,
               const CcPick& keep = {}) {
         if (fwd <= 0 || fwd > max_ctx_ || (size_t)fwd > toks.size()) return false;
         const auto started = std::chrono::steady_clock::now();
@@ -387,6 +398,8 @@ public:
         e.h.ntok = e.h.ring_pos[0] = fwd;
         e.h.nring = checkpoint > 0 && checkpoint < fwd ? 2 : 1;
         e.h.ring_pos[1] = e.h.nring == 2 ? checkpoint : -1;
+        e.h.ring_low[0] = low.live;
+        e.h.ring_low[1] = e.h.nring == 2 ? low.checkpoint : 0;
         e.bytes = CcLayout{e.h}.file_bytes();
         if (e.bytes > budget_) {
             std::fprintf(stderr, "[convcache] skipping %d tokens: %.2f GB exceeds %.2f GiB budget\n",
@@ -464,7 +477,7 @@ public:
             return CcRestore::unavailable;
         }
         const int common = cc_common(it->toks.data(), it->h.ntok, ids);
-        if (pick.start <= 0 || pick.start != cc_start_for(common, it->h.ring_pos[pick.set], (int)ids.size(), it->h.ring, it->h.window)) {
+        if (pick.start <= 0 || pick.start != cc_start_for(common, it->h.ring_pos[pick.set], (int)ids.size(), it->h.ring, it->h.window, it->h.ring_low[pick.set])) {
             err = "parked prefix no longer matches";
             return CcRestore::unavailable;
         }
@@ -530,11 +543,12 @@ private:
         if (limit < 0) return true;
         for (int i = 0; i < older.nring; ++i) {
             const int pos = older.ring_pos[i];
-            const int earliest = std::max(1, pos - limit);
+            const int low = older.ring_low[i];
+            const int earliest = std::max({1, pos - limit, low > 0 ? low + older.window : 0});
             bool covered = earliest > pos;
             for (int j = 0; j < newer.nring; ++j) {
                 const int candidate = newer.ring_pos[j];
-                if (candidate >= pos && candidate - earliest <= limit) covered = true;
+                if (candidate >= pos && candidate - earliest <= limit && cc_window_held(earliest, newer.window, newer.ring_low[j])) covered = true;
             }
             if (!covered) return false;
         }

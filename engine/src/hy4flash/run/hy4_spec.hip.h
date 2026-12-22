@@ -71,6 +71,7 @@ public:
     float node_reach[DFLY_BMAX] = {};
     std::vector<float> h_vlogits;
     std::vector<SparseDist> node_qdist;
+    static constexpr double fade = 0.9;  // keep_next: how much of its reach a node hands on. Too low a value never pays for the first row and stays with plain steps.
 
     Spec(Runner& rr, DFly2& dd, const SpecCfg& c) : r(rr), d(dd), cfg(c), V(rr.c.vocab) {
         for (int b = 0; b < 6; ++b) { cn[b] = 2.0; cy[b] = 2.0 * MID[b]; }
@@ -177,22 +178,11 @@ public:
         return h_arg[0];
     }
 
+    double step_cost(int m) const { return m > 1 ? tver(m) : tp > 0 ? tp : 46.0; }  // ms of a step of m rows: 1 = plain
     int choose_m(const TreeSpec& tr) const {
         if (!cfg.adaptive) return tr.M;
-        if (cfg.cut >= 0) {
-            int m = 1;
-            while (m < tr.M && node_conf[m] > cfg.cut) ++m;
-            return m;
-        }
-        const double tpl = tp > 0 ? tp : 46.0;
-        int best_m = 1;
-        double bt = 1.0 / tpl, E = 0.0;
-        for (int m = 2; m <= tr.M; ++m) {
-            E += (double)node_reach[m - 1];
-            const double thr = (1.0 + E) / tver(m);
-            if (thr > bt) { bt = thr; best_m = m; }
-        }
-        return best_m;
+        if (cfg.cut >= 0) return cut_by_conf(tr.M, node_conf, cfg.cut);
+        return cut_tree(tr.M, node_reach, [this](int m) { return step_cost(m); });
     }
 
     int sample_host_row0(const SampleOpts* samp, const std::vector<int32_t>& hist, std::mt19937_64* rng) {
@@ -247,6 +237,8 @@ public:
         finish = "length";
         err.clear();
         const bool prob_mode = samp != nullptr && (!samp->greedy() || samp->penalties());
+        // Drawn tokens may not decide how much of their own tree is verified (hy4_draft_rules.h): the cost model then cuts the tree while it grows, not afterwards.
+        const bool cut_growing = samp != nullptr && !samp->greedy() && cfg.adaptive && cfg.cut < 0 && !cfg.sabotage && !cfg.nodraft;
         std::mt19937_64 local_rng(samp && samp->seed ? samp->seed : 0x57A7A123456789ABull);
         if (prob_mode && !rng) rng = &local_rng;
         int fwd = (int)tok.size();
@@ -288,6 +280,9 @@ public:
             const double td0 = now_s();
             TreeSpec tr;
             const float ecut = (cfg.adaptive && cfg.cut < 0 && !cfg.sabotage && !cfg.nodraft) ? cfg.early_cut : 0.f;
+            auto keep_fn = [&](int M, double E, double reach) {
+                return !cut_growing || keep_next(M, std::min(Kd + 1, DFLY_BMAX), E, reach, fade, [this](int m) { return step_cost(m); });
+            };
             if (cfg.nodraft) {
                 tr.M = Kd + 1;
                 tr.tok[0] = tok[a];
@@ -310,7 +305,7 @@ public:
                     HCK(hipMemcpyAsync((char*)dummy + dummy_bytes, dummy, dummy_bytes, hipMemcpyDeviceToDevice, r.st));
                     HCK(hipStreamSynchronize(r.st));
                 }
-            } else if (!d.draft_tree(a, tok[a], Kd, tr, node_conf, node_reach, samp, &tok, rng, prob_mode ? &node_qdist : nullptr, ecut, cfg.tree && !cfg.sabotage, pcal_fn)) {
+            } else if (!d.draft_tree(a, tok[a], Kd, tr, node_conf, node_reach, samp, &tok, rng, prob_mode ? &node_qdist : nullptr, ecut, cfg.tree && !cfg.sabotage, pcal_fn, keep_fn)) {
                 finish = "error";
                 err = "draft failed";
                 break;
@@ -339,7 +334,7 @@ public:
                 tr.build_anc();
             }
             S.t_draft += tdraft;
-            int T = choose_m(tr);
+            int T = cut_growing ? tr.M : choose_m(tr);
             if (T > tr.M) T = tr.M;
             tr.M = T;
             const int Kp = T - 1;
@@ -413,29 +408,7 @@ public:
                 for (;;) {
                     SparseDist p_res;
                     compute_dist_full(h_vlogits.data() + (size_t)u * V, V, *samp, cur_hist, p_res);
-                    int hit = -1;
-                    for (int c = u + 1; c < T; ++c) {
-                        if (tr.parent[c] != u) continue;
-                        const int32_t y_tok = tr.tok[c];
-                        const SparseDist& q_c = node_qdist[(size_t)c];
-                        const double py = dist_prob_of(p_res, y_tok);
-                        const double qy = dist_prob_of(q_c, y_tok);
-                        if (qy > 0.0 && u01(*rng) * qy < py) {
-                            hit = c;
-                            break;
-                        }
-                        double z = 0.0;
-                        for (auto& kv : p_res) {
-                            const double diff = kv.second - dist_prob_of(q_c, kv.first);
-                            kv.second = diff > 0.0 ? diff : 0.0;
-                            z += kv.second;
-                        }
-                        if (z > 1e-15) {
-                            for (auto& kv : p_res) kv.second /= z;
-                        } else {
-                            compute_dist_full(h_vlogits.data() + (size_t)u * V, V, *samp, cur_hist, p_res);
-                        }
-                    }
+                    const int hit = check_children(tr, u, T, node_qdist, p_res, [&](double py, double qy) { return u01(*rng) * qy < py; });
                     if (hit < 0) {
                         nxt = sample_from_dist(p_res, *rng);
                         break;

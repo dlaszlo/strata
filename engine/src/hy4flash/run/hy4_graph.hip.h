@@ -9,6 +9,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <fstream>
+#include <functional>
 #include <future>
 #include <list>
 #include <map>
@@ -4096,6 +4097,7 @@ public:
     size_t span_cold_issued = 0;               // pieces whose read was started
     bool span_cold_pending = false;            // their copies into the area are not queued yet (span_cold_finish)
     bool span_xbuf = true;                     // HY4_LAYER_SPAN_XBUF=0: one residual buffer, copies in line on st
+    std::function<void(int, int, int)> span_window;  // (layer, chunk k, its end): called when a sliding-window layer has taken a chunk of a span; it queues copies on st
     hipStream_t st_x = nullptr;                // residual copies of a span with two buffers
     hipEvent_t ev_sx_in[2] = {nullptr, nullptr}, ev_sx_done[2] = {nullptr, nullptr};
     uint64_t span_xbuf_n = 0;                  // spans that had the second buffer
@@ -4611,6 +4613,7 @@ public:
                 { PS _q(this, "engram_layer"); engram_layer(mo, il, T); }
             }
             attention_layer(il, p0 + k * T, T);
+            if (span_window && c.is_swa[il]) span_window(il, k, p0 + (k + 1) * T);
             mlp_layer(il, T);
             // the last layer leaves the last chunk in x for head(); the other chunks' final residuals are not needed
             if (!x2) {

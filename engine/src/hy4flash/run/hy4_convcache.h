@@ -20,6 +20,7 @@ public:
     bool on = false;
     int min_tokens = 1024;
     int ck_pos = -1;  // prompt-end ring copy of the resident sequence
+    int ck_low = 0;   // the first row it holds (cc_ring_low)
 
     ConvCache() = default;
     ConvCache(const ConvCache&) = delete;
@@ -130,7 +131,7 @@ public:
         return true;
     }
 
-    void checkpoint(Runner& r, int pos) {
+    void checkpoint(Runner& r, int pos, int low) {
         if (!on) return;
         HCK(hipStreamSynchronize(r.st));
         const CcLayout layout{geom_};
@@ -141,6 +142,7 @@ public:
                 off += layout.ring_bytes();
             }
         ck_pos = pos;
+        ck_low = low;
     }
 
     void restore_checkpoint(Runner& r) {
@@ -157,9 +159,9 @@ public:
     CcPick best(const std::vector<int32_t>& ids) const { return store_.best(ids); }
     int parked() const { return store_.parked(); }
 
-    bool park(Runner& r, const std::vector<int32_t>& tok, int fwd, const CcPick& keep = {}) {
+    bool park(Runner& r, const std::vector<int32_t>& tok, int fwd, int low, const CcPick& keep = {}) {
         if (!on || fwd < min_tokens || !CcLayout::copy_fits(fwd, r.max_ctx, r.slots_sparse, r.kv_alloc_pos)) return false;
-        return store_.park(tok, fwd, ck_pos, [&](int fd, const CcHeader& h) {
+        return store_.park(tok, fwd, ck_pos, {low, ck_low}, [&](int fd, const CcHeader& h) {
             const CcLayout layout{h};
             HCK(hipDeviceSynchronize());
             for (int l = 0; l < h.n_layers; ++l)
@@ -195,6 +197,7 @@ public:
             !CcLayout::copy_fits(ck_pos, r.max_ctx, r.slots_sparse, r.kv_alloc_pos)) return false;
         CcHeader h = geom_;
         h.ntok = h.ring_pos[0] = ck_pos;
+        h.ring_low[0] = ck_low;
         h.nring = 1;
         h.ring_pos[1] = -1;
         const CcLayout layout{h};
@@ -215,7 +218,7 @@ public:
         return cc_disk::size(io.fd(), written) && written == layout.file_bytes();
     }
 
-    int load_managed(strata::sessions::Stream& io, Runner& r, const std::vector<int32_t>& ids) {
+    int load_managed(strata::sessions::Stream& io, Runner& r, const std::vector<int32_t>& ids, int& low) {
         const uint64_t bytes = io.remaining();
         CcHeader h{};
         if (!on || !io.pod(h) || !cc_valid_header(h, geom_, r.max_ctx) || h.nring != 1 ||
@@ -224,9 +227,10 @@ public:
         if (!io.bytes(prefix.data(), prefix.size() * sizeof(int32_t)) || cc_token_hash(prefix) != h.token_hash ||
             !std::equal(prefix.begin(), prefix.end(), ids.begin())) return 0;
         // An identical prompt must re-read its last row for logits and DFly2.
-        const int start = cc_live_start(h.ntok, h.ntok, (int)ids.size(), r.ring, r.c.window);
+        const int start = cc_live_start(h.ntok, h.ntok, (int)ids.size(), r.ring, r.c.window, h.ring_low[0]);
         if (start <= 0 || !r.kv_ensure(start) || !CcLayout::copy_fits(start, r.max_ctx, r.slots_sparse, r.kv_alloc_pos)) return 0;
         HCK(hipDeviceSynchronize());
+        low = h.ring_low[0];
         return read_payload(io.fd(), r, h, start, 0) ? start : 0;
     }
 

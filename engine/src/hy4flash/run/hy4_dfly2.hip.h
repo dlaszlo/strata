@@ -18,6 +18,7 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+#include "hy4_draft_rules.h"
 #include "hy4_graph.hip.h"
 
 namespace hy4 {
@@ -33,8 +34,6 @@ struct SampleOpts {
     bool greedy() const { return temperature <= 0.f; }
     bool penalties() const { return rep != 1.f || freq != 0.f || pres != 0.f; }
 };
-
-using SparseDist = std::vector<std::pair<int32_t, double>>;
 
 // Exact normalized probability distribution from a full logits row [V] under SampleOpts + history penalties.
 // Matches hy4_serve's sample_host bit-for-bit: penalties -> top-k (<=64) -> temp softmax -> min_p -> top_p -> renorm.
@@ -175,12 +174,6 @@ inline int32_t sample_from_dist(const SparseDist& dist, std::mt19937_64& rng) {
         if (r <= c) return kv.first;
     }
     return dist.back().first;
-}
-
-inline double dist_prob_of(const SparseDist& dist, int32_t tok) {
-    for (const auto& kv : dist)
-        if (kv.first == tok) return kv.second;
-    return 0.0;
 }
 
 constexpr int DFLY_MASK_ID = 120009;
@@ -1118,8 +1111,10 @@ struct DFly2 {
     // - Probabilistic mode:
     //   Computes exact sparse draft distributions q_c for each child (without-replacement top-2 branching when enable_tree) for lossless SpecInfer rejection sampling.
     // - Early-exit: stops unrolling hidden_correction + lm_head once the best frontier reach probability drops below early_cut.
+    // - keep_fn(M, E, reach) is asked before each node (grow_tree in hy4_draft_rules.h) and false ends the tree.
     bool draft_tree(int a, int xa, int K, TreeSpec& tree, float* node_conf, float* node_reach, const SampleOpts* samp, const std::vector<int32_t>* tok_hist, std::mt19937_64* rng,
-                    std::vector<SparseDist>* node_qdist, float early_cut, bool enable_tree, const std::function<double(float)>& pcal_fn) {
+                    std::vector<SparseDist>* node_qdist, float early_cut, bool enable_tree, const std::function<double(float)>& pcal_fn,
+                    const std::function<bool(int, double, double)>& keep_fn) {
         const double t0 = now_s();
         int N = 0;
         if (!run_block_backbone(a, xa, K, N)) return false;
@@ -1136,18 +1131,9 @@ struct DFly2 {
             node_qdist->clear();
             node_qdist->resize(1);
         }
-        struct Cand {
-            int parent;
-            int depth;
-            int32_t tok;
-            float conf;
-            float reach;
-            SparseDist qdist;
-        };
-        std::vector<Cand> frontier;
         std::vector<float> full_lg;
         std::vector<int32_t> branch_hist;
-        auto expand = [&](int u) {
+        auto expand = [&](int u, std::vector<DraftCand>& frontier) {
             const int d_next = (int)tree.depth[u] + 1;
             if (d_next > K) return;
             const float cf = eval_slot_host(d_next, tree.tok[u], N, full_lg);
@@ -1172,16 +1158,7 @@ struct DFly2 {
                         else if (sc > s2) { s2 = sc; id2 = i; }
                     }
                 }
-                const float r1 = (float)(r_u * p_acc);
-                frontier.push_back({u, d_next, id1, cf, r1, {}});
-                if (enable_tree && id2 >= 0 && id2 != id1) {
-                    const double gap = std::max(0.0, (double)(s1 - s2));
-                    const double ratio2 = std::exp(-gap);  // q2 / q1
-                    const double p2 = std::min(1.0 - p_acc, p_acc * ratio2 * 0.85);
-                    if (p2 > 0.05) {
-                        frontier.push_back({u, d_next, id2, (float)std::clamp(p2, 0.01, 0.95), (float)(r_u * p2), {}});
-                    }
-                }
+                push_greedy(frontier, u, d_next, id1, s1, id2, s2, cf, p_acc, r_u, enable_tree);
             } else {
                 // Probabilistic mode: build branch history if penalties are active
                 const std::vector<int32_t>* hptr = tok_hist;
@@ -1196,56 +1173,10 @@ struct DFly2 {
                 SparseDist q1;
                 if (N > 0) compute_dist_cand(h_cand + (size_t)(d_next - 1) * N, h_cscore, N, *samp, hptr ? *hptr : empty_h, q1);
                 else compute_dist_full(full_lg.data(), c.vocab, *samp, hptr ? *hptr : empty_h, q1);
-                if (q1.empty()) return;
-                const int32_t y1 = sample_from_dist(q1, *rng);
-                const float r1 = (float)(r_u * p_acc);
-                frontier.push_back({u, d_next, y1, cf, r1, q1});
-                if (enable_tree && q1.size() >= 2) {
-                    // Second sibling drawn without replacement from q1 \ {y1} (SpecInfer exact tree residual)
-                    SparseDist q2;
-                    double z2 = 0.0;
-                    for (const auto& kv : q1)
-                        if (kv.first != y1) z2 += kv.second;
-                    if (z2 > 0.08) {
-                        q2.reserve(q1.size() - 1);
-                        for (const auto& kv : q1)
-                            if (kv.first != y1) q2.push_back({kv.first, kv.second / z2});
-                        const int32_t y2 = sample_from_dist(q2, *rng);
-                        const double p2 = std::min(1.0 - p_acc, z2 * 0.75);
-                        if (p2 > 0.05) {
-                            frontier.push_back({u, d_next, y2, (float)std::clamp(p2, 0.01, 0.95), (float)(r_u * p2), std::move(q2)});
-                        }
-                    }
-                }
+                push_sampled(frontier, u, d_next, q1, cf, p_acc, r_u, enable_tree, [&](const SparseDist& dist) { return sample_from_dist(dist, *rng); });
             }
         };
-
-        // Expand root 0 first
-        expand(0);
-        const int max_nodes = std::min(K + 1, DFLY_BMAX);
-        while (tree.M < max_nodes && !frontier.empty()) {
-            // Pick frontier node with maximum reach probability (preserves topological order since reach[child] <= reach[parent])
-            int best_i = 0;
-            for (int i = 1; i < (int)frontier.size(); ++i)
-                if (frontier[i].reach > frontier[best_i].reach) best_i = i;
-            if (early_cut > 0.f && tree.M > 1 && frontier[best_i].reach < early_cut) {
-                ++n_early_exits;
-                break;
-            }
-            Cand chosen = std::move(frontier[best_i]);
-            frontier.erase(frontier.begin() + best_i);
-            const int idx = tree.M++;
-            tree.tok[idx] = chosen.tok;
-            tree.parent[idx] = (int8_t)chosen.parent;
-            tree.depth[idx] = (uint8_t)chosen.depth;
-            node_conf[idx] = chosen.conf;
-            node_reach[idx] = chosen.reach;
-            if (node_qdist) node_qdist->push_back(std::move(chosen.qdist));
-            // Expand newly added node only if we still have room in the tree and its children could beat early_cut
-            if (tree.M < max_nodes && chosen.depth < K && (early_cut <= 0.f || chosen.reach >= early_cut)) {
-                expand(idx);
-            }
-        }
+        if (grow_tree(tree, K, std::min(K + 1, DFLY_BMAX), early_cut, node_conf, node_reach, node_qdist, expand, keep_fn)) ++n_early_exits;
         tree.build_anc();
         t_draft += now_s() - t0;
         ++n_draft;

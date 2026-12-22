@@ -5,6 +5,8 @@ Run with a correctly linked strata-hy4 and a local Hy4 model. No HTTP listener.
 Use --case boundary for a near-limit run at --context 131072 (or the context
 under test). Use --case cancel with the actual --engram shard. Use --case
 partial with the Linux test-only --fault-library built from the sibling .cpp.
+Use --case windows --chunk 2048 --context 32768 on a setup that supports
+layer spans to compare two successive edits with a fresh greedy prediction.
 """
 import argparse
 from contextlib import contextmanager
@@ -87,7 +89,8 @@ class Engine:
 
 
 @contextmanager
-def engine(args, work, name, *, cache=None, reuse=True, fault_offset=None, draft=False, allow_old=False):
+def engine(args, work, name, *, cache=None, reuse=True, fault_offset=None, draft=False, allow_old=False,
+           settings=None):
     cmd = [
         str(args.engine.resolve()), "--serve", "--model", str(args.model.resolve()),
         "--max-context", str(args.context), "--chunk", str(args.chunk), "--draft", "dfly2" if draft else "off",
@@ -106,6 +109,7 @@ def engine(args, work, name, *, cache=None, reuse=True, fault_offset=None, draft
                     "--conversation-cache-gib", str(args.budget_gib)])
     env = os.environ.copy()
     env["HY4_TEST_CONVCACHE"] = "1"
+    env.update(settings or {})
     if fault_offset is not None:
         env["LD_PRELOAD"] = str(args.fault_library.resolve())
         env["HY4_TEST_FAIL_CC_READ_AT"] = str(fault_offset)
@@ -357,13 +361,90 @@ def test_cancel(args, work):
         compare_prediction(observed, cold, "different history after STOP")
 
 
+def test_cancel_resume(args, work):
+    # STOP while the prompt is read: its finished chunks stay, for the same prompt and for one that leaves it inside them.
+    chunk = args.chunk
+    whole = tokens(8 * chunk, 510)
+    with engine(args, work, "stopped") as p:
+        assert not p.request(whole, count=0, cancel=True).tokens
+        same = p.request(whole)
+        assert 0 < same.resumed < len(whole) and same.resumed % chunk == 0, same.resumed
+    kept = same.resumed
+    other = whole[:kept - 100] + tokens(chunk, 511)
+    with engine(args, work, "branch") as p:
+        p.request(whole, count=0, cancel=True)
+        branch = p.request(other)  # how many chunks were finished differs from run to run
+    with engine(args, work, "cold", reuse=False) as p:
+        for label, prompt, result in (("same prompt after STOP", whole, same), ("another ending after STOP", other, branch)):
+            cold = p.request(prompt)
+            assert cold.resumed == 0
+            compare_prediction(result, cold, f"{label} (resumed at {result.resumed})")
+
+
+def test_rewinds(args, work):
+    # A second rewind in a row must not use ring rows that the first text took.
+    chunk = args.chunk
+    ring = ((512 + chunk + 15) // 16) * 16
+    limit = ring - 512 - 32
+    first = tokens(6 * chunk, 520)
+    end = len(first) - limit // 2
+    second = first[:end] + tokens(10, 521)
+    third = second[:end + 10 - limit] + tokens(2 * chunk, 522)
+    with engine(args, work, "rewinds") as p:
+        p.request(first, count=0)
+        assert p.request(second, count=0).resumed == end
+        observed = p.request(third)
+        assert observed.resumed == 0, observed.resumed
+    with engine(args, work, "cold", reuse=False) as p:
+        compare_prediction(observed, p.request(third), "second rewind in a row")
+
+
+def test_windows(args, work):
+    # An edit further back than the rings reach goes on from a window saved in RAM, and a second one right after it too.
+    # With --chunk 2048 --context 32768 this is an edit 5,000 tokens back in 20,000: 14,336 of the 15,000 common tokens are not read again.
+    chunk = args.chunk
+    n = min(20000, 40 * chunk, args.context - chunk)
+    history = tokens(n, 530)
+    common = n - n // 4
+    start = common // chunk * chunk
+    edited = history[:common] + [5000] + tokens(200, 531)  # 5000 is in no history: the branch is exactly here
+    again = edited[:start - 1] + [5000] + tokens(200, 532)
+    results = []
+    for name, span in (("chunks", "0"), ("spans", "4")):
+        with engine(args, work, name, settings={"STRATA_HY4_WINDOW_COPIES": "64", "HY4_LAYER_SPAN": span}) as p:
+            p.request(history, count=0)
+            first, second = p.request(edited), p.request(again)
+            assert (first.resumed, second.resumed) == (start, start - chunk), (name, first.resumed, second.resumed)
+            results.append((name, first, second))
+        log = (work / f"{name}.log").read_text()
+        assert f"going on from the window saved at {start} tokens" in log, name
+        assert ("pinned, for the chunk ends inside a layer span" in log) == (name == "spans"), name
+        # A pinned buffer alone does not prove that the engine processed a span.
+        assert ("[span] prompt:" in log) == (name == "spans"), (name, log[-2000:])
+    with engine(args, work, "off", settings={"STRATA_HY4_WINDOW_COPIES": "0", "HY4_LAYER_SPAN": "0"}) as p:
+        p.request(history, count=0)
+        cold_first = p.request(edited)
+        assert cold_first.resumed == 0, cold_first.resumed
+        p.request(tokens(chunk, 533), count=0)
+        cold_second = p.request(again)
+        assert cold_second.resumed == 0, cold_second.resumed
+    assert "[windows]" not in (work / "off.log").read_text()
+    for name, first, second in results:
+        compare_prediction(first, cold_first, f"edit, {name}")
+        compare_prediction(second, cold_second, f"second edit in a row, {name}")
+        # compare_prediction allows a near-tie. This test also requires the same greedy IDs.
+        assert first.tokens == cold_first.tokens, (name, first.tokens, cold_first.tokens)
+        assert second.tokens == cold_second.tokens, (name, second.tokens, cold_second.tokens)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("engine", type=Path)
     parser.add_argument("model", type=Path)
     tests = {
         "live": test_live, "live-draft": test_live_draft, "disk": test_disk, "partial": test_partial,
-        "boundary": test_boundary, "cancel": test_cancel,
+        "boundary": test_boundary, "cancel": test_cancel, "cancel-resume": test_cancel_resume,
+        "rewinds": test_rewinds, "windows": test_windows,
     }
     parser.add_argument("--case", required=True, choices=tests)
     parser.add_argument("--engram", type=Path)
