@@ -83,6 +83,8 @@ class UpdatePull(unittest.TestCase):
         self.assertNotIn("Already up to date", out)
 
     def test_u1_a_failing_pull_still_shows_gits_own_words(self):
+        # Exercise the merge diagnostic even when the user defaults to pull --rebase.
+        git(self.clone, "config", "pull.rebase", "false")
         (self.clone / "setup.py").write_text("# my edit\n", encoding="utf-8")
         (self.origin / "setup.py").write_text("# v2\n", encoding="utf-8")
         git(self.origin, "commit", "-q", "-am", "v2")

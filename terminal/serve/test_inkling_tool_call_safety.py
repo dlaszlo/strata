@@ -323,7 +323,7 @@ class TextIsNeverRun(Case):
 
     def test_the_second_try_is_for_the_qwen_form_and_inkling_only(self):
         for family, armed in ((None, True), ("inkling2", True), ("comet", False), ("hy4", False), ("hy4-flash", False), ("ling32", False),
-                              ("nemochonk", False), ("qwen4", False), ("nano", False)):
+                              ("nemochonk", False), ("qwen4", True), ("nano", False)):
             with self.subTest(family=family):
                 self.start(f"{MODEL}{TEXT}42{END_MSG}{END}")
                 self.svc.family = family

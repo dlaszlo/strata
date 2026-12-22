@@ -1,7 +1,7 @@
-// kq_dots_k56_avx2.cpp - see kq_dots_avx2.hpp: the Q5_K and Q6_K rows (Qwen4 UD-Q4_K_XL's Q5_K gate/up and Q5_K / Q6_K down) for several tokens.
+// kq_dots_k56_avx2.cpp - see kq_dots_avx2.hpp: the Q5_K rows (Qwen4 UD-Q4_K_XL gate/up and down) for several tokens.
 //
-// Each token's result is the bits of the quant layer's single-token Avx2 dot of the same row (src/quant/x86/dot_avx2.cpp, dot_q5_K_q8_K_opt and
-// dot_q6_K_q8_K_opt, themselves bit-identical to the plain x86_dots.inc kernels).  The weights of a block are unpacked once (5-bit / 6-bit values,
+// Each token's result is the bits of the quant layer's single-token Avx2 dot of the same row (src/quant/x86/dot_avx2.cpp, dot_q5_K_q8_K_opt,
+// itself bit-identical to the plain x86_dots.inc kernels).  The weights of a block are unpacked once (5-bit values,
 // scales, mins) and every token's integer lanes and float steps are formed from them:
 //   * the integer part of a block is exact in 8 int32 lanes, so the order in which the products are added does not matter;
 //   * the float part is the single-token kernel's, step for step: acc = fma(D, float(lanes), acc) per block with D = float(d_w) * d_a, the lanes
@@ -110,60 +110,6 @@ void q5k_dot(const block_q5_K* x, int nb, const void* const* act, int nt, float*
         }
     }
     for (int t = 0; t < nt; ++t) res[t] = tree8(acc[t]) - accm[t];
-}
-
-// ============================================================================================================================================
-// Q6_K x Q8_K : 210-byte blocks: ql[128], qh[64], scales[16] int8, d half
-// ============================================================================================================================================
-void q6k_dot(const block_q6_K* x, int nb, const void* const* act, int nt, float* res) {
-    const uint8_t* xr = (const uint8_t*)x;
-    const __m256i lowmask = _mm256_set1_epi8(0x0f);
-    const __m256i hmask = _mm256_set1_epi8(0x30);
-    // scale pair (sc[2k], sc[2k+1]) broadcast as 32 bits, then word 0 to the low 128-bit lane and word 1 to the high lane
-    const __m256i pick = _mm256_set_epi8(3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0);
-    __m256 acc[8];
-    for (int t = 0; t < nt; ++t) acc[t] = _mm256_setzero_ps();
-    for (int i = 0; i < nb; ++i) {
-        const uint8_t* xb = xr + (size_t)i * 210;
-        const uint8_t* ql = xb;
-        const uint8_t* qhp = xb + 128;
-        const __m256i sc16v = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i*)(xb + 192)));
-        alignas(32) int16_t sc16[16];
-        _mm256_store_si256((__m256i*)sc16, sc16v);
-        // the 6-bit values of the 8 groups of 32 (group 4h + k: k = 0..3) and their scale-pair vectors, decoded once for every token
-        __m256i q[8], sv[8];
-        for (int h = 0; h < 2; ++h) {
-            const __m256i a = ld256(ql + 64 * h);
-            const __m256i b = ld256(ql + 64 * h + 32);
-            const __m256i hb = ld256(qhp + 32 * h);
-            q[4 * h + 0] = _mm256_or_si256(_mm256_and_si256(a, lowmask), _mm256_and_si256(_mm256_slli_epi16(hb, 4), hmask));
-            q[4 * h + 1] = _mm256_or_si256(_mm256_and_si256(b, lowmask), _mm256_and_si256(_mm256_slli_epi16(hb, 2), hmask));
-            q[4 * h + 2] = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(a, 4), lowmask), _mm256_and_si256(hb, hmask));
-            q[4 * h + 3] = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(b, 4), lowmask), _mm256_and_si256(_mm256_srli_epi16(hb, 2), hmask));
-            for (int k = 0; k < 4; ++k) {
-                int32_t pr;
-                std::memcpy(&pr, &sc16[8 * h + 2 * k], 4);
-                sv[4 * h + k] = _mm256_shuffle_epi8(_mm256_set1_epi32(pr), pick);
-            }
-        }
-        const float dw = h2f(ld16(xb + 208));
-        for (int t = 0; t < nt; ++t) {
-            const uint8_t* yb = (const uint8_t*)act[t] + (size_t)i * 292;
-            __m256i s0 = _mm256_setzero_si256(), s1 = _mm256_setzero_si256();
-            for (int h = 0; h < 2; ++h) {
-                const uint8_t* aq = yb + 4 + 128 * h;
-                s0 = _mm256_add_epi32(s0, madd_group(q[4 * h + 0], ld256(aq), sv[4 * h + 0]));
-                s1 = _mm256_add_epi32(s1, madd_group(q[4 * h + 1], ld256(aq + 32), sv[4 * h + 1]));
-                s0 = _mm256_add_epi32(s0, madd_group(q[4 * h + 2], ld256(aq + 64), sv[4 * h + 2]));
-                s1 = _mm256_add_epi32(s1, madd_group(q[4 * h + 3], ld256(aq + 96), sv[4 * h + 3]));
-            }
-            // bias: -32 * sum over sub-block pairs of scale_t * bsums_t, lane t / 2
-            const __m256i bias = _mm256_madd_epi16(ld256(yb + 260), sc16v);
-            const __m256i lanes = _mm256_sub_epi32(_mm256_add_epi32(s0, s1), _mm256_slli_epi32(bias, 5));
-            acc[t] = acc_step(acc[t], dw * ldf(yb), lanes);
-        }
-    }
-    for (int t = 0; t < nt; ++t) res[t] = tree8(acc[t]);
 }
 
 }  // namespace strata::kernels::cpu::kqd

@@ -205,9 +205,12 @@ def audit_shared_kv_pool_sources(generate_src: str, *, require_all_sites: bool =
         if trunc_in_loop and not waits_before_trunc:
             errors.append("ASYNC_COMMIT_TRUNCATE_RACE")
         # Also verify deferred release is actually drained AFTER commit_slot_prefixes_wait!
-        m_wait = re.search(r"ver\.commit_slot_prefixes_wait\s*\(\s*err\s*\)", generate_src[end_pos : end_pos + 24000])   # 0.2.34: the kquants-parallel window code (bucket graphs, DFlash2 leases) sits between BDONE and the wait
+        # The window code before the wait changes size. Stop at the closing
+        # brace of batch_step so a wait in a later lambda cannot pass this check.
+        batch_tail = generate_src[end_pos:].split("\n        };", 1)[0]
+        m_wait = re.search(r"ver\.commit_slot_prefixes_wait\s*\(\s*err\s*\)", batch_tail)
         if m_wait:
-            after_wait = generate_src[end_pos + m_wait.end() : end_pos + m_wait.end() + 600]
+            after_wait = batch_tail[m_wait.end() : m_wait.end() + 600]
             if not (
                 re.search(r"\bshared_kv_pending_release\b", after_wait)
                 and _has_truncate_or_helper(after_wait)
@@ -533,8 +536,8 @@ class TestSharedKvPoolContract(unittest.TestCase):
             ),
             (
                 "remove_borrow_donor_guard",
-                "cache.guard(serial);",
-                "// removed donor guard",
+                "BorrowDonorGuard(strata::core::ConversationCache& c, uint64_t serial) : cache(c) {\n                            cache.guard(serial);",
+                "BorrowDonorGuard(strata::core::ConversationCache& c, uint64_t serial) : cache(c) {\n                            // removed donor guard",
                 "BORROW_DONOR_UNGUARDED",
             ),
             (

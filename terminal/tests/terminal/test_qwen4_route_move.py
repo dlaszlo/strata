@@ -260,7 +260,7 @@ class TheMove(Fixture):
 
     def test_pictures_stay_on_with_the_reader_of_the_engine_and_the_1024_budget(self):
         with declares(*TIER_ENGINE), self.fake_prepare():
-            res = self.move()
+            res = self.move(vram_gib=24.0)
         self.assertTrue(res["moved"], res)
         out = self.read()
         mp = F.main_paths(self.folder, "Compact")
@@ -268,6 +268,15 @@ class TheMove(Fixture):
         self.assertEqual(out["vision"]["max_tokens"], 1024)
         self.assertIn("--vision", out["args"], "the engine's own bare --vision flag")
         self.assertEqual(self.prepared[0]["vision"], self.vision, "the picture file the config named is the one converted")
+
+    def test_move_to_a_12_gib_card_uses_the_cpu_reader_but_keeps_the_qwen4_budget(self):
+        with declares(*TIER_ENGINE), self.fake_prepare():
+            res = self.move(vram_gib=12.0)
+        self.assertTrue(res["moved"], res)
+        out = self.read()
+        self.assertFalse(out["vision"]["gpu"])
+        self.assertEqual(out["vision"]["max_tokens"], 1024)
+        self.assertIn("--vision", out["args"])
 
     def test_a_picture_budget_the_config_kept_is_kept(self):
         self.write(self.config(vision={"exe": "old", "mmproj": "old", "model": "old", "gpu": True, "max_tokens": 1536}))

@@ -42,6 +42,7 @@ int main(int argc, char** argv) {
                 put_half(&w[(size_t)b * k.wb + (k.w == Type::Q6_K ? 208 : 0)], rand_half(rng, -10, 4));   // d (Q6_K: last field)
                 if (k.w == Type::Q4_K || k.w == Type::Q5_K) put_half(&w[(size_t)b * k.wb + 2], rand_half(rng, -10, 4));
                 if (k.w == Type::Q5_1) put_half(&w[(size_t)b * k.wb + 2], rand_half(rng, -10, 4));
+                if (k.w == Type::Q6_K) put_half(&w[(size_t)b * k.wb + 208], rand_half(rng, -10, 4));   // d lives at the block's end
             }
             std::vector<std::vector<uint8_t>> acts(nt, std::vector<uint8_t>((size_t)nb * k.ab));
             std::vector<const void*> ap(nt);
