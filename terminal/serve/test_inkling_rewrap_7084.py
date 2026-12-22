@@ -44,7 +44,7 @@ class ReopeningEngine(ThinkingEngine):
         return super()._script(ids)
 
 
-class Rewrap(BudgetCase):
+class ReopeningCase(BudgetCase):
     def start_reopening(self, reopens=99):
         from serve.frontend import ChatTemplate
         from serve.server import Service
@@ -54,6 +54,8 @@ class Rewrap(BudgetCase):
         self.svc = Service(self.engine, self.tok, ChatTemplate(TEMPLATE))
         self.assertTrue(self.svc.inkling)
 
+
+class Rewrap(ReopeningCase):
     def test_a_reopened_thinking_turn_is_capped_and_the_model_answers(self):
         self.start_reopening()
         content, reasoning, done = self.run_request(max_new=4000, reasoning_budget_tokens=60)
@@ -121,12 +123,15 @@ class Rewrap(BudgetCase):
         self.assertLessEqual(len(self.engine.passes), 3)
 
 
-class OtherFamiliesKeepTheirBudgetSpentOnce(unittest.TestCase):
+class OtherFamiliesKeepTheirBudgetSpentOnce(ReopeningCase):
     def test_the_rule_is_inkling_only(self):
-        text = (ROOT / "serve" / "server.py").read_text(encoding="utf-8")
-        i = text.index("                        if wrap:\n                            wraps += 1")
-        self.assertIn("if self.inkling", text[i:i + 900])
-        self.assertIn("budget = st[\"thinking_budget\"] = None", text[i:i + 1400])      # the other families: cleared as before
+        # the same model text and parser on a server that does not run Inkling: the first turn is wrapped up, the re-opened one is not
+        self.start_reopening()
+        self.svc.inkling = False
+        _, _, done = self.run_request(max_new=3000, reasoning_budget_tokens=60)
+        first, reopened = self.engine.passes
+        self.assertLess(first["sent"], 100)
+        self.assertEqual((reopened["sent"], done["finish"]), (3000 - first["sent"] - len(self.engine.wrap), "length"))
 
 
 if __name__ == "__main__":

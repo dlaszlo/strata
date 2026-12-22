@@ -74,7 +74,9 @@ from serve.server_parts.base import (  # noqa: F401  (moved unchanged, file spli
     ANSWER_RESERVE_MIN,
     INKLING_ROOM_MIN_CAP,
     NO_ANSWER_LENGTH,
+    NO_ANSWER_REPEATED,
     NO_ANSWER_STOP,
+    NO_ANSWER_THINKING,
     INKLING_BUDGET_BY_EFFORT,
     ANSWER_ROOM_MIN_CAP,
     COALESCE_BURST_MS,
@@ -5049,6 +5051,10 @@ def refuse_for_split(engine, req: dict) -> None:
 #: 0 spends the budget once, as 0.2.21 did.
 INKLING_REWRAP_BUDGET = 512
 INKLING_ANSWER_OPENER = "<|message_model|><|content_text|>"     # what opens the model's text turn (finish_prompt's, the empty-reply retry's)
+#: With tools a wrap-up opens the next message's header alone and the model picks the channel: in an opened text turn a call it meant to write would land in the text
+#: (`NAME<|content_invoke_tool_json|>{...}` as an answer).  As the header lets it think again, the last of this many wrap-ups opens the text turn, so that it answers
+#: (not where tool_choice asks for a call); when it thinks there too, the reply ends.
+INKLING_TOOL_WRAPS = 3
 
 
 class Service:
@@ -7155,9 +7161,10 @@ class Service:
         # the names the parser takes as declared: the request's tools and those its history called (#4663)
         declared = [t.get("name") for t in with_history_tools(tools, sampling) or []
                     if isinstance(t, dict) and isinstance(t.get("name"), str)]
-        # (a): armed for a request with tools, across OutputParser, JsonOutputParser, Hy4OutputParser and InklingOutputParser
-        hold = ToolMarkupHold(bool(self.tool_markup_retry and declared and self.family is None
-                                   and issubclass(self.parser_cls, OutputParser)))
+        # (a): armed for a request with tools, for the Qwen form and for Inkling and Tess (family "inkling2"); not for the other families
+        hold = ToolMarkupHold(bool(self.tool_markup_retry and declared and self.family in (None, "inkling2")
+                                   and issubclass(self.parser_cls, OutputParser)),
+                              marked=issubclass(self.parser_cls, InklingOutputParser))
         parser_done, markup_retried = False, None
 
         def cut(evs):
@@ -7172,12 +7179,12 @@ class Service:
             for ev in evs:
                 if stops.hit is not None:
                     break                               # nothing after the stop string is sent
-                if ev.kind == "content":
+                if ev.kind == "content" and not ev.unread_call:
                     text = stops.push(ev.text or "")
                     if text:
                         out.append(Event("content", text))
                     continue
-                held = stops.flush()                    # a stop string does not run across a tool call or thinking
+                held = stops.flush()                    # a stop string does not run across a tool call (run or not) or thinking
                 if held:
                     out.append(Event("content", held))
                 out.append(ev)
@@ -7194,6 +7201,15 @@ class Service:
         looped, next_loop_check = False, LOOP_CHECK_EVERY       # #728: reasoning that repeats whole passages
         raw_ids = []                                    # every generated id (STRATA_DEBUG: dump raw model text)
         admission_rejected = False                      # #3040: the engine's batch slots refused it before it read anything
+        ink_tools = bool(tools) and self.inkling and issubclass(self.parser_cls, InklingOutputParser)   # see INKLING_TOOL_WRAPS
+        no_answer = None                                # Inkling: why the reply was ended with nothing visible, when it was not the token limit
+
+        def is_answer(text):
+            """Content that answers.  Inkling with tools: not blank text, and after the last wrap-up not a bare tag or thinking in the text channel."""
+            if not ink_tools:
+                return True
+            text = text.strip()
+            return bool(text) and not (wraps >= INKLING_TOOL_WRAPS and (parser.thinks_in_text or text in inkling_dialect.ALL_CHANNEL_TAGS))
         emb, self.embeddings.path = getattr(self.embeddings, "path", None), None   # this run's to delete now
         nano_images, self.embeddings.nano = getattr(self.embeddings, "nano", None), None
         img_keys, self.embeddings.keys = getattr(self.embeddings, "keys", None), None
@@ -7365,6 +7381,7 @@ class Service:
                         at_hold = False                 # wrap at the pass's hold: the engine ends the pass itself (no STOP)
                         nonfinite = False               # #879: the engine ended this pass on non-finite logits
                         opens = False                   # the thinking is over: write the forced call's opening
+                        ran_out = False                 # the engine ended the pass, not this loop
                         try:
                             # A value the frontend holds back (a tool call's array or object argument is sent
                             # whole, once complete) can keep the stream silent for minutes while tokens are
@@ -7420,7 +7437,7 @@ class Service:
                                 for ev in evs:
                                     if self.reasoning_loop_recovery and ev.kind == "reasoning":
                                         reasoning_text += ev.text or ""
-                                    if ev.kind in ("content", "tool_start", "tool_call"):
+                                    if ev.kind in ("tool_start", "tool_call") or ev.kind == "content" and is_answer(ev.text):
                                         answered = True
                                     yield "event", ev
                                 if evs:
@@ -7444,7 +7461,8 @@ class Service:
                                             recover_prompt = focused_recovery_prompt(self.tok, ids, raw_ids)
                                             if recover_prompt is not None:
                                                 break
-                                if budget and (parser.state == "reasoning" or getattr(parser, "reasoning_now", False)):
+                                if budget and (parser.state == "reasoning" or getattr(parser, "reasoning_now", False)
+                                               or ink_tools and wraps >= INKLING_TOOL_WRAPS and parser.thinks_in_text):
                                     thought += 1
                                     # at a clean point: no tag held back, no character split across tokens
                                     if thought >= budget and parser.clean and not detok.pending():
@@ -7463,6 +7481,8 @@ class Service:
                                             and parser.clean and not detok.pending():
                                         opens = True    # Nano and NemoChonk open the call only after [/THINK]
                                         break
+                            else:
+                                ran_out = True
                         except EngineNonFinite:
                             nonfinite = True
                         except EngineDied as e:
@@ -7539,16 +7559,29 @@ class Service:
                                   f"(coverage={repeat_coverage:.3f}); resuming the same output with the low-effort "
                                   "instruction (reasoning_loop_recovery)", flush=True)
                             continue
+                        if (self.inkling and ran_out and finish != "stop" and not cancel.is_set() and len(segments) > segments_before
+                                and segments[-1].get("finish") == "stop"):
+                            # The engine says "stop", but the last token it sent ends no reply: its repeat guard (ink_repeat_guard.h) cut the
+                            # output.  For the client that is a cut, as at max_tokens: `finish` stays "length" and a call left open is no call.
+                            no_answer = NO_ANSWER_REPEATED
+                            print(f"[strata] request {request_id}: the engine's repeat guard ended the reply after {n} tokens (the model wrote the "
+                                  "same tokens over and over)" + (", inside a tool call, which is not run" if ink_tools and parser.call_open else ""), flush=True)
+                        # (with tools: not when the reply ended in a call that is still open or was held back as unreadable: the markup retry below has it)
                         if (self.inkling and finish == "stop" and not close_retried and not answered and not wrap and not opens
+                                and not (ink_tools and (parser.call_open or parser.text_held or hold.held))
                                 and not repeated and not looped and (stops is None or stops.hit is None) and not cancel.is_set()
                                 and max_new - n > 8):
                             # #6612 / #6620: the reply ended (its stop token) with no text and no call: the model wrote its hidden thinking and
                             # stopped, or stopped at once.  Never hand the client an empty reply: close the thinking if it is open, open the
-                            # model's text turn, and let it answer, once.
+                            # model's text turn, and let it answer, once.  With tools only the next message's header is opened (INKLING_TOOL_WRAPS).
                             close_retried = True
                             in_think = getattr(parser, "reasoning_now", False) and parser._dialect.state == "think"
-                            extra = self.tok.encode(("<|end_message|>" if in_think else "") + "<|message_model|><|content_text|>", parse_special=True)
+                            extra = self.tok.encode(parser.next_message() if ink_tools
+                                                    else ("<|end_message|>" if in_think else "") + INKLING_ANSWER_OPENER, parse_special=True)
                             if max_new - n - len(extra) >= 1:
+                                if ink_tools and INKLING_REWRAP_BUDGET > 0:     # #7084: it may think again, for as long as after a wrap-up
+                                    budget = st["thinking_budget"] = min(budget or INKLING_REWRAP_BUDGET, INKLING_REWRAP_BUDGET)
+                                    thought, wraps = 0, max(wraps, 1)
                                 if observed is not None:
                                     observed.retry(request_id, "empty_answer", discarded=False, modified_prompt_tokens=len(extra))
                                 print("[strata] the reply ended with no answer" + (" inside its thinking" if in_think else "")
@@ -7598,14 +7631,20 @@ class Service:
                         if (hold.armed and not hold.calls and finish == "stop" and not (wrap or opens)
                                 and not cancel.is_set() and not repeated and not looped
                                 and parser.state != "reasoning" and not getattr(parser, "reasoning_now", False)
-                                and (stops is None or (stops.hit is None and not stops.held))):
+                                and (stops is None or (stops.hit is None and (hold.marked or not stops.held)))):
                             # (a): the model stopped (a request with tools).  Read the rest of its output here, as the
                             # end would: a call that is whole there goes out as one; when the reply ends in tool-call
                             # markup that is no call (held back, not sent), it is written again once
-                            for ev in cut(parser.finish("stop")):
+                            evs = cut(parser.finish("stop"))
+                            if hold.marked and stops is not None and stops.held:    # (no stop string after all; text after the call shows that the reply went on)
+                                evs += hold.push([Event("content", stops.flush())])
+                            for ev in evs:
+                                answered = answered or self.inkling and (ev.kind != "content" or bool(ev.text.strip()))
                                 yield "event", ev
                             parser_done = True
                             dead = dead_markup_tail(hold.text) if hold.held and not hold.calls else None
+                            if hold.marked and stops is not None and stops.hit is not None:
+                                dead = None         # the answer reached its stop string after the call: it ends there
                             if dead is not None:
                                 names = [x for x in markup_names(hold.text) if x not in declared]
                                 kind = "rejected" if names else dead[1]
@@ -7615,10 +7654,12 @@ class Service:
                                               else "json" if issubclass(self.parser_cls, JsonOutputParser)
                                               else "xml")
                                 note = tool_retry_note(kind, names[:3], declared, near, form=retry_form)
+                                again = forced_text             # what opens the reply's second try
                                 if self.inkling:
+                                    again = forced_text or inkling_dialect.MSG_MODEL        # (a forced call brings its own header)
                                     extra = self.tok.encode(
                                         inkling_dialect.END_MSG + "<|message_user|><|content_text|>" + note
-                                        + inkling_dialect.END_MSG + inkling_dialect.MSG_MODEL + (forced_text or ""),
+                                        + inkling_dialect.END_MSG + again,
                                         parse_special=True,
                                     )
                                 else:
@@ -7648,8 +7689,11 @@ class Service:
                                                              declared_only=declared_only,
                                                              deferred=deferred or self.undeclared_tool_calls == "call")
                                     detok, tail, parser_done, force, budget = Detokenizer(self.tok), "", False, None, None
-                                    if forced_text:     # a forced call (tool_choice): its opening again, read as
-                                        for ev in cut(parser.feed(forced_text)):     # if the model had written it
+                                    if self.inkling and INKLING_REWRAP_BUDGET > 0:      # #7084: the header lets it think first
+                                        budget = st["thinking_budget"] = INKLING_REWRAP_BUDGET
+                                        thought, wraps = 0, 1
+                                    if again:           # a forced call (tool_choice): its opening again, read as if the model
+                                        for ev in cut(parser.feed(again)):     # had written it (Inkling: the header, or its call reads as text)
                                             yield "event", ev
                                     finish = "length"
                                     continue
@@ -7662,16 +7706,23 @@ class Service:
                         # A forced call (tool_choice) is opened the same way: after the wrap-up, or where the
                         # thinking ended, after the blank line the template puts before a call.
                         if wrap:
+                            if ink_tools and wraps >= INKLING_TOOL_WRAPS:
+                                no_answer = NO_ANSWER_THINKING
+                                print(f"[strata] the model went back to thinking after {wraps} wrap-ups: ending the reply", flush=True)
+                                break
                             wraps += 1
                             reached, opener = thought, ""
                             if self.inkling and INKLING_REWRAP_BUDGET > 0 and budget:
                                 # #7084: the model may open a second thinking turn after the wrap-up; with the budget cleared nothing capped it (32,000 hidden
-                                # tokens, an empty reply).  Keep it armed for such a turn, shorter; the second wrap-up also opens the text turn so the model answers.
+                                # tokens, an empty reply).  Keep it armed for such a turn, shorter; the second wrap-up also opens the text turn so the model answers
+                                # (with tools: the header, and the last one the text, see INKLING_TOOL_WRAPS).
                                 budget = min(budget, INKLING_REWRAP_BUDGET)
                                 st["thinking_budget"] = budget
                                 thought = 0
                                 if wraps >= 2 and not force:
                                     opener = INKLING_ANSWER_OPENER
+                                    if ink_tools and (wraps < INKLING_TOOL_WRAPS or forced_text):
+                                        opener = inkling_dialect.MSG_MODEL
                             else:
                                 budget = st["thinking_budget"] = None
                             closing = getattr(parser, "wrap_up", None) or REASONING_WRAP_UP.replace(THINK_END, self.think_end)
@@ -7696,7 +7747,7 @@ class Service:
                             break                       # no room left to answer: "length", as without a budget
                         if wrap:
                             print(f"[strata] thinking budget reached ({reached} tokens): wrapping up the thinking"
-                                  + (" (a thinking turn the model opened again: the answer is opened too)" if opener else ""),
+                                  + (" (a thinking turn the model opened again: the next message is opened too)" if opener else ""),
                                   flush=True)
                         for t in extra:
                             n += 1
@@ -7709,6 +7760,8 @@ class Service:
                         if stops is not None and stops.hit is not None:
                             finish = "stop"
                             break
+                        if wrap and ink_tools and opener == INKLING_ANSWER_OPENER:
+                            parser.text_opened()
                         prompt = prompt + seg + extra
                     if cancel.is_set():
                         finish = "cancel"
@@ -7871,7 +7924,7 @@ class Service:
                 and not cancel.is_set()):
             # Never a silent empty reply: nothing visible could be produced (the thinking took the whole token limit, or the model stopped with
             # nothing to say even after the retry above).  Say so in the answer; finish_reason stays as it is.
-            note = (NO_ANSWER_LENGTH if finish == "length" else NO_ANSWER_STOP)
+            note = no_answer or (NO_ANSWER_LENGTH if finish == "length" else NO_ANSWER_STOP)
             print(f"[strata] no answer could be produced ({finish}, {n} tokens, {thinking_n} of them thinking): the reply says so", flush=True)
             yield "event", Event("content", note)
         if parser.rescued or parser.refused:

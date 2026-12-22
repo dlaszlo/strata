@@ -110,6 +110,9 @@ INKLING_ROOM_MIN_CAP = 16    # from this max_tokens on an Inkling reply keeps it
 NO_ANSWER_LENGTH = ("[No answer: the model used all of the reply's token limit while thinking. Ask again with a higher max_tokens or a lower "
                     "thinking budget (reasoning_budget_tokens).]")
 NO_ANSWER_STOP = "[No answer: the model ended its reply without writing one. Ask again, or rephrase.]"
+NO_ANSWER_THINKING = ("[No answer: the model went back to thinking each time it was asked to answer. Ask again, or with a lower thinking budget "
+                      "(reasoning_budget_tokens).]")
+NO_ANSWER_REPEATED = "[No answer: the model repeated itself, so the reply was ended. Ask again, or rephrase.]"
 
 
 FIT_MIN_ROOM = 1024          # #5924: fit_max_tokens never shortens max_tokens below this (a 400 instead; see fit_floor)

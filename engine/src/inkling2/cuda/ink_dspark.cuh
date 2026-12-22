@@ -12,6 +12,7 @@
 #pragma once
 
 #include "ink_runner.cuh"
+#include "../ink_df2_ctx_rule.h"
 #include "ink_dflash2.cuh"   // opt-in DFlash 2 drafter (STRATA_INK_DRAFTER=dflash2); every hook of it below starts with `if (df2)`
 
 namespace strata::ink {
@@ -1239,6 +1240,8 @@ struct InkDSpark {
 
     // Opt-in DFlash 2 drafter (STRATA_INK_DRAFTER=dflash2): when set, the entry points below hand over to it and DSpark's own buffers are not allocated.
     InkDFlash2* df2 = nullptr;
+    const bool df2_kv_cost = ink2::df2_kv_cost_on();   // STRATA_INK_DF2_KV_COST=1 (ink_df2_ctx_rule.h)
+    ink2::Df2CtxLog df2_ctx_log;
 
     InkDSpark(InkCudaRunner& runner) : r(runner), m(runner.m) {}
 
@@ -1277,6 +1280,7 @@ struct InkDSpark {
                      path.c_str(), df2->max_slots, (double)df2->bytes_weights / 1048576.0, (double)df2->bytes_scratch / 1048576.0,
                      (double)(vf0 > vf1 ? vf0 - vf1 : 0) / 1048576.0, df2->host_codebooks ? "host (mapped)" : "GPU", df2->var.attn == 0 ? "bf16" : (df2->var.attn == 1 && df2->var.ffn == 1 ? "Q8" : (df2->var.attn == 2 ? "4-bit groups" : (df2->var.ffn == 3 ? (df2->var.attn == 1 ? "mix Q8 + SF4" : "SF4") : "mixed"))),
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load0).count());
+        if (df2_kv_cost) std::fprintf(stderr, "[InkDFlash2] STRATA_INK_DF2_KV_COST=1: a verify row is priced by where the K/V is, not by where the codebooks are (speed not measured)\n");
         return true;
     }
 
@@ -2405,15 +2409,17 @@ struct InkDSpark {
 
     // DFlash 2 drafts one linear chain, so its "tree" is a path of the anchor and up to 7 drafts. The node count follows the same expected-tokens-per-cost rule
     // as the beam tree below (adaptive_moe_ratio > 0), with the chain's cumulative confidences as the prefix probabilities.
-    // Cost of one more verify row, in plain steps, at context position apos: 0 where the K/V is in VRAM (a 24 GB card or more), else about 2.2e-5 per context token
-    // (RTX 5060 Ti: 32K -> 0.7, 128K -> 1.3 measured). A step at or above 0.5 (about 25K tokens) is a plain step.
-    double df2_ctx_cost(int apos) const {
-        return (df2 && df2->host_codebooks) ? std::min(3.0, 2.2e-5 * (double)std::max(0, apos - 2048)) : 0.0;
+    // Cost of one more verify row, in plain steps, at context position apos, and the plain steps it leads to: ink_df2_ctx_rule.h. The descriptors say where the K/V is now: the callers
+    // have grown the K/V for this step (ensure_global_kv_cap) before they ask.
+    ink2::Df2CtxIn df2_ctx_in(int apos) const {
+        return {df2 != nullptr, df2_kv_cost, df2 && df2->host_codebooks, ink2::df2_kv_place(r.kv_desc, kInkVisits, apos)};
     }
-    bool df2_plain_ctx(int apos) const { return df2_ctx_cost(apos) >= 0.5; }
+    double df2_ctx_cost(int apos) const { return ink2::df2_ctx_row_cost(df2_ctx_in(apos), apos); }
+    bool df2_plain_ctx(int apos) const { return ink2::df2_ctx_plain(df2_ctx_in(apos), apos); }
 
     void draft_chain_tree_df2(int32_t anchor_tok, int apos, int max_nodes, InkTreeSpec& out_tree, float adaptive_moe_ratio, float plain_margin) {
         max_nodes = std::max(2, std::min(r.tree_cap, max_nodes));
+        if (const std::string ln = df2_ctx_log.line(df2_ctx_in(apos), apos); !ln.empty()) std::fprintf(stderr, "%s\n", ln.c_str());
         if (df2_plain_ctx(apos)) {   // a plain step: no draft, no window (the ring keeps being fed by the ingest)
             out_tree = InkTreeSpec{};
             out_tree.M = 1;

@@ -15,6 +15,10 @@ Inkling-2-Mini renders its assistant output with explicit channel tokens:
 Using JSON inside `<tool_call>...</tool_call>` (read by InklingOutputParser -> JsonOutputParser) preserves
 arbitrary XML special characters (`<`, `>`, `&`, `</parameter>`), nested quotes, booleans/numbers/arrays,
 and multiline code losslessly while reusing all downstream OpenAI / Anthropic / Responses / MCP streaming!
+
+Only the tool channels make a call (chunk kind `"call"`).  The answer's text (`"content"`) is never looked at for one, whatever it
+quotes.  A call that cannot be read (cut off, broken JSON, or written alone in the text channel) is its own kind, `"unread"`: the
+client sees it as text and the server may ask the model to write it again, but it is never run.
 """
 from __future__ import annotations
 
@@ -41,6 +45,7 @@ _HEADER_TAGS = (CONTENT_THINK, CONTENT_TEXT, CONTENT_TOOL_ERROR, CONTENT_TOOL_JS
 _IDLE_TAGS = (MSG_MODEL, CONTENT_THINK, CONTENT_TEXT, CONTENT_TOOL_ERROR, CONTENT_TOOL_JSON, CONTENT_TOOL_TEXT, CONTENT_XML, END_MSG, END_SAMPLING, ENDOFTEXT)
 _THINK_TAGS = (END_MSG, CONTENT_TEXT, CONTENT_TOOL_ERROR, END_SAMPLING, ENDOFTEXT)
 _TEXT_TAGS = (END_MSG, END_SAMPLING, ENDOFTEXT)
+_OPENED_TEXT_TAGS = (*_TEXT_TAGS, MSG_MODEL, CONTENT_THINK, CONTENT_TEXT)
 _TOOL_TAGS = (END_MSG, END_SAMPLING, ENDOFTEXT)
 _AFTER_END_TAGS = (MSG_MODEL, CONTENT_THINK, CONTENT_TEXT, CONTENT_TOOL_ERROR, CONTENT_TOOL_JSON, CONTENT_TOOL_TEXT, CONTENT_XML, END_MSG, END_SAMPLING, ENDOFTEXT)
 _MAX_TAG = max(len(t) for t in _HEADER_TAGS)
@@ -54,76 +59,124 @@ def _safe_json_call(name: str, arguments) -> str:
     return f"<tool_call>\n{payload}\n</tool_call>"
 
 
-def _parse_tool_body(header_name: str, body: str, kind: str, *, truncated: bool = False) -> str:
+def _unread_call(name: str, body: str, *, closed: bool) -> str:
+    """A call that cannot be run, as the text shown instead: `<tool_call>`, the tool's name, what the model wrote, and the closer only when the model
+    closed the call (`dead_markup_tail` then says "unreadable", else "cut_off")."""
+    written = "\n".join(part for part in (name.strip(), body.strip()) if part).replace("</", "<\\/")
+    return f"<tool_call>\n{written}" + ("\n</tool_call>" if closed else "")
+
+
+_CALL_OPEN, _CALL_CLOSE = "<tool_call>", "</tool_call>"
+
+
+def _only_tags(text: str) -> bool:
+    """Nothing but channel tags and blank space."""
+    for tag in ALL_CHANNEL_TAGS:
+        text = text.replace(tag, "")
+    return not text.strip()
+
+
+def _opens_with_call(text: str) -> bool:
+    """So far `text` is one `<tool_call>` block and nothing else, or the start of one."""
+    text = text.lstrip()
+    if not text.startswith(_CALL_OPEN):
+        return _CALL_OPEN.startswith(text)
+    end = text.find(_CALL_CLOSE)
+    return end < 0 or not text[end + len(_CALL_CLOSE):].strip()
+
+
+def _named_tool(text: str) -> str:
+    """The tool a `<tool_call>` block at the start of `text` names, "" for none."""
+    m = re.match(r'\s*<tool_call>\s*(?:<function=([^<>\n]+)>|\{[^{}]*?"name"\s*:\s*"([^"\\\n]+)")', text)
+    return (m.group(1) or m.group(2)).strip() if m else ""
+
+
+def _json_call(header_name: str, obj) -> str | None:
+    """The call a JSON tool body makes; None when it is no object, or its arguments are none."""
+    if not isinstance(obj, dict):
+        return None
+    name = str(obj.get("name") or header_name).strip()
+    if "args" in obj or "arguments" in obj:
+        args = obj["args"] if "args" in obj else obj["arguments"]
+        if args is None:
+            args = {}
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except ValueError:
+                return None
+    elif "name" in obj or not obj:
+        args = {k: v for k, v in obj.items() if k != "name"}
+    else:
+        return None                     # neither a name nor arguments: running it would drop what the model wrote
+    return _safe_json_call(name, args) if name and isinstance(args, dict) else None
+
+
+def _parse_tool_body(header_name: str, body: str, kind: str, *, closed: bool, cut: bool = False) -> tuple[str, str]:
+    """A tool channel's body as a typed chunk: ("call", the call), ("unread", the call as text) when it may not be run, or ("content", text) when it is
+    prose, an example or code instead of a call: that is shown and not asked for again.
+    `closed`: the model ended the message.  `cut`: the output ended inside it (max tokens, a cancel), so only a body that shows its own end is whole."""
     raw = body.strip()
     fallback_name = header_name.strip()
+    unread = ("unread", _unread_call(fallback_name, body, closed=closed))
     if kind == "tool_json":
         try:
-            obj = json.loads(raw)
+            obj = json.loads(raw)               # the whole body or nothing: an object found inside other text may be a quoted one
         except ValueError:
-            # Recover common trailing garbage / unclosed brace if cut
             obj = None
-            m = re.search(r"\{.*\}", raw, re.S)
-            if m:
-                try:
-                    obj = json.loads(m.group(0))
-                except ValueError:
-                    obj = None
-        if isinstance(obj, dict):
-            name = str(obj.get("name") or fallback_name).strip()
-            args = obj.get("args") if "args" in obj else obj.get("arguments")
-            if args is None:
-                args = {k: v for k, v in obj.items() if k != "name"} if "name" in obj else {}
-            if isinstance(args, str):
-                try:
-                    parsed = json.loads(args)
-                    if isinstance(parsed, dict):
-                        args = parsed
-                except ValueError:
-                    args = {"raw": args}
-            if not isinstance(args, dict):
-                args = {"value": args}
-            if name:
-                return _safe_json_call(name, args)
-        if truncated and raw and not raw.startswith("{"):
-            return raw
-        if fallback_name:
-            return _safe_json_call(fallback_name, {"raw": raw} if raw else {})
-        return raw
+        call = _json_call(fallback_name, obj)
+        if call:
+            return "call", call
+        if raw and raw[0] not in '{["<':
+            return "content", raw               # prose in the tool channel (#6620)
+        if closed and not raw and fallback_name:
+            return "call", _safe_json_call(fallback_name, {})
+        return unread
     # tool_text / content_xml: check if it is JSON or XML `<function=...>` / raw text
     if raw.startswith("{"):
         try:
-            obj = json.loads(raw)
-            if isinstance(obj, dict):
-                name = str(obj.get("name") or fallback_name).strip()
-                args = obj.get("args") if "args" in obj else obj.get("arguments", {})
-                if name and isinstance(args, dict):
-                    return _safe_json_call(name, args)
+            call = _json_call(fallback_name, json.loads(raw))
         except ValueError:
-            pass
-    if "<function=" in raw:
-        return f"<tool_call>\n{raw}\n</tool_call>"
-    if "<tool_call" in raw or "<invoke" in raw:
-        m_call = re.search(r'<(?:tool_call|invoke)\b[^>]*\bname=["\']([^"\']+)["\'][^>]*>(.*?)</(?:tool_call|invoke)>', raw, re.S)
-        if m_call:
-            xname = m_call.group(1).strip()
-            xbody = m_call.group(2)
-            xargs = {
-                pm.group(1).strip(): pm.group(2)
-                for pm in re.finditer(r'<(?:param|parameter)\b[^>]*\bname=["\']([^"\']+)["\'][^>]*>(.*?)</(?:param|parameter)>', xbody, re.S)
-            }
-            if xname:
-                return _safe_json_call(xname, xargs)
+            call = None
+        if call:
+            return "call", call
+        if re.match(r'\{\s*"name"\s*:', raw):
+            return unread                       # a call's JSON that is broken, not free text for the tool
+    if cut:
+        return unread                           # free text does not show where it ends
+    if any(tag in raw for tag in ("<function=", "<tool_call", "<invoke")):
+        # one call and nothing else, as above; with text around it, it may be a quoted one
+        if not raw.startswith(("<function=", "<function_calls>", "<tool_call", "<invoke")):
+            return "content", raw
+        if raw.startswith("<function="):
+            return ("call", f"<tool_call>\n{raw}\n</tool_call>") if raw.endswith("</function>") else unread
+        m_call = re.fullmatch(r'(?:<function_calls>\s*)?<(?:tool_call|invoke)\b[^>]*\bname=["\']([^"\']+)["\'][^>]*>(.*?)</(?:tool_call|invoke)>'
+                              r'(?:\s*</function_calls>)?', raw, re.S)
+        if not m_call or "<tool_call" in m_call.group(2) or "<invoke" in m_call.group(2):
+            return unread
+        xname = m_call.group(1).strip()
+        xbody = m_call.group(2)
+        xargs = {
+            pm.group(1).strip(): pm.group(2)
+            for pm in re.finditer(r'<(?:param|parameter)\b[^>]*\bname=["\']([^"\']+)["\'][^>]*>(.*?)</(?:param|parameter)>', xbody, re.S)
+        }
+        if xname:
+            return "call", _safe_json_call(xname, xargs)
     if fallback_name:
-        return _safe_json_call(fallback_name, {"input": raw} if raw else {})
-    return raw
+        return "call", _safe_json_call(fallback_name, {"input": raw} if raw else {})
+    return "content", raw
 
 
 class InklingDialect:
-    """Stateful streaming translator: one instance per assistant reply."""
+    """Stateful streaming translator: one instance per assistant reply.  `names`: the tools the request declared."""
 
-    def __init__(self):
-        self.state = "idle"          # idle | header | think | think_end | text | text_end | tool_json | tool_text
+    def __init__(self, names=()):
+        self.state = "idle"          # idle | header | think | think_end | text | text_end | tool_json | tool_text | text_call
+        self.names = frozenset(names)
+        self._message = ""           # the start of the text message being written (see `text_call` in feed_token)
+        self._held = "" if self.names else None         # the start of a text message, kept back (see _emit_text); None once it was sent
+        self.text_opened = False     # the server opened this text message, not the model: a model that writes a header or a thinking tag first of all leaves it
+        self.thinks_in_text = False  # the text message being written began with a real thinking tag: the model thinks on there.  It stays text
         self.buf = ""
         self.header_acc = ""
         self.tool_acc = ""
@@ -141,7 +194,7 @@ class InklingDialect:
         if self.state == "header":
             return _HEADER_TAGS
         if self.state == "text":
-            return _TEXT_TAGS
+            return _OPENED_TEXT_TAGS if self.text_opened and not self._message.strip() else _TEXT_TAGS
         if self.state in ("think_end", "text_end"):
             return _AFTER_END_TAGS
         return _TOOL_TAGS
@@ -166,8 +219,9 @@ class InklingDialect:
         return -1, None, -1
 
     def feed_channels(self, text: str = "", final: bool = False, reason: str | None = None) -> list[tuple[str, str]]:
-        """Stream raw Inkling-2-Mini output into typed `("reasoning" | "content", text)` chunks.
-        Tool invocations are emitted in the `"content"` channel as `<tool_call>\\n{...}\\n</tool_call>` JSON frames."""
+        """Stream raw Inkling-2-Mini output into typed `("reasoning" | "content" | "call" | "unread", text)` chunks.
+        Tool invocations are emitted as `"call"`, `<tool_call>\\n{...}\\n</tool_call>` JSON frames, a call that cannot be read as
+        `"unread"`.  Only a `"call"` may be parsed as one; the other kinds are text."""
         self.buf += text
         out: list[tuple[str, str]] = []
         while True:
@@ -192,7 +246,10 @@ class InklingDialect:
         """Token-aware streaming entry point (#6675): ordinary BPE tokens (`is_special=False`) are emitted as
         literal text in the current channel and can never trigger structural channel transitions even when they
         spell `<|message_model|>`, `<|content_thinking|>`, or `<|end_message|>`. Real special channel tokens
-        (`is_special=True`) drive the state machine directly."""
+        (`is_special=True`) drive the state machine directly.
+
+        `text_call`: a REAL tool tag inside a text message that so far is nothing but a declared tool's name.  The model meant a call and wrote it in
+        the wrong channel.  It stays text and is never run; it is only marked as unread, so the server can ask for the call again."""
         out: list[tuple[str, str]] = []
         if not piece:
             return out
@@ -202,7 +259,11 @@ class InklingDialect:
         if is_special and piece in ALL_CHANNEL_TAGS:
             if piece in self._tags_for():
                 self._handle_tag_typed(piece, out)
+            elif piece == CONTENT_TOOL_JSON and self.state == "text" and self._message.strip() in self.names:
+                self.header_acc, self.tool_acc, self.state = self._message.strip(), "", "text_call"
             else:
+                if piece == CONTENT_THINK and self.state == "text" and _only_tags(self._message):       # (after real text the tag is quoted)
+                    self.thinks_in_text = True
                 self._emit_typed(piece, out)
             return out
         self._emit_typed(piece, out)
@@ -231,6 +292,36 @@ class InklingDialect:
         if chunk and len(self._think_acc) < _MAX_THINK_ACC:
             self._think_acc += chunk[:_MAX_THINK_ACC - len(self._think_acc)]
 
+    def _note_message(self, chunk: str) -> None:
+        if len(self._message) <= _MAX_HEADER_CHARS:
+            self._message += chunk[:_MAX_HEADER_CHARS + 1]
+
+    def _emit(self, kind: str, text: str, out: list[tuple[str, str]]) -> None:
+        out.append((kind, text))
+        self._emitted_visible = self._emitted_visible or bool(text.strip())
+
+    def _emit_unread(self, text: str, out: list[tuple[str, str]]) -> None:
+        self._emit("unread", ("\n" if self._emitted_visible else "") + text, out)
+
+    def _emit_text(self, chunk: str, out: list[tuple[str, str]]) -> None:
+        """The answer's text, sent as it is written.  Only a message that starts like a call in the wrong channel is kept back until it ends (_end_text) or
+        goes on as something else: a declared tool's name (`text_call` in feed_token; no longer than the name and a line break), or, as the whole reply, a
+        `<tool_call>` block.  With other text around it, that is an example."""
+        self._note_message(chunk)
+        if self._held is not None:
+            self._held += chunk
+            start = self._held.strip()
+            if (any(name.startswith(start) and len(self._held) <= len(name) + 2 for name in self.names)
+                    or not self._emitted_visible and _opens_with_call(self._held)):
+                return
+            chunk, self._held = self._held, None
+        self._emit("content", chunk, out)
+
+    def _end_text(self, out: list[tuple[str, str]]) -> None:
+        held, self._held = self._held, "" if self.names else None
+        if held:
+            self._emit("unread" if _named_tool(held) in self.names else "content", held, out)
+
     def _emit_typed(self, chunk: str, out: list[tuple[str, str]]) -> None:
         if not chunk:
             return
@@ -254,46 +345,69 @@ class InklingDialect:
             if not chunk.strip():
                 self._end_ws += chunk
                 return
-            out.append(("content", END_MSG + self._end_ws + chunk))
-            self._emitted_visible = True
+            self._emit_text(END_MSG + self._end_ws + chunk, out)
             self._end_ws = ""
             self.state = "text"
             return
         elif self.state == "idle":
-            out.append(("content", chunk))
+            self._emit_text(chunk, out)
             if chunk.strip():
-                self._emitted_visible = True
                 self.state = "text"
         elif self.state == "text":
-            out.append(("content", chunk))
-            if chunk.strip():
-                self._emitted_visible = True
+            self._emit_text(chunk, out)
         elif self.state == "header":
             self.header_acc += chunk
             # A real Inkling tool-name header is short and single-line; if newlines or >128 chars arrive without a
             # `<|content_*|>` tag, the model omitted `<|content_text|>` and is writing plain text (#6620).
             if "\n" in self.header_acc or len(self.header_acc) > _MAX_HEADER_CHARS:
-                out.append(("content", self.header_acc))
-                self._emitted_visible = True
+                self._emit_text(self.header_acc, out)
                 self.header_acc = ""
                 self.state = "text"
         elif self.state in ("tool_json", "tool_text"):
             self.tool_acc += chunk
+        elif self.state == "text_call":
+            self.tool_acc += chunk
+            if self.tool_acc.lstrip()[:1] not in ("", "{"):
+                # no arguments follow: the text is about the tag, and goes on as the text it is
+                literal, self.header_acc, self.tool_acc, self.state = CONTENT_TOOL_JSON + self.tool_acc, "", "", "text"
+                self._emit_typed(literal, out)
+
+    def _emit_tool_body(self, out: list[tuple[str, str]], *, closed: bool, cut: bool = False) -> None:
+        kind, rendered = _parse_tool_body(self.header_acc, self.tool_acc, self.state, closed=closed, cut=cut)
+        if kind == "unread":
+            self._emit_unread(rendered, out)
+        elif rendered:
+            self.calls += kind == "call"
+            self._emit(kind, rendered, out)
+
+    def _emit_text_call(self, out: list[tuple[str, str]], *, closed: bool) -> None:
+        body = self.tool_acc.strip()
+        try:
+            goes_on = body[json.JSONDecoder().raw_decode(body)[1]:].strip()
+        except ValueError:
+            goes_on = ""
+        if goes_on:                             # whole arguments and then more text: the answer shows what a call looks like
+            self._emit_text(CONTENT_TOOL_JSON + self.tool_acc, out)
+        else:
+            self._held = None                   # the name is in the call's text
+            self._emit_unread(_unread_call(self.header_acc, self.tool_acc, closed=closed), out)
 
     def _close_channel_typed(self, out: list[tuple[str, str]]) -> None:
+        if self.state == "text_call":
+            self._emit_text_call(out, closed=True)
+            self.tool_acc = ""
+            self.header_acc = ""
+        self._end_text(out)
+        self._message = ""
+        self.thinks_in_text = False
         if self.state in ("tool_json", "tool_text"):
-            rendered = _parse_tool_body(self.header_acc, self.tool_acc, self.state)
-            if rendered:
-                if "<tool_call>" in rendered:
-                    self.calls += 1
-                out.append(("content", rendered))
-                self._emitted_visible = True
+            self._emit_tool_body(out, closed=True)
             self.tool_acc = ""
             self.header_acc = ""
         elif self.state == "header":
             if self.header_acc:
-                out.append(("content", self.header_acc))
-                self._emitted_visible = True
+                self._emit_text(self.header_acc, out)
+                self._end_text(out)
             self.header_acc = ""
         elif self.state in ("think", "think_end"):
             self._think_acc = ""
@@ -302,6 +416,7 @@ class InklingDialect:
             self._end_ws = ""
 
     def _handle_tag_typed(self, tag: str, out: list[tuple[str, str]]) -> None:
+        self.text_opened = False                # from here on it is the model's own message or channel
         if tag in (END_SAMPLING, ENDOFTEXT):
             self._close_channel_typed(out)
             self.state = "idle"
@@ -322,8 +437,7 @@ class InklingDialect:
                 return
             if self.state == "text_end":
                 # Adjacent quoted + real <|end_message|> in visible text (#6675): emit the first, hold the second
-                out.append(("content", END_MSG + self._end_ws))
-                self._emitted_visible = True
+                self._emit_text(END_MSG + self._end_ws, out)
                 self._end_ws = ""
                 return
             self._close_channel_typed(out)
@@ -344,6 +458,7 @@ class InklingDialect:
             if self.state in ("think", "think_end", "text_end"):
                 self._close_channel_typed(out)
             self.header_acc = ""
+            self._message = ""
             self.state = "text"
             return
         if tag == CONTENT_TOOL_JSON:
@@ -360,21 +475,38 @@ class InklingDialect:
             return
 
     def _finish_typed(self, out: list[tuple[str, str]], reason: str | None = None) -> None:
+        if self.state == "text_call":
+            self._emit_text_call(out, closed=False)
+        self._end_text(out)
         if self.state == "header" and self.header_acc:
-            out.append(("content", self.header_acc))
-            self._emitted_visible = True
+            self._emit_text(self.header_acc, out)
+            self._end_text(out)
         elif self.state in ("tool_json", "tool_text") and (self.tool_acc.strip() or self.header_acc.strip()):
-            rendered = _parse_tool_body(self.header_acc, self.tool_acc, self.state, truncated=True)
-            if rendered:
-                if "<tool_call>" in rendered:
-                    self.calls += 1
-                out.append(("content", rendered))
-                self._emitted_visible = True
+            self._emit_tool_body(out, closed=False, cut=reason not in (None, "stop"))
+        self._message = ""
         self.header_acc = ""
         self.tool_acc = ""
         self._think_acc = ""
         self._end_ws = ""
         self.state = "idle"
+
+    @property
+    def call_open(self) -> bool:
+        """The model is writing a call: its message has not ended."""
+        return self.state in ("tool_json", "tool_text", "text_call")
+
+    @property
+    def text_held(self) -> bool:
+        """The whole answer so far is kept back (see _emit_text): it is not empty."""
+        return bool(self._held and self._held.strip() and not self._emitted_visible)
+
+    def next_message(self) -> str:
+        """What ends the message the model left open, if it did, and starts its next one with the header alone: the model
+        picks the channel itself, a call's or the text's."""
+        if self.state == "header" and not self.header_acc:
+            return ""                           # the header is there already
+        left_open = self.state in ("think", "text", "header")
+        return (END_MSG if left_open else "") + MSG_MODEL
 
 
 # #6734: what the server writes into the model's hidden thinking when its budget (reasoning_budget_tokens) is spent: a short

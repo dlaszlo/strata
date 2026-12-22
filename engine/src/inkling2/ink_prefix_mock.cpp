@@ -167,6 +167,82 @@ public:
         return true;
     }
 };
+
+// INK_TEST_SCRIPT="1,2,3;4,5": a model that always writes the first list and then the second one over and over, by position, for prompts of 4 tokens. INK_TEST_DRAFT offers one of the
+// serve loop's drafting paths, whose drafts are always right: greedy, cand (with STRATA_INK_SPEC_SAMPLED=1), sampled, block (dspark_draft + a batch verify) or batched.
+class ScriptBackend final : public ink2::InkBackend {
+    static constexpr int kPrompt = 4, kVocab = 64;
+    std::vector<int32_t> head, cycle;
+    std::string draft;
+    bool waited = false;
+    int32_t token_after(int pos) const {
+        const size_t i = static_cast<size_t>(pos - (kPrompt - 1));
+        return i < head.size() ? head[i] : cycle[(i - head.size()) % cycle.size()];
+    }
+    int emit(int pos, int max_emit, int32_t* out, int* drafted) const {
+        const int n = std::min(max_emit, 4);
+        for (int i = 0; i < n; ++i) out[i] = token_after(pos + i);
+        *drafted = n - 1;
+        return n;
+    }
+public:
+    ScriptBackend(const std::string& script, const char* d) : draft(d ? d : "") {
+        std::string err;
+        const size_t semi = script.find(';');
+        require(semi != std::string::npos && ink2::parse_id_list(script.substr(semi + 1), cycle, err));
+        if (semi > 0) require(ink2::parse_id_list(script.substr(0, semi), head, err));
+    }
+    const char* backend_name() const noexcept override { return "script-test"; }
+    std::string device_info() const override { return "script"; }
+    ink2::BackendStats stats() const override { return {}; }
+    bool init(const ink2::InkModelFile&, const ink2::BackendOpts&, std::string&) override { return true; }
+    bool alloc_slot(int, int, ink2::KvDtype, std::string&) override { return true; }
+    void free_slot(int) override {}
+    void reset_slot(int) override {}
+    void snapshot_slot(int) override {}
+    void rollback_slot(int, int) override {}
+    bool selfcheck(std::string&) override { return true; }
+    bool forward_batch(const ink2::StepBatch& b, float* logits, ink2::TapCapture*, std::string&) override {
+        if (draft == "batched" && !waited) { waited = true; std::this_thread::sleep_for(std::chrono::milliseconds(100)); }   // the second request's line is read before the first one is done
+        int row = 0;
+        for (int i = 0; i < b.n_tokens; ++i) {
+            if (!b.want_logits[i]) continue;
+            std::fill(logits + row * kVocab, logits + (row + 1) * kVocab, -100.0f);
+            logits[row * kVocab + token_after(b.pos[i])] = 100.0f;
+            ++row;
+        }
+        return true;
+    }
+    bool dspark_ready() const override { return !draft.empty(); }
+    int dspark_spec_step_greedy(int, int32_t, int pos, int max_emit, int32_t* out, int* drafted, std::string&) override { return draft == "greedy" ? emit(pos, max_emit, out, drafted) : 0; }
+    int dspark_spec_step_cand(int, int32_t, int pos, int max_emit, const CandPick& pick, int32_t* out, int* drafted, std::string&) override {
+        if (draft != "cand") return 0;
+        const int n = emit(pos, max_emit, out, drafted);
+        for (int i = 0; i < n; ++i) {
+            float val[kInkCandidates];
+            int32_t idx[kInkCandidates];
+            for (int j = 0; j < kInkCandidates; ++j) { val[j] = j ? -100.0f : 100.0f; idx[j] = j ? j % kVocab : out[i]; }
+            out[i] = pick(val, idx);
+        }
+        return n;
+    }
+    bool supports_sampled_spec() const noexcept override { return draft == "sampled"; }
+    int dspark_spec_step_sampled(int, int32_t, int pos, int max_emit, float, int, float, float, uint64_t, uint64_t, int32_t* out, int* drafted, std::string&) override {
+        return emit(pos, max_emit, out, drafted);
+    }
+    int dspark_draft(int, int32_t, int pos, int max_draft, int32_t* out, std::string&) override {
+        if (draft != "block") return 0;
+        const int n = std::max(0, std::min(max_draft, 3));
+        for (int i = 0; i < n; ++i) out[i] = token_after(pos + i);
+        return n;
+    }
+    bool supports_batched_dspark() const noexcept override { return draft == "batched"; }
+    int dspark_spec_step_batched_greedy(int B, const int*, const int32_t*, const int* pos, const int* max_emits, int stride, int32_t* out, int* n_emit, int* drafted, std::string&) override {
+        int total = 0;
+        for (int b = 0; b < B; ++b) total += n_emit[b] = emit(pos[b], max_emits[b], out + b * stride, drafted + b);
+        return total;
+    }
+};
 }
 int main() {
     ink2::InkModelFile model;
@@ -193,7 +269,12 @@ int main() {
         cfg.conv_cache_bytes = std::getenv("INK_TEST_CONV_BYTES") ? std::atoll(std::getenv("INK_TEST_CONV_BYTES")) : (64ll << 20);
     }
     int rc;
-    {
+    if (const char* script = std::getenv("INK_TEST_SCRIPT")) {
+        cfg.draft_mode = "auto";
+        if (std::getenv("INK_TEST_NO_ANTI_LOOP")) cfg.anti_loop = false;   // --no-anti-loop
+        ScriptBackend backend(script, std::getenv("INK_TEST_DRAFT"));
+        rc = ink2::run_serve_loop(cfg, model, backend);
+    } else {
         MockBackend backend;
         rc = ink2::run_serve_loop(cfg, model, backend);
     }                                   // the backend is torn down here, as in ink_main.cpp

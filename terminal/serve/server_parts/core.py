@@ -318,10 +318,12 @@ def tool_retry_note(reason: str, names: list[str], declared: list[str], near: st
 class ToolMarkupHold:
     """(a) The answer's text from a tool-call opener at a line start is held back until the reply goes on past the block
     (then it is sent as it is) or ends in it (then the server may write the reply's end again, once, in place of it).
-    Unarmed it holds nothing; it always keeps the text it sent, for strata_unread_tool_markup."""
+    Unarmed it holds nothing; it always keeps the text it sent, for strata_unread_tool_markup.
+    `marked` (Inkling): the parser says which text is a call that was not run (Event.unread_call); no other text is held or reported, whatever it quotes."""
 
-    def __init__(self, armed: bool):
+    def __init__(self, armed: bool, marked: bool = False):
         self.armed = armed
+        self.marked = marked
         self.held: list[Event] = []
         self.text = ""
         self.closed = False                             # a closer (`</tool_call>` / `</function>`) is in the held text
@@ -334,6 +336,8 @@ class ToolMarkupHold:
 
     def _send(self, ev: Event) -> Event:
         if ev.text:
+            if self.marked and not ev.unread_call and ev.text.strip():
+                self.sent.clear()                       # the reply went on as text: only what follows can still be its dead end
             self.sent.append(ev.text)
             self.prev = (self.prev + ev.text)[-16:]
             self.fences += ev.text.count("```")
@@ -357,6 +361,15 @@ class ToolMarkupHold:
                 out.append(ev)
                 continue
             text = ev.text or ""
+            if self.marked:
+                if text.strip() and not ev.unread_call:
+                    out += self.release()               # text after the call: the reply goes on
+                if self.armed and (ev.unread_call or self.held):
+                    self.held.append(ev)
+                    self.text += text
+                else:
+                    out.append(self._send(ev))
+                continue
             if not self.held:
                 p = self._opener(text) if self.armed and text else -1
                 if p < 0:

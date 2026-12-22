@@ -31,6 +31,7 @@
 #include "ink_managed.h"
 #include "ink_manifest.h"
 #include "ink_pic_reuse.h"
+#include "ink_repeat_guard.h"
 #include "ink_vision.h"
 #include "ink_vision_policy.h"
 #include "../common/managed_slots.hpp"
@@ -265,25 +266,6 @@ inline int32_t verify_draft_logits(
         if (r <= c) return idx[i];
     }
     return last_valid;
-}
-
-// Anti-loop repetition detector: detects pathological n-gram stalling while avoiding false positives on structured YAML/JSON (#6620)
-inline bool detect_repetition_loop(const std::vector<int32_t>& gen_ids) noexcept {
-    const size_t n = gen_ids.size();
-    if (n < 96) return false;
-    for (size_t period = 1; period <= 32; ++period) {
-        const size_t need_reps = (period <= 4) ? 24 : 10;
-        if (n < period * need_reps) continue;
-        bool match = true;
-        for (size_t k = 0; k < period * (need_reps - 1); ++k) {
-            if (gen_ids[n - 1 - k] != gen_ids[n - 1 - k - period]) {
-                match = false;
-                break;
-            }
-        }
-        if (match) return true;
-    }
-    return false;
 }
 
 inline int compatibility_verify_keep_position(int anchor, int accepted, bool nonfinite) {
@@ -1037,6 +1019,15 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
         rq.active = false;
     };
 
+    // The anti-loop guard (ink_repeat_guard.h), asked after a token that is sent and ends the reply for no other reason. true: the reply ends here as "stop", and the log says why.
+    auto guard_ends = [&](const ActiveReq& rq) -> bool {
+        if (!cfg.anti_loop) return false;
+        const RepeatLoop loop = find_repetition_loop(rq.gen_ids);
+        if (loop.period == 0) return false;
+        std::fprintf(stderr, "%s\n", repeat_loop_line(rq.slot, rq.req_id, rq.generated, loop).c_str());
+        return true;
+    };
+
     auto prepare_req = [&](const ParsedGen& pg, ActiveReq& rq, std::string& err) -> bool {
         rq.active = true;
         rq.is_solo = (pg.cmd == "GEN");
@@ -1518,7 +1509,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
 
                         if (is_stop_tok(tok)) { fin = "stop"; done = true; break; }
                         if (rq.generated >= rq.max_new) { fin = "length"; done = true; break; }
-                        if (cfg.anti_loop && detect_repetition_loop(rq.gen_ids)) { fin = "stop"; done = true; break; }
+                        if (guard_ends(rq)) { fin = "stop"; done = true; break; }
                     }
                     if (!done) {
                         rq.next_tok = emitted[n_emit - 1];
@@ -1574,7 +1565,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
 
                         if (is_stop_tok(tok)) { fin = "stop"; done = true; break; }
                         if (rq.generated >= rq.max_new) { fin = "length"; done = true; break; }
-                        if (cfg.anti_loop && detect_repetition_loop(rq.gen_ids)) { fin = "stop"; done = true; break; }
+                        if (guard_ends(rq)) { fin = "stop"; done = true; break; }
                     }
                     if (!done) {
                         rq.next_tok = emitted[n_emit - 1];
@@ -1627,7 +1618,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
 
                         if (is_stop_tok(tok)) { fin = "stop"; done = true; break; }
                         if (rq.generated >= rq.max_new) { fin = "length"; done = true; break; }
-                        if (cfg.anti_loop && detect_repetition_loop(rq.gen_ids)) { fin = "stop"; done = true; break; }
+                        if (guard_ends(rq)) { fin = "stop"; done = true; break; }
                     }
                     if (!done) {
                         rq.next_tok = emitted[n_emit - 1];
@@ -1691,7 +1682,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
 
                     if (is_stop_tok(tok)) { fin = "stop"; done = true; ++accepted; break; }
                     if (rq.generated >= rq.max_new) { fin = "length"; done = true; ++accepted; break; }
-                    if (cfg.anti_loop && detect_repetition_loop(rq.gen_ids)) { fin = "stop"; done = true; ++accepted; break; }
+                    if (guard_ends(rq)) { fin = "stop"; done = true; ++accepted; break; }
                     if (i < nd && draft_ok) {
                         ++accepted;
                         ++rq.drafts_accepted;
@@ -1778,7 +1769,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
 
                             if (is_stop_tok(tok)) { fin = "stop"; done = true; break; }
                             if (rq.generated >= rq.max_new || rq.cur_pos + kept + 1 >= eff_max_ctx) { fin = "length"; done = true; break; }
-                            if (cfg.anti_loop && detect_repetition_loop(rq.gen_ids)) { fin = "stop"; done = true; break; }
+                            if (guard_ends(rq)) { fin = "stop"; done = true; break; }
                         }
                         if (!done) {
                             rq.next_tok = bs_emit[static_cast<size_t>(b) * 8 + (ne - 1)];
@@ -2044,7 +2035,8 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
             const bool stop = is_stop_tok(tok);
             const bool hit_len = (rq.generated >= rq.max_new) || (rq.cur_pos + 1 >= eff_max_ctx);
             const bool hit_hold = (rq.s.hold_budget > 0 && rq.generated >= rq.s.hold_budget && tok != rq.s.hold_token_id);
-            const bool hit_loop = cfg.anti_loop && detect_repetition_loop(rq.gen_ids);
+            // asked only where its answer ends the reply (GENERATE has no hold, and there the guard goes before the length), so its log line is never wrong
+            const bool hit_loop = !stop && (rq.is_ext_gen || !(hit_hold || hit_len)) && guard_ends(rq);
 
             if (rq.is_solo) {
                 if (just_finished_prefill) rq.decode_t0 = now_s();

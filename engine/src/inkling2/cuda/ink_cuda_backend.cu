@@ -457,8 +457,9 @@ public:
     BackendStats stats() const override {
         BackendStats st{};
         if (initialized_) {
-            st.vram_experts_loaded = model_.n_vram_experts + model_.n_peer_experts;
-            st.ram_experts_loaded  = model_.n_host_experts;
+            const ink2::ElasticExperts now = model_.experts_now();
+            st.vram_experts_loaded = now.on_card + model_.n_peer_experts;
+            st.ram_experts_loaded  = now.on_host;
             st.total_experts       = model_.n_vram_experts + model_.n_peer_experts + model_.n_host_experts;
             size_t vf = 0, vt = 0;
             if (cudaMemGetInfo(&vf, &vt) == cudaSuccess) {
@@ -935,8 +936,8 @@ public:
                 runner_->ls_tc = ok;
                 strata::ink::tcattn::splits_pin() = 0;   // (a retry of this loop: read the first card's own count again)
                 if (ok) strata::ink::tcattn::splits_pin() = strata::ink::tcattn::splits_dev(model_.stage_gpu[0]);
-                std::fprintf(stderr, "[InkCUDA] STRATA_INK_LS_TC=1: tensor-core attention rule on the layer split %s (%d key slices on every stage)\n",
-                             ok ? "allowed" : "off: a stage card is below sm_80", strata::ink::tcattn::splits_pin());
+                std::fprintf(stderr, "[InkCUDA] STRATA_INK_LS_TC=1: tensor-core attention rule asked for on the layer split, the stage cards %s (%d key slices on every stage)\n",
+                             ok ? "can run it" : "cannot: one is below sm_80", strata::ink::tcattn::splits_pin());
             }
             if (const char* pf = std::getenv("STRATA_INK_PF_FA"); pf && pf[0] == '1') {
                 // opt-in, off by default: the fused tensor-core flash attention for prompt chunks on every sm_80+ stage card (ink_runner.cuh, pf_fa); a card below
@@ -1032,6 +1033,22 @@ public:
         }
         strata::ink::ink_alloc_throws() = false;
         if (dspark_ && dspark_->ready) runner_->tc_rule_block = true;   // the default rule of the tensor-core attention is for a run without the drafter (a drafter's 12-row verify lost 4 to 6 % with it)
+        if (const char* lt = std::getenv("STRATA_INK_LS_TC"); model_.ls_active && lt && lt[0] == '1') {
+            // the state after every condition: the K/V plan and the drafter are known only now
+            if (const char* why = runner_->tc_rule_off_why()) {
+                std::fprintf(stderr, "[InkCUDA] STRATA_INK_LS_TC=1 has no effect in this run: %s\n", why);
+            } else {
+                std::string caps;
+                for (int v = 0, seen = 0; v < strata::ink::kInkVisits; ++v) {
+                    const int s = model_.layer_owner[strata::ink::ink_visit_phys(v)];
+                    if (runner_->kv_desc[v].is_swa || (seen >> s) & 1) continue;
+                    seen |= 1 << s;
+                    caps += (caps.empty() ? "GPU" : ", GPU") + std::to_string(model_.stage_gpu[s]) + " " + std::to_string(runner_->kv_desc[v].cap_pos);
+                }
+                std::fprintf(stderr, "[InkCUDA] STRATA_INK_LS_TC=1 on: one-token steps, on each card from a global K/V capacity of %d tokens (now %s)\n",
+                             std::max(strata::ink::tcattn::kRuleMinCtx, strata::ink::tcattn::min_ctx_cur()), caps.c_str());
+            }
+        }
         if (ls_draft_ok) {
             std::fprintf(stderr, "[InkCUDA] STRATA_INK_LS_DRAFT=1: %s on the layer split (on GPU%d, stage 0; taps %s; verify tree through %d stages, commit and rollback per stage)\n",
                          (dspark_ && dspark_->ready && dspark_->df2) ? "DFlash 2 drafts" : "no drafter came up, plain decode",

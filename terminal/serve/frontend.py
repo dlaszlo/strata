@@ -1126,6 +1126,7 @@ class Event:
     kind: str                     # "reasoning" | "content" | "tool_call"
     text: str = ""
     call: ToolCall | None = None
+    unread_call: bool = field(default=False, compare=False)       # Inkling: this content is a call that was not run, not the answer's text
 
 
 THINK_END = "</think>"
@@ -3486,7 +3487,7 @@ class InklingOutputParser(JsonOutputParser):
         super().__init__(thinking=False, tools=tools, stream_tools=stream_tools, recover=True,
                          declared_only=declared_only, deferred=deferred)
         from serve import inkling_dialect
-        self._dialect = inkling_dialect.InklingDialect()
+        self._dialect = inkling_dialect.InklingDialect(names=self.schemas)
         self.wrap_up = inkling_dialect.REASONING_WRAP_UP       # what closes the thinking when its budget is spent (#6734)
         self.wrap_up_short = inkling_dialect.END_MSG          # ... and when the room left to answer is short: just the block's end
 
@@ -3504,6 +3505,29 @@ class InklingOutputParser(JsonOutputParser):
         return self._dialect.state == "text_end"
 
     @property
+    def call_open(self) -> bool:
+        """The model is writing a call and has not ended it."""
+        return self._dialect.call_open
+
+    @property
+    def text_held(self) -> bool:
+        """There is an answer, but it is kept back until finish() or more text shows whether it is a call written as text."""
+        return self._dialect.text_held
+
+    def next_message(self) -> str:
+        """What starts the model's next message without choosing its channel (serve/inkling_dialect.py)."""
+        return self._dialect.next_message()
+
+    def text_opened(self) -> None:
+        """The server has opened the text channel for a model that keeps thinking: a header or a thinking tag right there leaves it again."""
+        self._dialect.text_opened = self._dialect.state == "text"
+
+    @property
+    def thinks_in_text(self) -> bool:
+        """The text message being written began with a real thinking tag: it is thinking and not the answer."""
+        return self._dialect.thinks_in_text
+
+    @property
     def clean(self) -> bool:
         """A clean point to close the thinking at: nothing held in the base parser, the dialect holds no half tag, and the
         block's end is not waiting to be confirmed (`think_end`: the next token decides whether `<|end_message|>` was quoted)."""
@@ -3514,8 +3538,23 @@ class InklingOutputParser(JsonOutputParser):
         for kind, chunk in chunks:
             if kind == "reasoning":
                 out.append(Event("reasoning", chunk))
-            elif chunk:
-                out.extend(super().feed(chunk))
+            elif kind == "call":
+                # The base parser reads the calls of the tool channels and nothing else, each message by itself and whole (_final: it waits for no more text).
+                self._final = True
+                self._reset_track()
+                evs = super().feed(chunk)
+                cut = self.state != "content"
+                if cut:
+                    super().finish("length")
+                    self.state = "content"
+                if cut or any(ev.kind == "content" and ev.text.strip() for ev in evs):
+                    # It refused the call (a name nobody declared) or found no whole one: all of it is text, also a call quoted inside.
+                    evs = [Event("content", chunk, unread_call=True)]
+                out.extend(evs)
+            else:
+                # Past the base parser, which would run a call that the text only quotes.
+                self.unread += kind == "unread"
+                out.append(Event("content", chunk, unread_call=kind == "unread"))
         return out
 
     def feed(self, delta: str) -> list[Event]:

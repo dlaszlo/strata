@@ -874,5 +874,146 @@ class RewindCheckpoints(unittest.TestCase):
                 self.assertEqual([ln.split()[2] for ln in f if ln.startswith("save")], ["384", "448", "512", "576"])
 
 
+def guard_at(ids):
+    """How many tokens of `ids` a reply gets before the repetition guard ends it (the rule of ink_repeat_guard.h), None: all of them."""
+    for n in range(96, len(ids) + 1):
+        for period in range(1, 33):
+            need = period * (24 if period <= 4 else 10)
+            if n >= need and ids[n - need:n - period] == ids[n - need + period:n]:
+                return n
+    return None
+
+
+class RepetitionGuard(unittest.TestCase):
+    """A reply ended by the anti-loop guard: the same "stop" and the same tokens on the protocol as ever, and one log line, at every place the serve loop asks the guard."""
+    EOS = 63
+    HEAD = [1 + (i * i * 7 + i * 3 + i // 5) % 61 for i in range(100)]   # no loop in it
+    GREEDY, SAMPLED = "", "temperature=1 seed=7 "
+    # what the backend offers -> the request options that take that path; {} = the plain step
+    PATHS = {
+        "plain": ({}, GREEDY),
+        "greedy tree": ({"INK_TEST_DRAFT": "greedy"}, GREEDY),
+        "sampled tree by candidate rows": ({"INK_TEST_DRAFT": "cand", "STRATA_INK_SPEC_SAMPLED": "1"}, SAMPLED),
+        "sampled tree on the card": ({"INK_TEST_DRAFT": "sampled"}, SAMPLED),
+        "block draft and batch verify": ({"INK_TEST_DRAFT": "block"}, GREEDY),
+        "batched drafts": ({"INK_TEST_DRAFT": "batched"}, GREEDY),
+    }
+
+    def run_script(self, script, commands, env=None, replies=1):
+        """Sends the commands, reads until `replies` requests have ended: ({slot or id: (tokens, finish)}, the guard's log lines, every protocol line)."""
+        full = dict(os.environ, INK_TEST_SCRIPT=";".join(",".join(map(str, part)) for part in script), **(env or {}))
+        p = subprocess.Popen([ENGINE], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=full)
+        try:
+            for line in iter(p.stdout.readline, ""):
+                if line.startswith("READY "):
+                    break
+            p.stdin.write("".join(c + "\n" for c in commands))
+            p.stdin.flush()
+            tokens, ends, lines = {}, {}, []
+            batch = commands[0].startswith("BGEN")
+            slot = 0
+            while len(ends) < replies:
+                line = p.stdout.readline()
+                self.assertTrue(line, "engine exited during a request")
+                self.assertFalse(line.startswith("ERR"), line)
+                w = line.split()
+                lines.append(line.strip())
+                if w[0] == "T" and len(w) == 2:
+                    tokens.setdefault("T" if batch else 0, []).append(int(w[1]))
+                elif w[0] == "T":
+                    tokens.setdefault(w[1], []).append(int(w[2]))
+                elif w[0] == "BADM":                # the first token of a batch slot came on the control lines
+                    tokens[int(w[1])] = tokens.pop("T", []) + tokens.get(int(w[1]), [])
+                    if w[2] == "0" and not any(ln.startswith("DONE 0 ") for ln in lines):
+                        ends[int(w[1])] = lines[-2].split()[5]
+                elif w[0] == "BT":
+                    tokens.setdefault(int(w[1]), []).append(int(w[2]))
+                elif w[0] == "BDONE":
+                    ends[int(w[1])] = w[3]
+                elif w[0] == "DONE" and not batch:
+                    named = commands[0].startswith("GENERATE")
+                    ends[w[1] if named else 0] = w[6 if named else 5]
+            p.stdin.write("QUIT\n")
+            p.stdin.flush()
+            p.stdin.close()
+            log = [ln.strip() for ln in p.stderr if "repetition guard" in ln]
+            p.wait(timeout=10)
+            self.assertEqual(p.returncode, 0)
+            return {k: (tokens[k], ends[k]) for k in ends}, log, lines
+        finally:
+            p.kill()
+            p.wait()
+            for f in (p.stdin, p.stdout, p.stderr):
+                f.close()
+
+    def test_every_place_sends_the_last_token_says_stop_and_logs_one_line(self):
+        for cycle, period in (([7], 1), ([7, 8], 2), ([9, 8, 7, 6, 5, 4, 3], 7)):
+            script = (self.HEAD, cycle)
+            ids = self.HEAD + cycle * 200
+            n = guard_at(ids)
+            self.assertIsNotNone(n)
+            for path, (env, opts) in self.PATHS.items():
+                for kind in ("GEN", "GENERATE", "BGEN") if path != "batched drafts" else ("BGEN",):
+                    with self.subTest(path=path, kind=kind, period=period):
+                        if kind == "BGEN":
+                            cmds = [f"BGEN {s} 600 rid=r{s} {opts}1,2,3,4" for s in ((0, 1) if path == "batched drafts" else (0,))]
+                            names = {s: f"slot {s} request r{s}:" for s in range(len(cmds))}
+                        elif kind == "GENERATE":
+                            cmds, names = [f"GENERATE q1 600 {opts}1,2,3,4"], {"q1": "slot 0 request q1:"}
+                        else:
+                            cmds, names = [f"GEN 600 {opts}1,2,3,4"], {0: "slot 0:"}
+                        got, log, lines = self.run_script(script, cmds, env, replies=len(cmds))
+                        done = [ln.split() for ln in lines if ln.startswith(("DONE", "BDONE"))]
+                        drafted = any("drafts=" in w[-1] for w in done) if kind == "BGEN" else int(done[0][8 if kind == "GENERATE" else 7]) > 0
+                        self.assertEqual(drafted, path != "plain", "the path under test ran")
+                        for who, text in names.items():
+                            tokens, finish = got[who]
+                            self.assertEqual((finish, tokens), ("stop", ids[:n]))
+                            self.assertNotEqual(tokens[-1], self.EOS)        # how a client tells it from a normal end
+                            mine = [ln for ln in log if text in ln]
+                            self.assertEqual(len(mine), 1, log)
+                            self.assertIn(f"after {n} tokens (a pattern of {period} token(s), ", mine[0])
+                        self.assertEqual(len(log), len(names))
+
+    def test_a_stop_token_ends_the_reply_as_the_last_token_and_logs_nothing(self):
+        script = (self.HEAD + [7] * 20 + [self.EOS], [self.EOS])
+        for path, (env, opts) in self.PATHS.items():
+            for kind in ("GEN", "BGEN"):
+                if path == "batched drafts" and kind == "GEN":
+                    continue
+                with self.subTest(path=path, kind=kind):
+                    cmds = [f"GEN 600 {opts}1,2,3,4"] if kind == "GEN" else [f"BGEN {s} 600 {opts}1,2,3,4" for s in ((0, 1) if path == "batched drafts" else (0,))]
+                    got, log, _ = self.run_script(script, cmds, env, replies=len(cmds))
+                    for tokens, finish in got.values():
+                        self.assertEqual((finish, tokens), ("stop", script[0]))
+                    self.assertEqual(log, [])
+
+    def test_the_length_limit_and_a_held_budget_on_the_same_token_go_first(self):
+        script = (self.HEAD, [7, 8])
+        n = guard_at(self.HEAD + [7, 8] * 200)
+        for path, (env, opts) in self.PATHS.items():
+            if path == "batched drafts":
+                continue
+            with self.subTest(path=path):
+                got, log, _ = self.run_script(script, [f"GEN {n} {opts}1,2,3,4"], env)
+                self.assertEqual((got[0][1], len(got[0][0]), log), ("length", n, []))
+                if path == "sampled tree on the card":      # that step does not look at a held budget
+                    continue
+                got, log, _ = self.run_script(script, [f"GEN 600 hold={n}:62 {opts}1,2,3,4"], env)
+                self.assertEqual((got[0][1], len(got[0][0]), log), ("hold", n, []))
+        # GENERATE's plain step asks the guard before the length, and has no hold: as it always did
+        got, log, _ = self.run_script(script, [f"GENERATE q1 {n} 1,2,3,4"])
+        self.assertEqual((got["q1"][1], len(got["q1"][0]), len(log)), ("stop", n, 1))
+
+    def test_no_anti_loop_neither_ends_nor_logs(self):
+        got, log, _ = self.run_script((self.HEAD, [7]), ["GEN 400 1,2,3,4"], {"INK_TEST_NO_ANTI_LOOP": "1"})
+        self.assertEqual((got[0][1], len(got[0][0]), log), ("length", 400, []))
+
+    def test_a_slot_read_request_whose_first_token_is_a_stop_token_sends_it_before_its_end(self):
+        _, log, lines = self.run_script(([self.EOS], [self.EOS]), ["BGEN 0 600 slot_read=1 1,2,3,4"])
+        self.assertEqual([ln.split()[0] for ln in lines], ["DONE", "BADM", "BT", "BDONE"])
+        self.assertEqual((lines[0].split()[5], lines[2], lines[3].split()[3], log), ("admit", f"BT 0 {self.EOS}", "stop", []))
+
+
 if __name__ == "__main__":
     unittest.main()

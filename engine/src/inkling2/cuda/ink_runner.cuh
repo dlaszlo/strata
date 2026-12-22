@@ -13,6 +13,7 @@
 #include "ink_cuda_identity.h"
 #include "ink_dflash2_path.cuh"
 #include "ink_hybrid.cuh"
+#include "../ink_elastic_log.h"
 #include "../ink_elastic_sec4.hpp"
 #include "../ink_expert_profile.h"
 #include "strata/core/ink_swa_ring.hpp"
@@ -2520,7 +2521,7 @@ struct InkCudaModel {
             }
         }
         if (tier_mode) {
-            tier_pool_in_elastic_vmm();   // a GGUF / safetensors load on one card: the K/V takes the coldest slots as it grows, as on a .strata load
+            tier_pool_in_elastic_vmm();   // a GGUF / safetensors load on one card: the K/V takes the slots at the end of the pool as it grows, as on a .strata load
             if (hybrid.tier_alloc()) {
                 elastic_tier = hybrid.tier_vmm != nullptr;
                 seed_tier_from_profile();
@@ -3208,6 +3209,12 @@ struct InkCudaModel {
         return elastic_evict_chunks(want_chunks + arm_loss_chunks, /*release_to_os=*/false, sync_st);
     }
 
+    // The experts on the card and off it, as they are now: for the log and STATS only (see elastic_slot_pool_experts).
+    ink2::ElasticExperts experts_now() const {
+        if (elastic_tier) return ink2::elastic_slot_pool_experts(hybrid.tclass, (size_t)man.c.n_phys * man.c.n_experts);
+        return {n_vram_experts, n_host_experts};
+    }
+
     // Chunks the K/V gave back (a context that ended): they map behind the experts that left, which are read back from the host copy.
     int64_t regrow_experts_from_donated(cudaStream_t sync_st) {
         return regrow_experts((int64_t)elastic_sec4.donated_chunk_count(), /*allow_os=*/false, sync_st);
@@ -3390,16 +3397,24 @@ struct InkCudaRunner {
         unsigned long long launches = 0, swa = 0, visit_rows = 0;
     } pf_fa_stats[InkCudaModel::kMaxStages]{};
     int tc_rule_cc8 = -1;   // -1 unknown, 0 no, 1 yes: the primary card is sm_80 or newer (asked once)
-    bool tc_rule_possible() {
-        if (tc_rule_block || !tcattn::rule_env_on() || kv_dtype != InkKvDtype::FP8 || max_slots != 1 || (m.ls_active && !ls_tc) || m.ep2_active) return false;
+    // Why the rule cannot apply in this run; nullptr: it can. The one list of its conditions, for tc_rule_possible and for the start-up line of STRATA_INK_LS_TC=1.
+    const char* tc_rule_off_why() {
+        if (tc_rule_block) return "a drafter is loaded, its steps keep the other kernel";
+        if (!tcattn::rule_env_on()) return "STRATA_INK_TC_ATTN_DEFAULT=0";
+        if (kv_dtype != InkKvDtype::FP8) return "the K/V is not FP8";
+        if (max_slots != 1) return "more than one slot";
+        if (m.ls_active && !ls_tc) return "a stage card is below sm_80";   // (or STRATA_INK_LS_TC is not set: no line then)
+        if (m.ep2_active) return "a second card computes experts";
         const Sm120Cfg& c = sm120_cfg(m.primary_gpu);
-        if (c.tc_attn || c.compact) return false;
+        if (c.tc_attn) return "the first card's kernel set decides (TC_ATTN)";
+        if (c.compact) return "the compact layout";
         if (tc_rule_cc8 < 0) {
             int major = 0;
             tc_rule_cc8 = (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, m.primary_gpu) == cudaSuccess && major >= 8) ? 1 : 0;
         }
-        return tc_rule_cc8 == 1;
+        return tc_rule_cc8 == 1 ? nullptr : "the first card is below sm_80";
     }
+    bool tc_rule_possible() { return tc_rule_off_why() == nullptr; }
 
     // KV Cache (48 visits: 40 SWA in VRAM, 8 Global split across VRAM + zero-copy mapped pinned host RAM!)
     InkKvVisitDesc kv_desc[kInkVisits]{};
@@ -4305,8 +4320,8 @@ struct InkCudaRunner {
                 const size_t room = elastic_free_room(avail_glob);
                 const size_t need_evict = (size_t)max_ctx * per_pos_glob > room ? (size_t)max_ctx * per_pos_glob - room : 0;
                 m.elastic_arena_plan = std::min<uint64_t>(m.elastic_sec4.reclaimable_bytes(), (uint64_t)need_evict + need_evict / 8 + (96ull << 20));
-                std::fprintf(stderr, "[InkCUDA] Elastic expert pool (kv_fmt=%d): K/V starts at %d tokens on the card and grows to %d with no host K/V; at most %.2f GiB of the coldest experts leave the card for it (%.2f GiB may)\n",
-                             (int)kv_dtype, kv_dev_ctx, max_ctx, (double)need_evict / 1073741824.0, (double)m.elastic_sec4.reclaimable_bytes() / 1073741824.0);
+                std::fprintf(stderr, "[InkCUDA] Elastic expert pool (kv_fmt=%d): K/V starts at %d tokens on the card and grows to %d with no host K/V; at most %.2f GiB of %s leave the card for it (%.2f GiB may)\n",
+                             (int)kv_dtype, kv_dev_ctx, max_ctx, (double)need_evict / 1073741824.0, ink2::elastic_pool_gives(m.elastic_tier), (double)m.elastic_sec4.reclaimable_bytes() / 1073741824.0);
             } else if (kv_offload_mode == 0 && host_fit_ctx >= 256) {
                 int dev_part = (vram_fit_ctx >= 1024) ? ((vram_fit_ctx * 3 / 4) & ~255) : 0;
                 int host_part = std::min(max_ctx - dev_part, host_fit_ctx);
@@ -4932,8 +4947,8 @@ struct InkCudaRunner {
         const int64_t got = m.reclaim_experts_for_kv(need, st);
         if (got > 0) {
             drop_all_graphs();   // the table of experts and which layers have cold ones changed: the graphs are captured again
-            std::fprintf(stderr, "[InkElastic] %lld chunks (%.1f MiB) of the coldest experts went to the K/V: %zu of %d experts stay on the card, %zu on the host\n",
-                         (long long)got, (double)(got * (int64_t)g) / 1048576.0, m.n_vram_experts, m.man.c.n_phys * m.man.c.n_experts, m.n_host_experts);
+            std::fprintf(stderr, "%s\n", ink2::elastic_taken_line(m.elastic_tier, (long long)got, (double)(got * (int64_t)g) / 1048576.0, m.experts_now(),
+                                                                  (size_t)m.man.c.n_phys * m.man.c.n_experts).c_str());
         }
         return got >= need;
     }
@@ -4977,8 +4992,9 @@ struct InkCudaRunner {
             if (got > 0) drop_all_graphs();
             elastic_shed_bytes -= std::min<uint64_t>(elastic_shed_bytes, (uint64_t)got * g);
             vram_guard.report_applied(0, (uint64_t)got * g);
-            if (got > 0) std::fprintf(stderr, "[InkElastic] memory is free again (headroom %.0f MiB): %.0f MiB of experts are back on the card (%.0f MiB still shed)\n",
-                                      (double)adv.snap.headroom_bytes / 1048576.0, (double)(got * (int64_t)g) / 1048576.0, (double)elastic_shed_bytes / 1048576.0);
+            if (got > 0) std::fprintf(stderr, "[InkElastic] memory is free again (headroom %.0f MiB): %.0f MiB of %s are back on the card (%.0f MiB still shed)\n",
+                                      (double)adv.snap.headroom_bytes / 1048576.0, (double)(got * (int64_t)g) / 1048576.0, m.elastic_tier ? "empty expert slots" : "experts",
+                                      (double)elastic_shed_bytes / 1048576.0);
         }
     }
 
@@ -5024,8 +5040,7 @@ struct InkCudaRunner {
         if (returned > 0) {
             const int64_t regrown = m.regrow_experts_from_donated(st);
             drop_all_graphs();
-            std::fprintf(stderr, "[InkElastic] context ended: K/V back to %d tokens, %lld chunks went back to the experts (%zu on the card, %zu on the host)\n",
-                         target, (long long)regrown, m.n_vram_experts, m.n_host_experts);
+            std::fprintf(stderr, "%s\n", ink2::elastic_returned_line(m.elastic_tier, target, (long long)regrown, m.experts_now()).c_str());
         }
     }
     // STRATA_INK_KV_PREALLOC=1 (--kv-prealloc): the whole max_ctx is mapped now, so nothing grows at run time and the start-up says whether the context fits. false: it does not.
