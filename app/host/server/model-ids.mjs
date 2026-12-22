@@ -4,8 +4,10 @@
 const PREFIXES = ['inkling-2-mini', 'hy4-flash', 'ling-3.2-air', 'nemochonk', 'muse-glimmer', 'glimmer-', 'mistral-5-nano', 'comet-60b-a12b',
   'qwen4-35b-a3b', 'qwen3.8-flash-next', 'qwen3.6-', 'qwen3.5-', 'ornith-1.5-'];
 const SIZE_NAME = /^(?:(?:ud-)?i?q\d_[0-9a-z_]+(?:-v\d+)?|sq-\d+|gyro-[a-z]|gsq-rco-[0-9.]+)$/;
-const FAMILY_PREFIX = /^(?:qwen3\.8-flash-next|qwen3\.6-35b-a3b|ornith-1\.5-35b-a3b|hy4-flash|inkling-2-mini|ling-3\.2-air|nemochonk|muse-glimmer(?:-1\.5-30b)?|glimmer|qwen4-35b-a3b)-/;
+const FAMILY_PREFIX = /^(?:qwen3\.8-flash-next|qwen3\.6-35b-a3b|ornith-1\.5-35b-a3b|hy4-flash|inkling-2-mini|ling-3\.2-air|nemochonk|muse-glimmer|qwen4-35b-a3b)-/;
 const NEMOCHONK_LONG_NAME = /^nemochonk-nano-95b-a7b(?:-preview$)?(?=-|$)/;
+// "muse-glimmer-1.5-30b-<build>", "muse-glimmer-<build>" and the catalog's "glimmer-<build>" are one model. A bare "glimmer" is not a catalog id.
+const MUSE_NAME = /^(?:muse-|(?=glimmer-))glimmer(?:-1\.5-30b)?(?=-|$)/;
 
 export const looksLikeStrataModelId = name => {
   if (typeof name !== 'string') return false;
@@ -15,7 +17,7 @@ export const looksLikeStrataModelId = name => {
 
 /** True when `asked` is the loaded model's name with or without its family prefix ("qwen3.8-flash-next-iq3_s" and "iq3_s"). */
 export const sameModelName = (asked, loaded) => {
-  const canonical = s => String(s ?? '').trim().toLowerCase().replace(NEMOCHONK_LONG_NAME, 'nemochonk');
+  const canonical = s => String(s ?? '').trim().toLowerCase().replace(NEMOCHONK_LONG_NAME, 'nemochonk').replace(MUSE_NAME, 'muse-glimmer');
   const want = canonical(asked), have = canonical(loaded);
   if (!want || !have) return false;
   // Strip at most one side. Qwen4 Ultra and NemoChonk Ultra are different models.

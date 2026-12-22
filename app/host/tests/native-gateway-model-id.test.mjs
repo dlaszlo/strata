@@ -28,6 +28,20 @@ test('explicit families stay distinct even with the same build name', () => {
   assert.equal(sameModelName('nemochonk-compact', 'nemochonk-ultra'), false);
 });
 
+test('the Muse names of one build match each other, another build or family does not', () => {
+  const same = ['glimmer-gsq-rco-iq3_s', 'muse-glimmer-gsq-rco-iq3_s', 'Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S', 'gsq-rco-iq3_s'];
+  for (const asked of same) for (const loaded of same) assert.equal(sameModelName(asked, loaded), true, asked + ' vs ' + loaded);
+  const others = ['glimmer-gsq-rco-iq2_xs', 'muse-glimmer-1.5-30b-gsq-rco-iq3_xxs', 'qwen4-35b-a3b-gsq-rco-iq3_s', 'nemochonk-gsq-rco-iq3_s', 'mistral-5-nano'];
+  for (const loaded of same.slice(0, 3)) {
+    for (const family of ['muse-glimmer', 'Muse-Glimmer-1.5-30B']) assert.equal(sameModelName(family, loaded), true, family + ' vs ' + loaded);
+    for (const other of others) {
+      assert.equal(looksLikeStrataModelId(other), true, other);
+      assert.equal(sameModelName(other, loaded), false, other + ' vs ' + loaded);
+      assert.equal(sameModelName(loaded, other), false, loaded + ' vs ' + other);
+    }
+  }
+});
+
 test('a request for another Strata size is a 404 naming the loaded model, on all three routes; placeholders and the loaded name still work (#6778)',{timeout:10000},async()=>{
   const received=[];const engine=http.createServer(async(req,res)=>{let text='';for await(const chunk of req)text+=chunk;received.push(JSON.parse(text));res.writeHead(200,{'content-type':'application/json'});res.end(JSON.stringify({type:'message',content:[{type:'text',text:'Hi'}],usage:{input_tokens:1,output_tokens:1}}));});
   const port=await listen(engine);const records=[];

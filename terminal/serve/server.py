@@ -5984,7 +5984,7 @@ class Service:
         return asked if isinstance(asked, str) and asked in self.aliases else self.model
 
     _STRATA_MODEL_PREFIXES = (
-        "inkling-2-mini", "hy4-flash", "ling-3.2-air", "nemochonk", "muse-glimmer", "mistral-5-nano", "comet-60b-a12b",
+        "inkling-2-mini", "hy4-flash", "ling-3.2-air", "nemochonk", "muse-glimmer", "glimmer-", "mistral-5-nano", "comet-60b-a12b",
         "qwen4-35b-a3b", "qwen3.8-flash-next", "qwen3.6-", "qwen3.5-", "ornith-1.5-",
     )
     # #6778: the catalog's own size names ("iq3_s", "q2_0", "ud-q4_k_xl", "ud-iq4_xs-v31", "sq-15", "gyro-s") are Strata ids
@@ -5992,10 +5992,19 @@ class Service:
     _STRATA_SIZE_NAME = re.compile(r"(?:(?:ud-)?i?q\d_[0-9a-z_]+(?:-v\d+)?|sq-\d+|gyro-[a-z])\Z")
     _FAMILY_PREFIX = re.compile(r"^(?:qwen3\.8-flash-next|qwen3\.6-35b-a3b|ornith-1\.5-35b-a3b|hy4-flash|inkling-2-mini|ling-3\.2-air|nemochonk|muse-glimmer|qwen4-35b-a3b)-")
     _NEMOCHONK_LONG_NAME = re.compile(r"^nemochonk-nano-95b-a7b(?:-preview$)?(?=-|$)")
+    # "muse-glimmer-1.5-30b-<build>", "muse-glimmer-<build>" and the catalog's "glimmer-<build>" are one model.
+    # A bare "glimmer" is not a catalog id.
+    _MUSE_NAME = re.compile(r"^(?:muse-|(?=glimmer-))glimmer(?:-1\.5-30b)?(?=-|$)")
 
     @classmethod
     def is_strata_model_id(cls, asked_l: str) -> bool:
         return asked_l.startswith(cls._STRATA_MODEL_PREFIXES) or bool(cls._STRATA_SIZE_NAME.match(asked_l))
+
+    @classmethod
+    def _canonical_model_name(cls, name: str) -> str:
+        """The name in lower case, with the family written its one short way (as in model-ids.mjs)."""
+        short = cls._NEMOCHONK_LONG_NAME.sub("nemochonk", name.strip().lower())
+        return cls._MUSE_NAME.sub("muse-glimmer", short)
 
     def check_model(self, req) -> dict | None:
         """#6621: reject mismatched Strata catalog model IDs (e.g. requesting `inkling-2-mini-sq-10` while Qwen is
@@ -6013,8 +6022,8 @@ class Service:
         names = self.model_names()
         if asked_s in names:
             return None
-        asked_l = self._NEMOCHONK_LONG_NAME.sub("nemochonk", asked_s.lower())
-        loaded_l = {self._NEMOCHONK_LONG_NAME.sub("nemochonk", n.strip().lower()) for n in names if n}
+        asked_l = self._canonical_model_name(asked_s)
+        loaded_l = {self._canonical_model_name(n) for n in names if n}
         # As in model-ids.mjs, strip at most one side. Qwen4 Ultra and NemoChonk Ultra are different models.
         if asked_l in loaded_l or self._FAMILY_PREFIX.sub("", asked_l) in loaded_l:
             return None

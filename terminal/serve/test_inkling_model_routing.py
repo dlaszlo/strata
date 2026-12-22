@@ -111,6 +111,30 @@ class InklingModelRoutingTest(unittest.TestCase):
                     self.assertIsNone(svc.check_model({"model": alias}))
                 self.assertIsNotNone(svc.check_model({"model": "nemochonk-compact"}))
 
+    def test_the_muse_names_of_one_build_match_another_build_or_family_does_not(self):
+        same = ("glimmer-gsq-rco-iq3_s", "muse-glimmer-gsq-rco-iq3_s", "Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S")
+        others = ("glimmer-gsq-rco-iq2_xs", "muse-glimmer-1.5-30b-gsq-rco-iq3_xxs", "qwen4-35b-a3b-gsq-rco-iq3_s",
+                  "nemochonk-gsq-rco-iq3_s", "mistral-5-nano")
+
+        def error(loaded, asked):
+            tok = ByteTokenizer()
+            svc = Service(MockEngine(tok, "ok", max_context=CTX), tok, self.svc.template, model_name=loaded)
+            svc.strict_model = False
+            return svc.check_model({"model": asked})
+
+        for loaded in same:
+            for asked in (*same, "gsq-rco-iq3_s", "muse-glimmer", "Muse-Glimmer-1.5-30B", "gpt-4o"):
+                with self.subTest(loaded=loaded, asked=asked):
+                    self.assertIsNone(error(loaded, asked))
+            for other in others:
+                with self.subTest(loaded=loaded, asked=other):
+                    self.assertEqual(error(loaded, other)["code"], "model_not_found")
+                with self.subTest(loaded=other, asked=loaded):
+                    self.assertEqual(error(other, loaded)["code"], "model_not_found")
+        for asked in same:
+            with self.subTest(loaded="gsq-rco-iq3_s", asked=asked):
+                self.assertIsNone(error("gsq-rco-iq3_s", asked))
+
     def test_family_prefixed_name_of_the_loaded_size_accepted_6778(self):
         """"qwen3.8-flash-next-iq3_xxs" is the loaded "iq3_xxs" (also when it is not a configured alias)."""
         msgs = [{"role": "user", "content": "hi"}]
