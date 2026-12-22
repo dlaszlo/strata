@@ -25,6 +25,7 @@ SOFTWARE.
 #include "cpu_experts.hpp"
 
 #include <algorithm>
+#include <bitset>
 #include <charconv>
 #include <chrono>
 #include <cmath>
@@ -48,7 +49,12 @@ constexpr int blocks = hidden / 32;
 constexpr int selected = 22;
 constexpr int up_stride = (width / 256) * 144;
 constexpr int q5_0 = 6, q8_0 = 8;
+constexpr uint64_t up_bytes = uint64_t(hidden)*up_stride;
 using Byte = unsigned char;
+
+constexpr uint64_t down_bytes(int type) {
+    return uint64_t(width)*blocks*(type == q5_0 ? 22 : 34);
+}
 
 inline float half(const Byte* p) {
     uint16_t bits;
@@ -320,6 +326,21 @@ struct ActiveQuads {
     }
 };
 
+// Distinct weight bytes sparse_down loads from one packed expert. Column
+// groups and block scales shared by several tokens count once.
+uint64_t packed_touched(const ActiveQuads* active, const Group& group) {
+    std::bitset<hidden/4> quads;
+    std::bitset<blocks> scales;
+    for (int k = 0; k < group.count; ++k) {
+        const auto& list = active[group.slot[k]];
+        for (int i = 0; i < list.n; ++i) {
+            quads.set(list.items[i].index);
+            scales.set(list.items[i].index/8);
+        }
+    }
+    return quads.count()*sizeof(PackedDown::q[0]) + scales.count()*sizeof(PackedDown::scale[0]);
+}
+
 constexpr int stripe = 128;
 void sparse_down(const PackedDown& p, const HiddenRow& row, const ActiveQuads& list, int off, float* out) {
     constexpr int m = stripe/8;
@@ -404,6 +425,8 @@ struct SparseDown::Impl {
     bool recycle = false;
     uint64_t released = 0, reused = 0;
     size_t count = 0, limit = 0;
+    SparseGrowth growth;
+    SparseSystem system{available_ram, SparseGrowth::Clock::now};
     bool admit = true;
     bool draft = false;
     uint64_t hits = 0, requests = 0;
@@ -424,8 +447,9 @@ struct SparseDown::Impl {
         // Q5 costs less to read directly. A higher threshold leaves
         // more slots available for Q8 without increasing the RAM cap.
         if (!admit || count >= limit || ++slot.uses != (q5 ? q5_threshold : 8u)) return nullptr;
-        if (spare.empty() && count%32 == 0 && available_ram() < (13ull<<30)) {
-            limit = count;
+        if (spare.empty() && !growth.allow(system.now(), system.available)) {
+            // Keep the expert eligible for its next use after the pause.
+            --slot.uses;
             return nullptr;
         }
         const auto start = Clock::now();
@@ -451,7 +475,7 @@ struct SparseDown::Impl {
     }
 };
 
-SparseDown::SparseDown(size_t file_bytes, int limit_mib, int q5_hits, int recycle) {
+SparseDown::SparseDown(size_t file_bytes, int limit_mib, int q5_hits, int recycle, const SparseSystem* system) {
     if (limit_mib == -1) limit_mib = sparse_setting("STRATA_COMET_SPARSE_MIB");
     if (q5_hits == -1) q5_hits = sparse_setting("STRATA_COMET_SPARSE_Q5_HITS");
     if (recycle == -1) recycle = sparse_setting("STRATA_COMET_SPARSE_RECYCLE");
@@ -465,12 +489,13 @@ SparseDown::SparseDown(size_t file_bytes, int limit_mib, int q5_hits, int recycl
     if (limit_mib < 0 || limit_mib > 8192)
         throw std::invalid_argument("STRATA_COMET_SPARSE_MIB needs 0..8192");
     if (!limit_mib) return;
+    impl = std::make_unique<Impl>();
+    if (system) impl->system = *system;
     // MemAvailable includes reclaimable pages. Reserve the entire GGUF,
     // 12 GiB free and one GiB for workspaces before admitting any copies.
-    const uint64_t available = available_ram();
-    const uint64_t reserve = file_bytes + (13ull<<30);
+    const uint64_t available = impl->system.available();
+    const uint64_t reserve = file_bytes + SparseGrowth::reserve;
     const uint64_t budget = available > reserve ? available-reserve : 0;
-    impl = std::make_unique<Impl>();
     impl->draft = draft;
     impl->q5_threshold = unsigned(q5_hits);
     impl->limit = std::min<uint64_t>(budget, uint64_t(limit_mib)<<20)/sizeof(PackedDown);
@@ -524,7 +549,7 @@ void stage_experts(const void* up, const void* down, size_t up_bytes, size_t dow
 }
 
 void cpu_experts(const void* up, const void* down, int down_type, const float* latent,
-                 const int* ids, int count, float* outputs) {
+                 const int* ids, int count, float* outputs, uint64_t* touched) {
     if (count == 0) return;
     if (count < 0 || count > selected || (down_type != q5_0 && down_type != q8_0) ||
         !up || !down || !latent || !ids || !outputs)
@@ -563,10 +588,12 @@ void cpu_experts(const void* up, const void* down, int down_type, const float* l
     }
     if (auto* stats = column_stats())
         for (int i = 0; i < count; ++i) stats->add(false, down_type, rows, 1, &i);
+    if (touched) *touched += count*(up_bytes + down_bytes(down_type));
 }
 
 void cpu_experts_batch(const void* up, const void* down, int down_type, const float* latent,
-                       const int* ids, int tokens, float* outputs, SparseDown* cache, bool paired_up) {
+                       const int* ids, int tokens, float* outputs, SparseDown* cache, bool paired_up,
+                       uint64_t* touched) {
     if (tokens < 1 || tokens > max_expert_tokens || (down_type != q5_0 && down_type != q8_0) ||
         !up || !down || !latent || !ids || !outputs)
         throw std::invalid_argument("invalid Comet CPU expert tile");
@@ -683,6 +710,10 @@ void cpu_experts_batch(const void* up, const void* down, int down_type, const fl
     if (auto* stats = column_stats())
         for (int i = 0; i < count; ++i)
             stats->add(true, down_type, rows, groups[i].count, groups[i].slot);
+    // packed is null again for an expert that fell back to its dense matrix.
+    if (touched)
+        for (int i = 0; i < count; ++i)
+            *touched += up_bytes + (sparse && packed[i] ? packed_touched(active, groups[i]) : down_bytes(down_type));
 }
 
 } // namespace strata::comet

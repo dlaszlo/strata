@@ -18,7 +18,11 @@ struct KvPlane {
 };
 
 // Entries 0 and 1 refer to the corresponding CUDA devices, 2 to the host.
-// bytes counts requested packed bytes, including repeated uses.
+// bytes and distinct_bytes are logical: the full GGUF size of the selected
+// experts, per use and once per expert and tile. host_touched_bytes counts
+// the distinct weight bytes the host kernels load for the same tiles. It
+// differs from distinct_bytes[2] when the sparse cache serves an expert and
+// stays zero without count_touched_bytes(). None of them is memory traffic.
 struct PlacementStats {
     uint64_t prompt_upload_bytes = 0, prompt_slots = 0;
     uint64_t restored_bytes = 0;
@@ -30,6 +34,7 @@ struct PlacementStats {
     double adapt_ms = 0;
     uint64_t calls = 0, loan_bytes = 0, loan_upload_bytes = 0;
     std::array<uint64_t,3> picks{}, bytes{}, distinct_bytes{}, resident{}, resident_bytes{};
+    uint64_t host_touched_bytes = 0;
 };
 
 class Placement {
@@ -67,6 +72,7 @@ public:
     void begin_decode(int adapt_limit);
     void before_verify(int remaining);
     void end_decode();
+    void count_touched_bytes();
     const PlacementStats& stats() const noexcept;
 
 private:

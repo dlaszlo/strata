@@ -204,7 +204,9 @@ struct Engine {
     struct DecodeTiming {
         int cycles=0, rows=0;
         Clock::duration draft{}, verify{};
-        uint64_t draft_host=0, verify_host=0;
+        // Logical is the GGUF size of the distinct host experts per tile.
+        // Touched is what the host kernels load of it (PlacementStats).
+        uint64_t draft_logical=0, verify_logical=0, draft_touched=0, verify_touched=0;
     } timing;
     void (*control)(int)=nullptr;
 
@@ -244,6 +246,7 @@ struct Engine {
         if (o.prefill) wide=std::make_unique<PromptBatch>(arena,o.prefill,o.prompt);
         placement=std::make_unique<Placement>(model,o.cache_mib,o.peer_mib,o.profile,planes,o.prefill,o.prompt.moe,o.prompt.timing,
                                                o.expert_batch,wide ? wide->expert_work : nullptr);
+        if (o.time_decode) placement->count_touched_bytes();
         reset();
         if (reader.joinable()) reader.join();
     }
@@ -552,12 +555,19 @@ struct Engine {
         }
         if (opts.time_decode) {
             using Ms=std::chrono::duration<double,std::milli>;
+            // Scripts read the host_bytes fields. They hold the logical size.
             std::fprintf(stderr,"comet_phases cycles=%d rows=%d drafts=%d draft_ms=%.3f verify_ms=%.3f"
                          " draft_host_bytes=%llu verify_host_bytes=%llu\n",
                          timing.cycles,timing.rows,proposed,
                          Ms(timing.draft).count(),Ms(timing.verify).count(),
-                         static_cast<unsigned long long>(timing.draft_host),
-                         static_cast<unsigned long long>(timing.verify_host));
+                         static_cast<unsigned long long>(timing.draft_logical),
+                         static_cast<unsigned long long>(timing.verify_logical));
+            std::fprintf(stderr,"comet_host_weights draft_logical_bytes=%llu verify_logical_bytes=%llu"
+                         " draft_touched_bytes=%llu verify_touched_bytes=%llu\n",
+                         static_cast<unsigned long long>(timing.draft_logical),
+                         static_cast<unsigned long long>(timing.verify_logical),
+                         static_cast<unsigned long long>(timing.draft_touched),
+                         static_cast<unsigned long long>(timing.verify_touched));
         }
         if (opts.prompt.enabled()) {
             const auto& end=placement->stats();
@@ -642,9 +652,10 @@ struct Engine {
         // Proposal and target evaluation both return results to the host.
         // Measure wall time at those boundaries without adding GPU fences.
         auto start=Clock::time_point{};
-        uint64_t host=0;
+        uint64_t logical=0, touched=0;
         if (opts.time_decode) {
-            host=placement->stats().distinct_bytes[2];
+            logical=placement->stats().distinct_bytes[2];
+            touched=placement->stats().host_touched_bytes;
             start=Clock::now();
         }
         for (int j=0;j<depth;j++) {
@@ -655,13 +666,15 @@ struct Engine {
         }
         if (opts.time_decode) {
             const auto now=Clock::now();
-            const auto bytes=placement->stats().distinct_bytes[2];
+            const auto& stats=placement->stats();
             timing.draft+=now-start;
-            timing.draft_host+=bytes-host;
+            timing.draft_logical+=stats.distinct_bytes[2]-logical;
+            timing.draft_touched+=stats.host_touched_bytes-touched;
             ++timing.cycles;
             timing.rows+=offered+1;
             start=now;
-            host=bytes;
+            logical=stats.distinct_bytes[2];
+            touched=stats.host_touched_bytes;
         }
         if (opts.batch_verify && offered)
             wide->run(*this,verify.data(),offered+1,false,true,true);
@@ -669,7 +682,8 @@ struct Engine {
             forward(verify.data(),offered+1,false,true);
         if (opts.time_decode) {
             timing.verify+=Clock::now()-start;
-            timing.verify_host+=placement->stats().distinct_bytes[2]-host;
+            timing.verify_logical+=placement->stats().distinct_bytes[2]-logical;
+            timing.verify_touched+=placement->stats().host_touched_bytes-touched;
         }
         // K/V beyond pos is invisible and overwritten on the next append.
         pos-=offered;

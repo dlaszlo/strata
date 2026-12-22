@@ -437,6 +437,7 @@ struct Placement::Impl {
     size_t primary_bytes = 0, borrowed = 0;
     int current_layer = -1;
     float cpu_rows[selected * width];
+    bool count_touched = false;
     int adapt_limit=0, windows=0;
     using Frequencies=std::array<float,experts>;
     std::vector<Frequencies> recent;
@@ -722,6 +723,8 @@ struct Placement::Impl {
         int tile_ids[max_expert_tokens*selected];
         int picks[3]{}, distinct[3]{};
         bool seen[experts]{};
+        uint64_t touched = 0;
+        auto* counter = count_touched ? &touched : nullptr;
         for (int i = 0; i < selected*tokens; ++i) {
             const int id = ids[i];
             if (id < 0 || id >= experts) throw std::out_of_range("invalid Comet expert id");
@@ -753,10 +756,10 @@ struct Placement::Impl {
             // the same bounded packed cache, using tile_ids to preserve GPU slots.
             if (cpu.count && !(block == 88 && sparse.use_for_draft())) {
                 cpu_experts(b.up.host, b.down.host, b.down.type, latent, cpu.ids, cpu.count,
-                            cpu.count == selected ? outputs : cpu_rows);
+                            cpu.count == selected ? outputs : cpu_rows, counter);
                 if (cpu.count != selected) cpu.scatter(cpu_rows, outputs);
             } else if (picks[host]) {
-                cpu_experts_batch(b.up.host, b.down.host, b.down.type, latent, tile_ids, tokens, outputs, &sparse, paired_up);
+                cpu_experts_batch(b.up.host, b.down.host, b.down.type, latent, tile_ids, tokens, outputs, &sparse, paired_up, counter);
             }
             for (int d = 0; d < host; ++d)
                 if (picks[d]) cards[d].finish(batches[d], tokens, outputs);
@@ -774,6 +777,7 @@ struct Placement::Impl {
             stats.bytes[i] += picks[i] * expert_bytes(b);
             stats.distinct_bytes[i] += distinct[i] * expert_bytes(b);
         }
+        stats.host_touched_bytes += touched;
     }
 };
 
@@ -814,6 +818,7 @@ void Placement::end_decode() {
     // response's admission policy. Existing packed weights remain usable.
     impl_->sparse.allow_pack(false);
 }
+void Placement::count_touched_bytes() { impl_->count_touched=true; }
 void Placement::reset_loans() { impl_->reset_loans(); }
 void Placement::reserve_kv(size_t used) { impl_->reserve_kv(used); }
 void Placement::require_restored() const {
