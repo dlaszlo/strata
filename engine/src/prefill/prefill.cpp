@@ -51,6 +51,7 @@
 #define STRATA_ATOMIC_WAIT 1   // #1488: std::atomic::wait / notify_all are a GCC 11 library feature; GCC 10 spins instead
 #endif
 #include "per_device_cache.hpp"
+#include "pinned_share_rule.hpp"
 #include "mmq_resident_sort.hpp"
 #include "wmma_gemm.h"
 #include "strata/core/kv_host_dma.hpp"
@@ -873,13 +874,14 @@ inline bool fused_ring() { return fused_ring_impl(true); }
 inline bool fused_ring_deep() { return fused_ring_impl(false); }
 // the largest ring: 512 slots; 1024 with the Q2_0 pack's fused experts (P3's smaller buffers, measured there) - the
 // native packs' fused layers were measured at 512
-inline int ring_cap() { return fused_ring_deep() && !strata::kernels::cpu::expert_layout().native ? RING_MAX : 512; }
+inline int ring_cap() { return pinned_rule::ring_cap(fused_ring_deep(), strata::kernels::cpu::expert_layout().native); }
+static_assert(pinned_rule::ring_cap(true, false) == RING_MAX, "the arrays hold the largest ring");
 // The ring's budget in bytes: the measured slot counts above, at the blob size they were measured with.  It is
 // bytes and not slots because a slot is one whole blob and the blob is the pack's - see the note above.
 inline constexpr uint64_t Q2_0_BLOB = 1382400ull;   // the blob of the pack the ring was tuned on
 inline uint64_t ring_bytes() {
     const uint64_t slots = fused_ring_deep() ? 1024ull : 384ull;   // #136: a fused ring holds two layers' experts
-    return (g_pinned_share >= 0.9 ? slots : slots / 4) * Q2_0_BLOB;
+    return (pinned_rule::direct(g_pinned_share) ? slots : slots / 4) * Q2_0_BLOB;
 }
 // ...and what that buys on THIS pack, never past ring_cap(): the slot count `init` lays out, and what the auto
 // chunk scan treats as a full ring.  A pack whose blobs are larger than Q2_0's gets fewer slots for the same
@@ -906,7 +908,8 @@ inline int ring_budget_slots() {
     const int cap = ring_cap();
     return (int) (n <= 0 ? 0 : (n > cap ? cap : n));
 }
-inline int ring_slots(size_t T) {
+// `asked`: the depth before the cap (the override's, the budget's or the share rule's), for the log; untouched on the early returns
+inline int ring_slots(size_t T, int* asked = nullptr) {
     const char* v = std::getenv("STRATA_PREFILL_RING");
 #if defined(STRATA_USE_HIP)
     // S6: with the matrix-core attention (the gfx12 default since 148-amd; STRATA_HIP_WMMA=1 or auto elsewhere / forced, on a card that
@@ -936,11 +939,12 @@ inline int ring_slots(size_t T) {
     // is not what is competing for VRAM.
     // 0.1.39's ring (1024 fused / 384 pinned, 96 when a large share goes through host copies), and the #583 byte
     // budget the auto scan chose for chunks past the size 0.1.39's rule would have picked (set_ring_budget)
-    const int pinned_ring = g_pinned_share >= 0.9 ? (fused_ring_deep() ? 1024 : 384) : 96;
+    const int pinned_ring = pinned_rule::ring_wanted(g_pinned_share, fused_ring_deep());
     const bool budget = ring_bytes_on() && g_ring_budget > 0 && (int64_t) T > g_ring_small_max;
     const int r = v ? std::atoi(v) : g_ring_override > 0 ? g_ring_override : budget ? g_ring_budget : pinned_ring;
     if (v && r == STAGE) return STAGE; // Explicit opt-in to routed-only staging, including large chunks.
-    const int big = r < 16 ? 16 : r > ring_cap() ? ring_cap() : r;
+    const int big = pinned_rule::ring_clamped(r, ring_cap());
+    if (asked != nullptr) *asked = r;
     return (int64_t) T >= stream_all_min() ? big : STAGE;
 }
 // The staging buffers a layout holds: the ring, and at least STAGE_GRP for the staged walk's grouped gather.  Counted
@@ -1867,6 +1871,23 @@ struct Prefill::Impl {
     // staging buffers this layout holds), and the lender's slots on top of them.  `ring` is `room_at` + `room` while
     // a roomed prompt runs and `rule` alone otherwise (set_ring_room_active).
     int ring_rule = 0, ring_room = 0, ring_room_at = 0;
+    std::vector<int> ring_logged;            // the depths log_ring has printed
+    // The ring the buffers just laid out hold, after every cap, beside what the page-locked share asks for: once per depth (a
+    // request's own chunk can bring another one).
+    void log_ring(size_t tokens) {
+        if (std::find(ring_logged.begin(), ring_logged.end(), ring_rule) != ring_logged.end()) return;
+        ring_logged.push_back(ring_rule);
+        if (ring_rule <= STAGE) {
+            std::fprintf(stderr, "strata prefill: copy ring in use: none at chunks of %zu tokens (%d staging slots)\n", tokens, STAGE);
+            return;
+        }
+        int asked = 0;
+        (void) ring_slots(tokens, &asked);
+        std::fprintf(stderr, "strata prefill: copy ring in use: %d slots (%.2f GiB) at chunks of %zu tokens; %d asked for, at most %d "
+                             "with this pack and card; the page-locked share in use is %.2f (its own depth: %d)\n",
+                     ring_rule, (double) ring_rule * (double) MAXBLOB() / 1073741824.0, tokens, asked > 0 ? asked : ring_rule,
+                     ring_cap(), g_pinned_share, pinned_rule::ring_wanted(g_pinned_share, fused_ring_deep()));
+    }
     // this layout's GU, H and Xq are the fused path's (moe_bufs' `fused`), so a layer that runs MMQ or the FP16 path may
     // only write stream_all_min() - 1 of its rows into them; fused_layout() keeps the two in step (#583, #954)
     bool fused_bufs = false;
@@ -3179,6 +3200,7 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
     m.borrow_cap = m.borrowed ? borrow_bytes : 0;
     m.borrow_used = m.borrowed ? o.used : 0;
 #endif  // STRATA_RTX30_CUDA
+    m.log_ring(T);
     pf_mark("init: carve (all buffers of the chunk)", tr_last, o.tr_asked);
     if (pf_alloc_trace())
         std::fprintf(stderr, "prefill alloc trace: Alloc takes: %llu cudaMallocs, asked %lld MiB, free fell %lld MiB over them (bytes_needed counts %lld MiB for this chunk's own buffers; o.used %lld MiB)\n",
@@ -3440,6 +3462,7 @@ bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::
     m.borrow_cap = borrow_bytes;
     m.borrow_used = o.used;
 #endif  // STRATA_RTX30_CUDA
+    m.log_ring((size_t) chunk);
     return true;
 }
 
@@ -4296,8 +4319,7 @@ uint64_t Prefill::bytes_needed_no_ring(const core::ModelGeometry& g, const core:
 }
 
 int64_t Prefill::ring_default_slots() {
-    const int r = g_pinned_share >= 0.9 ? (fused_ring_deep() ? 1024 : 384) : 96;
-    return (int64_t) std::min(r, ring_cap());
+    return (int64_t) std::min(pinned_rule::ring_wanted(g_pinned_share, fused_ring_deep()), ring_cap());
 }
 
 int64_t Prefill::ring_cap_for(int64_t old_chunk) {
@@ -4311,7 +4333,7 @@ int64_t Prefill::ring_cap_for(int64_t old_chunk) {
 
 // the unpinned arm keeps its measured 96 (the PR's rule; the byte budget would have been ~49 slots on IQ3_S)
 int64_t Prefill::ring_max_slots() {
-    return g_pinned_share >= 0.9 ? (int64_t) ring_budget_slots() : (int64_t) std::min(96, ring_cap());
+    return pinned_rule::direct(g_pinned_share) ? (int64_t) ring_budget_slots() : (int64_t) std::min(96, ring_cap());
 }
 
 int64_t Prefill::ring_slots_for(int64_t chunk) { return ring_slots((size_t) chunk); }

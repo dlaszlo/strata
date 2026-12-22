@@ -166,6 +166,7 @@
 #include "strata/prefill/fit_out_rule.hpp"
 #endif
 #include "strata/prefill/share_rules.hpp"
+#include "../prefill/pinned_share_rule.hpp"   // the page-locked share of the streamed experts: the ring and the lend cap (header-only)
 #include "strata/platform/host_limits.hpp"
 #include "strata/program/split_ring.hpp"
 #include "strata/program/prefill_plan.hpp"
@@ -13573,9 +13574,14 @@ int main(int argc, char** argv) {
     // and its last token through the first verify window - the path all three model files share.  Decoding is greedy.
     // The expert-cache slots (from the end of the cache) that hold the prompt path's buffers for a chunk, and the
     // bytes from the first of them to the end.
-    // the share of expert bytes the arena could pin (sizes the prompt path's streamed ring and its lend cap)
-    if (srcp != nullptr && o.prefill_chunk > 0) {
-        uint64_t pinned = 0, total = 0;
+    // the page-locked share of the expert bytes (sizes the prompt path's streamed ring and its lend cap).
+    // Over every expert it is the arena's figure; the RAM copy of --resident-experts leaves out what the card holds and is locked
+    // further down, so here that figure is 0 with it.  What the ring waits for are the experts a prompt streams: those without a
+    // slot on the card and those of the slots it borrows (`first_lent` on).  STRATA_PREFILL_STREAMED_SHARE=1 uses that share
+    // (pinned_share_rule.hpp); off by default: the deeper ring borrows more slots and page-locks more RAM, and with the CPU
+    // share it changes which experts the CPU computes.  A layer split keeps its own ring rule.
+    auto streamed_bytes = [&](int64_t first_lent) {
+        strata::prefill::pinned_rule::StreamedBytes sum;
         const auto& lay = strata::kernels::cpu::expert_layout();
         for (int64_t l = 0; l < g.n_layers; ++l)
             for (int64_t e = 0; e < g.n_expert; ++e) {
@@ -13584,10 +13590,20 @@ int main(int argc, char** argv) {
 #else
                 const uint64_t b = lay.blob_bytes(l);
 #endif
-                total += b;
-                if (srcp->pinned(l, e)) pinned += b;
+                const size_t i = (size_t) (l * g.n_expert + e);
+                sum.add(i < host_res.size() ? host_res[i] : strata::core::kNotResident, first_lent, b, srcp->pinned(l, e));
             }
-        double share = total ? (double) pinned / (double) total : 1.0;
+        return sum;
+    };
+    const bool pinned_share_set = std::getenv("STRATA_TEST_PINNED_SHARE") != nullptr;
+    const bool pinned_share_streamed = [] {
+        const char* v = std::getenv("STRATA_PREFILL_STREAMED_SHARE");
+        return v != nullptr && v[0] == '1';
+    }() && !pinned_share_set && !multi_gpu && stages.empty() && srcp != nullptr && o.prefill_chunk > 0;
+    if (srcp != nullptr && o.prefill_chunk > 0) {
+        const double over_all = streamed_bytes(0).share();   // every slot counted as lent: every expert
+        const bool copy_locks_all = srcp == &src && o.resident_cpu_experts && o.resident_pin && o.resident_budget == 0;
+        double share = strata::prefill::pinned_rule::planned(pinned_share_streamed, over_all, streamed_bytes(-1).share(), copy_locks_all);
         if (const char* t = std::getenv("STRATA_TEST_PINNED_SHARE")) share = std::atof(t);   // tests: the Windows-like ring rule
         strata::prefill::Prefill::set_pinned_share(share);
     }
@@ -13696,12 +13712,24 @@ int main(int argc, char** argv) {
     // copies are DMA from pinned RAM (Q2_0 8192 + a 384-slot ring: 1283 tok/s), 85% when host copies are the
     // limit (lending more only streams more through them).  STRATA_PREFILL_LEND_PCT overrides (tuning).
     // Hoisted out of plan_lend: the serve path's per-stage loans obey the same cap, one participant at a time.
-    const int64_t kAutoLendPct = [] {
+    auto auto_lend_pct = [] {
         const char* v = std::getenv("STRATA_PREFILL_LEND_PCT");
         return v ? (int64_t) std::atoi(v)
                  : g_lend_keep != 128 ? (int64_t) 100   // a card too short for the usual loan (see the cache sizing) lends what it must: the cap is for cards with room
-                 : (int64_t) (strata::prefill::Prefill::pinned_share() >= 0.9 ? 90 : 85);
-    }();
+                 : strata::prefill::pinned_rule::lend_pct(strata::prefill::Prefill::pinned_share());
+    };
+    int64_t kAutoLendPct = auto_lend_pct();   // read again below when STRATA_PREFILL_STREAMED_SHARE=1 finds less RAM locked than planned
+    // both shares, once the loan is laid out (`first_lent`: its first slot, negative: none)
+    auto say_pinned_share = [&](int64_t first_lent) {
+        if (srcp == nullptr || multi_gpu || !stages.empty()) return;
+        const auto sum = streamed_bytes(first_lent);
+        std::fprintf(stderr, "strata: %.2f of the %.2f GiB a prompt can stream from RAM is page-locked (%lld experts: not on the card, or in "
+                             "a slot it borrows); the share in use for the copy ring and the %lld%% lend cap is %.2f (%s)\n",
+                     sum.share(), (double) sum.streamed / 1073741824.0, (long long) sum.experts,
+                     (long long) kAutoLendPct, strata::prefill::Prefill::pinned_share(),
+                     pinned_share_set ? "STRATA_TEST_PINNED_SHARE" : pinned_share_streamed ? "STRATA_PREFILL_STREAMED_SHARE=1"
+                                      : "taken over every expert at start; STRATA_PREFILL_STREAMED_SHARE=1 uses the first");
+    };
     // The largest chunk --prefill auto may pick: the operator's ceiling (--prefill auto:N) and never past the
     // context, but a bare `auto` always reaches 8192.  32768 and 16384 stay opt-in (#282): a 32K prompt with
     // IQ2_XS (RTX 5090, 64K context) read at 5,624 tok/s in 8192-token chunks and 6,465 in one 32768 chunk (40K
@@ -15004,6 +15032,20 @@ int main(int argc, char** argv) {
         }
 #endif
     }
+    // STRATA_PREFILL_STREAMED_SHARE=1 planned the loan before the RAM was locked: what is locked now decides, only ever downwards
+    if (pinned_share_streamed) {
+        const bool lends = !o.no_prefill_borrow && d_res != nullptr && xcache.slots() > 0;
+        int64_t c = o.prefill_chunk;
+        const int64_t k = lends ? plan_lend(c) : 0;
+        const double plan = strata::prefill::Prefill::pinned_share();
+        const double share = strata::prefill::pinned_rule::settled(plan, streamed_bytes(k > 0 ? xcache.slots() - k : -1).share());
+        if (share < plan) {
+            strata::prefill::Prefill::set_pinned_share(share);
+            kAutoLendPct = auto_lend_pct();
+            c = o.prefill_chunk;
+            if (lends) (void) plan_lend(c);   // the ring state of the loan at the share in use
+        }
+    }
     // (the arena mode has no RAM copy to exchange with: its experts are always in RAM, the tier only copies them in)
     if (o.adapt_async && !src.complement_ready() && srcp != &arena_src) adapt_async_off("the resident RAM mode is not running");
     // pp-opt: with the file tier unbuffered, the mapped view of experts.bin is only a fallback from here on - and while
@@ -16261,6 +16303,7 @@ int main(int argc, char** argv) {
         };
         arm_prompt_helpers();
         mem_mark("the head and the prompt path");
+        say_pinned_share(lend_first);
         // #340: STRATA_SPLIT_SMALL_OWN=S (tokens): on a layer split, every stage that borrows keeps the slots for an
         // S-token chunk's buffers for the whole session (0.1.29's own buffers, carved from the tail of its cache):
         // a request of at most S prompt tokens then lends, streams and refills nothing, a longer one lends (and
@@ -32546,6 +32589,7 @@ int main(int argc, char** argv) {
         }
         uma_refuse_chunk_if_full(o.prefill_chunk, borrow != nullptr, xcache.gib());
         mem_mark("the prompt path's buffers");
+        say_pinned_share(-1);   // the lent experts are marked not resident above
         if (std::getenv("STRATA_TRACE") != nullptr) {   // what the buffers of this chunk take, and (Windows) the commit left
             std::fprintf(stderr, "strata trace: the prompt path's own buffers for a %lld-token chunk: %lld MiB (bytes_needed_owned)", (long long) o.prefill_chunk,
                          (long long) (strata::prefill::Prefill::bytes_needed_owned(g, ss, o.prefill_chunk, srcp != nullptr) >> 20));
