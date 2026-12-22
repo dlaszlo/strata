@@ -22,12 +22,13 @@ class FamilyName(unittest.TestCase):
         self.assertEqual(default_model_name({"arch": "comet"}), "comet-60b-a12b")
         self.assertEqual(default_model_name({"arch": "nano"}), "mistral-5-nano")
         self.assertEqual(default_model_name({"arch": "nemochonk"}), "nemochonk-nano-95b-a7b")
+        self.assertEqual(default_model_name({"arch": "muse-glimmer"}), "muse-glimmer")
 
     def test_old_configs(self):
         self.assertEqual(default_model_name({}), "qwen3.8-flash-next")
         self.assertEqual(default_model_name({"arch": "something-else"}), "qwen3.8-flash-next")
         self.assertEqual(set(FAMILY_MODEL_NAMES), {"qwen4exp", "qwen35moe", "hy4-flash", "qwen4exp_q4_lite",
-                                                   "comet", "nano", "nemochonk"})
+                                                   "comet", "nano", "nemochonk", "muse-glimmer"})
 
 
 if __name__ == "__main__":

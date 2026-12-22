@@ -1,10 +1,10 @@
 /** #6778 / #6621: which model names a client sends are Strata's own catalog ids. The same rule as `strata serve` (terminal/serve/server.py check_model):
  *  a request that names one of these but not the loaded model gets a clear "not loaded" answer, while a placeholder another app sends ("gpt-4o", "claude-5-5-sonnet") is still
  *  served by the one loaded model (#5312). */
-const PREFIXES = ['inkling-2-mini', 'hy4-flash', 'ling-3.2-air', 'nemochonk', 'mistral-5-nano', 'comet-60b-a12b',
+const PREFIXES = ['inkling-2-mini', 'hy4-flash', 'ling-3.2-air', 'nemochonk', 'muse-glimmer', 'glimmer-', 'mistral-5-nano', 'comet-60b-a12b',
   'qwen4-35b-a3b', 'qwen3.8-flash-next', 'qwen3.6-', 'qwen3.5-', 'ornith-1.5-'];
-const SIZE_NAME = /^(?:(?:ud-)?i?q\d_[0-9a-z_]+(?:-v\d+)?|sq-\d+|gyro-[a-z])$/;
-const FAMILY_PREFIX = /^(?:qwen3\.8-flash-next|qwen3\.6-35b-a3b|ornith-1\.5-35b-a3b|hy4-flash|inkling-2-mini|ling-3\.2-air|nemochonk|qwen4-35b-a3b)-/;
+const SIZE_NAME = /^(?:(?:ud-)?i?q\d_[0-9a-z_]+(?:-v\d+)?|sq-\d+|gyro-[a-z]|gsq-rco-[0-9.]+)$/;
+const FAMILY_PREFIX = /^(?:qwen3\.8-flash-next|qwen3\.6-35b-a3b|ornith-1\.5-35b-a3b|hy4-flash|inkling-2-mini|ling-3\.2-air|nemochonk|muse-glimmer(?:-1\.5-30b)?|glimmer|qwen4-35b-a3b)-/;
 const NEMOCHONK_LONG_NAME = /^nemochonk-nano-95b-a7b(?:-preview$)?(?=-|$)/;
 
 export const looksLikeStrataModelId = name => {

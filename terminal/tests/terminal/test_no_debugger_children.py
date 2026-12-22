@@ -162,7 +162,7 @@ class EntryPointsSetItForEveryChild(unittest.TestCase):
 # quiet_crash_env or inherits the one an entry point set).
 STRATA_PROGRAMS = {
     "serve/nano_pictures.py": 1,      # CPU vision helper (quiet_crash_env)
-    "serve/server.py": 7,              # the engine, the picture reader (env from child_env / vision_env), the strata-device probe, before_load commands, --export-tokenizer (quiet_crash_env);
+    "serve/server.py": 8,              # the engine, the picture reader (env from child_env / vision_env), the strata-device probe, before_load commands, Muse and shape --export-tokenizer (quiet_crash_env);
                                        # ldd on the HIP engine (which rocBLAS it loads: rocblas_library_dir, read-only, nothing of ours)
     "serve/server_parts/engines.py": 2,   # (moved out of serve/server.py unchanged, file split)
     "serve/images.py": 1,              # sd-cli (image_env)
