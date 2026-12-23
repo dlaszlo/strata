@@ -677,7 +677,7 @@ def check_request_sampling(req) -> None:
 
 # the API's model name per model family (the GGUF architecture, "arch" in the config) when the config names none
 FAMILY_MODEL_NAMES = {"qwen4exp": "qwen3.8-flash-next", "qwen35moe": "qwen3.6-35b-a3b", "hy4-flash": "hy4-flash", "qwen4exp_q4_lite": "qwen4-35b-a3b",
-                      "comet": "comet-60b-a12b", "nano": "mistral-5-nano", "nemochonk": "nemochonk-nano-95b-a7b", "muse-glimmer": "muse-glimmer"}
+                      "comet": "comet-60b-a12b", "nano": "mistral-5-nano", "nemochonk": "nemochonk-nano-95b-a7b", "muse-glimmer": "muse-glimmer", "deepseek41": "deepseek-v4.1-flash-1214"}
 
 
 # The sampling each model card recommends ("Best Practices"), used when neither the request, the Chat settings nor the
@@ -711,6 +711,16 @@ MODEL_CARD_SAMPLING.update({arch: {"thinking": {"temperature": 1.0}, "instruct":
 # Mistral 5 Nano (arch nano, serve/nano_kind.py MODEL_CARD_SAMPLING, which a test keeps equal to this): the maker's model card, the same at every reasoning level
 MODEL_CARD_SAMPLING["nano"] = {"thinking": {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005},
                                "instruct": {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005}}
+# Meta Muse-Glimmer 1.5 30B (strata_control/glimmer_family.py SAMPLING_DEFAULTS): temperature 1.0, top_p 0.95, top_k 64.
+MODEL_CARD_SAMPLING["muse-glimmer"] = {
+    "thinking": {"temperature": 1.0, "top_p": 0.95, "top_k": 64},
+    "instruct": {"temperature": 1.0, "top_p": 0.95, "top_k": 64},
+}
+# DeepSeek-V4.1-Flash-1214 (strata_control/dsv41_family.py SAMPLING_DEFAULTS): official temperature 1.0, top_p 1.0.
+MODEL_CARD_SAMPLING["deepseek41"] = {
+    "thinking": {"temperature": 1.0, "top_p": 1.0},
+    "instruct": {"temperature": 1.0, "top_p": 1.0},
+}
 
 
 # The card's penalties: a greedy request must not get them (see model_card_sampling)
