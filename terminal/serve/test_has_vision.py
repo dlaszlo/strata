@@ -33,6 +33,14 @@ class HasVision(unittest.TestCase):
     def test_no_reader(self):
         self.assertFalse(S.Service.has_vision(svc(strata_engine(["--serve", "--vision"]), vision=None)))
 
+    def test_nano_projector_requires_image_rows(self):
+        reader = object.__new__(S.nano_pictures.NanoPictures)
+        engine = strata_engine(["--serve", "--image-rows"])
+        self.assertTrue(S.Service.has_vision(svc(engine, vision=reader)))
+        self.assertFalse(S.Service.has_vision(svc(engine)))
+        self.assertFalse(S.Service.has_vision(svc(strata_engine(["--serve"]), vision=reader)))
+        self.assertFalse(S.Service.has_vision(svc(strata_engine(["--serve", "--vision"]), vision=reader)))
+
     def test_hy4_flash_pictures_accepts_vision_shard(self):
         reader = S.Hy4FlashPictures()
         self.assertTrue(S.Service.has_vision(svc(strata_engine(["--serve", "--vision-shard", "v.strata"]), vision=reader)))

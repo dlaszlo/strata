@@ -170,6 +170,7 @@ class ProjectionCache(Tmp):
     def test_native_tool_pictures_stay_in_message_order(self):
         from serve import server
         svc = self.native_service()
+        svc.engine.spawn = ("strata-nemochonk", ["--serve", "--image-rows"])
         messages = [{"role": "user", "content": "inspect"}]
         for label in ("b", "a"):
             messages.append({"role": "tool", "tool_call_id": label, "content": [

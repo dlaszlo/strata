@@ -6136,13 +6136,14 @@ class Service:
     def has_vision(self) -> bool:
         """Whether the server has a separate vision encoder or a Hy4, Inkling, Ling or NemoChonk engine reporting `images=1`."""
         if self.vision is not None:
-            # A Strata engine started without --vision refuses every picture ("this engine was started without
-            # --vision"): a start rule can take the switch out after the reader was made from the config's "vision"
-            # section (Qwen4's: an engine or build that reads no pictures).  /health, /v1/models and the ready line
-            # then said images were on.  The reader alone is not enough; an engine that keeps no start arguments
-            # (a stand-in, a replica set) is taken at the config's word, as before.
+            # Check the switch for this reader in the final arguments. A start rule can remove
+            # --vision after the reader was configured, for example on a text-only Qwen4 build.
+            # Stand-ins and replica sets without start arguments use the configured reader.
             spawn = getattr(self.engine, "spawn", None)
             if isinstance(spawn, tuple) and len(spawn) > 1 and isinstance(spawn[1], list):
+                if isinstance(self.vision, nano_pictures.NanoPictures):
+                    # The external projector sends image rows instead of using --vision.
+                    return "--image-rows" in spawn[1]
                 if isinstance(self.vision, ds_pictures.DsPictures):
                     if not (ds_pictures.vision_wanted(spawn[1]) and any(flag in spawn[1] for flag in ("--mmproj", "--pack"))):
                         return False
