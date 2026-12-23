@@ -2,6 +2,8 @@
 
 cmake_minimum_required(VERSION 3.24)
 
+option(STRATA_GLIMMER_LINEINFO "Include CUDA source locations for profiling" OFF)
+
 get_filename_component(_glimmer_engine_root "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
 
 # Single-source-of-truth engine version from engine/CMakeLists.txt (matching nemochonk/CMakeLists.txt).
@@ -457,7 +459,8 @@ if(STRATA_ENABLE_HIP)
 else()
   target_compile_definitions(strata-glimmer PRIVATE STRATA_VISION_CUDA=1)
   target_compile_options(strata-glimmer PRIVATE
-    $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr;-lineinfo>
+    $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>
+    $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<BOOL:${STRATA_GLIMMER_LINEINFO}>>:-lineinfo>
     $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<CXX_COMPILER_ID:MSVC>>>:-ffp-contract=off>
   )
 endif()
@@ -501,7 +504,8 @@ if(STRATA_BUILD_TESTS AND NOT STRATA_ENABLE_HIP)
     STRATA_VISION_CUDA=1
   )
   target_compile_options(glimmer_unit_tests PRIVATE
-    $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr;-lineinfo>
+    $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>
+    $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<BOOL:${STRATA_GLIMMER_LINEINFO}>>:-lineinfo>
     $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<CXX_COMPILER_ID:MSVC>>>:-ffp-contract=off>
   )
   target_link_libraries(glimmer_unit_tests PRIVATE ${_glimmer_libs})
