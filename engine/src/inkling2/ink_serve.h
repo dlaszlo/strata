@@ -1017,11 +1017,21 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
         rq.active = false;
     };
 
+    // Code and data tables can legitimately repeat short patterns. Count the
+    // repeated tail, not the whole answer. Keep the single-token guard intact.
+    const int repeat_min_tokens = [] {
+        const char* s = std::getenv("STRATA_INK_REPEAT_MIN_TOKENS");
+        if (!s || !*s) return 0;
+        char* end = nullptr;
+        const long n = std::strtol(s, &end, 10);
+        return *end == '\0' && n > 0 && n <= 4096 ? static_cast<int>(n) : 0;
+    }();
     // The anti-loop guard (ink_repeat_guard.h), asked after a token that is sent and ends the reply for no other reason. true: the reply ends here as "stop", and the log says why.
     auto guard_ends = [&](const ActiveReq& rq) -> bool {
         if (!cfg.anti_loop) return false;
         const RepeatLoop loop = find_repetition_loop(rq.gen_ids);
         if (loop.period == 0) return false;
+        if (loop.period > 1 && loop.period * loop.repeats < repeat_min_tokens) return false;
         std::fprintf(stderr, "%s\n", repeat_loop_line(rq.slot, rq.req_id, rq.generated, loop).c_str());
         return true;
     };

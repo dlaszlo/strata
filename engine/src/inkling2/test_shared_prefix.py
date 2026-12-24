@@ -1005,6 +1005,22 @@ class RepetitionGuard(unittest.TestCase):
         got, log, _ = self.run_script(script, [f"GENERATE q1 {n} 1,2,3,4"])
         self.assertEqual((got["q1"][1], len(got["q1"][0]), len(log)), ("stop", n, 1))
 
+    def test_repeated_data_row_and_runaway_tail(self):
+        # A three-token byte literal repeated 20 times also forms ten six-token patterns.
+        unit = [7, 8, 9]
+        cmd = ["GEN 600 1,2,3,4"]
+        row = self.HEAD + unit * 40 + [12, 13]
+        key = "STRATA_INK_REPEAT_MIN_TOKENS"
+        for value in ("", "0", "-1", "256x", "4097"):
+            got, log, _ = self.run_script((row, [self.EOS]), cmd, {key: value})
+            self.assertEqual((len(got[0][0]), len(log)), (len(self.HEAD) + 60, 1))
+        env = {key: "256"}
+        got, log, _ = self.run_script((row, [self.EOS]), cmd, env)
+        self.assertEqual((got[0][0][:len(row)], log), (row, []))
+        for cycle, expected in ((unit, 258), ([7], 24)):
+            got, log, _ = self.run_script((self.HEAD, cycle), cmd, env)
+            self.assertEqual((len(got[0][0]), len(log)), (len(self.HEAD) + expected, 1))
+
     def test_no_anti_loop_neither_ends_nor_logs(self):
         got, log, _ = self.run_script((self.HEAD, [7]), ["GEN 400 1,2,3,4"], {"INK_TEST_NO_ANTI_LOOP": "1"})
         self.assertEqual((got[0][1], len(got[0][0]), log), ("length", 400, []))
