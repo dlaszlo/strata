@@ -27226,7 +27226,7 @@ int main(int argc, char** argv) {
                 const auto status = cudaDeviceSynchronize();
                 if (cudaSetDevice(primary_device) != cudaSuccess || status != cudaSuccess) return false;
             }
-            if (!managed->publishable || !live_ok || live.empty() || !live_imgs.empty() || nan_flush ||
+            if (!managed->publishable || !live_ok || live.empty() || nan_flush ||
                 managed->owner.empty()) return true;
             bool device_error = false;
             try {
@@ -27869,7 +27869,7 @@ int main(int argc, char** argv) {
 #ifdef STRATA_MANAGED_QWEN4
                     else if (key == "session" && managed) {
                         // Missing, malformed and duplicate tags are unowned.
-                        req_session = session_seen || geni ? std::string{} : tok.substr(eq + 1);
+                        req_session = session_seen ? std::string{} : tok.substr(eq + 1);
                         session_seen = true;
                     }
 #endif
@@ -28098,6 +28098,11 @@ int main(int argc, char** argv) {
                         imgs.push_back({hdr[1], hdr[2], hdr[3], off});
                     }
                     if (f) std::fclose(f);
+#ifdef STRATA_MANAGED_QWEN4
+                    // A persisted image key must describe the actual rows, even
+                    // if a client supplies a stale image key on a later launch.
+                    if (managed) req_img_keys.clear();
+#endif
                     int64_t p = 0, i = 0;
                     size_t k = 0;
                     while (ve.empty() && i < n) {

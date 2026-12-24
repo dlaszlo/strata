@@ -46,6 +46,22 @@ class ManagedSessions(unittest.TestCase):
         model.write_bytes(b"new")
         self.assertNotEqual(key, self.identity("--native", model))
 
+    def test_muse_identity_includes_draft_projector_and_runtime(self):
+        self.env["STRATA_SESSION_ENGINE"] = "muse"
+        draft, projector = self.root / "draft.gguf", self.root / "vision.gguf"
+        args = ("--draft", draft, "--mmproj", projector)
+        draft.write_bytes(b"draft")
+        projector.write_bytes(b"vision")
+        initial = self.identity(*args)
+        draft.write_bytes(b"different draft")
+        changed = self.identity(*args)
+        self.assertNotEqual(initial, changed)
+        projector.write_bytes(b"different projector")
+        current = self.identity(*args)
+        self.assertNotEqual(changed, current)
+        self.env["GLIMMER_DRAFT_DEVICE"] = "tail"
+        self.assertNotEqual(current, self.identity(*args))
+
     def test_hy4_host_cache_capacity_only(self):
         self.env.update(STRATA_SESSION_ENGINE="hy4", STRATA_CPUEXP_COLD_CACHE_MB="1280")
         key = self.identity()

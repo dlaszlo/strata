@@ -463,6 +463,9 @@ if(STRATA_ENABLE_HIP)
   endif()
 else()
   target_compile_definitions(strata-glimmer PRIVATE STRATA_VISION_CUDA=1)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_compile_definitions(strata-glimmer PRIVATE STRATA_GLIMMER_SESSIONS=1)
+  endif()
   target_compile_options(strata-glimmer PRIVATE
     $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>
     $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<BOOL:${STRATA_GLIMMER_LINEINFO}>>:-lineinfo>

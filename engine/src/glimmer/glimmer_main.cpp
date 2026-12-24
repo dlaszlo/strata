@@ -3,6 +3,9 @@
 #include "glimmer_engine.hpp"
 #include "glimmer_gguf.hpp"
 #include "glimmer_protocol.hpp"
+#ifdef STRATA_GLIMMER_SESSIONS
+#include "glimmer_sessions.hpp"
+#endif
 
 #include <algorithm>
 #include <cctype>
@@ -349,6 +352,10 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                 ri.swa_kv_name.empty() ? "auto" : ri.swa_kv_name.c_str(),
                 ri.dflash_loaded ? 1 : 0,
                 engine.has_mmproj() ? 1 : 0);
+#ifdef STRATA_GLIMMER_SESSIONS
+    ManagedPrompt session(engine);
+    if (session.enabled()) std::printf("INFO managed_sessions=1\n");
+#endif
     std::printf("READY %d stop\n", capacity);
     std::fflush(stdout);
 
@@ -408,11 +415,14 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                 continue;
             }
         } else {
-            if (!in->next(line)) return 0;
+            if (!in->next(line)) line = "QUIT";
         }
 
         if (line.empty()) continue;
         if (line == "QUIT") {
+#ifdef STRATA_GLIMMER_SESSIONS
+            session.save();
+#endif
             for (int s = 0; s < n_slots; ++s) {
                 if (slots[static_cast<size_t>(s)].active) engine.batch_cancel(s);
             }
@@ -435,6 +445,14 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
             cancel_slot(slot, "cancel");
             continue;
         }
+#ifdef STRATA_GLIMMER_SESSIONS
+        // Explicit position and batch commands bypass lease ownership.
+        if (session.enabled() && line.rfind("GEN ", 0) != 0) {
+            std::printf("ERR managed Glimmer accepts single-slot GEN only\n");
+            std::fflush(stdout);
+            continue;
+        }
+#endif
         if (line.rfind("BGEN ", 0) == 0) {
             BgenCommand bg;
             std::string err;
@@ -640,6 +658,13 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
             std::fflush(stdout);
             continue;
         }
+#ifdef STRATA_GLIMMER_SESSIONS
+        if (session.enabled() && r.pos0_override >= 0) {
+            std::printf("ERR explicit pos0 unavailable in managed mode\n");
+            std::fflush(stdout);
+            continue;
+        }
+#endif
         const int req_pos0 = (r.pos0_override >= 0) ? r.pos0_override : 0;
         if (static_cast<int64_t>(req_pos0) + static_cast<int64_t>(r.ids.size()) + r.max_new > capacity) {
             std::printf("ERR the prompt and its %d new tokens need %lld of %d context positions\n",
@@ -686,6 +711,7 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
         const std::vector<int32_t>* pen_prompt_ptr = nullptr;
         int gen_pos0 = r.pos0_override;
         int prior_pp_done = 0;
+        int restored = 0;
         double prep_ms = 0.0;
         struct ReqInvalidateGuard {
             GlimmerEngine& eng;
@@ -695,13 +721,13 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
             void disarm() { active = false; }
         } img_inv_guard{engine};
         try {
+            PatchPlan plan;
             if (!r.images.empty()) {
                 if (!engine.has_mmproj()) {
                     std::printf("ERR no_mmproj\n");
                     std::fflush(stdout);
                     continue;
                 }
-                PatchPlan plan;
                 std::string plan_err;
                 if (!plan_patch_segments(r.ids, r.images, plan, plan_err)) {
                     std::printf("ERR %s (%zu placeholders, %zu images)\n", plan_err.c_str(),
@@ -711,6 +737,21 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                 }
                 text_hist = std::move(plan.text_history);
                 pen_prompt_ptr = &text_hist;
+            }
+#ifdef STRATA_GLIMMER_SESSIONS
+            int skip = 0;
+            const std::vector<int32_t> empty;
+            const auto& tail = r.images.empty() ? r.ids :
+                (plan.segments.empty() ? empty : plan.segments.back().tokens);
+            restored = session.begin(r, plan, tail, capacity, skip);
+            if (restored) {
+                std::printf("RESUME %d\n", restored);
+                std::fflush(stdout);
+                prior_pp_done = restored;
+                if (!r.images.empty()) gen_ids = std::move(plan.segments.back().tokens);
+            }
+#endif
+            if (!r.images.empty() && !restored) {
                 int cur_pos = (r.pos0_override >= 0) ? r.pos0_override : 0;
                 bool img_err = false;
                 bool img_cancelled = false;
@@ -791,7 +832,17 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                 }
                 prep_ms = req_elapsed_ms();
             }
-            bool emitted_resume = false;
+#ifdef STRATA_GLIMMER_SESSIONS
+            if (!session.prepare(gen_ids, gen_pos0, prior_pp_done, skip, [&](int done, int total) {
+                    emit_pp_line(done, total, restored);
+                    return !control();
+                })) {
+                finish_img_cancel();
+                continue;
+            }
+            if (prior_pp_done) prep_ms = req_elapsed_ms();
+#endif
+            bool emitted_resume = restored > 0;
             engine.generate(gen_ids, r.max_new, to_sample_options(r.smp),
                 r.images.empty() && r.cache_prompt, stats,
                 [&](const std::vector<int32_t>& delta) -> bool {
@@ -816,7 +867,7 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                         std::printf("RESUME %d\n", stats.cached_tokens);
                         emitted_resume = true;
                     }
-                    emit_pp_line(prior_pp_done + done, prior_pp_done + total, stats.cached_tokens);
+                    emit_pp_line(prior_pp_done + done, prior_pp_done + total, stats.cached_tokens + restored);
                     return !control();
                 }, pen_prompt_ptr);
 
@@ -827,12 +878,10 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                 emitted_resume = true;
             }
             const char* finish = cancelled ? "cancel" : (hit_eos ? "stop" : "length");
-            const double prompt_ms = !r.images.empty()
-                                         ? (prep_ms + stats.pp_s * 1000.0)
-                                         : (stats.pp_s * 1000.0);
+            const double prompt_ms = prep_ms + stats.pp_s * 1000.0;
             const double decode_ms = stats.decode_s * 1000.0;
-            emit_done8(produced, r.ids.size(), prompt_ms, decode_ms, finish,
-                       stats.drafts_accepted, stats.drafts_offered, stats.cached_tokens);
+            emit_done8(produced, prior_pp_done + gen_ids.size(), prompt_ms, decode_ms, finish,
+                       stats.drafts_accepted, stats.drafts_offered, stats.cached_tokens + restored);
         } catch (const CudaError&) {
             throw;
         } catch (const std::exception& e) {

@@ -306,6 +306,8 @@ class Hy4Serve(unittest.TestCase):
         self.assertEqual(len(images), 2)
         ids = [int(x) for x in sent[-1].split(",")]
         self.assertEqual(ids.count(self.pad_id), 2)                          # one placeholder per picture; the engine expands them
+        usage = json.loads(data)["usage"]
+        self.assertEqual(usage["prompt_tokens"], len(ids) + 2 * (256 - 1))  # hy4_mock_engine.IMAGE_TOKENS
         from serve import hy4_kind
         for p in images:
             self.assertFalse(Path(hy4_kind.decode_path(p)).exists(), "the picture files are removed when the request is over")

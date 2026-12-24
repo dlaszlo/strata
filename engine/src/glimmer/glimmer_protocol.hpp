@@ -205,6 +205,7 @@ struct GenCommand {
     WireSampleOptions smp;
     bool ignore_eos = false;
     bool cache_prompt = true;
+    std::string session;
     std::vector<std::string> images;
     std::vector<int32_t> ids;
 };
@@ -294,6 +295,12 @@ inline bool parse_gen_command(const std::string& line, GenCommand& r, std::strin
             r.smp.pen_from = iv;
         } else if (k == "ignore_eos") {
             r.ignore_eos = (v == "1");
+        } else if (k == "session") {
+            if (!r.session.empty() || v.size() != 32 || v.find_first_not_of("0123456789abcdef") != std::string::npos) {
+                err = "invalid session";
+                return false;
+            }
+            r.session = v;
         } else if (k == "cache_prompt") {
             r.cache_prompt = (v != "0");
         } else if (k == "pos0") {

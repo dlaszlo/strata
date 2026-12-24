@@ -182,7 +182,7 @@ def check_input_room(folder):
 
 # Each engine serializes its own state. The launcher owns the lifetime of
 # the conversation and the engine never receives a pathname from a request.
-ENGINES = ("qwen4", "qwen4one", "ornith", "hy4", "comet", "tess", "inkling")
+ENGINES = ("qwen4", "qwen4one", "ornith", "hy4", "comet", "tess", "inkling", "muse")
 _STATE = re.compile(r"([0-3])\.(" + "|".join(ENGINES) + r")\.[a-f0-9]{64}\.[a-f0-9]{16}\.state")
 # core/conversation_file.cpp truncates the final name to 64 bytes.
 _PENDING = re.compile(r"\.(([0-3])\.qwen4(?:one)?\.[a-f0-9]+)\.[a-f0-9]{16}\.tmp")
@@ -228,7 +228,7 @@ def engine_env(exe, args, cwd, env):
 
     argv = list(map(str, args))
     inputs = {"--model", "--native", "--native-dense-gguf", "--ple-gguf", "--pack",
-              "--engram", "--expert-profile", "--profile", "--mtp", "--draft-model",
+              "--engram", "--expert-profile", "--profile", "--mtp", "--draft", "--draft-model",
               "--mtp-draft-vocab", "--mmproj", "--vision", "--cvec"}
     for i, arg in enumerate(argv):
         key, sep, value = arg.partition("=")
@@ -249,7 +249,7 @@ def engine_env(exe, args, cwd, env):
             for other in path.rglob("*"):
                 if other.is_file():
                     record(other)
-    opts = {k: v for k, v in env.items() if k.startswith(("CUDA_", "HIP_", "STRATA_"))
+    opts = {k: v for k, v in env.items() if k.startswith(("CUDA_", "HIP_", "STRATA_", "GLIMMER_"))
             and not k.startswith(("STRATA_OWNER_", "STRATA_SESSION_", "STRATA_MEASUREMENT_"))}
     if family == "hy4" and env.get("STRATA_HY4_DEC_COLD_GPU", "0") == "0":
         # The launcher adjusts the CPU file cache to available RAM. Its

@@ -8,6 +8,7 @@
 #include "hy4_convcache_store.h"
 #include "hy4_graph.hip.h"
 #include "../../common/managed_slots.hpp"
+#include "../../common/sha256.hpp"
 
 #if defined(HY4_CUDA) && HY4_CUDA && !defined(hipMemcpyDefault)
 #define hipMemcpyDefault cudaMemcpyDefault
@@ -190,6 +191,8 @@ public:
         });
     }
 
+    using PictureKey = std::array<uint8_t, 32>;
+
     // The managed file contains one prompt-end checkpoint. Generation can
     // wrap the live SWA ring, but the sparse prompt rows stay in place.
     bool save_managed(strata::sessions::Stream& io, Runner& r, const std::vector<int32_t>& tok, int fwd) {
@@ -215,7 +218,7 @@ public:
         }
         if (!io.bytes(ckbuf_, layout.ring_set_bytes()) || !write_sparse(io.fd(), r, h, true)) return false;
         uint64_t written = 0;
-        return cc_disk::size(io.fd(), written) && written == layout.file_bytes();
+        return cc_disk::size(io.fd(), written) && written == sizeof(PictureKey) + layout.file_bytes();
     }
 
     int load_managed(strata::sessions::Stream& io, Runner& r, const std::vector<int32_t>& ids, int& low) {
@@ -231,7 +234,7 @@ public:
         if (start <= 0 || !r.kv_ensure(start) || !CcLayout::copy_fits(start, r.max_ctx, r.slots_sparse, r.kv_alloc_pos)) return 0;
         HCK(hipDeviceSynchronize());
         low = h.ring_low[0];
-        return read_payload(io.fd(), r, h, start, 0) ? start : 0;
+        return read_payload(io.fd(), r, h, start, 0, sizeof(PictureKey)) ? start : 0;
     }
 
 private:
@@ -273,15 +276,15 @@ private:
         return true;
     }
 
-    bool read_payload(int fd, Runner& r, const CcHeader& h, int s, int set) {
+    bool read_payload(int fd, Runner& r, const CcHeader& h, int s, int set, uint64_t base = 0) {
         const CcLayout layout{h};
-        uint64_t off = layout.rings_offset() + (uint64_t)set * layout.ring_set_bytes();
+        uint64_t off = base + layout.rings_offset() + (uint64_t)set * layout.ring_set_bytes();
         for (int l = 0; l < h.n_layers; ++l)
             if (layout.swa(l)) {
                 if (!f2d(fd, off, r.kcache[l], layout.ring_bytes())) return false;
                 off += layout.ring_bytes();
             }
-        off = layout.sparse_offset();
+        off = base + layout.sparse_offset();
         for (int l = 0; l < h.n_layers; ++l) {
             if (layout.swa(l)) continue;
             if (!f2d(fd, off, r.kcache[l], layout.kv_bytes(s)) ||

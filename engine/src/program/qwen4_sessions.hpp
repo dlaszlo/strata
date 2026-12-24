@@ -112,7 +112,7 @@ struct Storage {
         if (!core::conversation_session_read_limits(limits, ss, g, draft, max_tokens, 1, why)) return false;
         return slots.restore_file([&](const std::string& path) {
             size_t bytes = 0;
-            return core::session_file_read(path, id, image, bytes, why, limits) && image.live.imgs.empty();
+            return core::session_file_read(path, id, image, bytes, why, limits);
         });
     }
 };

@@ -8067,6 +8067,10 @@ int GlimmerEngine::batch_slots() const { return impl_->parallel_slots; }
 bool GlimmerEngine::has_mmproj() const { return !impl_->mmproj_path.empty(); }
 const std::string& GlimmerEngine::mmproj_path() const { return impl_->mmproj_path; }
 
+#ifdef STRATA_GLIMMER_SESSIONS
+#include "glimmer_checkpoint.inc"
+#endif
+
 void GlimmerEngine::invalidate_cache() {
     impl_->invalidate_cache();
 }

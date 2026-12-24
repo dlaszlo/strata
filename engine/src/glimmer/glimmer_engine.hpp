@@ -2,6 +2,9 @@
 // engine/src/glimmer/glimmer_engine.hpp - Cleanroom Muse-Glimmer 1.5 GGUF + DFlash-2 + C1-C64 + Hybrid CPU/GPU engine
 
 #include "glimmer_model.hpp"
+#ifdef STRATA_GLIMMER_SESSIONS
+#include "../common/managed_slots.hpp"
+#endif
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -156,6 +159,9 @@ public:
 
     // Invalidate cached prompt prefix.
     void invalidate_cache();
+#ifdef STRATA_GLIMMER_SESSIONS
+    bool checkpoint(int n, std::vector<uint8_t>& rings, sessions::Stream* file, bool capture);
+#endif
 
     // Solo generation (C1: supports DFlash-2, standalone adaptive Suffix Lookahead, hybrid CPU+GPU FFN, CUDA Graphs).
     std::vector<int32_t> generate(const std::vector<int32_t>& prompt_ids, int max_tokens,

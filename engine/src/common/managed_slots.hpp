@@ -194,7 +194,7 @@ public:
         identity_ = env("STRATA_SESSION_IDENTITY");
         if (root_[0] != '/' || !hex(identity_,64) ||
             !(family_=="comet" || family_=="hy4" || family_=="inkling" || family_=="tess" ||
-              family_=="ornith" || family_=="qwen4" || family_=="qwen4one")) return;
+              family_=="muse" || family_=="ornith" || family_=="qwen4" || family_=="qwen4one")) return;
         dir_.fd = ::open(root_.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
         struct stat st{};
         if (dir_.fd < 0 || ::fstat(dir_.fd, &st) || st.st_uid != ::geteuid() || (st.st_mode & 0077)) return;

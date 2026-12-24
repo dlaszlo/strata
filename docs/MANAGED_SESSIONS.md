@@ -14,10 +14,11 @@ before sending a session key.
 | Engine | Family key | Checkpoint |
 | --- | --- | --- |
 | Native NemoChonk | [Native mode](NEMOCHONK_NATIVE_STATE.md#multiple-conversations-within-one-launcher-run) | Deterministic prefill cut with exact projected image rows when present |
-| Qwen4 main engine | `qwen4`, `qwen4one` | Text history, KV and turn checkpoint. Single stage, optionally a peer with `--peer-prefill-rows 0` |
+| Qwen4 main engine | `qwen4`, `qwen4one` | Text and image history, KV and turn checkpoint. Image keys cover the grid, position and projected rows. Single stage, optionally a peer with `--peer-prefill-rows 0` |
 | Inkling 2 and Tess | `inkling`, `tess` | Prompt checkpoint and KV, including picture digests when supported. One slot, including CUDA layer splits. The elastic 1M tiers are excluded |
 | Qwen 3.5 backend for Ornith | `ornith` | Prompt KV, recurrent and speculative state, projected image rows and positions |
-| Hy4 Flash | `hy4` | Text prompt checkpoint with sliding window and sparse attention state |
+| Hy4 Flash | `hy4` | Text and image checkpoint with sliding window and sparse attention state. Matches normalized pixels, dimensions and positions |
+| Muse Glimmer | `muse` | Text and image checkpoint for single-slot CUDA GEN, including two GPUs and DFlash2. Matches image contents and surrounding tokens |
 | Comet | `comet` | Text prompt checkpoint and final prompt logits with `--reuse 1` |
 
 Different models keep separate records, even for the same conversation.
@@ -31,6 +32,13 @@ Some requests, including interrupted
 turns, may leave no reusable checkpoint. A changed execution layout
 can invalidate a previous file. A cache hit alone does not guarantee
 bitwise reproducibility across batch shapes, numerical modes or hardware.
+
+Hy4 encodes the pictures again before it checks the saved prompt. Muse
+checks the image files in order and can skip the image encoder on a hit.
+It retains a host copy of the circular caches at the cut (up to 512 MiB)
+so generation cannot overwrite the saved window. Global KV is streamed
+to disk on a switch or graceful exit. Managed Muse accepts single-slot
+`GEN` without explicit `pos0`. Use the same execution settings on restart.
 
 ## Launcher contract
 
@@ -73,3 +81,22 @@ does not fit is skipped. Restoring a record consumes it. A mismatch or
 corrupt payload normally triggers fresh prefill. A device failure can
 require restarting the engine. Conversation history must be kept
 separately by the caller.
+
+## Test a model across a server restart
+
+From the checkout root, use the Python interpreter that runs the server and
+a working single-request profile. For example, with the two-GPU Muse profile
+
+```sh
+terminal/.venv/bin/python terminal/tools/check_managed_restart.py muse models/muse-glimmer-1.5-30b/run-dual.json --long
+```
+
+Use the family key from the table, or `nano` for native NemoChonk. The test
+starts two successive loopback servers with temporary leases. It checks
+isolation, file permissions, reuse after restart and on a follow-up, rejection
+of a changed picture both on disk and in memory, and cleanup. The `--long`
+option extends the input beyond the Muse sliding window. Use `--text` to
+test a changed text prefix instead. Comet always runs this way.
+
+The four-token generation is a smoke test. The pass criteria concern reuse
+and isolation. Output equality is reported separately.

@@ -539,11 +539,14 @@ inline int hy4_serve_main(const ServeOpts& o) {
         if (windows.on()) r.cpu.refresh_cold_budget();
     }
     bool dirty = false, owned = false;
+    ConvCache::PictureKey resident_pictures{};
     auto save_managed = [&]() {
         if (!owned || !dirty || cc.ck_pos <= 0 || fwd < cc.ck_pos) return;
         bool ok = false;
         try {
-            ok = leases.save([&](strata::sessions::Stream& io) { return cc.save_managed(io, r, tok, fwd); });
+            ok = leases.save([&](strata::sessions::Stream& io) {
+                return io.pod(resident_pictures) && cc.save_managed(io, r, tok, fwd);
+            });
         } catch (const std::exception&) {
             // A failed save must not block a switch or shutdown.
         }
@@ -637,7 +640,7 @@ inline int hy4_serve_main(const ServeOpts& o) {
             proto("ERR invalid hold");
             continue;
         }
-        // HY4-VISION: encode the pictures now (loads the shard on first use); the runner hooks fill the prompt's image rows. No KV reuse across picture requests.
+        // HY4-VISION: encode the pictures now (loads the shard on first use); the runner hooks fill the prompt's image rows.
         if (has_images) {
             std::string ierr;
             venc.cancel = &in.stop;
@@ -662,7 +665,21 @@ inline int hy4_serve_main(const ServeOpts& o) {
         // KV reuse: pure extension, resident rewind (live or prompt-end ring copy), or parked SSD sequence
         int start = 0;
         bool from_ck = false;
-        if (managed && (owned || !q.session.empty()) && (!owned || has_images || !leases.same(q.session))) {
+        // Image pads alone identify neither the pixels nor the mRoPE grid.
+        // Match every normalized input and its position, including on live reuse.
+        ConvCache::PictureKey pictures{};
+        if (managed && !q.session.empty() && has_images) {
+            strata::common::Sha256 hash;
+            for (size_t i = 0; i < recs.size(); ++i) {
+                const auto& im = recs[i];
+                const int layout[] = {vctx.spans[i].start, im.w, im.h};
+                hash.update(reinterpret_cast<const uint8_t*>(layout), sizeof(layout));
+                hash.update(im.rgb.data(), im.rgb.size());
+            }
+            pictures = hash.finish();
+        }
+        if (managed && (owned || !q.session.empty()) &&
+            (!owned || resident_pictures != pictures || !leases.same(q.session))) {
             save_managed();
             // Discard both resident candidates before loading even a single
             // row. A short read or rejected lease must leave no usable prefix.
@@ -670,13 +687,14 @@ inline int hy4_serve_main(const ServeOpts& o) {
             cc.ck_pos = -1;
             windows.cut(0);
             dirty = false;
-            // Image token runs do not identify their pixels. Never load or
-            // publish an image request under the text-only format.
-            owned = leases.select(has_images ? std::string{} : q.session);
+            resident_pictures = pictures;
+            owned = leases.select(q.session);
             if (owned) {
                 bool ok = false;
                 try {
                     ok = leases.restore([&](strata::sessions::Stream& io) {
+                        ConvCache::PictureKey saved_pictures{};
+                        if (!io.pod(saved_pictures) || pictures != saved_pictures) return false;
                         start = cc.load_managed(io, r, q.ids, ring_low);
                         return start > 0;
                     });
@@ -687,7 +705,7 @@ inline int hy4_serve_main(const ServeOpts& o) {
                 else fprintf(stderr, "[hy4] restored %d prompt tokens\n", start);
             }
         }
-        if (!has_images && reuse && fwd > 0 && (int)tok.size() >= fwd) {
+        if ((!has_images || owned) && reuse && fwd > 0 && (int)tok.size() >= fwd) {
             const int n = cc_common(tok.data(), fwd, q.ids);
             // an exact extension reads only the new tokens; a prompt that is exactly the resident tokens (a DFly2 window stopped inside its
             // accepted rows by STOP, the token limit or a hold, and the request continues from there) reads its last token again for the
@@ -836,7 +854,7 @@ inline int hy4_serve_main(const ServeOpts& o) {
             const int prefill_low = std::max(ring_low, done - r.ring);
             ring_low = cc_ring_low(ring_low, done, r.ring, r.c.window);
             if (save_windows) save_window(done);
-            if (last && !has_images) cc.checkpoint(r, T0, ring_low);
+            if (last && (!has_images || owned)) cc.checkpoint(r, T0, ring_low);
             if (!last && in.stop.load()) {
                 ring_low = prefill_low;
                 cancelled = true;
@@ -981,7 +999,7 @@ inline int hy4_serve_main(const ServeOpts& o) {
         if (r.expert_trace) r.trace_end_request(made);
         if (nonfinite) finish = "nonfinite";
         if (managed && nonfinite) drop_conversation();
-        if (!reuse || has_images) fwd = 0;
+        if (!reuse || (has_images && !owned)) fwd = 0;
         ring_low = cc_ring_low(ring_low, fwd, r.ring, r.c.window);
         r.drain_engram();
         r.vis = nullptr;
