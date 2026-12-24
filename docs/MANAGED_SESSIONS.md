@@ -13,7 +13,7 @@ before sending a session key.
 
 | Engine | Family key | Checkpoint |
 | --- | --- | --- |
-| Native NemoChonk | [Native mode](NEMOCHONK_NATIVE_STATE.md#multiple-conversations-within-one-launcher-run) | Deterministic prefill cut with exact projected image rows when present |
+| Native NemoChonk | `nano` | Deterministic prefill cut with exact projected image rows when present |
 | Qwen4 main engine | `qwen4`, `qwen4one` | Text and image history, KV and turn checkpoint. Image keys cover the grid, position and projected rows. Single stage, optionally a peer with `--peer-prefill-rows 0` |
 | Inkling 2 and Tess | `inkling`, `tess` | Prompt checkpoint and KV, including picture digests when supported. One slot, including CUDA layer splits. The elastic 1M tiers are excluded |
 | Qwen 3.5 backend for Ornith | `ornith` | Prompt KV, recurrent and speculative state, projected image rows and positions |
@@ -48,7 +48,10 @@ to disk on a switch or graceful exit. Managed Muse accepts single-slot
    contain unencrypted text tokens, model state and sometimes image data.
 2. Start the server with `STRATA_SESSION_DIR` set to the absolute path
    computed by the launcher and `STRATA_SESSION_ENGINE` set to the family
-   key above. For native NemoChonk use its own `--park-dir` option.
+   key above. For [native Nano](NEMOCHONK_NATIVE_STATE.md#multiple-conversations-within-one-launcher-run)
+   the server translates these settings to `--park-dir`. Keep `--deterministic`
+   in the GGUF profile and omit both `--park` and `--park-dir` when using the environment.
+   The native engine checks the identity in its own `.ncp` files.
    The server computes `STRATA_SESSION_IDENTITY` for the other engines
    from the executable, model files, arguments and environment. Use
    dedicated application directories for pack arguments. Keep the model,
@@ -91,7 +94,7 @@ a working single-request profile. For example, with the two-GPU Muse profile
 terminal/.venv/bin/python terminal/tools/check_managed_restart.py muse models/muse-glimmer-1.5-30b/run-dual.json --long
 ```
 
-Use the family key from the table, or `nano` for native NemoChonk. The test
+Use the family key from the table. The test
 starts two successive loopback servers with temporary leases. It checks
 isolation, file permissions, reuse after restart and on a follow-up, rejection
 of a changed picture both on disk and in memory, and cleanup. The `--long`

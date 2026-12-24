@@ -134,9 +134,15 @@ this much time. A second stop signal can force an immediate exit.
 
 ## Multiple conversations within one launcher run
 
-See [managed sessions](MANAGED_SESSIONS.md) for other supported engines and the shared storage budget.
+When using the Strata server on Linux with a deterministic native GGUF
+profile, set `STRATA_SESSION_ENGINE=nano` and `STRATA_SESSION_DIR` to the
+private directory’s absolute path at launch. The server supplies
+`--park-dir` to the engine and uses the same path for optional image
+projection caching. Leave `--park` and `--park-dir` out of the profile
+when using the environment. See [managed sessions](MANAGED_SESSIONS.md)
+for the other engines and the shared storage budget.
 
-On Linux, use `--park-dir DIR` instead of `--park FILE` with the same
+For a direct engine launch on Linux, use `--park-dir DIR` instead of `--park FILE` with the same
 deterministic serve settings. This mode requires a local launcher with
 a private, dedicated directory. Without a launcher use the single-file
 option. The directory holds sensitive, unencrypted data.

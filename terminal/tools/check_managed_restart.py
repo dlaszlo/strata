@@ -77,12 +77,14 @@ def serve(profile, env):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("family", choices=(*nc_sessions.ENGINES, "nano"))
+    parser.add_argument("family", choices=nc_sessions.ENGINES)
     parser.add_argument("profile", type=Path)
     parser.add_argument("--text", action="store_true", help="exercise text without a picture")
     parser.add_argument("--long", action="store_true", help="use 8192 repeated words to cross sliding windows")
     opts = parser.parse_args()
     cfg = json.loads(opts.profile.read_text(encoding="utf-8"))
+    if {"STRATA_SESSION_ENGINE", "STRATA_SESSION_DIR"}.intersection(cfg.get("env") or {}):
+        parser.error("the test must supply its own private session directory and engine family")
     tag = secrets.token_hex(16)
     images = not opts.text and opts.family != "comet"
 
@@ -118,21 +120,14 @@ def main():
         with nc_sessions.locked(tmp) as fd:
             nc_sessions.write(fd, "0.lease", tag.encode())
             nc_sessions.write(fd, "1.lease", other_tag.encode())
-        profile = opts.profile
-        env = os.environ.copy()
-        if opts.family == "nano":
-            cfg["args"] += ["--park-dir", os.path.relpath(folder, cfg.get("cwd", "."))]
-            profile = folder / "test.json"
-            profile.write_text(json.dumps(cfg), encoding="utf-8")
-        else:
-            env.update(STRATA_SESSION_ENGINE=opts.family, STRATA_SESSION_DIR=str(folder.resolve()))
-        with serve(profile, env) as port:
+        env = dict(os.environ, STRATA_SESSION_ENGINE=opts.family, STRATA_SESSION_DIR=str(folder.resolve()))
+        with serve(opts.profile, env) as port:
             cold = run(port, "cold")
             run(port, "another lease", other=True)
         files = list(folder.glob("*.state")) + list(folder.glob("*.ncp"))
         if len(files) != 2 or any(path.stat().st_mode & 0o777 != 0o600 for path in files):
             raise RuntimeError(f"expected two private checkpoints, found {len(files)}")
-        with serve(profile, env) as port:
+        with serve(opts.profile, env) as port:
             warm = run(port, "restored", expect_hit=True)
             print(f"same generated message: {cold == warm}", flush=True)
             run(port, "continued", continued=True, expect_hit=True)

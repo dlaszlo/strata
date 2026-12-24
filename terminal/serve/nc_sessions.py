@@ -182,8 +182,9 @@ def check_input_room(folder):
 
 # Each engine serializes its own state. The launcher owns the lifetime of
 # the conversation and the engine never receives a pathname from a request.
-ENGINES = ("qwen4", "qwen4one", "ornith", "hy4", "comet", "tess", "inkling", "muse")
-_STATE = re.compile(r"([0-3])\.(" + "|".join(ENGINES) + r")\.[a-f0-9]{64}\.[a-f0-9]{16}\.state")
+STATE_ENGINES = ("qwen4", "qwen4one", "ornith", "hy4", "comet", "tess", "inkling", "muse")
+ENGINES = (*STATE_ENGINES, "nano")  # Native Nano stores N.ncp.
+_STATE = re.compile(r"([0-3])\.(" + "|".join(STATE_ENGINES) + r")\.[a-f0-9]{64}\.[a-f0-9]{16}\.state")
 # core/conversation_file.cpp truncates the final name to 64 bytes.
 _PENDING = re.compile(r"\.(([0-3])\.qwen4(?:one)?\.[a-f0-9]+)\.[a-f0-9]{16}\.tmp")
 
@@ -194,7 +195,7 @@ def pending_slot(name):
 
 
 def engine_env(exe, args, cwd, env):
-    """Compute an independent identity for this exact engine invocation."""
+    """Check storage ownership and compute an identity for .state writers."""
     import fcntl
     import json
     from pathlib import Path
@@ -202,6 +203,10 @@ def engine_env(exe, args, cwd, env):
     family = env.get("STRATA_SESSION_ENGINE")
     if family not in ENGINES or not os.path.isabs(root):
         raise ValueError("invalid managed engine or session directory")
+    if family == "nano":
+        from serve import nemochonk_kind
+        if not nemochonk_kind.is_nemochonk_exe(exe) or ("--park-dir", root) not in zip(args, args[1:]):
+            raise ValueError("STRATA_SESSION_ENGINE=nano requires the native NemoChonk engine and matching --park-dir")
     with locked(root) as fd:
         # A previous Qwen4 process may have died before publishing its file.
         guard = os.open("engine.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
@@ -215,6 +220,8 @@ def engine_env(exe, args, cwd, env):
         finally:
             os.close(guard)
 
+    if family == "nano":
+        return env  # The native .ncp reader checks its own model and layout.
     base = Path(cwd or ".")
     digest = hashlib.sha256()
     with (base / exe).open("rb") as stream:

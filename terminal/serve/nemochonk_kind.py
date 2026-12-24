@@ -482,6 +482,19 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     mine = user_args.capture(cfg)
     if mine:
         args = [str(a) for a in user_args.merge(args, mine) if str(a) != "--serve"]
+    # Translate the launcher's settings before the image reader and engine
+    # derive their session directories from the same argument list.
+    own = cfg.get("env") or {}
+    family = own.get("STRATA_SESSION_ENGINE", os.environ.get("STRATA_SESSION_ENGINE"))
+    root = own.get("STRATA_SESSION_DIR", os.environ.get("STRATA_SESSION_DIR"))
+    if family is not None or root is not None:
+        if family != "nano" or not isinstance(root, str) or not os.path.isabs(root):
+            raise ValueError("native Nano needs STRATA_SESSION_ENGINE=nano and an absolute STRATA_SESSION_DIR")
+        if "--park" in args or "--park-dir" in args:
+            raise ValueError("choose STRATA_SESSION_DIR or an explicit --park or --park-dir")
+        if sys.platform != "linux" or "--deterministic" not in args or not (_flag_value(args, "--model") or "").lower().endswith(".gguf"):
+            raise ValueError("managed Nano sessions require Linux, --model <file.gguf> and --deterministic")
+        args.extend(("--park-dir", root))
     if "nano_vision" in cfg:
         from serve import nano_pictures
         nano_pictures.settings(cfg)
