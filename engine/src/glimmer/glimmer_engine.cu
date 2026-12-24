@@ -50,6 +50,7 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <chrono>
 #include <climits>
 #include <cmath>
@@ -1276,6 +1277,20 @@ int32_t sample_from_logits(const float* logits, int vocab, const SampleOptions& 
     return cands.back().id;
 }
 
+// Extra history for edited or re-rendered turns. Never change attention
+// windows, chunk boundaries or the minimum space for a speculative write.
+int rewind_tokens(int parallel) {
+    const char* value = std::getenv("GLIMMER_REWIND_TOKENS");
+    if (parallel > 1 || !value || !*value) return 0;
+    const char* end = value + std::strlen(value);
+    int rows = 0;
+    const auto parsed = std::from_chars(value, end, rows);
+    if (parsed.ec != std::errc{} || parsed.ptr != end || rows < 0 || rows > 8192) {
+        throw std::runtime_error("GLIMMER_REWIND_TOKENS must be an integer from 0 to 8192");
+    }
+    return rows;
+}
+
 // Pre-scan GGUF tensor byte counts so plan_glimmer_placement() gets exact per-layer sizes before GPU upload.
 void prescan_gguf_for_planner(const std::string& target_gguf, const std::string& draft_gguf,
                               GlimmerPlacementRequest& req, bool& out_selector_bf16_ok) {
@@ -1330,6 +1345,13 @@ void prescan_gguf_for_planner(const std::string& target_gguf, const std::string&
         const uint64_t dm_tot = static_cast<uint64_t>(dm.total_tensor_bytes());
         req.selector_bytes = sel_bf16_b;
         req.draft_bytes = (dm_tot > sel_raw_b) ? (dm_tot - sel_raw_b) : 0ull;
+        if (req.rewind_tokens > 0) {
+            // Reserve both half-precision draft caches. The loader limits
+            // n_kv * head_dim to 1024. The context can further cap actual use.
+            const auto layers = std::max(0, dm.get_i32("dflash.block_count", 5));
+            const auto heads = std::clamp(dm.get_i32("dflash.attention.head_count_kv", 8), 0, 8);
+            req.draft_bytes += 2ull * sizeof(__half) * layers * heads * 128 * req.rewind_tokens;
+        }
     } else {
         req.selector_bytes = 0ull;
         req.draft_bytes = 0ull;
@@ -1456,6 +1478,7 @@ struct GlimmerEngine::Impl {
     int draft_sw_win = 0;
     int draft_kv_alloc_cap = 0;
     int draft_kv_ring_cap = 0;
+    int extra_history = 0;
     int max_k = 0;
     int max_logit_rows = kMaxDraft;
 
@@ -1811,6 +1834,8 @@ struct GlimmerEngine::Impl {
         preq.n_gpus = opts.gpus;
         preq.requested_ctx = max_ctx;
         preq.requested_parallel = parallel_slots;
+        extra_history = std::min(max_ctx, rewind_tokens(parallel_slots));
+        preq.rewind_tokens = extra_history;
         preq.kv_override = kv_mode_to_planner_fmt(opts.kv_mode);
         preq.draft_policy = opts.draft_gguf.empty() ? GlimmerDraftPolicy::Off : GlimmerDraftPolicy::On;
         preq.has_vision = !mmproj_path.empty();
@@ -2143,14 +2168,14 @@ struct GlimmerEngine::Impl {
         // 7. Compute compact modulo SWA & draft KV ring capacities (NO power-of-2 4096 rounding!).
         const int max_write_t = std::max(kMaxChunk, kMaxDraft);
         target_sw_win = (cfg.sliding_window > 0) ? std::min(max_ctx, cfg.sliding_window) : 0;
-        compute_compact_ring_caps(max_ctx, target_sw_win, max_write_t,
+        compute_compact_ring_caps(max_ctx, target_sw_win, max_write_t + preq.rewind_tokens,
                                   target_swa_alloc_cap, target_swa_ring_cap);
         if (model.df_cfg.enabled) {
             draft_sw_win = (model.df_cfg.sliding_window > 0)
                                ? std::min(max_ctx, model.df_cfg.sliding_window)
                                : 0;
             // Draft KV ring needs sliding_window + 32 (2080) to support fixed-T=16 CondLoop tap ingest safely.
-            compute_compact_ring_caps(max_ctx, draft_sw_win, 2 * kMaxDraft,
+            compute_compact_ring_caps(max_ctx, draft_sw_win, 2 * kMaxDraft + preq.rewind_tokens,
                                       draft_kv_alloc_cap, draft_kv_ring_cap);
         }
 
@@ -2804,6 +2829,9 @@ struct GlimmerEngine::Impl {
 
         // 10c. Automatic lossless VRAM-headroom IQ* -> R4 TC-tile repacking (zero env vars, dynamically evictable).
         repack_model_iq_headroom(plan.arch);
+
+        // 10d. Opt-in one-pass kernel for a Q4_0 drafter; set before any CUDA graph captures the drafter's kernels.
+        mark_q4_0_drafter_one_pass();
 
         // 11. Populate EngineRuntimeInfo diagnostic summary.
         rt_info.arch_class = glimmer_arch_name(plan.arch);
@@ -3521,6 +3549,38 @@ struct GlimmerEngine::Impl {
         }
     }
 
+    // GLIMMER_Q4_0_ONE_PASS=1: no Tensor Core kernel reads Q4_0, so a 16-token draft goes to the 3-token GEMV, which reads
+    // the drafter's weights six times. The marked matrices take the kernel that reads them once and gives the same bits.
+    void mark_q4_0_drafter_one_pass() {
+        const char* env = std::getenv("GLIMMER_Q4_0_ONE_PASS");
+        if (env == nullptr || std::atoi(env) == 0) return;
+
+        int marked = 0;
+        const auto& w = ws[model.draft_device];
+        if (model.df_cfg.enabled && ada_sm89::is_ada_sm89(w.sm_major, w.sm_minor)) {
+            auto mark = [&](GpuMatrix& mat) {
+                if (mat.qtype != 2) return;
+                mat.q4_0_one_pass = true;
+                ++marked;
+            };
+            mark(model.df_fc);
+            mark(model.df_sel_hidden);
+            for (auto& dl : model.df_layers) {
+                mark(dl.wq);
+                mark(dl.wk);
+                mark(dl.wv);
+                mark(dl.wo);
+                mark(dl.wffn_gate);
+                mark(dl.wffn_up);
+                mark(dl.wffn_down);
+                mark(dl.attn_conv_proj);
+                mark(dl.ffn_conv_proj);
+            }
+        }
+        std::fprintf(stderr, "[glimmer] q4_0_one_pass: %d drafter matrices%s\n", marked,
+                     marked == 0 ? " (needs a Q4_0 drafter on an sm_89 GPU)" : "");
+    }
+
     // ---- Unified Cleanroom Matrix Projection (Float / Q8_1 GEMV / Wide TC16 / 32 MiB Tiled TC Prefill) ----
 
     void maybe_apply_nvfp4_scale(DeviceWorkspace& w, const GpuMatrix& mat, float* y_f32, int T) {
@@ -3925,6 +3985,13 @@ struct GlimmerEngine::Impl {
                 glimmer_quantize_q8_1(x_f32, w.q8_1, K, T, w.stream);
                 w.q8_1_valid = true;
                 w.x_f16_fmt = ActBufFormat::Invalid;
+            }
+            if (mat.q4_0_one_pass && T <= 16) {
+                if (!glimmer_gemv_q4_0_one_pass(mat.d_ptr, w.q8_1, y_f32, K, N, T, w.stream)) {
+                    throw std::runtime_error("glimmer_gemv_q4_0_one_pass failed for K=" + std::to_string(K) +
+                                             " N=" + std::to_string(N) + " T=" + std::to_string(T));
+                }
+                return;
             }
             if (allow_tc16(w)) {
                 if (tiled86::is_inplace_tiled(mat.sm86_tiled_kind) &&
@@ -8457,8 +8524,10 @@ std::vector<int32_t> GlimmerEngine::generate(
     const bool prof = impl_->prof_rounds;
     double prof_pp_target_s = 0.0, prof_pp_taps_s = 0.0;
     int pos = (pos0_override >= 0) ? pos0_override : cached;
+    // Keep the draft inputs for the extra history too. Otherwise the
+    // draft_kv_valid_from guard would reject a rewind into an old prompt.
     const int tap_start_pos = (use_dflash && impl_->draft_sw_win > 0)
-        ? std::max(0, start_pos + n_prompt - impl_->draft_sw_win)
+        ? std::max(0, start_pos + n_prompt - impl_->draft_sw_win - impl_->extra_history)
         : 0;
 
     int chunk_cap = impl_->solo_prefill_chunk_cap();
@@ -8519,6 +8588,16 @@ std::vector<int32_t> GlimmerEngine::generate(
             }
             const double elapsed_ms = (now_sec() - t_setup_done) * 1000.0;
             if (!on_prefill(off + chunk, n_prompt, elapsed_ms)) {
+                // Only completed, synchronized chunks of a cacheable text prompt.
+                // A retry still has to pass token, SWA and draft-floor checks.
+                // Never offer a partial prefill to callers bypassing them via pos0.
+                if (impl_->extra_history > 0 && reuse_prefix &&
+                    pos0_override < 0 && !impl_->paged_batch_active) {
+                    impl_->cached_prompt.assign(prompt_ids.begin(), prompt_ids.begin() + pos);
+                    impl_->kv_valid_end = 0;
+                    impl_->kv_corrupted = false;
+                    inv_guard.disarm();
+                }
                 stats.pp_s = now_sec() - t_setup_done;
                 stats.wall_s = now_sec() - t_start;
                 return {};
@@ -8574,12 +8653,14 @@ std::vector<int32_t> GlimmerEngine::generate(
     if (on_delta && !on_delta({tok})) {
         if (pos0_override < 0 && !impl_->paged_batch_active) {
             impl_->cached_prompt = prompt_ids;
+            impl_->kv_valid_end = n_prompt;
         } else {
             impl_->release_solo_paged_slot0();
             impl_->cached_prompt.clear();
             impl_->target_swa_oldest = 0;
             impl_->draft_kv_oldest = 0;
             impl_->draft_kv_valid_from = 0;
+            impl_->kv_valid_end = 0;
         }
         stats.generated_tokens = static_cast<int>(generated.size());
         stats.wall_s = now_sec() - t_start;

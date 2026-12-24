@@ -5,7 +5,8 @@
 //   1. SWA future-row causal isolation and multi-KV ring wraparound
 //      (direct Split-KV kernels for FP16/Q8_0/Q5_0/Q4_0 + DFlash-2 GQA-4,
 //      plus full 4-layer synthetic GlimmerEngine across all 4 KV modes and sw_win <= 0).
-//   2. Prefix-reuse SWA target ring eviction and DFlash-2 draft KV eviction.
+//   2. Prefix-reuse SWA target ring eviction and DFlash-2 draft KV eviction, and the
+//      positions an explicit pos0 may continue from after a stop at the first token.
 //   3. End-to-end GlimmerEngine loader with synthetic target+draft GGUF using
 //      unaligned selector_rank=65, negative loader rejection cases, and wide-q geometry.
 //   4. TopK-16 (1-stage and 2-stage) and k_dflash_selector_chain15 edge cases.
@@ -317,8 +318,22 @@ static void encode_q4_k_matrix(const float* src, uint8_t* dst, int rows, int col
     }
 }
 
+// Random Q4_0 rows whose weights lie within +-scale. Every block has a scale of its own, so a changed summation order shows.
+static std::vector<uint8_t> make_q4_0_bytes(int n_in, int n_out, SplitMix64& rng, float scale) {
+    CHECK_TRUE((n_in % 32) == 0, "Q4_0 matrix requires n_in % 32 == 0");
+    std::vector<uint8_t> out(static_cast<size_t>(n_out) * static_cast<size_t>(n_in / 32) * 18u);
+    for (size_t b = 0; b < out.size(); b += 18) {
+        const uint16_t d = f32_to_fp16_bits(rng.uniform(-scale / 8.0f, scale / 8.0f));
+        const uint64_t nibbles[2] = {rng.next_u64(), rng.next_u64()};
+        std::memcpy(out.data() + b, &d, 2);
+        std::memcpy(out.data() + b + 2, nibbles, 16);
+    }
+    return out;
+}
+
 static std::vector<uint8_t> make_matrix_bytes(uint32_t type, int n_in, int n_out, SplitMix64& rng,
                                               float scale = 0.05f) {
+    if (type == 2) return make_q4_0_bytes(n_in, n_out, rng, scale);
     const size_t total = static_cast<size_t>(n_in) * static_cast<size_t>(n_out);
     std::vector<float> vals(total);
     for (size_t i = 0; i < total; ++i) vals[i] = rng.uniform(-scale, scale);
@@ -573,6 +588,7 @@ struct SynthDraftSpec {
     int vocab = 64;
     int sw_win = 16;
     int selector_rank = 65; // unaligned mod 32
+    uint32_t mat_type = 12; // 2=Q4_0, 12=Q4_K
     uint32_t sel_pred_type = 30;
     uint32_t sel_succ_type = 30;
     uint64_t seed = 0xCAFEBABEULL;
@@ -606,7 +622,7 @@ static void write_synthetic_draft_gguf(const std::filesystem::path& path, const 
     const auto conv_base = make_vec_bytes_f32(4 * d.n_embd, 0.05f);
 
     gw.add_tensor("fc.weight", {static_cast<uint64_t>(5 * d.n_embd), static_cast<uint64_t>(d.n_embd)},
-                  12, make_matrix_bytes(12, 5 * d.n_embd, d.n_embd, rng, 0.01f));
+                  d.mat_type, make_matrix_bytes(d.mat_type, 5 * d.n_embd, d.n_embd, rng, 0.01f));
     gw.add_tensor("enc.output_norm.weight", {static_cast<uint64_t>(d.n_embd)}, 0, one_h);
     gw.add_tensor("output_norm.weight", {static_cast<uint64_t>(d.n_embd)}, 0, one_h);
     gw.add_tensor("selector_hidden.weight",
@@ -626,25 +642,25 @@ static void write_synthetic_draft_gguf(const std::filesystem::path& path, const 
     gw.add_tensor("blk.0.attn_q_norm.weight", {static_cast<uint64_t>(d.head_dim)}, 0, one_d);
     gw.add_tensor("blk.0.attn_k_norm.weight", {static_cast<uint64_t>(d.head_dim)}, 0, one_d);
     gw.add_tensor("blk.0.attn_q.weight", {static_cast<uint64_t>(d.n_embd), static_cast<uint64_t>(dq_dim)},
-                  12, make_matrix_bytes(12, d.n_embd, dq_dim, rng, 0.02f));
+                  d.mat_type, make_matrix_bytes(d.mat_type, d.n_embd, dq_dim, rng, 0.02f));
     gw.add_tensor("blk.0.attn_k.weight", {static_cast<uint64_t>(d.n_embd), static_cast<uint64_t>(dkv_dim)},
-                  12, make_matrix_bytes(12, d.n_embd, dkv_dim, rng, 0.02f));
+                  d.mat_type, make_matrix_bytes(d.mat_type, d.n_embd, dkv_dim, rng, 0.02f));
     gw.add_tensor("blk.0.attn_v.weight", {static_cast<uint64_t>(d.n_embd), static_cast<uint64_t>(dkv_dim)},
-                  12, make_matrix_bytes(12, d.n_embd, dkv_dim, rng, 0.02f));
+                  d.mat_type, make_matrix_bytes(d.mat_type, d.n_embd, dkv_dim, rng, 0.02f));
     gw.add_tensor("blk.0.attn_output.weight", {static_cast<uint64_t>(dq_dim), static_cast<uint64_t>(d.n_embd)},
-                  12, make_matrix_bytes(12, dq_dim, d.n_embd, rng, 0.02f));
+                  d.mat_type, make_matrix_bytes(d.mat_type, dq_dim, d.n_embd, rng, 0.02f));
     gw.add_tensor("blk.0.ffn_gate.weight", {static_cast<uint64_t>(d.n_embd), static_cast<uint64_t>(d.n_ff)},
-                  12, make_matrix_bytes(12, d.n_embd, d.n_ff, rng, 0.02f));
+                  d.mat_type, make_matrix_bytes(d.mat_type, d.n_embd, d.n_ff, rng, 0.02f));
     gw.add_tensor("blk.0.ffn_up.weight", {static_cast<uint64_t>(d.n_embd), static_cast<uint64_t>(d.n_ff)},
-                  12, make_matrix_bytes(12, d.n_embd, d.n_ff, rng, 0.02f));
+                  d.mat_type, make_matrix_bytes(d.mat_type, d.n_embd, d.n_ff, rng, 0.02f));
     gw.add_tensor("blk.0.ffn_down.weight", {static_cast<uint64_t>(d.n_ff), static_cast<uint64_t>(d.n_embd)},
                   1, make_matrix_bytes(1, d.n_ff, d.n_embd, rng, 0.02f));
     gw.add_tensor("blk.0.attn_conv_base", {static_cast<uint64_t>(4 * d.n_embd)}, 0, conv_base);
     gw.add_tensor("blk.0.attn_conv_proj.weight", {static_cast<uint64_t>(d.n_embd), 1664u},
-                  12, make_matrix_bytes(12, d.n_embd, 1664, rng, 0.01f));
+                  d.mat_type, make_matrix_bytes(d.mat_type, d.n_embd, 1664, rng, 0.01f));
     gw.add_tensor("blk.0.ffn_conv_base", {static_cast<uint64_t>(4 * d.n_embd)}, 0, conv_base);
     gw.add_tensor("blk.0.ffn_conv_proj.weight", {static_cast<uint64_t>(d.n_embd), 1664u},
-                  12, make_matrix_bytes(12, d.n_embd, 1664, rng, 0.01f));
+                  d.mat_type, make_matrix_bytes(d.mat_type, d.n_embd, 1664, rng, 0.01f));
     gw.write_to(path);
 }
 
@@ -1282,6 +1298,57 @@ static void test_prefix_eviction_and_loader(const TempDir& tmp) {
     }
 
     std::printf("[PASS] test_prefix_eviction_and_loader\n");
+}
+
+// A stop at the first answer token must not leave the KV extent of an earlier, longer request behind:
+// an explicit pos0 past the stopped prompt would then read that request's rows.
+static void test_explicit_pos0_after_first_token_stop(const TempDir& tmp) {
+    const auto p = tmp.path / "target_first_token_stop.gguf";
+    write_synthetic_target_gguf(p, SynthTargetSpec{});
+    GlimmerEngine eng(p.string(), "", 1, 256, KvMode::Fp16);
+    SampleOptions greedy;
+    greedy.temperature = 0.0f;
+    RunStats st{};
+
+    std::vector<int32_t> earlier(40);
+    for (int i = 0; i < 40; ++i) earlier[i] = (i * 11 + 7) % 200;
+    std::vector<int32_t> prompt(24);
+    for (int i = 0; i < 24; ++i) prompt[i] = (i * 5 + 1) % 200;
+    const std::vector<int32_t> tail = {42, 43};
+    std::vector<int32_t> full = prompt;
+    full.insert(full.end(), tail.begin(), tail.end());
+    const int n_earlier = static_cast<int>(earlier.size());
+    const int n_prompt = static_cast<int>(prompt.size());
+
+    const auto stop_at_first_token = [](const std::vector<int32_t>&) { return false; };
+    const auto check_refused = [&](int pos0, const std::string& label) {
+        std::string error;
+        try {
+            (void)eng.generate(tail, 4, greedy, false, st, nullptr, pos0);
+        } catch (const std::exception& e) {
+            error = e.what();
+        }
+        CHECK_TRUE(error.find("Explicit pos0 exceeds initialized KV extent") != std::string::npos,
+                   label + " must be refused, got: '" + error + "'");
+    };
+    const auto expected = eng.generate(full, 4, greedy, false, st);
+
+    // A cacheable text prompt: its own rows stay usable, the position after them does not.
+    (void)eng.generate(earlier, 4, greedy, true, st);
+    const auto first = eng.generate(prompt, 4, greedy, true, st, stop_at_first_token);
+    CHECK_EQ(first.size(), size_t{1}, "The stop must end the answer at its first token");
+    check_refused(n_prompt + 1, "pos0 past the stopped prompt");
+    const auto continued = eng.generate(tail, 4, greedy, false, st, nullptr, n_prompt);
+    CHECK_TRUE(continued == expected, "pos0 at the stopped prompt's end must match a fresh prefill");
+
+    // An explicit pos0 request is not cacheable: after the stop only a start from 0 is valid.
+    eng.prefill_tokens(earlier.data(), n_earlier, 0);
+    (void)eng.generate(tail, 4, greedy, false, st, stop_at_first_token, n_earlier);
+    check_refused(n_earlier, "pos0 after a stopped explicit pos0 request");
+    const auto restarted = eng.generate(full, 4, greedy, false, st, nullptr, 0);
+    CHECK_TRUE(restarted == expected, "A start from pos0=0 after the stop must match a fresh prefill");
+
+    std::printf("[PASS] test_explicit_pos0_after_first_token_stop\n");
 }
 
 // ============================================================================
@@ -3620,6 +3687,105 @@ static void test_ada_sm89_kernels(const cudaDeviceProp& prop) {
     std::printf("[PASS] test_ada_sm89_kernels\n");
 }
 
+// ============================================================================
+// Test 12b: one-pass Q4_0 drafter kernel (GLIMMER_Q4_0_ONE_PASS) vs the 3-token route, bit for bit
+// ============================================================================
+static void check_q4_0_one_pass_bits(int K, int N, SplitMix64& rng) {
+    constexpr int kMaxT = 16;
+    const auto w_raw = make_q4_0_bytes(K, N, rng, 0.16f);
+    DeviceBuf<uint8_t> d_w(w_raw.size());
+    d_w.upload(w_raw);
+
+    std::vector<float> h_x(static_cast<size_t>(kMaxT) * K);
+    for (float& v : h_x) v = rng.uniform(-1.0f, 1.0f) * rng.uniform(0.0f, 2.0f);
+    DeviceBuf<float> d_x(h_x.size());
+    d_x.upload(h_x);
+    DeviceBuf<kern::Q81BlockRaw> d_q8(static_cast<size_t>(kMaxT) * (K / 32));
+    glimmer_quantize_q8_1(d_x.ptr, d_q8.ptr, K, kMaxT, nullptr);
+
+    // One spare token row: neither route may write behind its T rows.
+    DeviceBuf<float> d_old(static_cast<size_t>(kMaxT + 1) * N), d_new(static_cast<size_t>(kMaxT + 1) * N);
+    for (int T : {16, 15, 5, 4}) {
+        const std::string label = "q4_0_one_pass K=" + std::to_string(K) + " N=" + std::to_string(N) +
+                                  " T=" + std::to_string(T);
+        d_old.poison_nan();
+        d_new.poison_nan();
+        CHECK_TRUE(glimmer_tc16_dispatch(2, d_w.ptr, d_q8.ptr, d_old.ptr, K, N, T, 0, nullptr), label + " old route failed");
+        CHECK_TRUE(glimmer_gemv_q4_0_one_pass(d_w.ptr, d_q8.ptr, d_new.ptr, K, N, T, nullptr), label + " failed");
+        GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+
+        const auto y_old = d_old.download();
+        const auto y_new = d_new.download();
+        check_all_finite(std::vector<float>(y_old.begin(), y_old.begin() + static_cast<size_t>(T) * N), label.c_str());
+        CHECK_EQ(count_diffs_bits(y_old.data(), y_new.data(), static_cast<int>(y_old.size())), 0, label + " differs");
+    }
+}
+
+static void test_q4_0_one_pass(const TempDir& tmp, const cudaDeviceProp& prop) {
+    if (!(prop.major == 8 && prop.minor == 9)) {
+        std::printf("[SKIP] test_q4_0_one_pass (requires sm_89, got sm_%d%d)\n", prop.major, prop.minor);
+        return;
+    }
+
+    // The matrices of the published DFlash-2 drafter: {K, N}.
+    const std::pair<int, int> kDrafterShapes[] = {
+        {33280, 6656},  // fc
+        {6656, 4096},   // attn_q
+        {6656, 1024},   // attn_k, attn_v
+        {4096, 6656},   // attn_output
+        {6656, 19968},  // ffn_gate, ffn_up
+        {19968, 6656},  // ffn_down
+        {6656, 1664},   // attn_conv_proj, ffn_conv_proj
+        {6656, 256},    // selector_hidden
+    };
+    SplitMix64 rng(0x40A89016ULL);
+    for (const auto& [K, N] : kDrafterShapes) check_q4_0_one_pass_bits(K, N, rng);
+
+    // The engine takes it on request only, and for the drafter's Q4_0 matrices only; the drafts stay the same.
+    const auto tgt_path = tmp.path / "target_q4_0_draft.gguf";
+    const auto dft_path = tmp.path / "draft_q4_0.gguf";
+    SynthTargetSpec ts;
+    ts.n_layers = 5;
+    ts.n_embd = 6656;
+    ts.n_ff = 256;
+    ts.vocab = 64;
+    ts.mat_type = 12;
+    write_synthetic_target_gguf(tgt_path, ts);
+    SynthDraftSpec ds;
+    ds.n_ff = 256;
+    ds.mat_type = 2;
+    write_synthetic_draft_gguf(dft_path, ds);
+
+    std::vector<int32_t> prompt(24);
+    for (int i = 0; i < 24; ++i) prompt[i] = (i * 3 + 2) % 50;
+    SampleOptions greedy;
+    greedy.temperature = 0.0f;
+    auto run = [&](bool one_pass, RunStats& st) {
+        GlimmerEngine eng(tgt_path.string(), dft_path.string(), 1, 256, KvMode::Fp16);
+        auto& model = eng.impl_->model;
+        model.cfg.eos_id = model.cfg.eot_id = -1;  // a model with random weights could end the answer at once
+        CHECK_EQ(model.df_fc.q4_0_one_pass, one_pass, "Q4_0 fc.weight one-pass mark");
+        CHECK_EQ(model.df_layers[0].wffn_gate.q4_0_one_pass, one_pass, "Q4_0 ffn_gate one-pass mark");
+        CHECK_TRUE(!model.df_layers[0].wffn_down.q4_0_one_pass, "The F16 ffn_down must not be marked");
+        CHECK_TRUE(!model.layers[0].wffn_gate.q4_0_one_pass, "The target must not be marked");
+        return eng.generate(prompt, 24, greedy, false, st);
+    };
+
+    RunStats st_off{}, st_on{};
+    set_env_var("GLIMMER_SUFFIX", "0");  // every draft comes from the DFlash-2 drafter
+    unset_env_var("GLIMMER_Q4_0_ONE_PASS");
+    const auto out_off = run(false, st_off);
+    set_env_var("GLIMMER_Q4_0_ONE_PASS", "1");
+    const auto out_on = run(true, st_on);
+    unset_env_var("GLIMMER_Q4_0_ONE_PASS");
+    unset_env_var("GLIMMER_SUFFIX");
+    CHECK_TRUE(st_off.drafts_offered > 0, "The Q4_0 drafter must offer drafts");
+    CHECK_TRUE(out_on == out_off, "The one-pass kernel changed the generated tokens");
+    CHECK_EQ(st_on.drafts_accepted, st_off.drafts_accepted, "The one-pass kernel changed the accepted drafts");
+
+    std::printf("[PASS] test_q4_0_one_pass\n");
+}
+
 static void test_iq_repack_r4(const cudaDeviceProp& prop) {
     SplitMix64 rng(0xB410C455ULL);
     constexpr int K = 512;
@@ -4818,6 +4984,9 @@ int main(int argc, char** argv) {
         run_if("test_kvq_tc_split_s1_parity", [&]() { test_kvq_tc_split_s1_parity(prop); });
         run_if("test_batch_sync_consolidate_parity", [&]() { test_batch_sync_consolidate_parity(); });
         run_if("test_sm86_tiled_kernels", [&]() { test_sm86_tiled_kernels(prop); });
+
+        run_if("test_explicit_pos0_after_first_token_stop", [&]() { test_explicit_pos0_after_first_token_stop(tmp); });
+        run_if("test_q4_0_one_pass", [&]() { test_q4_0_one_pass(tmp, prop); });
 
         if (!filter.empty() && ran == 0) {
             std::fprintf(stderr, "[glimmer_unit_tests] no tests matched --filter '%s'\n", filter.c_str());

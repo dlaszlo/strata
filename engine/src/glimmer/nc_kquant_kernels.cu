@@ -5866,6 +5866,33 @@ bool glimmer_gemv_q8_1(int qtype, const void* W, const void* X_q8_1, float* Y_f3
     return cudaGetLastError() == cudaSuccess;
 }
 
+bool glimmer_gemv_q4_0_one_pass(const void* W, const void* X_q8_1, float* Y_f32,
+                                int K, int N, int T, cudaStream_t stream) {
+    constexpr int kMaxT = 16;
+    if (!W || !X_q8_1 || !Y_f32 || K <= 0 || (K & 31) != 0 || N <= 0 || T <= 0 || T > kMaxT) {
+        std::fprintf(stderr, "[glimmer][q4_0] ERROR: invalid args K=%d N=%d T=%d\n", K, N, T);
+        return false;
+    }
+    namespace kq = strata::nemochonk::detail;
+    constexpr NcQuantType kQT = NcQuantType::Q4_0;
+    const auto* w = static_cast<const uint8_t*>(W);
+    const auto* x = static_cast<const strata::glimmer::tc16::Q81Block*>(X_q8_1);
+
+    // The warps that share an output row (8, 4 or 1) must be those of launch_glimmer_gemv_q8_1_t: they set the order
+    // in which its partial sums are added. The rows per warp do not: 4 of them share every activation load.
+    if (N <= 512 && K >= 1024) {
+        pdl::launch(kq::k_glimmer_gemv_q8_1_ksplit<kQT, kMaxT, 8, false>,
+                    dim3(static_cast<unsigned>(N)), dim3(256), 0, stream, w, x, Y_f32, T, N, K);
+    } else if (N <= 1024 && K >= 1024) {
+        pdl::launch(kq::k_glimmer_gemv_q8_1_ksplit<kQT, kMaxT, 4, false>,
+                    dim3(static_cast<unsigned>(N)), dim3(128), 0, stream, w, x, Y_f32, T, N, K);
+    } else {
+        pdl::launch(kq::k_glimmer_gemv_q8_1<kQT, kMaxT, 4, 8, false>,
+                    dim3(static_cast<unsigned>((N + 31) / 32)), dim3(256), 0, stream, w, x, Y_f32, T, N, K);
+    }
+    return cudaGetLastError() == cudaSuccess;
+}
+
 bool glimmer_gemv_ffn_swiglu_q8_1(int qtype_gate, const void* W_gate,
                                   int qtype_up, const void* W_up,
                                   const void* X_q8_1, float* Y_act,

@@ -230,6 +230,12 @@ void glimmer_quantize_q8_1(const float* x_f32, void* x_q8_1, int K, int T, cudaS
 bool glimmer_gemv_q8_1(int qtype, const void* W, const void* X_q8_1, float* Y_f32,
                        int K, int N, int T, cudaStream_t stream);
 
+// Q4_0 GEMV for T=1..16 that reads the weights once; glimmer_gemv_q8_1 reads them once per 3 tokens. Both run the same
+// kernels, which sum every (token, row) output on its own and in the same order, so the outputs are bit-identical.
+// Returns false (and logs error) on an invalid shape or a failed launch.
+bool glimmer_gemv_q4_0_one_pass(const void* W, const void* X_q8_1, float* Y_f32,
+                                int K, int N, int T, cudaStream_t stream);
+
 // Fused heterogeneous FFN SwiGLU GEMV: Y_act = SiLU(X * W_gate^T) * (X * W_up^T).
 // Supports both homogeneous (qtype_gate == qtype_up, dual-row weight MLP) and mixed GSQ-RCO pairs.
 bool glimmer_gemv_ffn_swiglu_q8_1(int qtype_gate, const void* W_gate,

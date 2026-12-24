@@ -321,6 +321,7 @@ struct GlimmerPlacementRequest {
     bool has_vision = false;
     bool selective_cpu_split = false;  // when true, concentrate CPU FFN groups on fewer layers
     GlimmerArchClass arch_override = GlimmerArchClass::Unknown;
+    int rewind_tokens = 0;           // optional extra single-request KV history
 };
 
 struct GlimmerPlacementPlan {
@@ -494,7 +495,12 @@ inline GlimmerPlacementPlan plan_glimmer_placement(const GlimmerPlacementRequest
         fixed_no_swa_scratch + sum_ffn + estimate_prefill_scratch_bytes(plan.prefill_chunk) > total_usable_vram) {
         plan.prefill_chunk = 128;
     }
-    plan.swa_ring_tokens = kGlimmerSwaWindow + plan.prefill_chunk; // base: 2304 (single) or 2064 (batch)
+    const auto ring_tokens = [&](int chunk) {
+        const int base = kGlimmerSwaWindow + chunk;
+        if (plan.parallel > 1 || req.rewind_tokens <= 0) return base;
+        return std::min(plan.ctx, base + std::min(req.rewind_tokens, 8192));
+    };
+    plan.swa_ring_tokens = ring_tokens(plan.prefill_chunk);
     const uint64_t swa_fp16_bytes = estimate_swa_kv_bytes(plan.swa_ring_tokens, plan.parallel, GlimmerKvFormat::Fp16);
     const uint64_t base_scratch_bytes = estimate_prefill_scratch_bytes(plan.prefill_chunk);
     const uint64_t need_with_fp16_swa = fixed_no_swa_scratch + sum_ffn + swa_fp16_bytes + base_scratch_bytes;
@@ -552,7 +558,7 @@ inline GlimmerPlacementPlan plan_glimmer_placement(const GlimmerPlacementRequest
                 (cand == 2048) ? (6ull * kGiB)  :
                 (cand == 1024) ? (2560ull * kMiB) : 0ull;
             if (base_headroom < min_headroom) continue;
-            const uint64_t cand_swa = estimate_swa_kv_bytes(kGlimmerSwaWindow + cand, 1, plan.swa_kv_format);
+            const uint64_t cand_swa = estimate_swa_kv_bytes(ring_tokens(cand), 1, plan.swa_kv_format);
             const uint64_t cand_scratch = estimate_prefill_scratch_bytes(cand);
             const uint64_t cand_need = fixed_no_swa_scratch + cand_swa + cand_scratch +
                                        sum_ffn + plan.global_kv_total_bytes;
@@ -562,7 +568,7 @@ inline GlimmerPlacementPlan plan_glimmer_placement(const GlimmerPlacementRequest
             }
         }
         plan.prefill_chunk = chosen_chunk;
-        plan.swa_ring_tokens = kGlimmerSwaWindow + plan.prefill_chunk;
+        plan.swa_ring_tokens = ring_tokens(plan.prefill_chunk);
         plan.swa_kv_bytes = estimate_swa_kv_bytes(plan.swa_ring_tokens, plan.parallel, plan.swa_kv_format);
         fixed_vram = fixed_no_swa_scratch + plan.swa_kv_bytes +
                      estimate_prefill_scratch_bytes(plan.prefill_chunk);
