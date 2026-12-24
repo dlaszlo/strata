@@ -22,7 +22,7 @@ import threading
 import time
 
 #: flag -> number of values (the real CLI's list, nc_main.cpp print_usage; the last three are this mock's own)
-KNOWN = {"--serve": 0, "--info": 0, "--bench": 0, "--version": 0, "--model": 1, "--chat": 1, "--system": 1, "--reasoning": 1, "--prompt": 1, "--ids": 1, "--gen": 1, "--gpus": 1, "--gpu-ids": 1,
+KNOWN = {"--park-dir": 1, "--deterministic": 0, "--serve": 0, "--info": 0, "--bench": 0, "--version": 0, "--model": 1, "--chat": 1, "--system": 1, "--reasoning": 1, "--prompt": 1, "--ids": 1, "--gen": 1, "--gpus": 1, "--gpu-ids": 1,
          "--peer-device": 1, "--peer-direct": 1, "--peer-auto": 1, "--split": 1, "--ctx": 1, "--chunk": 1, "--vram-experts-gb": 1, "--vram-reserve-gb": 1, "--elastic": 1, "--kv-init": 1,
          "--kv": 1, "--promote": 1, "--expert-profile": 1, "--overlap": 1, "--cpu-threads": 1, "--temp": 1, "--top-p": 1, "--min-p": 1, "--top-k": 1, "--seed": 1, "--mtp": 1, "--mtp-dir": 1,
          "--mtp-gguf": 1, "--mtp-depth": 1, "--mtp-adaptive": 1, "--cuda-graph": 1, "--mtp-sample": 1, "--mmproj": 1, "--image": 1, "--lookup": 1, "--lookup-max-t": 1, "--dump-taps": 1,

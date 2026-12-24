@@ -47,6 +47,38 @@ so generation cannot overwrite the saved window. Global KV is streamed
 to disk on a switch or graceful exit. Managed Muse accepts single-slot
 `GEN` without explicit `pos0`. Use the same execution settings on restart.
 
+## Automatic slots for Pi
+
+Automatic LRU checkpoint management is specific to this fork
+(`dlaszlo/strata`). Upstream Strata 0.2.41 does not implement this header.
+
+Pi 1.11.0 can use the four slots through Chat Completions without an
+extension. Follow steps 1, 2 and 5 of the launcher contract below.
+In the Strata provider in Pi's `models.json`, set `compat.promptCacheKeyMode`
+to `"enabled"` and add `"X-Strata-Checkpoints": "lru"` to `headers`.
+Pi sends its session ID in `prompt_cache_key`. The header opts in to
+server-side allocation. It grants no access rights. Only enable this
+on a trusted endpoint. Participating clients share one cache.
+
+The server looks up the SHA-256 digest of the key under the directory
+lock. Each `N.pi` contains 64 ASCII hex characters for that digest, the
+32-character private lease and an eight-byte big-endian usage counter.
+The engine receives the private lease. The counter preserves request order
+across server restarts. Prompt and image validation still apply.
+
+The server uses a free slot first. When full, it retires the least
+recently used automatic slot with no requests in flight. A shared lock
+on `N.lease` protects a request until its response ends. A missing or
+mismatched mapping protects manual leases from eviction. If all slots
+are protected, the request proceeds without a managed checkpoint.
+Manual `nc-` keys keep the launcher protocol below.
+
+Closing Pi leaves the automatic cache on disk. A resumed chat can reuse
+its entry until eviction. Even `--no-session` requests can leave checkpoints.
+Omit the header to opt out of new automatic reservations. To clear an
+automatic slot, stop the router and engines first, verify the mapping
+and call `retire` and `prune` under the directory lock as below.
+
 ## Launcher contract
 
 1. Create a fresh private directory (mode 0700) for this run on local

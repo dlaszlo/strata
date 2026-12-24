@@ -10550,6 +10550,7 @@ def make_handler(svc: Service):
                     self._json(503, {"error": {"type": "server_error", "message": str(e)}})   # not a dropped connection
                 return
             reserved = False
+            self._checkpoint_pin = None
             try:
                 if path in ("/completion", "/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/responses"):
                     reserved = svc.reserve_inference()
@@ -10725,6 +10726,8 @@ def make_handler(svc: Service):
                 self._json(500, responses_error_body(message, "server_error") if path == "/v1/responses"
                            else {"error": {"type": "server_error", "message": message}})
             finally:
+                if self._checkpoint_pin is not None:
+                    self._checkpoint_pin.close()
                 if reserved:
                     svc.release_inference()
                 svc.drop_embeddings()                        # the images' file of a request that never got to run()
@@ -11236,6 +11239,12 @@ def make_handler(svc: Service):
                 if predict:
                     req = {**req, "strata_predict": predict}
             svc.validate_loop_request(req)                    # ... and an unsupported loop_passes value
+            if ck and not ck.startswith("nc-") and self.headers.get("X-Strata-Checkpoints") == "lru":
+                root = getattr(svc.engine, "nc_session_dir", None)
+                if root and (getattr(svc.engine, "nemochonk_sessions", False) or
+                             getattr(svc.engine, "info", {}).get("managed_sessions") == 1):
+                    grant, self._checkpoint_pin = nc_sessions.cached_lease(root, ck)
+                    req = {**req, "prompt_cache_key": grant}
             cancel = threading.Event()
             if observed is not None:
                 cancel._strata_measurement = observed

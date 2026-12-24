@@ -1,10 +1,12 @@
-"""Private managed engine slots. Only the local launcher issues or revokes leases."""
+"""Private managed engine slots. The local launcher or server owns the leases."""
 from contextlib import contextmanager
 import hashlib
 import hmac
 import os
 import re
 import stat
+import secrets
+import sys
 
 SLOTS = range(4)
 
@@ -102,12 +104,82 @@ def retire(fd, slot):
         raise ValueError("invalid slot")
     remove(fd, f"{slot}.lease")  # disable publication before freeing anything
     remove(fd, f"{slot}.route")
+    remove(fd, f"{slot}.pi")
     for name in os.listdir(fd):
         match = _STATE.fullmatch(name)
         if (match and int(match[1]) == slot) or pending_slot(name) == slot:
             remove(fd, name)
     remove(fd, f"{slot}.ncp")
     remove(fd, f"{slot}.images")
+
+
+def _pin(fd, slot, exclusive=False):
+    """Hold a shared lease during inference. Eviction must never wait for it."""
+    import fcntl
+    handle = os.open(f"{slot}.lease", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+    pin = os.fdopen(handle, "rb")
+    try:
+        private(os.fstat(handle))
+        mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+        fcntl.flock(handle, mode | fcntl.LOCK_NB)
+        return pin
+    except BaseException:
+        pin.close()
+        raise
+
+
+def cached_lease(root, key):
+    """Return (engine key, open request pin). Only automatic grants can be evicted."""
+    if sys.platform != "linux" or not isinstance(key, str) or not key or len(key) > 1024 or key.startswith("nc-"):
+        return None, None
+    try:
+        digest = hashlib.sha256(key.encode("utf-8")).hexdigest().encode("ascii")
+        with locked(root) as fd:
+            names = set(os.listdir(fd))
+            free = hit = None
+            candidates = []
+            for slot in SLOTS:
+                if f"{slot}.lease" not in names:
+                    if free is None:
+                        free = slot
+                    continue
+                lease = read(fd, f"{slot}.lease", 32)
+                record = read(fd, f"{slot}.pi", 104)
+                # Missing or stale mapping: this slot may belong to a manual launcher.
+                if (len(record) != 104 or not re.fullmatch(b"[0-9a-f]{96}", record[:96])
+                        or record[64:96] != lease):
+                    continue
+                order = int.from_bytes(record[96:], "big")
+                candidates.append((order, slot))
+                if record[:64] == digest:
+                    hit = order, slot, lease
+
+            latest = max(candidates, default=(0,))[0]
+            if hit:
+                order, slot, lease = hit
+                if order < latest:
+                    write(fd, f"{slot}.pi", digest + lease + (latest + 1).to_bytes(8, "big"))
+            else:
+                slot = free
+                if slot is None:
+                    for _, candidate in sorted(candidates):
+                        try:
+                            # No new pin can be acquired until we unlock the directory.
+                            _pin(fd, candidate, exclusive=True).close()
+                        except BlockingIOError:
+                            continue
+                        slot = candidate
+                        break
+                if slot is None:
+                    return None, None
+                retire(fd, slot)
+                prune(fd)
+                lease = secrets.token_hex(16).encode("ascii")
+                write(fd, f"{slot}.pi", digest + lease + (latest + 1).to_bytes(8, "big"))
+                write(fd, f"{slot}.lease", lease)
+            return "nc-" + lease.decode("ascii"), _pin(fd, slot)
+    except (OSError, UnicodeError, OverflowError):
+        return None, None
 
 
 def update_images(fd, tag, pictures):
