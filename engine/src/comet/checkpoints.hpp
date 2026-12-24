@@ -52,8 +52,7 @@ public:
 
     template<class Engine>
     void select(Engine& engine, const std::string& tag, const std::vector<int>& prompt) {
-        if (!owned_ && tag.empty()) return; // Normal untagged traffic stays in memory.
-        if (!owned_ || !slots_.same(tag)) {
+        if (!slots_.same_live(tag)) {
             save(engine);
             complete_ = false;
             // Block both the append path and the --hold fallback before any

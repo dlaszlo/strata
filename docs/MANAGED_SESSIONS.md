@@ -5,6 +5,13 @@ and later returns to the same conversation. The caller still sends the
 complete conversation, including pictures. A cold read is always possible.
 The model router still decides which engine runs.
 
+Consecutive requests without a lease can reuse a matching prefix while
+the engine stays loaded. This includes a tool result appended to a chat.
+Untagged requests share one in-memory candidate and never own a disk
+checkpoint. Switching between untagged and leased requests clears the
+live candidate before the engine selects the incoming conversation.
+An expired lease cannot resume either candidate.
+
 ## Supported paths
 
 Use one active engine per private run directory. The table describes
@@ -96,7 +103,8 @@ terminal/.venv/bin/python terminal/tools/check_managed_restart.py muse models/mu
 
 Use the family key from the table. The test
 starts two successive loopback servers with temporary leases. It checks
-isolation, file permissions, reuse after restart and on a follow-up, rejection
+untagged follow-ups, transitions between leased and untagged requests,
+revocation, file permissions, reuse after restart, rejection
 of a changed picture both on disk and in memory, and cleanup. The `--long`
 option extends the input beyond the Muse sliding window. Use `--text` to
 test a changed text prefix instead. Comet always runs this way.

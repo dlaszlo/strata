@@ -202,7 +202,7 @@ inline auto elapsed_ms(Clock::time_point from) {
 }
 
 template<class Engine>
-bool run_request(Engine& engine, const Request& request, std::ostream& out, bool supports_hold=false, bool owned=false) {
+bool run_request(Engine& engine, const Request& request, std::ostream& out, bool supports_hold=false, bool track_prompt=false) {
     const auto prefill_start = Clock::now();
     Sampler sampler(request.sampling);
     const float* logits = nullptr;
@@ -210,7 +210,7 @@ bool run_request(Engine& engine, const Request& request, std::ostream& out, bool
     // A chat template can rewrite the assistant opening on the next turn.
     // Keep a small tail live so the saved state ends before that opening.
     const size_t end = request.prompt.size();
-    const size_t cut = owned && end >= 16 ? end - 8 : end;
+    const size_t cut = track_prompt && end >= 16 ? end - 8 : end;
     auto last_progress = prefill_start;
     for (std::size_t first = reused; first < request.prompt.size();) {
         const int n = int(std::min<std::size_t>(engine.tile_size(), (first < cut ? cut : end) - first));
@@ -291,14 +291,14 @@ void serve(Engine& engine, int capacity, std::istream& in = std::cin, std::ostre
         try {
             if (command != "GEN") throw std::invalid_argument("unknown command " + command);
             const auto request = pipe::parse_request(fields, capacity, supports_hold, sessions != nullptr);
-            bool owned = false;
+            bool track_prompt = false;
             if constexpr (!std::is_void_v<Sessions>) {
                 if (sessions) {
                     sessions->select(engine, request.session, request.prompt);
-                    owned = sessions->owned();
+                    track_prompt = request.session.empty() || sessions->owned();
                 }
             }
-            const bool complete = pipe::run_request(engine, request, out, supports_hold, owned);
+            const bool complete = pipe::run_request(engine, request, out, supports_hold, track_prompt);
             if constexpr (!std::is_void_v<Sessions>)
                 if (sessions) sessions->complete(complete);
         } catch (const std::exception& error) {

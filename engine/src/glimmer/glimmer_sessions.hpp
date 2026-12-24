@@ -47,6 +47,7 @@ class ManagedPrompt {
     std::vector<uint8_t> rings;
     int pos = 0;
     bool owned = false;
+    bool memory_image = false;
 
 public:
     explicit ManagedPrompt(Engine& e) : engine(e) {}
@@ -73,15 +74,22 @@ public:
               int capacity, int& skip) {
         if (!enabled()) return 0;
         SegmentKey next{};
-        const bool cacheable = r.cache_prompt && !r.session.empty() && !tail.empty() &&
+        // Untagged text uses generate()'s native prefix comparison. For
+        // pictures retain the same byte-checked ring snapshot as a lease,
+        // but never read or write a file for an untagged request.
+        const bool plain_text = r.session.empty() && r.images.empty();
+        if (plain_text && !memory_image && slots.same_live(r.session)) return 0;
+        const bool cacheable = r.cache_prompt && !plain_text && !tail.empty() &&
                                segment_key(r, plan, next);
-        const bool same = owned && cacheable && slots.same(r.session);
+        const bool same = (owned || memory_image) && cacheable && slots.same_live(r.session);
         if (!same) {
             save();
-            if (owned || !r.session.empty()) engine.invalidate_cache();
+            pos = 0;
+            engine.invalidate_cache();
             owned = slots.select(cacheable ? r.session : std::string{});
+            memory_image = cacheable && r.session.empty();
         }
-        if (!owned) return 0;
+        if (!owned && !memory_image) return 0;
         auto matches = [&]() {
             return pos > 0 && pos >= int(prefix.size()) && pos <= capacity && key == next &&
                    (r.images.empty() ? pos == int(prefix.size()) : pos > int(prefix.size())) &&
@@ -92,7 +100,7 @@ public:
         try {
             if (same) {
                 hit = matches() && engine.checkpoint(pos, rings, nullptr, false);
-            } else {
+            } else if (owned) {
                 hit = slots.restore([&](sessions::Stream& io) {
                     uint64_t magic;
                     uint32_t count;
@@ -117,7 +125,7 @@ public:
     // logits) outside the checkpoint. Global K/V below the cut is immutable.
     bool prepare(std::vector<int32_t>& ids, int& base, int& done, int skip,
                  const std::function<bool(int,int)>& progress) {
-        if (!owned || ids.empty()) return true;
+        if ((!owned && !memory_image) || ids.empty()) return true;
         const int n = static_cast<int>(ids.size());
         const int cut = std::max(skip, n - (n >= 16 ? 8 : 1));
         if (cut > skip) {

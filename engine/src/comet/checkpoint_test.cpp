@@ -110,6 +110,10 @@ int main() try {
     if (fs::exists(file)) throw std::runtime_error("STOP published a Comet checkpoint");
     check_reuse(run(ask + a + " 4,5\nGEN 1 4,5\n" + ask + a + " 4,5\n"), {0, 0, 2});
     const std::string prefix = " 1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,";
+    check_reuse(run("GEN 1"+prefix+"3\nGEN 1"+prefix+"4,5\n"), {0, 8});
+    check_reuse(run("GEN 1 4,5\nGEN 1 4,5,6\nGEN 1 4,7\n"), {0, 2, 0});
+    const std::string unissued(32, 'f');
+    check_reuse(run("GEN 1 4,5\n"+ask+unissued+" 4,5\nGEN 1 4,5\nGEN 1 4,5\n"), {0, 0, 0, 2});
     check_reuse(run(ask+a+prefix+"3\n"), {0});
     auto changed = run(ask+a+prefix+"4,5\n");
     check_reuse(changed, {8});

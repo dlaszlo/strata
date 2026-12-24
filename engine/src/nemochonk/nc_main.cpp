@@ -332,6 +332,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts, const std::string& park_p
         if (line.rfind("GEN ", 0) == 0) {
             if (!managed) park_at = 0;
             std::string session;
+            bool bad_session = false;
             const uint64_t my_seq = cmd.seq;
             sq.stop_requested.store(sq.stop_seq.load(std::memory_order_acquire) >= my_seq,
                                     std::memory_order_release);
@@ -386,6 +387,8 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts, const std::string& park_p
                     } else if (k == "image") {
                         image_paths.push_back(nc_decode_serve_path(v));
                     } else if (managed && k == "session") {
+                        if (!session.empty() || v.size() != 32 || v.find_first_not_of("0123456789abcdef") != std::string::npos)
+                            bad_session = true;
                         session = v;
                     } else if (k == "vision") {
                         if (!image_rows || !vision_hex.empty() || v.empty()) invalid_vision = true;
@@ -395,6 +398,11 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts, const std::string& park_p
                 } else {
                     tok_csv = tok;
                 }
+            }
+            if (bad_session) {
+                std::printf("ERR malformed or duplicate session\n");
+                std::fflush(stdout);
+                continue;
             }
             if (prefill_only) max_new = 0;
 

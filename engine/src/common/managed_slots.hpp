@@ -58,6 +58,7 @@ public:
 
 class Slots {
     std::string root_, family_, identity_, live_;
+    bool memory_only_ = false;
 #ifdef __linux__
     struct File {
         int fd = -1;
@@ -220,8 +221,16 @@ public:
         return false;
 #endif
     }
+    // Two untagged requests may compare their resident prefixes. A rejected
+    // or revoked lease is never an untagged request. Disk I/O still requires
+    // a nonempty live_ and a fresh lease check under the directory lock.
+    bool same_live(const std::string& tag) const {
+        return tag.empty() ? memory_only_ : same(tag);
+    }
     bool select(const std::string& tag) {
         live_.clear();
+        memory_only_ = enabled() && tag.empty();
+        if (tag.empty()) return false;
 #ifdef __linux__
         if (!enabled_) return false;
         Guard lock(dir_.fd);

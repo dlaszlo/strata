@@ -65,6 +65,26 @@ int main() {
     int cut;
     {
         ManagedPrompt current(fake);
+        r.session.clear();
+        cut = request(current, 0);
+        r.images[0] = path2.string();
+        check(request(current, cut) == cut);
+        std::ofstream(path2) << "blue";
+        request(current, 0);
+        current.save();
+        for (auto& f : fs::directory_iterator(work.dir)) check(f.path().extension() != ".state");
+        r.session = tag;
+        request(current, 0);  // identical prompt, different owner
+        r.session.clear();
+        request(current, 0);
+        check(request(current, cut) == cut);
+        r.session = tag;
+        check(request(current, cut) == cut);  // leased file survived ordinary requests
+        r.images[0] = path1.string();
+        std::ofstream(path2) << "red";
+    }
+    {
+        ManagedPrompt current(fake);
         cut = request(current, 0);
         r.images[0] = path2.string();
         check(request(current, cut) == cut);

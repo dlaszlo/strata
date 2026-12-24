@@ -18,6 +18,7 @@
 namespace strata::nemochonk {
 class NcSessions {
     std::string root_, live_;
+    bool memory_only_ = false;
 #ifdef __linux__
     int dir_ = -1, owner_ = -1;
 
@@ -91,6 +92,12 @@ public:
     int resume(NcEngine& eng, int& pos, const std::string& tag, const std::vector<int>& ids,
                const NcImagePrefix* image, std::string& err) {
 #ifdef __linux__
+        // No lease means no disk access. Still validate the resident token
+        // and image prefix just as in an engine started without --park-dir.
+        if (tag.empty() && memory_only_) {
+            pos = 0;
+            return eng.reuse_prefix(ids.data(), (int)ids.size(), err, image);
+        }
         Lock lock(dir_);
         if (lock.fd < 0) { err = "session lock failed"; return -1; }
         const auto name = slot(tag);
@@ -104,6 +111,7 @@ public:
         if (!store(eng, pos, err)) return -1;
         pos = 0;
         live_.clear();
+        memory_only_ = tag.empty();
         if (eng.reuse_prefix(nullptr, 0, err) < 0) return -1;
         if (name.empty()) return 0;
         live_ = next;

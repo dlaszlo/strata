@@ -5705,10 +5705,13 @@ struct Serve {
         }
         stop.store(false);
         if (managed.enabled(E)) managed.begin(E, tag, ids, ir);
+        // The prompt-end recurrent mark also survives a rewritten assistant
+        // opener on untagged requests. Only owned marks can leave memory.
+        const bool track_prompt = managed.owned || (tag.empty() && managed.enabled(E));
         // ---- the session: the held state continues when the request extends it (or resumes from a GDN checkpoint)
         const int s = adm ? slot : pick_session(ids, ir.imgs);
         Engine::Sess& ss = E.sess[(size_t) s];
-        size_t reuse = managed.owned && managed.cells ? managed.cells : resume_len(ss, ids, ir.imgs);
+        size_t reuse = track_prompt && managed.cells ? managed.cells : resume_len(ss, ids, ir.imgs);
         if (adm) {   // another session holding more of this prompt (the conversation was read alone): copy its state
             int src = -1;
             size_t best = reuse;
@@ -5750,10 +5753,10 @@ struct Serve {
         const int64_t fresh = (int64_t) (ids.size() - reuse);
         if (E.expert_record) E.expert_record->request_begin(s, rid, int(ids.size()));
         bool cancelled = false;
-        const size_t boundary = managed.owned ? ManagedPrompt::boundary(ir, ids.size()) : 0;
+        const size_t boundary = track_prompt ? ManagedPrompt::boundary(ir, ids.size()) : 0;
         const int64_t split = boundary > reuse ? int64_t(boundary - reuse) : 0;
         // A restored mark may still be the best cut for a short extension.
-        if (managed.owned && managed.cells) managed.capture(E, ir, managed.cells, false);
+        if (track_prompt && managed.cells) managed.capture(E, ir, managed.cells, false);
         const int64_t got = E.process(ids.data() + reuse, fresh, [&](int64_t done) -> bool {
             if (done == split) managed.capture(E, ir, boundary, true);
             std::printf("PP %lld %lld %.0f %.1f\n", (long long) done, (long long) fresh, ms_since(t0),
@@ -5768,7 +5771,7 @@ struct Serve {
             }
             if (stop.load() && done < fresh) { cancelled = true; return false; }
             return true;
-        }, ER::prompt, managed.owned, split);
+        }, ER::prompt, track_prompt, split);
         if (E.expert_record) E.expert_record->prompt_done(s, int(got));
         ss.live.insert(ss.live.end(), ids.begin() + (long) reuse, ids.begin() + (long) reuse + (long) got);
         ss.imgs.clear();
@@ -5782,7 +5785,7 @@ struct Serve {
             ss.imgs.clear();
         }
         E.sess[(size_t) E.cur].pos = E.pos;
-        if (managed.owned && cancelled && (cut || managed.cells > ss.live.size())) managed.cells = 0;
+        if (track_prompt && cancelled && (cut || managed.cells > ss.live.size())) managed.cells = 0;
         const double prompt_ms = ms_since(t0);
         if (cancelled) {
             std::printf("DONE 0 %zu %.1f 0.0 cancel 0 0 %zu 0 0 0 0 0.0 %lld 0\n", ids.size(), prompt_ms, reuse, (long long) got);

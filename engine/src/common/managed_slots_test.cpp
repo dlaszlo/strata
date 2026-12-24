@@ -31,7 +31,10 @@ int main() try {
     {
         Slots live;
         check(live.enabled() && !Slots().enabled(), "one engine at a time");
-        check(!live.select("") && !live.select("bad") && !live.save(put), "unmanaged requests");
+        check(!live.same_live("") && !live.select("") && live.same_live(""), "untagged RAM continuation");
+        check(!live.same("") && !live.save(put) && !live.restore(get), "no disk access without a lease");
+        check(!live.select("bad") && !live.same_live("") && !live.save(put), "invalid tag is isolated");
+        check(!live.select(std::string(32,'d')) && !live.same_live(""), "unissued tag is isolated");
         check(live.select(a) && !live.same(b), "separate leases");
         check(!live.save([&](auto& io) { put(io); return false; }), "aborted writer");
         check(live.save(put), "save first");
@@ -53,7 +56,7 @@ int main() try {
         check(!live.save(put), "shared budget includes Nano");
         fs::remove(work.path / "0.ncp");
         fs::remove(work.path / "0.lease");
-        check(!live.same(a) && !live.save(put), "revoked owner");
+        check(!live.same_live(a) && !live.same_live("") && !live.save(put), "revoked owner");
     }
     {
         Slots next;

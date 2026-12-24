@@ -90,10 +90,11 @@ def main():
 
     other_tag = secrets.token_hex(16)
 
-    def run(port, what, changed=False, other=False, continued=False, expect_hit=False):
+    def run(port, what, changed=False, other=False, continued=False, expect_hit=False,
+            untagged=False, use_image=images):
         text = " data" * (8192 if opts.long else 640) + " Answer with one word."
         parts = [{"type": "text", "text": text}]
-        if images:
+        if use_image:
             url = picture(b"\x00\x00\xff" if changed else b"\xff\x00\x00")
             parts.insert(0, {"type": "image_url", "image_url": {"url": url}})
         elif changed:
@@ -102,11 +103,13 @@ def main():
         if continued:
             messages += [{"role": "assistant", "content": "Ready."},
                          {"role": "user", "content": "Continue."}]
-        reply = call(port, "chat/completions", {
+        request = {
             "model": cfg["model_name"], "temperature": 0, "max_tokens": 4,
-            "prompt_cache_key": "nc-" + (other_tag if other else tag),
             "messages": messages,
-        })
+        }
+        if not untagged:
+            request["prompt_cache_key"] = "nc-" + (other_tag if other else tag)
+        reply = call(port, "chat/completions", request)
         usage = reply["usage"]
         cached = usage["prompt_tokens_details"]["cached_tokens"]
         print(f"{what} cached {cached} of {usage['prompt_tokens']}", flush=True)
@@ -122,7 +125,16 @@ def main():
             nc_sessions.write(fd, "1.lease", other_tag.encode())
         env = dict(os.environ, STRATA_SESSION_ENGINE=opts.family, STRATA_SESSION_DIR=str(folder.resolve()))
         with serve(opts.profile, env) as port:
+            for use_image in ([False, True] if images else [False]):
+                kind = "picture" if use_image else "text"
+                run(port, f"untagged {kind}", untagged=True, use_image=use_image)
+                run(port, f"untagged {kind} follow-up", untagged=True, use_image=use_image,
+                    continued=True, expect_hit=True)
+                run(port, f"untagged changed {kind}", untagged=True, use_image=use_image, changed=True)
+            run(port, "untagged original", untagged=True)
             cold = run(port, "cold")
+            if any(p.suffix in (".state", ".ncp") for p in folder.iterdir()):
+                raise RuntimeError("untagged prompt produced a checkpoint file")
             run(port, "another lease", other=True)
         files = list(folder.glob("*.state")) + list(folder.glob("*.ncp"))
         if len(files) != 2 or any(path.stat().st_mode & 0o777 != 0o600 for path in files):
@@ -133,6 +145,12 @@ def main():
             run(port, "continued", continued=True, expect_hit=True)
             run(port, "changed on disk", changed=True, other=True)
             run(port, "changed in memory", other=True)
+            run(port, "lease to untagged", untagged=True)
+            run(port, "lease after untagged", other=True, expect_hit=True)
+            with nc_sessions.locked(tmp) as fd:
+                nc_sessions.retire(fd, 1)
+            run(port, "revoked lease", other=True)
+            run(port, "revoked to untagged", untagged=True)
         with nc_sessions.locked(tmp) as fd:
             for i in (0, 1):
                 nc_sessions.retire(fd, i)

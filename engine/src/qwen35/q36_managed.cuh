@@ -141,9 +141,8 @@ struct ManagedPrompt {
     }
 
     void begin(Engine& e, const std::string& tag, const std::vector<int32_t>& ids, const ImgReq& ir) {
-        if (!owned && tag.empty()) return;   // ordinary untagged traffic
         auto& ss = e.sess[0];
-        const bool switching = !owned || !leases.same(tag);
+        const bool switching = !leases.same_live(tag);
         if (switching) {
             save(e);
             owned = leases.select(tag);

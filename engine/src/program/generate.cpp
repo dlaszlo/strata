@@ -27868,7 +27868,7 @@ int main(int argc, char** argv) {
                     }
 #ifdef STRATA_MANAGED_QWEN4
                     else if (key == "session" && managed) {
-                        // Missing, malformed and duplicate tags are unowned.
+                        // Keep a duplicate distinguishable from an omitted tag.
                         req_session = session_seen ? std::string{} : tok.substr(eq + 1);
                         session_seen = true;
                     }
@@ -27936,6 +27936,13 @@ int main(int argc, char** argv) {
                     // unknown keys are skipped: the ids start at the first token without '='
                 }
             }
+#ifdef STRATA_MANAGED_QWEN4
+            if (session_seen && (req_session.size() != 32 ||
+                                 req_session.find_first_not_of("0123456789abcdef") != std::string::npos)) {
+                std::printf("ERR bad request: malformed or duplicate session\n");
+                continue;
+            }
+#endif
             if (req_bad_trace_id) {
                 std::printf("ERR bad request: malformed or duplicate rid\n");
                 continue;
@@ -28214,14 +28221,14 @@ int main(int argc, char** argv) {
             if (managed) {
                 // A hold continues in another GEN under the same lease.
                 // Keep valid live state even if the last turn cannot be published.
-                if (!live_ok || !managed->slots.same(req_session)) {
+                if (!live_ok || !managed->slots.same_live(req_session)) {
                     if (!finish_managed_turn()) {
                         std::printf("ERR fatal GPU error: switching managed Qwen4 sessions\n");
                         std::fflush(stdout);
                         return 1;
                     }
                     // This must precede any K/V growth, local prefix search or
-                    // overwrite. An unowned request always starts with no keys.
+                    // overwrite. Never carry keys across an ownership change.
                     live_ok = false;
                     live.clear();
                     live_imgs.clear();

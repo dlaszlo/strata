@@ -910,13 +910,11 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
     auto managed_switch = [&](ActiveReq& rq, const std::string& tag, bool may_restore) {
         if (!managed_on) return;
         if (tag == managed_owner) {
-            bool same = tag.empty();
             try {
-                same = same || managed_slots.same(tag);
+                if (managed_slots.same_live(tag)) return;
             } catch (const std::exception& e) {
                 std::fprintf(stderr, "[ink-serve] slot %d: session lease not checked: %s\n", rq.slot, e.what());
             }
-            if (same) return;
         }
         managed_save(rq, "another conversation takes the slot");
         backend.reset_slot(rq.slot);

@@ -668,7 +668,7 @@ inline int hy4_serve_main(const ServeOpts& o) {
         // Image pads alone identify neither the pixels nor the mRoPE grid.
         // Match every normalized input and its position, including on live reuse.
         ConvCache::PictureKey pictures{};
-        if (managed && !q.session.empty() && has_images) {
+        if (managed && has_images) {
             strata::common::Sha256 hash;
             for (size_t i = 0; i < recs.size(); ++i) {
                 const auto& im = recs[i];
@@ -678,8 +678,7 @@ inline int hy4_serve_main(const ServeOpts& o) {
             }
             pictures = hash.finish();
         }
-        if (managed && (owned || !q.session.empty()) &&
-            (!owned || resident_pictures != pictures || !leases.same(q.session))) {
+        if (managed && (resident_pictures != pictures || !leases.same_live(q.session))) {
             save_managed();
             // Discard both resident candidates before loading even a single
             // row. A short read or rejected lease must leave no usable prefix.
@@ -705,7 +704,9 @@ inline int hy4_serve_main(const ServeOpts& o) {
                 else fprintf(stderr, "[hy4] restored %d prompt tokens\n", start);
             }
         }
-        if ((!has_images || owned) && reuse && fwd > 0 && (int)tok.size() >= fwd) {
+        // The picture key guards the live ring as well as a leased file.
+        const bool cacheable = !has_images || owned || (managed && q.session.empty());
+        if (cacheable && reuse && fwd > 0 && (int)tok.size() >= fwd) {
             const int n = cc_common(tok.data(), fwd, q.ids);
             // an exact extension reads only the new tokens; a prompt that is exactly the resident tokens (a DFly2 window stopped inside its
             // accepted rows by STOP, the token limit or a hold, and the request continues from there) reads its last token again for the
@@ -854,7 +855,7 @@ inline int hy4_serve_main(const ServeOpts& o) {
             const int prefill_low = std::max(ring_low, done - r.ring);
             ring_low = cc_ring_low(ring_low, done, r.ring, r.c.window);
             if (save_windows) save_window(done);
-            if (last && (!has_images || owned)) cc.checkpoint(r, T0, ring_low);
+            if (last && cacheable) cc.checkpoint(r, T0, ring_low);
             if (!last && in.stop.load()) {
                 ring_low = prefill_low;
                 cancelled = true;
@@ -999,7 +1000,7 @@ inline int hy4_serve_main(const ServeOpts& o) {
         if (r.expert_trace) r.trace_end_request(made);
         if (nonfinite) finish = "nonfinite";
         if (managed && nonfinite) drop_conversation();
-        if (!reuse || (has_images && !owned)) fwd = 0;
+        if (!reuse || !cacheable) fwd = 0;
         ring_low = cc_ring_low(ring_low, fwd, r.ring, r.c.window);
         r.drain_engram();
         r.vis = nullptr;
