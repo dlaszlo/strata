@@ -28,7 +28,7 @@ class FamilyName(unittest.TestCase):
     def test_old_configs(self):
         self.assertEqual(default_model_name({}), "qwen3.8-flash-next")
         self.assertEqual(default_model_name({"arch": "something-else"}), "qwen3.8-flash-next")
-        self.assertEqual(set(FAMILY_MODEL_NAMES), {"qwen4exp", "qwen35moe", "hy4-flash", "qwen4exp_q4_lite",
+        self.assertEqual(set(FAMILY_MODEL_NAMES), {"qwen4exp", "qwen35moe", "hy4-flash", "hy_v4_flash", "qwen4exp_q4_lite",
                                                    "comet", "nano", "nemochonk", "muse-glimmer", "deepseek41"})
 
 

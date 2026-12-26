@@ -35,7 +35,7 @@ class Tables(unittest.TestCase):
         self.assertEqual(model_card_sampling("nano", True), {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005})
         self.assertEqual(model_card_sampling("nemochonk", True), {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005})
         self.assertEqual(model_card_sampling("muse-glimmer", True), {"temperature": 1.0, "top_p": 0.95, "top_k": 64})
-        self.assertEqual(sorted(MODEL_CARD_SAMPLING), ["deepseek41", "hy4flash", "inkling2", "inkling2_loop", "inkling2_loop_text", "ling32", "muse-glimmer", "nano", "nemochonk", "qwen35moe", "qwen4exp", "qwen4exp_q4_lite"])
+        self.assertEqual(sorted(MODEL_CARD_SAMPLING), ["deepseek41", "hy4-flash", "hy4flash", "hy_v4_flash", "inkling2", "inkling2_loop", "inkling2_loop_text", "ling32", "muse-glimmer", "nano", "nemochonk", "qwen35moe", "qwen4exp", "qwen4exp_q4_lite"])
 
 
 class Recording(MockEngine):
