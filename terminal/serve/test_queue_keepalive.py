@@ -29,6 +29,29 @@ class QueueKeepAlive(unittest.TestCase):
         p.start()
         self.addCleanup(p.stop)
 
+    def test_metrics_track_only_admitted_activity(self):
+        actual = self.svc.engine.generate
+        seen = []
+
+        def observe(*args, **kwargs):
+            seen.append(self.svc.metrics()["live"].get("activity"))
+            yield from actual(*args, **kwargs)
+
+        body = json.dumps({"stream": True, "messages": [{"role": "user", "content": "hi"}]})
+        with mock.patch.object(self.svc.engine, "generate", observe):
+            for tag in ("a" * 32, None, "invalid-label", "b" * 32):
+                headers = {"Content-Type": "application/json"}
+                if tag:
+                    headers["X-Strata-Activity"] = tag
+                c = http.client.HTTPConnection("127.0.0.1", self.httpd.server_address[1], timeout=10)
+                self.addCleanup(c.close)
+                c.request("POST", "/v1/chat/completions", body, headers)
+                response = c.getresponse()
+                self.assertEqual(response.status, 200)
+                self.assertIn(b"[DONE]", response.read())
+                self.assertNotIn("activity", self.svc.metrics()["live"])
+        self.assertEqual(seen, ["a" * 32, None, None, "b" * 32])
+
     def test_a_queued_stream_gets_keep_alives_then_its_answer(self):
         self.svc.fifo.acquire()                           # another request holds the turn
         c = http.client.HTTPConnection("127.0.0.1", self.httpd.server_address[1], timeout=10)

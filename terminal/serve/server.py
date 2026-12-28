@@ -7293,6 +7293,8 @@ class Service:
                 # #4636: prompt tokens the prefix cache already held for the running request (RESUME): the Context gauge's Cached share
                 "reused": int(getattr(self.engine, "reused", 0) or 0) if s.get("busy") else None,
                 "tok_s_window_s": RATE_WINDOW_S if state == "generating" or writing else None}
+        if state in ("reading", "generating") and s.get("activity") and len(many) <= 1:
+            live["activity"] = s["activity"]
         if state == "reading" and progress:
             live["prompt_read"], live["prompt_total"] = progress
         par = int(getattr(self.engine, "batch", 0) or 0)
@@ -8607,6 +8609,7 @@ class Service:
                             self.terminal_requests[request_id].update(state="waiting", admitted_at=time.time())
                             self._terminal_event_locked(request_id, "admitted")
                         st.update(busy=True, phase="reading the prompt", prompt_tokens=len(ids),
+                                  activity=getattr(cancel, "_strata_activity", None),
                                   generated=0, started=time.time(), first_token=None, tool=None, tail="",
                                   max_tokens=max_new, reasoning_recoveries=0, thinking_budget=budget)
                         if par:
@@ -9295,6 +9298,7 @@ class Service:
                         st["busy"] = False
                         st.pop("tail", None)                     # #212: the answer's end is not kept once it is done
                         st.pop("tool", None)
+                        st.pop("activity", None)
                         if par:
                             self.live_reqs.pop(id(st), None)
                             if self.live_reqs:              # the newest request still running
@@ -9303,6 +9307,7 @@ class Service:
                                 self.status.update(busy=False)
                                 self.status.pop("tail", None)
                                 self.status.pop("tool", None)
+                                self.status.pop("activity", None)
         except QueueCancelled:
             finish = "cancel"
             yield "done", {"finish": "cancel", "completion_tokens": 0, "reused": 0, "timings": None,
@@ -11349,6 +11354,10 @@ def make_handler(svc: Service):
                     grant, self._checkpoint_pin = nc_sessions.cached_lease(root, ck)
                     req = {**req, "prompt_cache_key": grant}
             cancel = threading.Event()
+            # Optional, opaque UI correlation only. Never expose a cache key or a lease.
+            activity = self.headers.get("X-Strata-Activity", "")
+            if re.fullmatch(r"[a-f0-9]{32}", activity):
+                cancel._strata_activity = activity
             if observed is not None:
                 cancel._strata_measurement = observed
             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
