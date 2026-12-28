@@ -11,7 +11,7 @@ endif()
 # No other engine target or external runtime library is required.
 add_library(comet-pgemm STATIC ../hy4flash_gguf/pgemm/prompt_gemm.cu)
 set_target_properties(comet-pgemm PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED YES)
-target_include_directories(comet-pgemm PRIVATE ../hy4flash_gguf)
+target_include_directories(comet-pgemm PRIVATE ../hy4flash_gguf ../../include)
 add_executable(strata-comet main.cu)
 set_target_properties(strata-comet PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED YES
   RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
