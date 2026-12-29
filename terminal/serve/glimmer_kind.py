@@ -53,6 +53,10 @@ def is_glimmer_model_path(path) -> bool:
     return False
 
 
+def slot_cache_args(args: list[str], cfg: dict, exe: str | None, *, announce: bool = True) -> list[str]:
+    return _mk.slot_cache_args(args, cfg, exe, announce=announce)
+
+
 def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> list[str]:
     return _mk.engine_args(cfg, exe, announce=announce)
 
@@ -73,5 +77,5 @@ def end_ids(tokenizer) -> set[int]:
     return _mk.end_ids(tokenizer)
 
 
-def extra_prompt_tokens(paths) -> int:
-    return _mk.extra_prompt_tokens(paths)
+def extra_prompt_tokens(paths, *, patch_count: int, info: dict | None = None) -> int:
+    return _mk.extra_prompt_tokens(paths, patch_count=patch_count, info=info)

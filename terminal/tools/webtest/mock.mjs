@@ -19,10 +19,11 @@ export const WEB = path.resolve(here, "..", "..", "serve", "web");
 const TYPES = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8",
   ".svg": "image/svg+xml", ".json": "application/json; charset=utf-8", ".woff2": "font/woff2" };
 
-// the one header the real server puts on the page (serve/server_parts/engines.py, PAGE_CSP): read from the source so the two cannot
-// drift. Not found is an error: a page served without it would be tested without its protection.
-const PAGE_CSP = (/^PAGE_CSP = "(.+)"$/m.exec(fs.readFileSync(path.join(here, "..", "..", "serve", "server_parts", "engines.py"), "utf8")) || [])[1];
-if (!PAGE_CSP) throw new Error("mock.mjs: no PAGE_CSP in serve/server_parts/engines.py");
+// Keep the mock in sync with the serving module. If the definition moves,
+// stop here instead of silently serving every test with no frame policy.
+const policySource = path.resolve(WEB, "../server_parts/engines.py");
+const PAGE_CSP = /^PAGE_CSP\s*=\s*"([^"]+)"\s*$/m.exec(fs.readFileSync(policySource, "utf8"))?.[1];
+if (!PAGE_CSP) throw new Error(`Cannot read PAGE_CSP from ${policySource}`);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const lastUser = (messages) => {
   for (let i = messages.length - 1; i >= 0; i--) {

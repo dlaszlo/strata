@@ -170,9 +170,9 @@ def _parse_tool_body(header_name: str, body: str, kind: str, *, closed: bool, cu
 class InklingDialect:
     """Stateful streaming translator: one instance per assistant reply.  `names`: the tools the request declared."""
 
-    def __init__(self, names=()):
+    def __init__(self, names=(), *, parse_tools: bool = True):
         self.state = "idle"          # idle | header | think | think_end | text | text_end | tool_json | tool_text | text_call
-        self.names = frozenset(names)
+        self.names = frozenset(names if parse_tools else ())
         self._message = ""           # the start of the text message being written (see `text_call` in feed_token)
         self._held = "" if self.names else None         # the start of a text message, kept back (see _emit_text); None once it was sent
         self.text_opened = False     # the server opened this text message, not the model: a model that writes a header or a thinking tag first of all leaves it
@@ -185,6 +185,7 @@ class InklingDialect:
         self._emitted_visible = False
         self.calls = 0
         self._in_think = False
+        self.parse_tools = parse_tools
 
     def _tags_for(self):
         if self.state == "idle":
@@ -464,12 +465,28 @@ class InklingDialect:
         if tag == CONTENT_TOOL_JSON:
             if self.state in ("think", "think_end", "text_end"):
                 self._close_channel_typed(out)
+            if not self.parse_tools:
+                if self.header_acc:
+                    out.append(("content", self.header_acc))
+                    self.header_acc = ""
+                out.append(("content", tag))
+                self._emitted_visible = True
+                self.state = "text"
+                return
             self.state = "tool_json"
             self.tool_acc = ""
             return
         if tag in (CONTENT_TOOL_TEXT, CONTENT_XML):
             if self.state in ("think", "think_end", "text_end"):
                 self._close_channel_typed(out)
+            if not self.parse_tools:
+                if self.header_acc:
+                    out.append(("content", self.header_acc))
+                    self.header_acc = ""
+                out.append(("content", tag))
+                self._emitted_visible = True
+                self.state = "text"
+                return
             self.state = "tool_text"
             self.tool_acc = ""
             return

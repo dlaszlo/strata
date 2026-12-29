@@ -1,14 +1,32 @@
-// Device staging for the Hy4 SSD conversation cache. The store owns files and entry selection.
+// hy4_convcache.h - RAM + optional SSD conversation cache for `strata-hy4 --serve`:
+//   - RAM part (init_ram): always prepares the SWA ring checkpoint buffer for resident rewind even when no SSD folder is set,
+//     plus safe free-RAM in-memory conversation parking (off below 2.5 GiB free RAM).
+//   - SSD part (init): parks and restores conversations on disk when `--conversation-cache-dir` is configured.
+//   - Stable entry IDs (`Pick::id`) + eviction protection (`protect_id`) guarantee parking/eviction can never shift indices
+//     and restore the wrong chat.
+// Portable across Linux and Windows (HIP and CUDA).
 #pragma once
+#include <algorithm>
+#include <cerrno>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <string>
+#include <vector>
 
-#include <cmath>
-#include <cstdlib>
-#include <limits>
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#include <sys/stat.h>
+#else
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
-#include "hy4_convcache_store.h"
 #include "hy4_graph.hip.h"
-#include "../../common/managed_slots.hpp"
-#include "../../common/sha256.hpp"
 
 #if defined(HY4_CUDA) && HY4_CUDA && !defined(hipMemcpyDefault)
 #define hipMemcpyDefault cudaMemcpyDefault
@@ -16,307 +34,657 @@
 
 namespace hy4 {
 
+struct CcHeader {
+    char magic[8];          // "H4CC0001" (FP16 KV) or "H4CC0002" (kv_q8 in pad[0])
+    uint32_t hdr_bytes;     // 512
+    int32_t n_layers, ring, window, ntok, nring;
+    int32_t ring_pos[2];    // position each ring set was taken at (set 0 = ntok)
+    uint64_t swa_mask;      // bit l = layer l is a sliding-window layer
+    uint64_t model_bytes;   // model file size (with model[]: model identity)
+    char model[256];
+    uint8_t kv_q8;          // 0 = FP16 (1152 B/row), 1 = Q8 (MLA_ROW_Q8_BYTES/row)
+    uint8_t pad[512 - 8 - 4 - 4 * 5 - 4 * 2 - 8 - 8 - 256 - 1];
+};
+static_assert(sizeof(CcHeader) == 512, "CcHeader is 512 bytes");
+
+struct CcEntry {
+    uint64_t id = 0;        // stable monotonic ID (never shifts when ents_ mutates)
+    bool in_ram = false;    // true = payload sits in ram_blob (no SSD dir needed)
+    std::string path;       // SSD path when !in_ram; synthetic key label when in_ram
+    CcHeader h{};
+    std::vector<int32_t> toks;
+    std::vector<uint8_t> ram_blob;
+    uint64_t bytes = 0;
+    double used = 0;
+};
+
 class ConvCache {
 public:
-    bool on = false;
+    bool on = false;         // true when conversation parking (RAM or SSD) is active
+    bool rewind_on = false;  // true when resident RAM SWA-ring checkpoint rewind is active (no SSD dir required!)
+    bool ssd_on = false;     // true when backed by an SSD directory
+    bool ram_park_on = false;// true when backed by in-RAM parking (when !ssd_on and RAM headroom allows)
+    std::string dir;
+    uint64_t budget = 0;
     int min_tokens = 1024;
     int ck_pos = -1;  // prompt-end ring copy of the resident sequence
-    int ck_low = 0;   // the first row it holds (cc_ring_low)
+
+    static constexpr size_t IVG_B = (size_t)256 * 2, POOL_B = (size_t)128 * 2;
 
     ConvCache() = default;
     ConvCache(const ConvCache&) = delete;
     ConvCache& operator=(const ConvCache&) = delete;
-    ~ConvCache() {
-        if (stg_) (void)hipHostFree(stg_);
-        if (ckbuf_) (void)hipHostFree(ckbuf_);
+    ~ConvCache() { release_buffers(); }
+
+    void release_buffers() {
+        if (stg_) { (void)hipHostFree(stg_); stg_ = nullptr; }
+        if (ckbuf_) { (void)hipHostFree(ckbuf_); ckbuf_ = nullptr; }
+        ckbuf_vec_.clear();
+        stg_vec_.clear();
+        stg_bytes_ = 0;
     }
 
-    bool init(Runner& r, const std::string& dir, double gib, int min_tok, bool managed = false) {
-        const double bytes = gib * 1073741824.0;
-        if (!managed && (!std::isfinite(bytes) || bytes < 1 || bytes >= (double)std::numeric_limits<uint64_t>::max())) return false;
+    // RAM-only initialization (Plan 2 G2 / L2): prepares SWA-ring rewind checkpoint buffer even when no SSD dir is set,
+    // and optionally enables safe in-RAM conversation parking (automatically disabled below 2.5 GiB free RAM).
+    bool init_ram(Runner& r, double ram_mib = -1.0, int min_tok = 1024, const std::string& model_path = "") {
         min_tokens = std::max(64, min_tok);
-        geom_.n_layers = r.c.n_layers;
-        if (geom_.n_layers <= 0 || geom_.n_layers > 64) return false;
-        geom_.row_bytes = (int32_t)mla_cache_bytes(1, r.kv_q8);
-        geom_.ring = r.ring;
-        geom_.window = r.c.window;
-        for (int l = 0; l < geom_.n_layers; ++l)
-            if (r.c.is_swa[l]) geom_.swa_mask |= 1ull << l;
-        geom_.model_bytes = r.g.rd.file_size();
-        const auto& sections = r.g.rd.header().sections;
-        static_assert(sizeof(geom_.model_sections) / 32 == strata::artifact::STRATA_NUM_SECTIONS, "cache section digest count");
-        for (size_t i = 0; i < strata::artifact::STRATA_NUM_SECTIONS; ++i) {
-            const auto& sha = sections[i].sha256;
-            if (sections[i].byte_length && !has_digest(sha)) return false;
-            std::copy_n(sha, 32, geom_.model_sections[i]);
-        }
-        if (r.engram_ready) {
-            const auto& sha = r.eio.section_digest();
-            if (!has_digest(sha)) return false;
-            std::copy_n(sha, 32, geom_.engram_sha);
-        }
-        geom_.engram_on = r.engram_ready;
-        geom_.index_topk = r.index_on ? r.index_topk : 0;
-        geom_.tail_skip = r.tail_skip;
-        geom_.det_mix = r.det_mix;
-        geom_.placement_hash = cc_placement_hash(r.g.place_order, r.g.expert_tier, r.vcache_nslots,
-                                                 r.vcache_frozen, !r.g.expert_profile.empty());
-        geom_.dec_cold_gpu = r.dc_on ? 1 : 0;  // 0 in files written before the field (pad): those were all off
-        auto& a = geom_.arithmetic;
-        a.chunk = r.Tc;
-        a.tune = r.tune;
-        a.pf_stream = r.pf_stream;
-        a.pf_bounce = r.pf_bounce;
-        a.pf_cold_gpu = r.pf_cold_gpu;
-        a.pf_min_T = r.pf_min_T;
-        a.pf_gather_max_T = r.pf_gather_max_T;
-        a.pf_cpu_frac = r.pf_cpu_frac;
-        a.pf_cap = r.pf_cap;
-        a.pf_nbuf = r.pf_nbuf;
-        a.gather_buffer = r.h_bounce[0] != nullptr;  // required by pf_use_gather even on a pinned arena
-        a.dec_pcie_share = r.dec_pcie_share;
-        a.dec_pcie_min_cnt = r.dec_pcie_min_cnt;
-        a.vcache_decay = r.vcache_decay;
-        a.vcache_max_swaps = r.vcache_max_swaps;
-        a.span_max = r.span_max;
-        a.span_min_area = r.span_min_area;
-        // Match the linear dispatch choices in Runner's graph key. The
-        // attention and cuBLAS overrides also change accumulation order.
-        a.lin_gemv_max = skd::lin_gemv_max_m();
-        a.moe_dec_max = skd::moe_dec_max_m();
-        auto override_int = [](const char* name, int fallback) {
-            const char* s = std::getenv(name);
-            return s ? std::atoi(s) : fallback;
-        };
-        a.host_kv_stage = override_int("HY4_HOST_KV_STAGE", -1);
-#if HY4_MMA
-        a.mma = 1;
-#if HY4_CUDA
-        a.int8_mma = skd::lin_int8_mma();
-        a.dp4a = skd::lin_dp4a();
-#else
-        a.int8_mma = skd::int8_wmma_mode();
-#endif
-#endif
-#if HY4_CUDA
-        a.cuda = 1;
-        a.cublas_pf = skd::cublas_pf_mode();
-        a.cublas_min_m = skd::cublas_pf_min_m();
-        a.cublas_mla = override_int("HY4_CUBLAS_MLA", 2);
-        a.cublas_scratch_mb = std::max(16, override_int("HY4_CUBLAS_SCRATCH_MB", 64));
-        a.mla_split_div = std::max(1, override_int("HY4_MLA_SPLIT_DIV", 1));
-#else
-        a.mla_split_div = std::max(1, override_int("HY4_MLA_SPLIT_DIV", 2));
-        a.rdna2_one_term = override_int("HY4_RDNA2_1TERM", 0) != 0;
-        a.no_w16 = std::getenv("HY4_NO_W16") != nullptr;
-#endif
-        if (r.hyb) {
-            a.hi_activations = r.cpu.hi_activations();
-            const char* kernel = r.cpu.kernel_name();
-            if (std::strlen(kernel) >= sizeof a.cpu_kernel) return false;
-            std::strcpy(a.cpu_kernel, kernel);
-        }
-        if (managed) {
-            // Same device layout and checkpoint buffers, no second store or directory scan.
-            if (!cc_valid_geometry(geom_) || r.max_ctx <= 0) return false;
-            cc_set_format(geom_);
-        } else if (!store_.init(dir, (uint64_t)bytes, geom_, r.max_ctx)) return false;
+        if (!init_geometry_(r, model_path)) return false;
+        if (!ensure_ckbuf_()) return false;
+        rewind_on = true;
 
-        HCK(hipHostMalloc((void**)&stg_, STG, hipHostMallocDefault));
-        const size_t checkpoint_bytes = CcLayout{geom_}.ring_set_bytes();
-        if (checkpoint_bytes) HCK(hipHostMalloc((void**)&ckbuf_, checkpoint_bytes, hipHostMallocDefault));
-        on = true;
-        if (managed) return true;
-        fprintf(stderr, "[convcache] %s: %d parked conversation(s), %.2f of %.1f GiB, ring %d, rewind up to %d tokens, parks sequences of %d+ tokens\n",
-                dir.c_str(), parked(), store_.total() / 1073741824.0, gib, r.ring, cc_rewind_limit(r.ring, r.c.window), min_tokens);
+        // Auto-size RAM parking budget safely from live available RAM unless overridden.
+        uint64_t ram_budget = 0;
+        if (ram_mib >= 0.0) {
+            ram_budget = (uint64_t)(ram_mib * 1048576.0);
+        } else if (const char* env_m = getenv("HY4_CONVCACHE_RAM_MIB")) {
+            ram_budget = (uint64_t)(std::max(0.0, atof(env_m)) * 1048576.0);
+        } else {
+            const double free_gb = ram_avail_gb();
+            if (free_gb >= 2.5) {
+                const double usable_gb = std::max(0.0, std::min(8.0, std::min(free_gb - 2.5, 0.25 * free_gb)));
+                ram_budget = (uint64_t)(usable_gb * 1073741824.0);
+            }
+        }
+        if (ram_budget >= (64ull << 20)) {
+            if (!ssd_on) {
+                budget = ram_budget;
+                ram_park_on = true;
+                on = true;
+                ensure_staging_(16ull << 20);
+            }
+        }
+        fprintf(stderr, "[convcache] RAM rewind ready (ring %d, rewind up to %d tokens, ckbuf %.1f MiB)%s\n",
+                ring_, rewind_limit(), ring_set_bytes() / 1048576.0,
+                ram_park_on ? (", RAM parking up to " + std::to_string((int)(budget >> 20)) + " MiB").c_str() : "");
         return true;
     }
 
-    void checkpoint(Runner& r, int pos, int low) {
-        if (!on) return;
+    // Full SSD initialization (and always prepares the RAM rewind part first so an empty/invalid dir never kills rewind).
+    bool init(Runner& r, const std::string& d, double gib, int min_tok, const std::string& model_path) {
+        dir = d;
+        min_tokens = std::max(64, min_tok);
+        if (!init_geometry_(r, model_path)) return false;
+        if (!ensure_ckbuf_()) return false;
+        rewind_on = true;
+        if (dir.empty() || gib <= 0.0) {
+            return init_ram(r, -1.0, min_tok, model_path);
+        }
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+        if (ec) {
+            fprintf(stderr, "[convcache] cannot create %s: keeping RAM rewind active\n", dir.c_str());
+            return false;
+        }
+        budget = (uint64_t)(gib * 1073741824.0);
+        ensure_staging_(STG);
+        ssd_on = true;
+        ram_park_on = false;
+        on = true;
+        scan();
+        fprintf(stderr, "[convcache] %s: %zu parked conversation(s), %.2f of %.1f GiB, ring %d, rewind up to %d tokens, parks sequences of %d+ tokens\n",
+                dir.c_str(), ents_.size(), total() / 1073741824.0, budget / 1073741824.0, ring_, rewind_limit(), min_tokens);
+        return true;
+    }
+
+    int rewind_limit() const { return ring_ - window_ - 32; }
+
+    int start_for(int n, int P, int T0) const {
+        if (P <= 0) return -1;
+        int s = std::min(std::min(n, P), T0 - 1);
+        if (s <= 0 || P - s > rewind_limit()) return -1;
+        return s;
+    }
+
+    void checkpoint(Runner& r, int pos) {
+        if (!rewind_on || !ck_ptr_()) return;
         HCK(hipStreamSynchronize(r.st));
-        const CcLayout layout{geom_};
+        uint8_t* dst = ck_ptr_();
         size_t off = 0;
-        for (int l = 0; l < geom_.n_layers; ++l)
-            if (layout.swa(l)) {
-                HCK(hipMemcpy(ckbuf_ + off, r.kcache[l], layout.ring_bytes(), hipMemcpyDefault));
-                off += layout.ring_bytes();
+        for (int l = 0; l < nl_; ++l)
+            if (swa(l)) {
+                HCK(hipMemcpy(dst + off, r.kcache[l], ring_b(), hipMemcpyDefault));
+                off += ring_b();
             }
         ck_pos = pos;
-        ck_low = low;
     }
 
     void restore_checkpoint(Runner& r) {
+        if (!rewind_on || !ck_ptr_()) return;
         HCK(hipStreamSynchronize(r.st));
-        const CcLayout layout{geom_};
+        const uint8_t* src = ck_ptr_();
         size_t off = 0;
-        for (int l = 0; l < geom_.n_layers; ++l)
-            if (layout.swa(l)) {
-                HCK(hipMemcpy(r.kcache[l], ckbuf_ + off, layout.ring_bytes(), hipMemcpyDefault));
-                off += layout.ring_bytes();
+        for (int l = 0; l < nl_; ++l)
+            if (swa(l)) {
+                HCK(hipMemcpy(r.kcache[l], src + off, ring_b(), hipMemcpyDefault));
+                off += ring_b();
             }
     }
 
-    CcPick best(const std::vector<int32_t>& ids) const { return store_.best(ids); }
-    int parked() const { return store_.parked(); }
+    struct Pick {
+        int ent = -1, start = 0, set = -1;
+        uint64_t id = 0;  // stable monotonic CcEntry::id (immune to ents_ erasures/evictions)
+    };
 
-    bool park(Runner& r, const std::vector<int32_t>& tok, int fwd, int low, const CcPick& keep = {}) {
-        if (!on || fwd < min_tokens || !CcLayout::copy_fits(fwd, r.max_ctx, r.slots_sparse, r.kv_alloc_pos)) return false;
-        return store_.park(tok, fwd, ck_pos, {low, ck_low}, [&](int fd, const CcHeader& h) {
-            const CcLayout layout{h};
-            HCK(hipDeviceSynchronize());
-            for (int l = 0; l < h.n_layers; ++l)
-                if (layout.swa(l) && !d2f(fd, r.kcache[l], layout.ring_bytes())) return false;
-            if (h.nring == 2 && !cc_disk::wr(fd, ckbuf_, layout.ring_set_bytes())) return false;
-            return write_sparse(fd, r, h, false);
-        }, keep);
-    }
-
-    CcRestore restore(Runner& r, const CcPick& pick, const std::vector<int32_t>& ids, std::string& err) {
-        const int s = pick.start;
-        const double t0 = now_s();
-        return store_.restore(pick, ids, err, [&](int fd, const CcHeader& h) {
-            // The restore copies [0,s), not a speculative window. The next forward grows its own workspace.
-            if (!r.kv_ensure(s) || !CcLayout::copy_fits(s, r.max_ctx, r.slots_sparse, r.kv_alloc_pos)) {
-                err = "context too small for the parked sequence";
-                return CcRestore::unavailable;
+    Pick best(const std::vector<int32_t>& ids) const {
+        Pick p;
+        const int T0 = (int)ids.size();
+        for (size_t i = 0; i < ents_.size(); ++i) {
+            const CcEntry& e = ents_[i];
+            int n = common(e.toks.data(), e.h.ntok, ids);
+            for (int k = 0; k < e.h.nring; ++k) {
+                int s = start_for(n, e.h.ring_pos[k], T0);
+                if (s > p.start) {
+                    p.ent = (int)i;
+                    p.start = s;
+                    p.set = k;
+                    p.id = e.id;
+                }
             }
-            HCK(hipDeviceSynchronize());
-
-            if (!read_payload(fd, r, h, s, pick.set)) return CcRestore::partial;
-            ck_pos = -1;
-            fprintf(stderr, "[convcache] restored %d of %d parked tokens (ring set at %d) in %.0f ms\n",
-                    s, h.ntok, h.ring_pos[pick.set], (now_s() - t0) * 1000.0);
-            return CcRestore::restored;
-        });
-    }
-
-    using PictureKey = std::array<uint8_t, 32>;
-
-    // The managed file contains one prompt-end checkpoint. Generation can
-    // wrap the live SWA ring, but the sparse prompt rows stay in place.
-    bool save_managed(strata::sessions::Stream& io, Runner& r, const std::vector<int32_t>& tok, int fwd) {
-        if (!on || ck_pos <= 0 || ck_pos > fwd || (size_t)ck_pos > tok.size() ||
-            !CcLayout::copy_fits(ck_pos, r.max_ctx, r.slots_sparse, r.kv_alloc_pos)) return false;
-        CcHeader h = geom_;
-        h.ntok = h.ring_pos[0] = ck_pos;
-        h.ring_low[0] = ck_low;
-        h.nring = 1;
-        h.ring_pos[1] = -1;
-        const CcLayout layout{h};
-        if (layout.file_bytes() > io.remaining()) return false;
-        const std::vector<int32_t> prefix(tok.begin(), tok.begin() + ck_pos);
-        h.token_hash = cc_token_hash(prefix);
-        if (!io.pod(h) || !io.bytes(prefix.data(), prefix.size() * sizeof(int32_t))) return false;
-        HCK(hipDeviceSynchronize());
-        // A short prompt only wrote [0,ck_pos). Do not export old ring
-        // contents from another lease in the unused space.
-        if (ck_pos < h.ring && layout.ring_set_bytes()) {
-            const size_t used = layout.kv_bytes(ck_pos);
-            for (size_t off = 0; off < layout.ring_set_bytes(); off += layout.ring_bytes())
-                std::memset(ckbuf_ + off + used, 0, layout.ring_bytes() - used);
         }
-        if (!io.bytes(ckbuf_, layout.ring_set_bytes()) || !write_sparse(io.fd(), r, h, true)) return false;
-        uint64_t written = 0;
-        return cc_disk::size(io.fd(), written) && written == sizeof(PictureKey) + layout.file_bytes();
+        return p;
     }
 
-    int load_managed(strata::sessions::Stream& io, Runner& r, const std::vector<int32_t>& ids, int& low) {
-        const uint64_t bytes = io.remaining();
-        CcHeader h{};
-        if (!on || !io.pod(h) || !cc_valid_header(h, geom_, r.max_ctx) || h.nring != 1 ||
-            (size_t)h.ntok > ids.size() || CcLayout{h}.file_bytes() != bytes) return 0;
-        std::vector<int32_t> prefix((size_t)h.ntok);
-        if (!io.bytes(prefix.data(), prefix.size() * sizeof(int32_t)) || cc_token_hash(prefix) != h.token_hash ||
-            !std::equal(prefix.begin(), prefix.end(), ids.begin())) return 0;
-        // An identical prompt must re-read its last row for logits and DFly2.
-        const int start = cc_live_start(h.ntok, h.ntok, (int)ids.size(), r.ring, r.c.window, h.ring_low[0]);
-        if (start <= 0 || !r.kv_ensure(start) || !CcLayout::copy_fits(start, r.max_ctx, r.slots_sparse, r.kv_alloc_pos)) return 0;
-        HCK(hipDeviceSynchronize());
-        low = h.ring_low[0];
-        return read_payload(io.fd(), r, h, start, 0, sizeof(PictureKey)) ? start : 0;
+    static int common(const int32_t* a, int na, const std::vector<int32_t>& b) {
+        int n = std::min(na, (int)b.size()), i = 0;
+        while (i < n && a[i] == b[i]) ++i;
+        return i;
     }
+
+    bool park(Runner& r, const std::vector<int32_t>& tok, int fwd, uint64_t protect_id = 0) {
+        if (!on || fwd < min_tokens || (int)tok.size() < fwd) return false;
+        const double t0 = now_s();
+        HCK(hipDeviceSynchronize());
+        CcEntry e;
+        e.id = ++next_id_;
+        CcHeader& h = e.h;
+        memset(&h, 0, sizeof h);
+        memcpy(h.magic, "H4CC0001", 8);
+        h.hdr_bytes = sizeof(CcHeader);
+        h.n_layers = nl_;
+        h.ring = ring_;
+        h.window = window_;
+        h.ntok = fwd;
+        h.swa_mask = swa_mask_;
+        h.model_bytes = model_bytes_;
+        h.kv_q8 = kv_q8_ ? 1 : 0;
+        snprintf(h.model, sizeof h.model, "%s", model_.c_str());
+        h.nring = 1;
+        h.ring_pos[0] = fwd;
+        h.ring_pos[1] = -1;
+        if (ck_pos > 0 && ck_pos < fwd && fwd - ck_pos > 0 && ck_ptr_() != nullptr) {
+            h.nring = 2;
+            h.ring_pos[1] = ck_pos;
+        }
+        e.toks.assign(tok.begin(), tok.begin() + fwd);
+        uint64_t key = 1469598103934665603ull;
+        for (int32_t t : e.toks) key = (key ^ (uint32_t)t) * 1099511628211ull;
+        char name[64];
+        snprintf(name, sizeof name, "%016llx.h4cc", (unsigned long long)key);
+        const uint64_t need_bytes = file_bytes(h);
+
+        if (ram_park_on && !ssd_on) {
+            if (need_bytes > budget) return false;
+            // Re-check live free RAM before allocating a new RAM-parked blob (keep >= 2.0 GiB OS headroom).
+            const double free_gb = ram_avail_gb();
+            if (free_gb > 0.1 && (double)need_bytes > std::max(0.0, free_gb - 2.0) * 1073741824.0 && total() < need_bytes) {
+                return false;
+            }
+            e.in_ram = true;
+            e.path = std::string("ram://") + name;
+            const size_t payload_bytes = (size_t)(need_bytes - sizeof(CcHeader) - (uint64_t)fwd * 4);
+            e.ram_blob.resize(payload_bytes);
+            uint8_t* dst = e.ram_blob.data();
+            size_t off = 0;
+            for (int l = 0; l < nl_; ++l)
+                if (swa(l)) {
+                    HCK(hipMemcpy(dst + off, r.kcache[l], ring_b(), hipMemcpyDefault));
+                    off += ring_b();
+                }
+            if (h.nring == 2) {
+                std::memcpy(dst + off, ck_ptr_(), ring_set_bytes());
+                off += ring_set_bytes();
+            }
+            for (int l = 0; l < nl_; ++l) {
+                if (swa(l)) continue;
+                const size_t kvb = (size_t)fwd * row_b(), ivb = (size_t)fwd * IVG_B, plb = (size_t)(fwd / 4 + 1) * POOL_B;
+                r.sparse_kv_read_host(l, dst + off, kvb); off += kvb;
+                r.sparse_ivg_read_host(l, dst + off, ivb); off += ivb;
+                r.sparse_pooled_read_host(l, dst + off, plb); off += plb;
+            }
+        } else {
+            e.in_ram = false;
+            e.path = dir + "/" + name;
+            const std::string tmp = e.path + ".tmp";
+            int fd = open_write(tmp);
+            if (fd < 0) {
+                fprintf(stderr, "[convcache] cannot write %s: %s\n", tmp.c_str(), strerror(errno));
+                return false;
+            }
+            bool ok = wr(fd, &h, sizeof h) && wr(fd, e.toks.data(), (size_t)fwd * 4);
+            for (int l = 0; ok && l < nl_; ++l)
+                if (swa(l)) ok = d2f(fd, r.kcache[l], ring_b());
+            if (ok && h.nring == 2) ok = wr(fd, ck_ptr_(), ring_set_bytes());
+            for (int l = 0; ok && l < nl_; ++l) {
+                if (swa(l)) continue;
+                if (r.kv_resident_on) {
+                    ok = wr(fd, r.sparse_kv_src_ptr(l), (size_t)fwd * row_b()) &&
+                         wr(fd, r.sparse_ivg_src_ptr(l), (size_t)fwd * IVG_B) &&
+                         wr(fd, r.sparse_pooled_src_ptr(l), (size_t)(fwd / 4 + 1) * POOL_B);
+                } else {
+                    ok = d2f(fd, r.kcache[l], (size_t)fwd * row_b()) && d2f(fd, r.ivg[l], (size_t)fwd * IVG_B) &&
+                         d2f(fd, r.pooled[l], (size_t)(fwd / 4 + 1) * POOL_B);
+                }
+            }
+            ok = close_fd(fd) && ok;
+            std::error_code ec;
+            if (ok) {
+                std::filesystem::remove(e.path, ec);
+                ec.clear();
+                std::filesystem::rename(tmp, e.path, ec);
+                if (ec) ok = false;
+            }
+            if (!ok) {
+                std::filesystem::remove(tmp, ec);
+                fprintf(stderr, "[convcache] writing %s failed\n", e.path.c_str());
+                return false;
+            }
+        }
+        e.bytes = need_bytes;
+        e.used = now_wall();
+        std::error_code ec;
+        for (size_t i = 0; i < ents_.size();) {
+            const CcEntry& o = ents_[i];
+            const bool is_protected = (protect_id != 0 && o.id == protect_id);
+            if (!is_protected && (o.path == e.path || (o.h.ntok <= fwd && common(o.toks.data(), o.h.ntok, e.toks) == o.h.ntok))) {
+                if (!o.in_ram && o.path != e.path) std::filesystem::remove(o.path, ec);
+                ents_.erase(ents_.begin() + (long)i);
+            } else {
+                ++i;
+            }
+        }
+        ents_.push_back(std::move(e));
+        evict(protect_id);
+        fprintf(stderr, "[convcache] parked %d tokens (%s, %.2f GB, ring sets at %d%s) in %.0f ms\n", fwd, name, ents_.back().bytes / 1e9, h.ring_pos[0],
+                h.nring == 2 ? (" and " + std::to_string(h.ring_pos[1])).c_str() : "", (now_s() - t0) * 1000.0);
+        return true;
+    }
+
+    // Resolve Pick safely by stable entry ID (never trusts a stale vector index after park()/evict()).
+    int find_entry(const Pick& p) const {
+        if (p.id != 0) {
+            for (size_t i = 0; i < ents_.size(); ++i)
+                if (ents_[i].id == p.id) return (int)i;
+            return -1;
+        }
+        if (p.ent >= 0 && (size_t)p.ent < ents_.size()) return p.ent;
+        return -1;
+    }
+
+    bool restore(Runner& r, const Pick& p, std::string& err) {
+        const int idx = find_entry(p);
+        if (idx < 0) {
+            err = "parked entry no longer present";
+            return false;
+        }
+        const CcEntry& e = ents_[(size_t)idx];
+        const int s = p.start;
+        if (p.set < 0 || p.set >= e.h.nring || s <= 0 || s > e.h.ntok) {
+            err = "invalid parked restore range";
+            return false;
+        }
+        const double t0 = now_s();
+        if (!r.kv_ensure(s + 16)) {
+            err = "context too small for the parked sequence";
+            return false;
+        }
+        HCK(hipDeviceSynchronize());
+        const CcHeader& h = e.h;
+        if (e.in_ram) {
+            const uint8_t* src = e.ram_blob.data();
+            size_t rs = (size_t)p.set * ring_set_bytes();
+            for (int l = 0; l < nl_; ++l)
+                if (swa(l)) {
+                    HCK(hipMemcpy(r.kcache[l], src + rs, ring_b(), hipMemcpyDefault));
+                    rs += ring_b();
+                }
+            size_t off = (size_t)h.nring * ring_set_bytes();
+            const size_t kvb = (size_t)h.ntok * row_b(), ivb = (size_t)h.ntok * IVG_B, plb = (size_t)(h.ntok / 4 + 1) * POOL_B;
+            for (int l = 0; l < nl_; ++l) {
+                if (swa(l)) continue;
+                r.sparse_kv_write_from_host(l, src + off, s);
+                r.sparse_ivg_write_from_host(l, src + off + kvb, s);
+                r.sparse_pooled_write_from_host(l, src + off + kvb + ivb, s / 4 + 1);
+                off += kvb + ivb + plb;
+            }
+        } else {
+            int fd = open_read(e.path);
+            if (fd < 0) {
+                err = std::string("cannot open ") + e.path;
+                return false;
+            }
+            uint64_t off = sizeof(CcHeader) + (uint64_t)h.ntok * 4;
+            bool ok = true;
+            uint64_t rs = off + (uint64_t)p.set * ring_set_bytes();
+            for (int l = 0; ok && l < nl_; ++l)
+                if (swa(l)) {
+                    ok = f2d(fd, rs, r.kcache[l], ring_b());
+                    rs += ring_b();
+                }
+            off += (uint64_t)h.nring * ring_set_bytes();
+            const size_t kvb = (size_t)h.ntok * row_b(), ivb = (size_t)h.ntok * IVG_B, plb = (size_t)(h.ntok / 4 + 1) * POOL_B;
+            for (int l = 0; ok && l < nl_; ++l) {
+                if (swa(l)) continue;
+                if (r.kv_resident_on) {
+                    ok = rd(fd, off, r.h_kcache_full[l], (size_t)s * row_b()) &&
+                         rd(fd, off + kvb, r.h_ivg_full[l], (size_t)s * IVG_B) &&
+                         rd(fd, off + kvb + ivb, r.h_pooled_full[l], (size_t)(s / 4 + 1) * POOL_B);
+                    if (ok) r.sparse_res_sync_from_host(l, s);
+                } else {
+                    ok = f2d(fd, off, r.kcache[l], (size_t)s * row_b()) && f2d(fd, off + kvb, r.ivg[l], (size_t)s * IVG_B) &&
+                         f2d(fd, off + kvb + ivb, r.pooled[l], (size_t)(s / 4 + 1) * POOL_B);
+                }
+                off += kvb + ivb + plb;
+            }
+            close_fd(fd);
+            if (!ok) {
+                err = std::string("reading ") + e.path + " failed";
+                return false;
+            }
+        }
+        touch((size_t)idx);
+        ck_pos = -1;
+        fprintf(stderr, "[convcache] restored %d of %d parked tokens (%s, ring set at %d) in %.0f ms\n",
+                s, h.ntok, e.in_ram ? "RAM" : "SSD", h.ring_pos[p.set], (now_s() - t0) * 1000.0);
+        return true;
+    }
+
+    int parked() const { return (int)ents_.size(); }
+
+    // Unit-test hooks (host-only metadata simulation for verifying stable-ID eviction safety without needing a full model).
+    uint64_t debug_insert_entry(const std::vector<int32_t>& toks, uint64_t bytes, double used_ts, int ring_sz = 2560, int win_sz = 512) {
+        if (ring_ == 0) { ring_ = ring_sz; window_ = win_sz; }
+        CcEntry e;
+        e.id = ++next_id_;
+        e.in_ram = true;
+        e.path = "ram://test_" + std::to_string(e.id);
+        e.h.ntok = (int32_t)toks.size();
+        e.h.nring = 1;
+        e.h.ring_pos[0] = (int32_t)toks.size();
+        e.h.ring_pos[1] = -1;
+        e.toks = toks;
+        e.bytes = bytes;
+        e.used = used_ts;
+        ents_.push_back(std::move(e));
+        return ents_.back().id;
+    }
+    void debug_set_budget(uint64_t b) { budget = b; }
+    void debug_evict(uint64_t protect_id = 0) { evict(protect_id); }
 
 private:
     static constexpr size_t STG = (size_t)64 << 20;
     uint8_t* stg_ = nullptr;
     uint8_t* ckbuf_ = nullptr;
-    CcHeader geom_{};
-    CcStore store_;
+    std::vector<uint8_t> ckbuf_vec_;
+    std::vector<uint8_t> stg_vec_;
+    size_t stg_bytes_ = 0;
+    std::vector<CcEntry> ents_;
+    uint64_t next_id_ = 0;
+    std::string model_;
+    uint64_t model_bytes_ = 0, swa_mask_ = 0;
+    int nl_ = 0, ring_ = 0, window_ = 0, nswa_ = 0;
+    bool kv_q8_ = false;
 
-    static bool has_digest(const uint8_t (&sha)[32]) {
-        return std::any_of(sha, sha + 32, [](uint8_t b) { return b != 0; });
-    }
-
-    bool write_sparse(int fd, Runner& r, const CcHeader& h, bool managed) {
-        const CcLayout layout{h};
-        for (int l = 0; l < h.n_layers; ++l) {
-            if (layout.swa(l)) continue;
-            if (!d2f(fd, r.kcache[l], layout.kv_bytes(h.ntok))) return false;
-            if (managed && !r.index_on) {
-                if (!write_zeros(fd, layout.ivg_bytes(h.ntok) + layout.pool_bytes(h.ntok))) return false;
-                continue;
+    bool init_geometry_(Runner& r, const std::string& model_path) {
+        std::error_code ec;
+        model_bytes_ = 0;
+        if (!model_path.empty()) {
+            const auto msz = std::filesystem::file_size(model_path, ec);
+            if (!ec) model_bytes_ = (uint64_t)msz;
+        }
+        std::string base = model_path;
+        size_t sl = base.find_last_of("/\\");
+        if (sl != std::string::npos) base = base.substr(sl + 1);
+        model_ = base.substr(0, 255);
+        nl_ = r.c.n_layers;
+        if (nl_ <= 0 || nl_ > 64) return false;
+        ring_ = r.ring;
+        window_ = r.c.window;
+        kv_q8_ = r.kv_q8;
+        swa_mask_ = 0;
+        nswa_ = 0;
+        for (int l = 0; l < nl_; ++l)
+            if (r.c.is_swa[l]) {
+                swa_mask_ |= 1ull << l;
+                ++nswa_;
             }
-            // Only completed groups of four belong to the prompt. Padding
-            // the extra boundary row avoids persisting later decode data.
-            const size_t pad = managed ? CcLayout::POOL_B : 0;
-            if (!d2f(fd, r.ivg[l], layout.ivg_bytes(h.ntok)) ||
-                !d2f(fd, r.pooled[l], layout.pool_bytes(h.ntok) - pad) || (pad && !write_zeros(fd, pad))) return false;
-        }
         return true;
     }
-
-    bool write_zeros(int fd, size_t n) {
-        std::memset(stg_, 0, std::min(n, STG));
-        while (n) {
-            const size_t k = std::min(n, STG);
-            if (!cc_disk::wr(fd, stg_, k)) return false;
-            n -= k;
+    bool ensure_ckbuf_() {
+        if (ckbuf_ || !ckbuf_vec_.empty()) return true;
+        const size_t bytes = ring_set_bytes();
+        if (bytes == 0) return false;
+        if (hipHostMalloc((void**)&ckbuf_, bytes, hipHostMallocDefault) != hipSuccess) {
+            (void)hipGetLastError();
+            ckbuf_ = nullptr;
+            ckbuf_vec_.resize(bytes);
         }
-        return true;
+        return ck_ptr_() != nullptr;
     }
-
-    bool read_payload(int fd, Runner& r, const CcHeader& h, int s, int set, uint64_t base = 0) {
-        const CcLayout layout{h};
-        uint64_t off = base + layout.rings_offset() + (uint64_t)set * layout.ring_set_bytes();
-        for (int l = 0; l < h.n_layers; ++l)
-            if (layout.swa(l)) {
-                if (!f2d(fd, off, r.kcache[l], layout.ring_bytes())) return false;
-                off += layout.ring_bytes();
+    void ensure_staging_(size_t want) {
+        if (stg_ || !stg_vec_.empty()) return;
+        size_t sz = want;
+        while (sz >= (4ull << 20)) {
+            if (hipHostMalloc((void**)&stg_, sz, hipHostMallocDefault) == hipSuccess) {
+                stg_bytes_ = sz;
+                return;
             }
-        off = base + layout.sparse_offset();
-        for (int l = 0; l < h.n_layers; ++l) {
-            if (layout.swa(l)) continue;
-            if (!f2d(fd, off, r.kcache[l], layout.kv_bytes(s)) ||
-                !f2d(fd, off + layout.kv_bytes(h.ntok), r.ivg[l], layout.ivg_bytes(s)) ||
-                !f2d(fd, off + layout.kv_bytes(h.ntok) + layout.ivg_bytes(h.ntok), r.pooled[l], layout.pool_bytes(s)))
-                return false;
-            off += layout.sparse_layer_bytes(h.ntok);
+            (void)hipGetLastError();
+            stg_ = nullptr;
+            sz >>= 1;
         }
-        return true;
+        stg_vec_.resize(4ull << 20);
+        stg_bytes_ = stg_vec_.size();
     }
+    uint8_t* ck_ptr_() { return ckbuf_ ? ckbuf_ : (ckbuf_vec_.empty() ? nullptr : ckbuf_vec_.data()); }
+    const uint8_t* ck_ptr_() const { return ckbuf_ ? ckbuf_ : (ckbuf_vec_.empty() ? nullptr : ckbuf_vec_.data()); }
+    uint8_t* stg_ptr_() { return stg_ ? stg_ : (stg_vec_.empty() ? nullptr : stg_vec_.data()); }
 
-    bool d2f(int fd, const void* src, size_t n) {
-        auto* s = (const uint8_t*)src;
+    static int popcnt64(uint64_t v) {
+        int c = 0;
+        while (v) { v &= v - 1; ++c; }
+        return c;
+    }
+    bool swa(int l) const { return (swa_mask_ >> l) & 1; }
+    size_t row_b() const { return kv_q8_ ? (size_t)MLA_ROW_Q8_BYTES : (size_t)576 * 2; }
+    size_t ring_b() const { return (size_t)ring_ * row_b(); }
+    size_t ring_set_bytes() const { return (size_t)nswa_ * ring_b(); }
+    uint64_t file_bytes(const CcHeader& h) const {
+        const size_t rb = h.kv_q8 ? (size_t)MLA_ROW_Q8_BYTES : (size_t)576 * 2;
+        const size_t rsb = (size_t)popcnt64(h.swa_mask) * (size_t)h.ring * rb;
+        int nsp = h.n_layers - popcnt64(h.swa_mask);
+        return sizeof(CcHeader) + (uint64_t)h.ntok * 4 + (uint64_t)h.nring * rsb +
+               (uint64_t)nsp * ((uint64_t)h.ntok * (rb + IVG_B) + (uint64_t)(h.ntok / 4 + 1) * POOL_B);
+    }
+    uint64_t total() const {
+        uint64_t t = 0;
+        for (const CcEntry& e : ents_) t += e.bytes;
+        return t;
+    }
+    static double now_wall() {
+        return std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
+    }
+    void touch(size_t i) {
+        ents_[i].used = now_wall();
+        if (!ents_[i].in_ram) {
+            std::error_code ec;
+            std::filesystem::last_write_time(ents_[i].path, std::filesystem::file_time_type::clock::now(), ec);
+        }
+    }
+    void evict(uint64_t protect_id = 0) {
+        std::error_code ec;
+        while (total() > budget && !ents_.empty()) {
+            size_t lo = ents_.size();
+            for (size_t i = 0; i < ents_.size(); ++i) {
+                if (protect_id != 0 && ents_[i].id == protect_id) continue;
+                if (lo == ents_.size() || ents_[i].used < ents_[lo].used) lo = i;
+            }
+            if (lo == ents_.size()) break;  // only the protected entry remains
+            fprintf(stderr, "[convcache] dropped %s (%d tokens): over %.1f GiB\n", ents_[lo].path.c_str(), ents_[lo].h.ntok, budget / 1073741824.0);
+            if (!ents_[lo].in_ram) std::filesystem::remove(ents_[lo].path, ec);
+            ents_.erase(ents_.begin() + (long)lo);
+        }
+    }
+    static int open_write(const std::string& p) {
+#ifdef _WIN32
+        return ::_open(p.c_str(), _O_WRONLY | _O_CREAT | _O_TRUNC | _O_BINARY, _S_IREAD | _S_IWRITE);
+#else
+        return ::open(p.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+#endif
+    }
+    static int open_read(const std::string& p) {
+#ifdef _WIN32
+        return ::_open(p.c_str(), _O_RDONLY | _O_BINARY);
+#else
+        return ::open(p.c_str(), O_RDONLY);
+#endif
+    }
+    static bool close_fd(int fd) {
+#ifdef _WIN32
+        return ::_close(fd) == 0;
+#else
+        return ::close(fd) == 0;
+#endif
+    }
+    static bool wr(int fd, const void* p, size_t n) {
+        const uint8_t* b = (const uint8_t*)p;
         while (n > 0) {
-            const size_t k = std::min(n, STG);
-            if (hipMemcpy(stg_, s, k, hipMemcpyDefault) != hipSuccess || !cc_disk::wr(fd, stg_, k)) return false;
+#ifdef _WIN32
+            unsigned chunk = (unsigned)std::min<size_t>(n, 1u << 30);
+            int w = ::_write(fd, b, chunk);
+            if (w <= 0) return false;
+#else
+            ssize_t w = ::write(fd, b, n);
+            if (w <= 0) {
+                if (w < 0 && errno == EINTR) continue;
+                return false;
+            }
+#endif
+            b += w;
+            n -= (size_t)w;
+        }
+        return true;
+    }
+    static bool rd(int fd, uint64_t off, void* p, size_t n) {
+        uint8_t* b = (uint8_t*)p;
+#ifdef _WIN32
+        if (::_lseeki64(fd, (__int64)off, SEEK_SET) < 0) return false;
+        while (n > 0) {
+            unsigned chunk = (unsigned)std::min<size_t>(n, 1u << 30);
+            int g = ::_read(fd, b, chunk);
+            if (g <= 0) return false;
+            b += g;
+            n -= (size_t)g;
+        }
+#else
+        while (n > 0) {
+            ssize_t g = ::pread(fd, b, n, (off_t)off);
+            if (g <= 0) {
+                if (g < 0 && errno == EINTR) continue;
+                return false;
+            }
+            b += g;
+            off += (uint64_t)g;
+            n -= (size_t)g;
+        }
+#endif
+        return true;
+    }
+    bool d2f(int fd, const void* src, size_t n) {
+        const uint8_t* s = (const uint8_t*)src;
+        uint8_t* buf = stg_ptr_();
+        const size_t cap = stg_bytes_ ? stg_bytes_ : STG;
+        while (n > 0) {
+            size_t k = std::min(n, cap);
+            HCK(hipMemcpy(buf, s, k, hipMemcpyDefault));
+            if (!wr(fd, buf, k)) return false;
             s += k;
             n -= k;
         }
         return true;
     }
-
     bool f2d(int fd, uint64_t off, void* dst, size_t n) {
-        auto* d = (uint8_t*)dst;
+        uint8_t* d = (uint8_t*)dst;
+        uint8_t* buf = stg_ptr_();
+        const size_t cap = stg_bytes_ ? stg_bytes_ : STG;
         while (n > 0) {
-            const size_t k = std::min(n, STG);
-            if (!cc_disk::rd(fd, off, stg_, k) || hipMemcpy(d, stg_, k, hipMemcpyDefault) != hipSuccess) return false;
+            size_t k = std::min(n, cap);
+            if (!rd(fd, off, buf, k)) return false;
+            HCK(hipMemcpy(d, buf, k, hipMemcpyDefault));
             d += k;
             off += k;
             n -= k;
         }
         return true;
+    }
+    void scan() {
+        std::error_code ec;
+        for (const auto& de : std::filesystem::directory_iterator(dir, ec)) {
+            if (!de.is_regular_file(ec)) continue;
+            const std::string n = de.path().filename().string();
+            if (n.size() < 6) continue;
+            if (n.size() > 4 && n.compare(n.size() - 4, 4, ".tmp") == 0) {
+                std::filesystem::remove(de.path(), ec);
+                continue;
+            }
+            if (n.compare(n.size() - 5, 5, ".h4cc") != 0) continue;
+            CcEntry e;
+            e.id = ++next_id_;
+            e.in_ram = false;
+            e.path = de.path().string();
+            int fd = open_read(e.path);
+            if (fd < 0) continue;
+            bool ok = rd(fd, 0, &e.h, sizeof e.h);
+            const CcHeader& h = e.h;
+            ok = ok && memcmp(h.magic, "H4CC0001", 8) == 0 && h.hdr_bytes == sizeof(CcHeader) && h.n_layers == nl_ && h.ring == ring_ && h.window == window_ &&
+                 h.swa_mask == swa_mask_ && h.model_bytes == model_bytes_ && h.kv_q8 == (kv_q8_ ? 1 : 0) &&
+                 strncmp(h.model, model_.c_str(), sizeof h.model) == 0 && h.ntok > 0 && h.nring >= 1 && h.nring <= 2;
+            const auto fsz = std::filesystem::file_size(de.path(), ec);
+            ok = ok && !ec && (uint64_t)fsz == file_bytes(h);
+            if (ok) {
+                e.toks.resize((size_t)h.ntok);
+                ok = rd(fd, sizeof(CcHeader), e.toks.data(), (size_t)h.ntok * 4);
+                e.bytes = (uint64_t)fsz;
+                auto ft = std::filesystem::last_write_time(de.path(), ec);
+                e.used = ec ? now_wall() : std::chrono::duration<double>(ft.time_since_epoch()).count();
+            }
+            close_fd(fd);
+            if (ok) {
+                ents_.push_back(std::move(e));
+            } else {
+                fprintf(stderr, "[convcache] ignoring %s (another model, ring or a damaged file)\n", e.path.c_str());
+            }
+        }
+        evict();
     }
 };
 

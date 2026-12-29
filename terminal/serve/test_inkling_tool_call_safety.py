@@ -321,9 +321,9 @@ class TextIsNeverRun(Case):
         self.assertTrue(self.tok.decode(self.engine.prompts[1]).endswith(END_MSG + force))
         self.assertEqual(self.tok.decode(self.engine.prompts[1]).count(MODEL), 2)       # (the first try's and this one)
 
-    def test_the_second_try_is_for_the_qwen_form_and_inkling_only(self):
+    def test_the_second_try_is_for_qwen_inkling_and_nemochonk(self):
         for family, armed in ((None, True), ("inkling2", True), ("comet", False), ("hy4", False), ("hy4-flash", False), ("ling32", False),
-                              ("nemochonk", False), ("qwen4", True), ("nano", False)):
+                              ("nemochonk", True), ("qwen4", True), ("nano", False)):
             with self.subTest(family=family):
                 self.start(f"{MODEL}{TEXT}42{END_MSG}{END}")
                 self.svc.family = family
