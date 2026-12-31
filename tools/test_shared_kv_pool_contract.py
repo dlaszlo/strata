@@ -204,13 +204,12 @@ def audit_shared_kv_pool_sources(generate_src: str, *, require_all_sites: bool =
         )
         if trunc_in_loop and not waits_before_trunc:
             errors.append("ASYNC_COMMIT_TRUNCATE_RACE")
-        # Also verify deferred release is actually drained AFTER commit_slot_prefixes_wait!
-        # The window code before the wait changes size. Stop at the closing
-        # brace of batch_step so a wait in a later lambda cannot pass this check.
-        batch_tail = generate_src[end_pos:].split("\n        };", 1)[0]
-        m_wait = re.search(r"ver\.commit_slot_prefixes_wait\s*\(\s*err\s*\)", batch_tail)
+        # Bound both searches by the end of batch_step, not by the size of the draft and checkpoint code.
+        step_end = generate_src.find("\n        };", end_pos)
+        step_tail = generate_src[end_pos : step_end if step_end >= 0 else None]
+        m_wait = re.search(r"ver\.commit_slot_prefixes_wait\s*\(\s*err\s*\)", step_tail)
         if m_wait:
-            after_wait = batch_tail[m_wait.end() : m_wait.end() + 600]
+            after_wait = step_tail[m_wait.end() :]
             if not (
                 re.search(r"\bshared_kv_pending_release\b", after_wait)
                 and _has_truncate_or_helper(after_wait)

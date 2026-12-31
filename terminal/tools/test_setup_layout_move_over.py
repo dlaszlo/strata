@@ -81,6 +81,14 @@ class MoveOver(unittest.TestCase):
         self.assertEqual((moved, out), ([], ""))
         self.assertTrue((self.clone / "strata-late.json").exists())
 
+    def test_model_directory_with_router_config_stays_at_the_root(self):
+        router = self.clone / "models" / "config.yaml"
+        router.write_text("models: {}\n", encoding="utf-8")
+        self.run_it()
+        self.assertTrue(router.is_file())
+        self.assertTrue((router.parent / "note.txt").is_file())
+        self.assertFalse((self.root / "models").exists())
+
     def test_nothing_is_replaced(self):
         (self.root / "models").mkdir()
         (self.root / "models" / "mine.txt").write_text("keep", encoding="utf-8")

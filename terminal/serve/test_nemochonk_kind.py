@@ -256,6 +256,12 @@ class KindTest(unittest.TestCase):
         self.assertNotIn("predict", StrataEngine.sampling_keys({"strata_predict": [5, "x"]}, nemochonk=True))
         self.assertNotIn("predict", StrataEngine.sampling_keys({"strata_predict": [5]}, ling32=True))
 
+    def test_strata_prefix_reaches_the_engine_as_pin(self):
+        from serve.server import StrataEngine
+        self.assertIn(" pin=25855", StrataEngine.sampling_keys({"strata_prefix": {"tokens": 25855}}, nemochonk=True))
+        for unresolved in ({}, {"tokens": 0}, {"tokens": True}, None):
+            self.assertNotIn("pin=", StrataEngine.sampling_keys({"strata_prefix": unresolved}, nemochonk=True))
+
     def test_sampled_nemochonk_gets_fresh_random_seed_when_omitted(self):
         from serve.server import StrataEngine
         # Greedy requests (temperature omitted or 0) stay untouched (no random seed added).
@@ -366,7 +372,8 @@ class DraftingDefaultNote(unittest.TestCase):
         from unittest import mock
         with mock.patch.object(K, "_lead_card", return_value=card), mock.patch.object(K, "_card_gib", return_value=gib), mock.patch.object(K, "_ram_now", return_value=(0.0, 0.0)), \
                 mock.patch("builtins.print") as said:
-            return K.engine_args(cfg), said
+            # Measure only the draft reserve, independently of the desktop running this test.
+            return K.engine_args(dict(cfg, headless=True)), said
 
     def test_the_line(self):
         from strata_control import nemochonk_family as F

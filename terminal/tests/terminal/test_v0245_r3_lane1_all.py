@@ -550,9 +550,8 @@ class TestHy41AndKvResidentLauncher(unittest.TestCase):
         self.assertEqual(hy4_flash.recommend_quant(64, 24)["build"], "IQ3_XXS")
 
     def test_kv_resident_and_kv_grow_mistral_and_hy41(self):
-        # Mistral nemochonk_fit auto-wires --kv-resident on tight VRAM at 128K+
-        self.assertEqual(nemochonk_fit.auto_kv_resident_cells(8.0, 131072), 8192)
-        self.assertIsNone(nemochonk_fit.auto_kv_resident_cells(12.0, 131072))
+        # Mistral nemochonk_fit auto-wires --kv-resident on tight VRAM at 128K+ (#12530 raised 12 GB cap so full 128K fits; 8 GB spills)
+        self.assertIsNotNone(nemochonk_fit.auto_kv_resident_cells(8.0, 131072))
         self.assertIsNone(nemochonk_fit.auto_kv_resident_cells(32.0, 131072))
         args = nemochonk_fit.pack_args(131072, kv_resident=16384, kv_grow=True)
         self.assertIn("--kv-resident", args)

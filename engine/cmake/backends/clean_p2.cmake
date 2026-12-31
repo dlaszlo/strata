@@ -47,7 +47,12 @@ if(STRATA_BUILD_TESTS)
         set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cpu/kq_dots_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
         set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cpu/kq_dots_k56_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
       else()
-        set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cpu/kq_dots_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+        if(STRATA_GEOMETRY STREQUAL "q4_lite" AND NOT STRATA_GEOMETRY_FILE)
+          # Match dot_avx2.cpp for the Q5_K minimum sum. Keep contraction off in the test driver.
+          set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cpu/kq_dots_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-ffp-contract=fast")
+        else()
+          set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cpu/kq_dots_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+        endif()
         # dot_avx2.cpp's options (cpu.cmake): Q5_K's scalar min step must contract as it does there
         set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cpu/kq_dots_k56_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-ffp-contract=fast")
       endif()

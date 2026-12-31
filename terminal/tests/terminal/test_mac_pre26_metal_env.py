@@ -232,7 +232,7 @@ class EngineReading(unittest.TestCase):
         # (3) the layout probe: both versions read COOP_K4 first; m5_layout() has the two decode-tile callers only
         self.assertIn('if (const char* e = std::getenv("COOP_K4")) return std::atoi(e) != 0;', chain)
         self.assertIn('if (const char* e = std::getenv("COOP_K4")) return std::atoi(e) != 0;', (self.metal / "tests" / "coop_probe.h").read_text(encoding="utf-8"))
-        # one definition, three F16 decisions and three decode tile selections
+        # the definition, the f16-auto / metal_f16 checks, and the decode-tile callers (including STRATA_KQP_METAL batch)
         self.assertEqual(len(re.findall(r"\bm5_layout\(\)", window)), 7)
         i = [m.start() for m in re.finditer(r"\bm5_layout\(\)", window)][-1]
         self.assertIn("kqp_metal_on_", window[max(0, i - 12000):i])

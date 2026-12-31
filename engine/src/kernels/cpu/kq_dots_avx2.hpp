@@ -33,8 +33,24 @@ void q8_0_dot_nt(const block_q8_0* x, int nb, const void* const* act, int nt, fl
 /// dot_kernel(Type::Q5_K, Arith::Avx2, Isa::Avx2)->fn per token (kq_dots_k56_avx2.cpp, compiled with that kernel's options).
 void q5k_dot(const block_q5_K* x, int nb, const void* const* act, int nt, float* res);
 
+#ifdef STRATA_Q4_LITE
+/// Stage Q8_1 or Q8_0 activations for a short Q5_1 or Q8_0 down projection. False leaves every output untouched.
+bool short_down_rows_zen3(int type, const uint8_t* w, size_t stride, int n, const void* const* act, int nt,
+                          float* const* out, int r0, int r1);
+#endif
+
 /// Opt-in Zen 3 (STRATA_KQ256_ZEN3=1) low-spill multi-token row kernels for Q4_K / Q6_K (100% bit-identical to Avx2).
 bool kq256_zen3_enabled();
+#ifdef STRATA_Q4_LITE
+void q2k_gu_rows_zen3(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
+                      float* const* ff, int r0, int r1);
+void q2k_rows_zen3(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
+                   int r0, int r1);
+void q3k_gu_rows_zen3(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
+                      float* const* ff, int r0, int r1);
+void q3k_rows_zen3(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
+                   int r0, int r1);
+#endif
 void q4k_gu_rows_zen3(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
                       float* const* ff, int r0, int r1);
 void q4k_rows_zen3(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
@@ -43,5 +59,11 @@ void q6k_gu_rows_zen3(const uint8_t* blob, size_t gu_row, size_t up_off, int n, 
                       float* const* ff, int r0, int r1);
 void q6k_rows_zen3(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
                    int r0, int r1);
+
+#ifdef STRATA_Q4_LITE
+/// Q5_K gate/up (n=2048, nonzero up_off) or down (n=512, up_off=0). False leaves outputs untouched.
+bool q5k_rows_zen3(const uint8_t* blob, size_t stride, size_t up_off, int n, const void* const* act,
+                   int nt, float* const* out, int r0, int r1);
+#endif
 
 }  // namespace strata::kernels::cpu::kqd
