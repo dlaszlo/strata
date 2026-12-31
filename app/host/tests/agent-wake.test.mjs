@@ -118,6 +118,7 @@ test('ALL-15 bridge: job/settled fallback wakes and resumes an idle chat when Ha
   mkdirSync(join(hdir, 'node_modules'), { recursive: true });
   writeFileSync(join(hdir, 'package.json'), JSON.stringify({ name: 'fake-settled-harness', version: '0.0.0-test', type: 'module' }));
   writeFileSync(join(hdir, 'lib', 'bin.js'), `
+import { existsSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { createHash, randomUUID } from 'node:crypto';
 const token = randomUUID().replace(/-/g, '');
@@ -143,8 +144,12 @@ async function play(s, requestId, text) {
     append(s, 'assistant/message', { turn: turnNum, step: 1, message: { role: 'assistant', content: [{ type: 'thinking', text: 'running build' }] } });
     append(s, 'step/end', { turn: turnNum, step: 1 });
     append(s, 'turn/end', { turn: turnNum, reason: { kind: 'completed' } });
-    // Emit job/settled shortly after without auto-starting a Harness turn
-    await sleep(120);
+    // The test releases the job only after the host has returned the first turn.
+    const deadline = Date.now() + 20_000;
+    while (!existsSync(new URL('./settled', import.meta.url))) {
+      if (Date.now() > deadline) throw Error('The host did not finish its first turn');
+      await sleep(20);
+    }
     append(s, 'job/settled', { jobId: 'job-bg-1', exitCode: 0 });
     return;
   }
@@ -257,6 +262,7 @@ server.listen(0, '127.0.0.1', () => { process.stdout.write(\`http://127.0.0.1:\$
   const firstFrames = [];
   await bridge.runTurn({ chatId: 'bg-fallback', message: 'start build', workspacePath: ws, mode: 'bypass', onFrame: f => firstFrames.push(f) });
   assert.equal(firstFrames.at(-1).noteReason, 'background-job');
+  writeFileSync(join(hdir, 'lib', 'settled'), 'done');
 
   const end = Date.now() + 8_000;
   while ((wakes.length < 1 || bridge.isRunning('bg-fallback')) && Date.now() < end) {

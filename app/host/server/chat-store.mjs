@@ -18,6 +18,7 @@
 import { closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync } from 'node:fs';
 import { access, open, readFile, rename, unlink, mkdir } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
+import { retryLocked } from './atomic-file.mjs';
 
 export const CHAT_FORMAT = 1;
 const ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
@@ -238,7 +239,8 @@ export function createChatStore({ dir, io = realIo, privateDir = () => {}, now =
       if (!match) continue;
       const path = join(root, name);
       if (!activeWriter(path, Number(match[2]))) {
-        try { recoverTemp(path, match[1]); } catch { /* inaccessible or busy: preserve both files for a later start */ }
+        // Windows can still hold the completed file briefly after the writer exits.
+        try { retryLocked(() => recoverTemp(path, match[1])); } catch { /* inaccessible or busy: preserve both files for a later start */ }
       }
     }
   }

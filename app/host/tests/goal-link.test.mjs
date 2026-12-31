@@ -17,7 +17,10 @@ if (process.argv[2] === 'child') {                                // stands for 
     const base = fs.mkdtempSync(join(tmpdir(), 'l-')), root = join(base, 'Projekt ü'); fs.mkdirSync(root); const put = (f, x) => fs.writeFileSync(join(root, f), x); put('a.txt', 'v0'); prepare(root);
     const saves = openSaves(join(base, 'x.db'), root, { reserve: 0 }); await saves.ready; await saves.save(0); let link = null, child = null; const out = [], next = []; const slow = { ms: 0 };
     const held = { ...saves, before: async (...a) => { if (slow.ms) await new Promise(r => setTimeout(r, slow.ms)); return saves.before(...a); }, touch: async (...a) => { if (slow.ms) await new Promise(r => setTimeout(r, slow.ms)); return saves.touch(...a); } };
-    const start = async () => { link = serveFiles({ find: s => s === 'goal' ? { saves: held } : s === 'mine' ? { saves: held, person: true, dir: root } : s === 'below' ? { saves: held, person: true, dir: join(root, 'web') } : null }); child = fork(import.meta.filename, ['child'], { execArgv: ['--no-warnings'] }); const l = link, c = child; c.on('message', m => { if (m.type === 'out') (next.shift() ?? (x => out.push(x)))(m.x); else l.onMessage(m, a => { if (c.connected) c.send(a, () => {}); }); }); await wait(); };
+    const start = async () => { link = serveFiles({ find: s => s === 'goal' ? { saves: held } : s === 'mine' ? { saves: held, person: true, dir: root } : s === 'below' ? { saves: held, person: true, dir: join(root, 'web') } : null }); child = fork(import.meta.filename, ['child'], { execArgv: ['--no-warnings'] }); const l = link, c = child; c.on('message', m => { if (m.type === 'out') (next.shift() ?? (x => out.push(x)))(m.x); else l.onMessage(m, a => {
+      if (m.call === 'after') slow.after?.(a);
+      if (c.connected) c.send(a, () => {});
+    }); }); await wait(); };
     const wait = () => out.length ? Promise.resolve(out.shift()) : new Promise(r => next.push(r)), ask = (session, call, args = [], o = {}) => { child.send({ type: 'do', session, call, args, ...o }); return wait(); };
     const die = async () => { const gone = new Promise(r => child.once('exit', r)); child.kill('SIGKILL'); await gone; await link.onExit(); }; t.after(async () => { if (child.exitCode === null && child.signalCode === null) await die(); await saves.close(); wipe(base); }); await start();
     return { root, put, saves, ask, die, start, slow, get: f => fs.readFileSync(join(root, f), 'utf8') };
@@ -34,8 +37,15 @@ if (process.argv[2] === 'child') {                                // stands for 
     const x = await rig(t), id = 'functions.bash:0', gone = f => !fs.existsSync(join(x.root, f)); fs.mkdirSync(join(x.root, 'web')); await x.ask('mine', 'before', [id]); x.put('chat.txt', 'by the chat'); await x.ask('goal', 'before', [id]); x.put('a.txt', 'by the goal'); await x.ask('mine', 'after', [id]); x.put('junk.txt', 'by the goal');
     await x.ask('below', 'touch', ['b.txt', false]); x.put('web/b.txt', 'by the chat below'); await x.ask('below', 'touch', ['b.txt', true]); await x.ask('goal', 'after', [id]); assert.equal((await x.saves.restore(0)).ok, true); assert.deepEqual([x.get('a.txt'), x.get('chat.txt'), x.get('web/b.txt'), gone('junk.txt')], ['v0', 'by the chat', 'by the chat below', true]);
   });
-  test('a "before" that is late is closed again', async t => {
-    const x = await rig(t); x.slow.ms = 400; const r = await x.ask('goal', 'before', ['c1'], { limit: 100 }); assert.equal(r.error, 'TIME'); x.slow.ms = 0; await new Promise(r => setTimeout(r, 700)); x.put('a.txt', 'typed'); await x.saves.look();
+  test('a "before" that is late is closed again', { timeout: 15_000 }, async t => {
+    const x = await rig(t);
+    const closed = new Promise(resolve => { x.slow.after = resolve; });
+    x.slow.ms = 400;
+    const r = await x.ask('goal', 'before', ['c1'], { limit: 100 });
+    assert.equal(r.error, 'TIME');
+    x.slow.ms = 0;
+    assert.equal((await closed).error, undefined);
+    x.put('a.txt', 'typed'); await x.saves.look();
     assert.equal((await x.saves.restore(0)).ok, true, 'not BUSY'); assert.equal(x.get('a.txt'), 'typed');
   });
   test('a file tool whose announcement is late does not run: what the person saves next is his', async t => {

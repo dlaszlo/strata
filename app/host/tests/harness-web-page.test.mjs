@@ -20,7 +20,8 @@ const NOTE = /\n\n\(This page shows almost no text without JavaScript\. Try anot
 /** page(html, more) -> what the model reads after the two fixed lines. */
 function shower(source) {
   const chain = new Proxy(function () {}, { get: () => chain, apply: () => chain });
-  class Turndown { use() {} addRule() {} turndown(h) { if (h.includes('BREAK')) throw Error('broken'); return h.replace(/<!--[\s\S]*?-->/g, '').replace(/<(script|style|noscript)\b[\s\S]*?<\/\1>/gi, '').replace(/<[^<>]*>/g, '').trim(); } }
+  // An unclosed comment consumes the rest. Retrying the whole suffix at each opener made the stub quadratic.
+  class Turndown { use() {} addRule() {} turndown(h) { if (h.includes('BREAK')) throw Error('broken'); return h.replace(/<!--[\s\S]*?(?:-->|$)/g, '').replace(/<(script|style|noscript)\b[\s\S]*?<\/\1>/gi, '').replace(/<[^<>]*>/g, '').trim(); } }
   const code = source.replace(/^import .*;\n/gm, '').replace(/^export \{[^}]*\};?\s*$/m, '') + '\nformatFetchOutput;';
   const format = runInNewContext(code, { z: chain, defineTool: o => o, TurndownService: Turndown, gfm() {}, assertNever() {}, URL });
   return (content, { kind = 'html', statusCode = 200, truncated = false, cap = 2e5 } = {}) => {
