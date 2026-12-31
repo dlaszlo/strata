@@ -9,7 +9,11 @@ if(NOT STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP OR NOT CMAKE_SYSTEM_NAME STREQUAL
 endif()
 # Build a private copy of the native Strata prompt product with Comet.
 # No other engine target or external runtime library is required.
-add_library(comet-pgemm STATIC ../hy4flash_gguf/pgemm/prompt_gemm.cu)
+add_library(comet-pgemm STATIC
+  ../hy4flash_gguf/pgemm/prompt_gemm.cu
+  ../hy4flash_gguf/pgemm/pgemm_tc_legacy.cu
+  ../hy4flash_gguf/pgemm/pascal_dp4a_moe.cu
+  ../hy4flash_gguf/pgemm/pascal_sm60_hfma2.cu)
 set_target_properties(comet-pgemm PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED YES)
 target_include_directories(comet-pgemm PRIVATE ../hy4flash_gguf ../../include)
 add_executable(strata-comet main.cu)
