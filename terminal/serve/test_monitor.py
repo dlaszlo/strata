@@ -215,8 +215,16 @@ class Monitor(unittest.TestCase):
             self.assertTrue(entered.wait(5))
             second = pool.submit(self.chat)
             deadline = time.monotonic() + 5
-            while len(self.svc.api_requests) < 2 and time.monotonic() < deadline:
+            # A request appears in history before caller detection and FIFO admission.
+            # Keep the first load blocked until the second request is actually waiting.
+            while time.monotonic() < deadline:
+                with self.svc.status_lock:
+                    if self.svc.status["queued"] == 1:
+                        break
                 time.sleep(0.01)
+            else:
+                release.set()
+                self.fail("second request did not reach the load queue")
             self.assertEqual(len(self.svc.api_requests), 2)
             history = self.request("/api/requests")[1]
             self.assertEqual({r["state"] for r in history["requests"]}, {"queued", "loading"})

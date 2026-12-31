@@ -98,7 +98,9 @@ export async function rig(t, fake, { conn = {}, model = {} } = {}) {
   const { createAgentBridge } = await load('server/agent/agent-bridge.mjs');
   const dir = mkdtempSync(join(tmpdir(), 'rmc-')), ws = join(dir, 'ws'); mkdirSync(ws, { recursive: true });
   const connection = { id: 'paid', kind: 'custom', provider: null, name: 'Paid', baseUrl: fake.url, apiKey: 'sk-ant-fake', ...conn, models: [{ id: 'm', name: 'm', contextMax: null, maxOutput: null, vision: null, reasoning: null, ...model }] };
-  const bridge = createAgentBridge({ dataDir: dir, localInstances: () => [], connections: () => [connection], env: process.env, startTimeoutMs: 90_000 });
+  const env = { ...process.env };
+  if (env.STRATA_TEST_HARNESS_DIR) env.STRATA_HARNESS_DIR = env.STRATA_TEST_HARNESS_DIR;
+  const bridge = createAgentBridge({ dataDir: dir, localInstances: () => [], connections: () => [connection], env, startTimeoutMs: 90_000 });
   t.after(async () => { await bridge.close(); await fake.close(); try { rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch { /* best effort */ } });
   const run = async (message, extra = {}) => { const frames = []; try { await bridge.runTurn({ chatId: 'c', message, workspacePath: ws, mode: 'bypass', choice: { connectionId: 'paid', modelId: connection.models[0].id }, onFrame: f => frames.push(f), ...extra }); } catch (e) { frames.push({ type: 'thrown', message: e.message, code: e.code }); } return frames; };
   return { bridge, run, ws, dir, connection, goal: () => bridge.goalState('c'), log: () => { try { return readFileSync(join(dir, 'agent', 'harness.log'), 'utf8'); } catch { return ''; } } };

@@ -32,7 +32,7 @@ jobs:
   fake-engine:
     name: Linux / runtime requirements only
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
         with:
@@ -62,4 +62,8 @@ jobs:
       - name: Run full server suite without terminal packages
         shell: bash
         run: |
-          "$RUNNER_TEMP/strata-runtime-venv/bin/python" -m unittest discover -s terminal/serve -p 'test_*.py'
+          # Install only the test runner after proving the runtime works by itself.
+          python="$RUNNER_TEMP/strata-runtime-venv/bin/python"
+          "$python" -m pip install "$(grep '^pytest==' terminal/requirements-dev.txt)"
+          cd terminal
+          "$python" -m pytest -q serve

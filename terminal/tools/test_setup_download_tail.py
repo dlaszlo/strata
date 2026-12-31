@@ -148,23 +148,26 @@ class EndGame(unittest.TestCase):
     def test_a_crawling_connection_is_dropped_and_asked_again_while_the_others_run(self):
         crawler_at = 8 * CHUNK                                                           # the request that starts here crawls on its first try
 
+        # Time the retry itself. Server startup and final verification are unrelated to stall detection.
+        requests = {}
+
         def faults(path, start, end, nth):
             if end - start < 1:
                 return None
+            requests.setdefault(start, time.monotonic())
             return ("slow", 0.4) if (start == crawler_at and nth == 1) else ("slow", 0.05)        # 16 KiB per 0.4 s against 16 KiB per 0.05 s (a wide gap: Windows waits in 15.6 ms steps)
 
-        t = time.monotonic()
         with base.Server(delay=0.0, faults=faults) as srv, \
                 base.small_pieces(DL_RUN=8, CRAWL_WINDOW_S=0.3, CRAWL_FRACTION=0.25, CRAWL_MIN_MEDIAN_BPS=1000, HEDGE_MAX_EXTRA=0), tempfile.TemporaryDirectory() as d:
             code, out = base.run(srv, d)
             self.assertIsNone(code, out)
             self.assertEqual((Path(d) / base.NAME).read_bytes(), base.DATA)
-            took = time.monotonic() - t
             starts = [s for s, e in srv.gets if e - s > 1]
         # alone it needs 8 pieces x 64 KiB at 40 KiB/s = 13 s; dropped after its first window and asked again it is as fast as the rest
-        self.assertLess(took, 8.0, f"{took:.1f}s")
-        self.assertGreaterEqual(starts.count(crawler_at), 1)
-        self.assertTrue(any(s > crawler_at and s < crawler_at + 8 * CHUNK for s in starts), starts)        # asked again from where it had got to, not from the start
+        self.assertIn(crawler_at, starts)
+        retries = [requests[s] for s in starts if crawler_at < s < crawler_at + 8 * CHUNK]
+        self.assertTrue(retries, starts)  # resumed within the stalled range
+        self.assertLess(min(retries) - requests[crawler_at], 8.0)
 
     def test_nobody_is_cut_when_every_connection_is_equally_slow(self):
         st = setup._Pieces(CHUNK * 8, set(), 4)

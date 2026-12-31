@@ -107,7 +107,7 @@ test('a refused message does not end the watch: the command that ends after it i
 });
 
 test('the wait for a late command holds the Harness only while one runs: idle stop and permanent deletion', { timeout: 30_000 }, async t => {
-  const r = rig(t, build, { opts: { idleMs: 400 } }), runs = () => !!r.bridge.status().runtime; let work = 0; const purge = () => r.bridge.whenOffline(async () => { work++; });
+  const r = rig(t, build, { opts: { idleMs: 400 } }), runs = () => !!r.bridge._debug().rt?.hp.running; let work = 0; const purge = () => r.bridge.whenOffline(async () => { work++; });
   await r.send('a', 'hello'); await sleep(50); assert.equal(await purge(), true, 'after an ordinary message'); assert.equal(work, 1);
   await r.send('b', 'hello'); assert.ok(runs()); await until(() => !runs(), 'the idle stop', 3000);
   await r.send('a', 'build it'); await sleep(1300); assert.ok(runs(), 'its command still runs'); assert.equal(await purge(), false); assert.equal(work, 1);

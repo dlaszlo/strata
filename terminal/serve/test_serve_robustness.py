@@ -247,16 +247,26 @@ class BlockedConsole(unittest.TestCase):
 
     def test_a_print_to_a_full_pipe_blocks_without_the_wrapper(self):
         """The control: this is the dependency the request lifecycle had on the console."""
+        import os
         r, w = self.pipe()
         done = threading.Event()
 
         def spam():
-            for i in range(20000):
-                w.write(f"[strata] progress line {i} " + "x" * 40 + "\n")
-                w.flush()
+            with w:
+                for i in range(20000):
+                    w.write(f"[strata] progress line {i} " + "x" * 40 + "\n")
+                    w.flush()
             done.set()
-        threading.Thread(target=spam, daemon=True).start()
+
+        writer = threading.Thread(target=spam, daemon=True)
+        writer.start()
         self.assertFalse(done.wait(1.0), "a pipe nobody reads must block a plain print")
+        # Resume reading before cleanup closes the pipe. A successful write must
+        # finish normally, without a broken pipe in the next test.
+        while os.read(r, 65536):
+            pass
+        writer.join(5)
+        self.assertTrue(done.is_set())
 
     def test_the_wrapper_never_blocks_and_keeps_the_newest_lines(self):
         import os

@@ -103,7 +103,9 @@
      "MALLOC_ARENA_MAX": "2",
      "STRATA_ROUTE_TAIL_SKIP": "0"
     },
-    "notes": []
+    "notes": [
+     "[strata] Drafting: MTP (the DFlash2 drafter isn't downloaded yet)"
+    ]
    },
    "setup_says": [
     "[ok] KV streaming on: the context's KV cache lives in RAM (0.9 GB), more experts fit in VRAM"
@@ -204,7 +206,9 @@
      "MALLOC_ARENA_MAX": "2",
      "STRATA_ROUTE_TAIL_SKIP": "0"
     },
-    "notes": []
+    "notes": [
+     "[strata] Drafting: MTP (the DFlash2 drafter isn't downloaded yet)"
+    ]
    }
   },
   "app_plain": {
@@ -315,7 +319,9 @@
      "MALLOC_ARENA_MAX": "2",
      "STRATA_ROUTE_TAIL_SKIP": "0"
     },
-    "notes": []
+    "notes": [
+     "[strata] Drafting: MTP (the DFlash2 drafter isn't downloaded yet)"
+    ]
    }
   },
   "app_models": {
@@ -427,7 +433,9 @@
      "MALLOC_ARENA_MAX": "2",
      "STRATA_ROUTE_TAIL_SKIP": "0"
     },
-    "notes": []
+    "notes": [
+     "[strata] Drafting: MTP (the DFlash2 drafter isn't downloaded yet)"
+    ]
    }
   }
  }

@@ -318,13 +318,13 @@ def threads(logical: int | None = None) -> int:
 
 def reader_section(engine_dir: Path, mmproj: Path, gguf: Path, asked: str, hardware: dict | None = None, previous: dict | None = None, *, family: str | None = None) -> tuple[dict | None, str]:
     """The run config's ``vision`` section for this engine folder and card, and one plain note when it is not what was asked for.
-    The same rule as setup (strata_control/vision_reader.py is the one place): the CPU reader under 24 GB of VRAM, the GPU reader from 24 GB; AMD and
-    Intel Arc get their GPU reader with the CPU one behind it; a Mac has one program for both. (None, note) when the folder has no reader at all."""
+    Use the same family-specific default as setup. Flash-Next keeps the VRAM threshold and Intel CPU preference.
+    Other families follow the elastic reader policy in vision_reader.py. (None, note) when the folder has no reader at all."""
     hw = hardware or {}
     make = str(hw.get("make") or "").lower()
     mac = make == "apple" or sys.platform == "darwin"
     windows = os.name == "nt"
-    wanted = vision_reader.wanted(asked, hw.get("vram_gb"), make, unified=mac)
+    wanted = vision_reader.wanted(asked, hw.get("vram_gb"), make, unified=mac, flash_next=family in PROJECTOR_BY_FAMILY)
     if wanted == "none":
         return None, ""
     have = vision_reader.find(engine_dir, windows, mac=mac)
@@ -935,7 +935,7 @@ def fetch(config_path: str | Path, *, engine_dir: str | Path, asked: str = "yes"
         except OSError:
             pass                                                  # the mark only saves a second hashing
         found, fetched = out, True
-    section, note = reader_section(Path(engine_dir), found, gguf, asked, hardware, vision_now)
+    section, note = reader_section(Path(engine_dir), found, gguf, asked, hardware, vision_now, family=name)
     if section is None:
         raise PicturesError("no_reader", note or WORDS["no_reader"])
     report("The picture files are ready.", projector.size, projector.size)

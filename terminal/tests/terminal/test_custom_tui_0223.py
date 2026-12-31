@@ -376,6 +376,9 @@ class CustomModelScreenTests(Base):
 
                 async def case(app, pilot, ctx, spec=spec):
                     await press(pilot, "enter")
+                    # The complete catalogue now spans several screens.
+                    app.screen.menu().select((spec["key"], spec["base"], lay.tag))
+                    await pilot.pause(0.1)
                     t = flat(app)
                     self.assertIn("Which model?", t)
                     self.assertIn(LABEL, t)

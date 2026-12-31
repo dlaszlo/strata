@@ -36,7 +36,7 @@ class SetupSaysNone(unittest.TestCase):
     def test_the_mac_install_says_none(self):
         import test_setup_qwen4_mac as TM
         cls = next(c for c in vars(TM).values() if isinstance(c, type) and hasattr(c, "run_install") and issubclass(c, unittest.TestCase))
-        out = cls().run_install(backend="metal", ram=16) if "backend" in cls.run_install.__code__.co_varnames else cls().run_install(ram=16)
+        out = cls().run_install(model="Compact", ram=16)
         self.assertFalse([s for s in out[2] if BANNED.search(s)], out[2])
 
     def test_a_build_that_does_not_fit_gets_one_factual_line(self):

@@ -1,0 +1,20 @@
+name: Host test dependencies
+description: Build the release card renderer and the pinned Harness for provider integration tests
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        COREPACK_ENABLE_DOWNLOAD_PROMPT: '0'
+      run: |
+        set -euo pipefail
+        cargo build --locked --release --manifest-path app/cards/Cargo.toml
+        pin=$(node -p "require('./app/desktop/harness-pin.json').commit")
+        [[ "$pin" =~ ^[0-9a-f]{40}$ ]]
+        src="$RUNNER_TEMP/dsh"
+        git init -q "$src"
+        git -C "$src" fetch --depth=1 https://github.com/deepseek-ai/deepseek-harness.git "$pin"
+        git -C "$src" -c core.autocrlf=false checkout --detach FETCH_HEAD
+        (cd "$src" && corepack pnpm install --frozen-lockfile && corepack pnpm run build:artifacts)
+        node app/desktop/scripts/stage-harness.mjs --src "$src" --out "$RUNNER_TEMP/harness"
+        echo "STRATA_TEST_HARNESS_DIR=$RUNNER_TEMP/harness" >> "$GITHUB_ENV"

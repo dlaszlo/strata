@@ -313,6 +313,7 @@ class ToSycl(unittest.TestCase):
         for asked in (None, "yes", "cpu", "on"):
             self.assertEqual(m.intel_vision(asked, 8.0), "cpu")
             self.assertEqual(m.intel_vision(asked, 32.0), "cpu")
+        self.assertEqual(m.intel_vision(None, 8.0, flash_next=False), "gpu")
         self.assertEqual(m.intel_vision("gpu", 8.0), "gpu")
         self.assertEqual(m.intel_vision("gpu", 32.0), "gpu")
         for asked in ("no", "none", "off"):

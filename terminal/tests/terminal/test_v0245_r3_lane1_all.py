@@ -551,7 +551,8 @@ class TestHy41AndKvResidentLauncher(unittest.TestCase):
 
     def test_kv_resident_and_kv_grow_mistral_and_hy41(self):
         # Mistral nemochonk_fit auto-wires --kv-resident on tight VRAM at 128K+
-        self.assertIsNotNone(nemochonk_fit.auto_kv_resident_cells(12.0, 131072))
+        self.assertEqual(nemochonk_fit.auto_kv_resident_cells(8.0, 131072), 8192)
+        self.assertIsNone(nemochonk_fit.auto_kv_resident_cells(12.0, 131072))
         self.assertIsNone(nemochonk_fit.auto_kv_resident_cells(32.0, 131072))
         args = nemochonk_fit.pack_args(131072, kv_resident=16384, kv_grow=True)
         self.assertIn("--kv-resident", args)
@@ -566,13 +567,13 @@ class TestHy41AndKvResidentLauncher(unittest.TestCase):
             self.assertIn("--kv-resident", m_args)
             self.assertEqual(m_args[m_args.index("--kv-resident") + 1], "32768")
             self.assertIn("--kv-grow", m_args)
-            with mock.patch.object(nemochonk_kind, "_card_gib", return_value=12.0):
+            with mock.patch.object(nemochonk_kind, "_card_gib", return_value=8.0):
                 auto_args = nemochonk_kind.engine_args(
                     {"backend": "cuda", "args": ["--model", "m.strata", "--ctx", "131072"]},
                     announce=False,
                 )
                 self.assertIn("--kv-resident", auto_args)
-                self.assertEqual(auto_args[auto_args.index("--kv-resident") + 1], "16384")
+                self.assertEqual(auto_args[auto_args.index("--kv-resident") + 1], "8192")
 
         # Explicit --kv-resident 0 stays OFF in nemochonk_fit.plan / launch_plan and is NEVER overridden by nemochonk_kind
         p_off = nemochonk_fit.plan("Compact", [12.0], 64.0, ctx=131072, kv_resident=0)
@@ -607,6 +608,7 @@ class TestHy41AndKvResidentLauncher(unittest.TestCase):
             mp = Path(mtd)
             exe = mp / "strata-metal"
             exe.write_bytes(b"STRATA_METAL_ARENA_GB")
+            exe.chmod(0o755)
             m = mp / "Hy4.1-flash-Q4_K_M-00001-of-00002.gguf"
             m.touch()
             (mp / "Hy4.1-flash-Q4_K_M-00002-of-00002.gguf").touch()

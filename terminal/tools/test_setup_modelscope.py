@@ -134,7 +134,9 @@ class Download(Base):
         sha = hashlib.sha256(self.data).hexdigest()
         self.api(sha)                                  # ModelScope vouches for its own copy ...
         pins = {**setup.REPO_PINS, REPO: {**setup.REPO_PINS[REPO], Path(PATH).name: (len(self.data), "1" * 64)}}
-        with mock.patch.object(setup, "REPO_PINS", pins), mock.patch.object(setup, "say"),                 self.assertRaises(SystemExit):         # ... but it is not the pinned file
+        # Keep fallback candidates on the local server when the ModelScope digest disagrees.
+        with mock.patch.object(setup, "REPO_PINS", pins), mock.patch.object(setup, "say"), \
+                mock.patch.dict(os.environ, {"HF_ENDPOINT": os.environ["MODELSCOPE_ENDPOINT"]}), self.assertRaises(SystemExit):         # ... but it is not the pinned file
             setup.download(HF_URL, self.dst)
         self.assertFalse(self.dst.exists())
         pins[REPO][Path(PATH).name] = (len(self.data), sha)

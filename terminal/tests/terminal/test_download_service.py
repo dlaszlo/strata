@@ -153,6 +153,8 @@ class Locate(Base):
             svc.locate(self.ident, 0, self.source, self.key)
         review = self.locate()
         self.source.write_bytes(b"wrong")
+        stamp = self.source.stat().st_mtime_ns + 2_000_000_000  # coarse Windows timestamps
+        os.utime(self.source, ns=(stamp, stamp))
         with self.assertRaisesRegex(ValueError, "changed"):
             self.locate(review["key"])
         with self.assertRaisesRegex(ValueError, "checksum"):

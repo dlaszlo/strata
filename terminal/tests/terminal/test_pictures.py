@@ -354,16 +354,19 @@ class ReaderRule(unittest.TestCase):
         if build is not None:
             (self.engine / "BUILD.json").write_text(json.dumps(build))
 
-    def section(self, asked="yes", **hw):
-        return pictures.reader_section(self.engine, Path("/m/mm.gguf"), Path("/m/a.gguf"), asked, hw)
+    def section(self, asked="yes", *, family=None, **hw):
+        return pictures.reader_section(self.engine, Path("/m/mm.gguf"), Path("/m/a.gguf"), asked, hw, family=family)
 
     @unittest.skipIf(sys.platform == "darwin", 'NVIDIA / AMD picture-reader rules, asked on a Mac host')
-    def test_amd_gets_the_gpu_reader_with_the_cpu_one_behind_it_from_24_gb(self):
+    def test_amd_elastic_reader_keeps_a_cpu_fallback(self):
         self.make(self.cpu, self.hip, build={"vision_archs": "gfx1201;gfx1100"})
         s, _ = self.section(vram_gb=32, make="amd", arch="gfx1201")
         self.assertEqual((s["gpu"], Path(s["exe"]).name, Path(s["cpu_exe"]).name), (True, self.hip, self.cpu))
         s, _ = self.section(vram_gb=16, make="amd", arch="gfx1201")
-        self.assertEqual((s["gpu"], Path(s["exe"]).name), (False, self.cpu), "a 16 GB card reads on the CPU")
+        self.assertEqual((s["gpu"], Path(s["exe"]).name), (True, self.hip), "elastic vision on a 16 GB card")
+        for family in pictures.FAMILIES:
+            s, _ = self.section(family=family, vram_gb=16, make="amd", arch="gfx1201")
+            self.assertEqual((s["gpu"], Path(s["exe"]).name), (False, self.cpu), family)
         s, note = self.section("gpu", vram_gb=32, make="amd", arch="gfx1030")
         self.assertFalse(s["gpu"])
         self.assertIn("gfx1030", note)

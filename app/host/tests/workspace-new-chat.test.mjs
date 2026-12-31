@@ -19,10 +19,11 @@ test('each workspace row has a New chat button that starts a chat in that worksp
 
 test('three actions on a workspace row sit side by side, not on top of each other', () => {
   const css = src('styles/liquid.css').replace(/\r\n/g, '\n');
-  const right = n => Number(new RegExp(`\\.ws__row > \\.st-btn--icon:nth-last-child\\(${n}\\) \\{\\n  right: (\\d+)px;`).exec(css)?.[1]);
-  const spots = [2, right(2), right(3)];            // Remove (last), Rename, New chat; a button is 28px wide
-  assert.deepEqual(spots, [2, 30, 58]);
-  assert.ok(spots[1] - spots[0] >= 28 && spots[2] - spots[1] >= 28, 'each button clears the next');
+  assert.match(css, /\.ws__row:hover \.ws__actions,\s*\.ws__row:focus-within \.ws__actions\s*\{\s*display: flex;/);
+  const icons = /\.ws__actions > \.st-btn--icon\s*\{([^}]+)\}/.exec(css)[1];
+  assert.match(icons, /min-width: 26px;/);
+  assert.match(icons, /flex-shrink: 0;/);
+  assert.doesNotMatch(icons, /position:\s*absolute/);
 });
 
 test('the chat is started in the active workspace (the rule the button relies on)', () => {

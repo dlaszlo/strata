@@ -118,14 +118,6 @@ def crash_signal_words(returncode: int | None) -> str | None:
         return None
     if rc == 0:
         return None
-    if rc < 0 and os.name != "nt":
-        sig = -rc
-        if sig in _POSIX_CRASH_SIGNALS:
-            return f"killed by signal {sig} ({_POSIX_CRASH_SIGNALS[sig]})"
-        return None
-    if os.name != "nt" and rc > 128 and (rc - 128) in _POSIX_CRASH_SIGNALS:
-        sig = rc - 128
-        return f"killed by signal {sig} ({_POSIX_CRASH_SIGNALS[sig]}, exit {rc})"
     # Also recognize POSIX -11/-6/-4/-7/-8 and 139/134/132/135/136 passed via cross-platform logs or mocks
     if rc < 0 and (-rc) in _POSIX_CRASH_SIGNALS:
         sig = -rc

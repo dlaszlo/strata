@@ -131,8 +131,8 @@ class Stamp(unittest.TestCase):
 
     def test_setup_uses_it(self):
         src = (TERMINAL / "setup.py").read_text(encoding="utf-8")
-        self.assertIn("split_args = qwen4_family.gguf_split_args(build)", src)
-        self.assertIn('if not prepared_files.current(trunk, shard1, "qwen4_split_gguf", args=split_args):', src)
+        self.assertIn("split_args = qwen4_family.gguf_split_args(build, backend=backend)", src)
+        self.assertIn('if not (own_gguf_is_whole(trunk) and prepared_files.current(trunk, shard1, "qwen4_split_gguf", args=split_args)):', src)
         self.assertIn('prepared_files.stamp(trunk, "qwen4_split_gguf", source=prepared_files.source_identity(shard1, split_args))', src)
         self.assertNotIn("trunk.stat().st_mtime >= shard1.stat().st_mtime", src)
 

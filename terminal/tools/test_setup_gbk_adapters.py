@@ -25,9 +25,11 @@ class GbkOutput(unittest.TestCase):
 
     def test_adapter_list_never_gets_none(self):
         from unittest import mock
-        with mock.patch.object(setup, "out", return_value=None):
+        with mock.patch.object(setup, "_win_video_rows_native", return_value=[]):
             self.assertEqual(setup._win_display_adapters(), [])
-        with mock.patch.object(setup, "out", return_value=GBK_LINE.decode("utf-8", "replace")):
+        name, pnp, _ = GBK_LINE.decode("utf-8", "replace").split("|")
+        row = dict(name=name, pnp=pnp, ram=0, driver="")
+        with mock.patch.object(setup, "_win_video_rows_native", return_value=[row]):
             found = setup._win_display_adapters()
         self.assertEqual(len(found), 1)
         self.assertIn("VEN_10DE", found[0]["pnp"])

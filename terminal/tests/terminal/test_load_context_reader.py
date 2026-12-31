@@ -65,7 +65,7 @@ class Readers(unittest.TestCase):
     def test_the_table_of_flags(self):
         self.assertEqual(models.context_flags("qwen4exp_q4_lite"), ("--max-ctx", "--max-context", "--ctx"))
         self.assertEqual(models.context_flags("ling32"), ("--ctx",))
-        self.assertEqual(models.context_flags("hy4-flash"), ("--context",))
+        self.assertEqual(models.context_flags("hy4-flash"), ("--context", "--max-context"))
         self.assertEqual(models.context_flags("anything-else"), ("--max-context",))
         self.assertEqual(models.context_flags(None), ("--max-context",))
 

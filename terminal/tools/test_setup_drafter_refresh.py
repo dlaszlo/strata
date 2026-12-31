@@ -208,7 +208,7 @@ class GsqDrafter(unittest.TestCase):
         (rt / "dense.bin").write_bytes(hashlib.sha256(Shard.OLD_TAIL).digest())
         trunk = self.folder / "trunk.gguf"
         trunk.write_bytes(b"trunk view")
-        prepared_files.stamp(trunk, "qwen4_split_gguf", source=prepared_files.source_identity(shard, []))
+        prepared_files.stamp(trunk, "qwen4_split_gguf", source=prepared_files.source_identity(shard, F.gguf_split_args(GSQ)))
         cfg = self.folder / "strata-qwen4-35b-a3b-gsq-rco-iq2_s.json"
         cfg.write_text(json.dumps({"model_name": F.model_key(GSQ), "args": ["--native", str(trunk), "--ple-gguf", str(self.folder / "ple.gguf")], F.MTP_CONFIG_KEY: str(rt)}), encoding="utf-8")
         return shard, rt, trunk, cfg
@@ -227,7 +227,7 @@ class GsqDrafter(unittest.TestCase):
         self.assertEqual((rt / "dense.bin").read_bytes(), hashlib.sha256(Shard.NEW_TAIL).digest())
         self.assertEqual(DS.state(rt, GSQ), "current")
         self.assertEqual(shard.stat().st_mtime_ns, before, "the file keeps its time: the trunk view and the pack are not taken for out of date")
-        self.assertEqual(prepared_files.source_state(trunk, shard, []), "same", "the trunk view is not cut again")
+        self.assertEqual(prepared_files.source_state(trunk, shard, F.gguf_split_args(GSQ)), "same", "the trunk view is not cut again")
         self.assertIn(f"sha256 {Shard.NEW_SHA}", setup.mark_text(shard))
         self.assertEqual((rt / "draft_vocab.bin").read_bytes(), b"my subset")
         again = []
@@ -246,7 +246,7 @@ class GsqDrafter(unittest.TestCase):
         self.assertEqual(shard.read_bytes(), Shard.OLD)
         self.assertNotIn("qwen4_mtp_rt.py", self.tools, "no rebuild from the old file")
         self.assertEqual((rt / "dense.bin").read_bytes(), hashlib.sha256(Shard.OLD_TAIL).digest())
-        self.assertEqual(prepared_files.source_state(trunk, shard, []), "same")
+        self.assertEqual(prepared_files.source_state(trunk, shard, F.gguf_split_args(GSQ)), "same")
         self.assertEqual(DS.state(rt, GSQ), "old")
         self.assertIn(f"sha256 {Shard.OLD_SHA}", setup.mark_text(shard), "the file was verified as the earlier published one")
 

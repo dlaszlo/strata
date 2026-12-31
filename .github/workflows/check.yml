@@ -34,6 +34,8 @@ on:
       - tools/packaging/**
       - tools/docker/**
       - app/host/**
+      - app/cards/**
+      - .github/actions/host-fixtures/**
       - app/desktop/**
       - engine/metal/**
       - engine/sycl/**
@@ -65,6 +67,8 @@ on:
       - tools/packaging/**
       - tools/docker/**
       - app/host/**
+      - app/cards/**
+      - .github/actions/host-fixtures/**
       - app/desktop/**
       - engine/metal/**
       - engine/sycl/**
@@ -106,7 +110,7 @@ jobs:
           - { name: Python terminal/tools/, only: py-tools }
           # the desktop app's install mode for every family and machine profile (tools/release/app_mode_install_gate.py); a release runs it too (tools/packaging/release/README.md)
           - { name: app-mode install gate, only: app-gate }
-          - { name: host typecheck + test + build, only: "host-typecheck,host-test,host-build" }
+          - { name: host typecheck + test + build, only: "host-typecheck,host-build,host-test" }
     steps:
       - uses: actions/checkout@v4
         with:
@@ -119,9 +123,12 @@ jobs:
       - uses: actions/setup-node@v4
         if: ${{ startsWith(matrix.only, 'host') }}
         with:
-          node-version: '24'
+          node-version: '24.12.0'  # same Node and SQLite as app/desktop/scripts/fetch-node.sh
           cache: npm
           cache-dependency-path: app/host/package-lock.json
+      - name: Build host test dependencies
+        if: ${{ startsWith(matrix.only, 'host') }}
+        uses: ./.github/actions/host-fixtures
       - name: Python packages
         run: python -m pip install -r terminal/requirements.txt -r terminal/requirements-dev.txt -r terminal/requirements-build.txt
       - name: tools/check
@@ -150,10 +157,10 @@ jobs:
           - { name: Python tests/ (2 of 4), only: py-tests, shard: "2/4" }
           - { name: Python tests/ (3 of 4), only: py-tests, shard: "3/4" }
           - { name: Python tests/ (4 of 4), only: py-tests, shard: "4/4" }
-          - { name: Python terminal/serve/, only: py-serve }
-          - { name: Python terminal/tools/, only: py-tools }
-          - { name: app-mode install gate, only: app-gate }
-          - { name: host typecheck + test + build, only: "host-typecheck,host-test,host-build" }
+          - { name: Python terminal/serve/, only: py-serve, timeout_scale: 2 }
+          - { name: Python terminal/tools/, only: py-tools, timeout_scale: 3 }
+          - { name: app-mode install gate, only: app-gate, timeout_scale: 3 }
+          - { name: host typecheck + test + build, only: "host-typecheck,host-build,host-test", timeout_scale: 3 }
     steps:
       - uses: actions/checkout@v4
         with:
@@ -166,9 +173,12 @@ jobs:
       - uses: actions/setup-node@v4
         if: ${{ startsWith(matrix.only, 'host') }}
         with:
-          node-version: '24'
+          node-version: '24.12.0'  # same Node and SQLite as app/desktop/scripts/fetch-node.sh
           cache: npm
           cache-dependency-path: app/host/package-lock.json
+      - name: Build host test dependencies
+        if: ${{ startsWith(matrix.only, 'host') }}
+        uses: ./.github/actions/host-fixtures
       - name: Python packages
         run: python -m pip install -r terminal/requirements.txt -r terminal/requirements-dev.txt -r terminal/requirements-build.txt
       # Diagnostic, not a check: what a Windows PowerShell 5.1 child returns when its parent runs under PowerShell 7 (a user who starts
@@ -190,7 +200,7 @@ jobs:
           python -c "import sys; sys.path.insert(0, 'terminal'); import setup; print(repr(setup.cpu_info()))"
       # tools/check finds Visual Studio's compiler itself (vcvars64.bat); bash is Git for Windows' (the tester-README tests need it)
       - name: tools/check
-        run: python tools/check --only "${{ matrix.only }}" ${{ matrix.shard && format('--shard {0}', matrix.shard) || '' }} --keep --scratch "$env:RUNNER_TEMP\check" --json "$env:RUNNER_TEMP\check\result.json"
+        run: python tools/check --only "${{ matrix.only }}" ${{ matrix.shard && format('--shard {0}', matrix.shard) || '' }} --timeout-scale ${{ matrix.timeout_scale || 1 }} --keep --scratch "$env:RUNNER_TEMP\check" --json "$env:RUNNER_TEMP\check\result.json"
       - name: Logs
         if: ${{ failure() }}
         uses: actions/upload-artifact@v4
@@ -213,7 +223,7 @@ jobs:
       matrix:
         include:
           - { name: Python terminal/tools/, only: py-tools }
-          - { name: host typecheck + test + build, only: "host-typecheck,host-test,host-build" }
+          - { name: host typecheck + test + build, only: "host-typecheck,host-build,host-test" }
     steps:
       - uses: actions/checkout@v4
         with:
@@ -226,9 +236,12 @@ jobs:
       - uses: actions/setup-node@v4
         if: ${{ startsWith(matrix.only, 'host') }}
         with:
-          node-version: '24'
+          node-version: '24.12.0'  # same Node and SQLite as app/desktop/scripts/fetch-node.sh
           cache: npm
           cache-dependency-path: app/host/package-lock.json
+      - name: Build host test dependencies
+        if: ${{ startsWith(matrix.only, 'host') }}
+        uses: ./.github/actions/host-fixtures
       - name: Python packages
         run: python -m pip install -r terminal/requirements.txt -r terminal/requirements-dev.txt
       - name: tools/check

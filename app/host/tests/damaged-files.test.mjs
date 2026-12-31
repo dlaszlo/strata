@@ -474,7 +474,8 @@ async function host(t, fill) {
   const dir = mkdtempSync(join(tmpdir(), 'strata-damaged-host-')), home = join(dir, 'home'), data = join(home, 'data'); mkdirSync(data, { recursive: true }); mkdirSync(join(dir, 'user')); mkdirSync(join(dir, 'ws')); fill(data);
   const port = await new Promise(r => { const s = createServer(); s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => r(p)); }); });
   const child = spawn(process.execPath, [join(HOST, 'server', 'index.mjs')], { cwd: HOST, windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'],
-    env: { ...process.env, STRATA_HOME: home, STRATA_PORT: String(port), STRATA_WORKSPACE: join(dir, 'ws'), USERPROFILE: join(dir, 'user'), HOME: join(dir, 'user'), STRATA_REAL_ENGINE: '0', STRATA_COMPONENTS_DIR: join(home, 'components') } });
+    env: { ...process.env, STRATA_HOME: home, STRATA_PORT: String(port),
+      STRATA_HARNESS_DIR: process.env.STRATA_TEST_HARNESS_DIR || process.env.STRATA_HARNESS_DIR, STRATA_WORKSPACE: join(dir, 'ws'), USERPROFILE: join(dir, 'user'), HOME: join(dir, 'user'), STRATA_REAL_ENGINE: '0', STRATA_COMPONENTS_DIR: join(home, 'components') } });
   let log = ''; child.stderr.on('data', d => { log += d; });
   t.after(async () => { if (child.exitCode === null) { const gone = new Promise(r => child.once('exit', r)); if (windows) spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true }); else child.kill('SIGKILL'); await gone; } await removeFolder(dir); });
   const base = `http://127.0.0.1:${port}`, notices = async () => (await (await fetch(base + '/api/file-notices', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' })).json()).notices;

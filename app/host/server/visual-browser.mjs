@@ -163,6 +163,7 @@ export function validateBrowserTarget(rawUrl, { hostPort, forbiddenPorts = [], w
   if (parsed.protocol === 'file:') {
     if (!workspacePath) throw new Error('Local file:// URLs require an active workspace folder.');
     const root = realpathSync(workspacePath);
+    if (parsed.hostname) throw new Error('Browser access outside the current workspace folder is blocked.');
     let targetPath;
     const orMissing = look => { try { return look(); } catch { throw new Error('That local file does not exist.'); } };   // file:///app.html is no full path here
     near(targetPath = orMissing(() => fileURLToPath(parsed)), root);
@@ -1057,7 +1058,12 @@ export function createVisualBrowserManager({
         const full = resolve(root, name);
         const parent = resolve(full, '..');
         // The nearest name that is there, the file itself first: nothing is written through a link that leads out, or to nothing.
-        let there = full, real = ''; while (!lstatSync(there, { throwIfNoEntry: false }) && resolve(there, '..') !== there) there = resolve(there, '..');
+        let there = full, real = '';
+        while (resolve(there, '..') !== there) {
+          try { if (lstatSync(there, { throwIfNoEntry: false })) break; }
+          catch (e) { if (e.code !== 'ENOTDIR') throw e; }
+          there = resolve(there, '..');
+        }
         try { real = realpathSync(there); } catch { /* a link to nothing */ }
         if (closed(full)) notSaved = 'this place is closed to you (blocked in Settings, or a file with saved keys)';
         else if (full.startsWith(root + sep) && (real === root || real.startsWith(root + sep))) {

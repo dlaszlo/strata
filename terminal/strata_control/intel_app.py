@@ -172,6 +172,8 @@ def linux_intel_archs(root: str = "/sys/class/drm") -> list[str]:
 def route_here(kind: str, platform: str | None = None, model: str | None = None, family: str | None = None, adapters=None) -> bool:
     """Can the Intel Arc route of this model family (`kind`: "ling32", "inkling", "hy4", "qwen") run on this PC: Linux yes; Windows by the family's switch; a Mac never.  Never raises."""
     plat = platform or sys.platform
+    if not plat.startswith(("linux", "win")):
+        return False
     if kind == "nemochonk":                                        # on every platform: NemoChonk has no Intel Arc row in 0.2.35
         from strata_control import nemochonk_family
         return nemochonk_family.backend_shipped("sycl")
@@ -184,8 +186,6 @@ def route_here(kind: str, platform: str | None = None, model: str | None = None,
         return dsv41_family.backend_shipped("sycl", host)
     if plat.startswith("linux"):
         return True
-    if not plat.startswith("win"):
-        return False
     try:
         if kind == "qwen" and model and (str(model) not in QWEN_SYCL_WINDOWS_PACKS or (family and str(family) not in QWEN_SYCL_WINDOWS_FAMILIES)):     # Windows: the packs QFN-B70 gated, no others
             return False

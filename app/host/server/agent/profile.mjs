@@ -402,7 +402,9 @@ export function buildProfile({ guardLocal = false, goalEngine, efficiencyHook, w
         ...({ openrouter: { thinkingFormat: 'openrouter' }, deepseek: { thinkingFormat: 'deepseek', supportsReasoningEffort: true, requiresReasoningContentOnAssistantMessages: true }, google: { supportsReasoningEffort: true }, effort: { supportsReasoningEffort: true } }[format]),
       } } : {}),
       models: conn.models.map(m => {
-        const row = rows.get(m.id), reasoningEfforts = nativeEfforts(conn, m, row) ?? connectionReasoningEfforts(conn, m);
+        const row = rows.get(m.id);
+        const reasoningEfforts = nativeEfforts(conn, m, row)
+          ?? connectionReasoningEfforts(conn, { ...m, reasoning: m.reasoning ?? row?.reasoning });
         const compat = {
           ...(format === 'openrouter' && /^~?anthropic\//.test(m.id) ? { cacheControlFormat: 'anthropic' } : {}),
           ...(conn.protocol === 'anthropic' && reasoningEfforts && (row ? row.compat?.forceAdaptiveThinking : true) ? { forceAdaptiveThinking: true } : {}),

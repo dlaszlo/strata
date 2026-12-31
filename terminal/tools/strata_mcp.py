@@ -633,13 +633,13 @@ class Strata:
                 log(f"setup.py could not be imported ({e}); using the built-in model table")
         return self._setup
 
-    def tables(self):
+    def tables(self, hw: dict | None = None):
         s = self.setup_module()
         if s is not None:
-            return s.MODELS, {**s.FAMILIES, **self.own_families()}, list(s.CONTEXTS), "setup.py"
+            return s.MODELS, {**s.FAMILIES, **self.own_families(hw)}, list(s.CONTEXTS), "setup.py"
         return FALLBACK_MODELS, FALLBACK_FAMILIES, FALLBACK_CONTEXTS, "built-in table (setup.py not importable)"
 
-    def own_families(self) -> dict:
+    def own_families(self, hw: dict | None = None) -> dict:
         """setup.py's OWN_PATH_FAMILIES (Qwen3.6-35B-A3B): families with an engine path of their own.  They are not in FAMILIES
         (whose entries are Flash-Next files with packs), so the model list used to leave them out and the app's Qwen3.6 page
         showed no versions at all.  Each is returned as a family entry (title, about, tag, license) of this server's table."""
@@ -648,7 +648,8 @@ class Strata:
         for f, d in (getattr(s, "OWN_PATH_FAMILIES", None) or {}).items():
             out[f] = {"title": d["title"], "about": d.get("about"), "tag": d["tag"], "license": d.get("license"),
                       "vision": bool(d.get("vision", True)), "own_path": True, **({"feed": True} if d.get("feed") else {})}
-        if self.hy4_visible() or self.hy4_gguf_visible():   # Tencent Hy4-Flash (setup.py HY4_FAMILIES): the `.strata` builds (listed once there is a source or the files are here) and AngelSlim's GGUF builds (on an NVIDIA computer)
+        if (self.hy4_visible() or self.hy4_gguf_visible(hw)
+                or (hw is not None and any(c.stem.startswith("strata-hy4-flash-") for c in self.configs()))):
             for f, d in (getattr(s, "HY4_FAMILIES", None) or {}).items():
                 out[f] = {"title": d["title"], "about": d.get("about"), "tag": d["tag"], "license": d.get("license"), "vision": True, "own_path": True, "hy4": True}
         if self.inkling_visible():                      # Thinking Machines Inkling-2-Mini (setup.py INKLING_FAMILIES): its own engine program (strata-inkling)
@@ -2251,7 +2252,7 @@ class Strata:
                 "setup_command": f"./setup.sh --setup --yes --family qwen --model {model} --context {ctx}"}
 
     def _mac_model_table(self, hw: dict) -> list:
-        models, families, _ctx, _src = self.tables()
+        models, families, _ctx, _src = self.tables(hw)
         from strata_control import fit_label
         ram = float(hw.get("ram_gb") or 0)
         have = {c.stem[len("strata-"):] for c in self.configs()}
@@ -2459,7 +2460,7 @@ class Strata:
         """setup.py's own rules: the size it preselects (IQ3_XXS from 60 GB of RAM, else the first, Q2_0), the
         Coder below the full model's RAM (setup's RAM table), the low-RAM mode when the GPU makes up for the RAM, and
         the context it preselects for the card's VRAM (32K under 14 GB, 64K under 20 GB, else 128K)."""
-        models, families, _ctx, _src = self.tables()
+        models, families, _ctx, _src = self.tables(hw)
         if hw.get("mac"):
             return self._mac_recommend(hw, models, families)
         S = self.setup_module()
@@ -2564,7 +2565,7 @@ class Strata:
     def model_table(self, hw: dict | None) -> list:
         if (hw or {}).get("mac"):
             return self._mac_model_table(hw)
-        models, families, _ctx, _src = self.tables()
+        models, families, _ctx, _src = self.tables(hw)
         S = self.setup_module()
         self.note_qwen4_backend(hw)
         ram = (hw or {}).get("ram_gb")
@@ -4002,7 +4003,6 @@ class Tools:
 
     def install_plan(self, family, model, context, vision, kv, gpu, gpus, backend, low_ram, port, data_dir, gguf_dir=None, drafter=None, mtp=None, custom_label=None, tier=None, ple=None, effort=None, loop=None, gguf_files=None, prepared_beside=None, gpu_roles=None):
         s = self.s
-        models, families, contexts, _src = s.tables()
         context_asked = context is not None
         if gpu_roles is not None and (gpu is not None or gpus is not None):
             raise ToolError("give gpu_roles or gpu/gpus, not both")
@@ -4012,6 +4012,7 @@ class Tools:
             raise ToolError("this Python is too old or 32-bit: Strata's setup needs 64-bit Python 3.10+; run "
                             + ("START-HERE.bat" if WIN else "./setup.sh") + " once instead (it installs Python)")
         hw = s.hardware()
+        models, families, contexts, _src = s.tables(hw)
         s.note_qwen4_backend(hw)
         rec = s.recommend(hw)
         if model is None and family is None:
@@ -4223,7 +4224,7 @@ class Tools:
         args += ["--vision", vision or "no"]
         if family in ("qwen", "coder"):
             args += ["--experimental-speed-projection", "off"]
-        own = bool(s.own_families().get(family))
+        own = bool(s.own_families(hw).get(family))
         for flag, v in (("--kv", kv), ("--gpu", gpu), ("--gpus", gpus), ("--gpu-roles", gpu_roles), ("--low-ram", low_ram), ("--port", port),
                         ("--data-dir", str(target) if data_dir else None),
                         ("--models-dir", str(qwen4_base) if qwen4_base else None)):

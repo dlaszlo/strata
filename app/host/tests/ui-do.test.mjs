@@ -60,7 +60,7 @@ test('#4725 the Approve and Deny buttons live in the dock above the message box,
   const toolCard = chat.slice(chat.indexOf('function ToolCard'));
   assert.doesNotMatch(toolCard, /\{tr\("(Approve|Deny)"\)\}|resolveTool/,'the card in the reply no longer carries the buttons');
   assert.doesNotMatch(toolCard, /Waiting for your answer below/);
-  assert.match(chat, /m\.streaming && !waiting && !stageSummary && isLast/);
+  assert.match(chat, /m\.streaming && !waiting && isLast && !m\.timeSkipId/);
   const dock = src('components/ApprovalCard.tsx');
   assert.match(dock, /resolveTool\(messageId, t\.id, true, sessionId, t, workspace\)/);
   assert.match(dock, /resolveTool\(messageId, t\.id, false, sessionId, t, workspace\)/);

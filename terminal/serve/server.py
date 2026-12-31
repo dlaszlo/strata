@@ -2406,7 +2406,7 @@ class StrataEngine:
         keys += StrataEngine._penalty_keys(sampling)
         seed = sampling.get("seed")
         if isinstance(seed, int) and seed == -1:        # standard convention: -1 asks for a fresh seed
-            seed = time.time_ns() & 0x7fffffffffffffff or 1
+            seed = secrets.randbelow(0x7fffffffffffffff) + 1
         if isinstance(seed, int) and seed > 0:
             keys += f" seed={seed}"
         # the thinking budget's hold (HOLD_KEY): set by the server for an engine that says "hold", never by a client
