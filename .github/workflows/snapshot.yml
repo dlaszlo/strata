@@ -55,8 +55,12 @@ jobs:
         # Shards split by file. The drafting round trips alone take almost half of the
         # whole suite and Windows previously reached only four of eight cases in 30 minutes.
         include:
-          - os: ubuntu-24.04
-            timeout_scale: 1
+          # A single Linux job reached only 51/80 tests in 15 minutes. Keep the
+          # same file groups on both platforms and allow extra time for drafting.
+          - { os: ubuntu-24.04, timeout_scale: 1, shard: "1/4" }
+          - { os: ubuntu-24.04, timeout_scale: 1, shard: "2/4" }
+          - { os: ubuntu-24.04, timeout_scale: 1, shard: "3/4" }
+          - { os: ubuntu-24.04, timeout_scale: 2, shard: "4/4" }
           - { os: windows-2022, timeout_scale: 2, shard: "1/4" }
           - { os: windows-2022, timeout_scale: 2, shard: "2/4" }
           - { os: windows-2022, timeout_scale: 2, shard: "3/4" }
