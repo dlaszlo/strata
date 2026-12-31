@@ -51,11 +51,18 @@ test('a name of 255 characters and one that ends in .index.json can be kept and 
 
 test('Keep and "Put the original back" change nobody\'s right to a file, also of one that the version removed', { skip: windows }, t => {
   const x = box(t, { 'secret.txt': 'old', 'gone.txt': 'goes' }, { 'secret.txt': 'new' }, {}), all = join(x.ws, '*');
-  const rights = () => execFileSync('icacls.exe', [all], { encoding: 'utf8', windowsHide: true }).split('\n').filter(l => /S-1-|:.*\((M|F|I|RX?|DE)[,)]/.test(l)).map(l => l.trim());
+  const rights = name => execFileSync('icacls.exe', [join(x.ws, name)], { encoding: 'utf8', windowsHide: true })
+    .split(/\r?\n/).map(line => line.trim()).filter(line => /:\(/.test(line));
   execFileSync('icacls.exe', [all, '/inheritance:r', '/grant:r', '*S-1-5-11:(M)'], { windowsHide: true });
-  const before = rights(), ts = x.open(); assert.equal(before.length, 2, before.join(' ; ')); assert.match(before[0], /gone\.txt/);
-  ts.apply(x.keep); same(x.ws, { 'secret.txt': 'new' }, 'kept'); assert.deepEqual(rights(), before.slice(1));
-  ts.apply(x.restore); same(x.ws, { 'secret.txt': 'old', 'gone.txt': 'goes' }, 'back'); assert.deepEqual(rights(), before);
+  // Some temp directories also give SYSTEM and Administrators explicit entries. Preserve every entry per file.
+  const secret = rights('secret.txt'), gone = rights('gone.txt'), ts = x.open();
+  for (const acl of [secret, gone]) {
+    assert.ok(acl.some(line => line.includes(':(M)')), acl.join(' ; '));
+    assert.ok(acl.every(line => !line.includes('(I)')), acl.join(' ; '));
+  }
+  ts.apply(x.keep); same(x.ws, { 'secret.txt': 'new' }, 'kept'); assert.deepEqual(rights('secret.txt'), secret);
+  ts.apply(x.restore); same(x.ws, { 'secret.txt': 'old', 'gone.txt': 'goes' }, 'back');
+  assert.deepEqual(rights('secret.txt'), secret); assert.deepEqual(rights('gone.txt'), gone);
 });
 
 test('Keep that fails in the middle leaves the folder as it was, and Keep is not blocked', t => {

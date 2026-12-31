@@ -91,8 +91,15 @@ test('the real host and a page in its browser: the page reads no saved keys and 
   const ports = createServer(), port = await listen(ports); await shut(ports);
   // No Harness here: the direct chat uses the same browser manager, and no gate stands before it.
   const env = { ...process.env, STRATA_HOME: home, STRATA_WORKSPACE: home, STRATA_MODELS_DIR: join(home, 'models'), STRATA_PORT: String(port), STRATA_BIND: '127.0.0.1', STRATA_SHARE_PORT: '0', STRATA_TUNNEL_PORT: '0', STRATA_DIST: join(home, 'dist'), STRATA_REAL_ENGINE: '0', STRATA_HARNESS_DIR: join(home, 'no-harness'), HOME: home, USERPROFILE: home };
+  // Keep the child browser's profile and temporary files outside the workspace under test.
+  if (process.platform === 'win32') {
+    const profile = mkdtempSync(join(tmpdir(), 'vb-user-'));
+    const temp = join(profile, 'Temp');
+    mkdirSync(temp);
+    Object.assign(env, { HOME: profile, USERPROFILE: profile, TMP: temp, TEMP: temp, TMPDIR: temp });
+  }
   const host = spawn(process.execPath, ['server/index.mjs'], { cwd: fileURLToPath(new URL('..', import.meta.url)), stdio: 'ignore', windowsHide: true, env }), base = `http://127.0.0.1:${port}`;
-  t.after(async () => { try { await fetch(`${base}/api/visual-browser/close`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }); } catch { /* the host is gone */ } await stopHost(host); await shut(model); await removeFolder(home); });
+  t.after(async () => { try { await fetch(`${base}/api/visual-browser/close`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }); } catch { /* the host is gone */ } await stopHost(host); await shut(model); await removeFolder(home); if (process.platform === 'win32') await removeFolder(env.USERPROFILE); });
   let up = false; for (let i = 0; i < 300 && !up; i++) { try { up = (await fetch(`${base}/api/health`)).ok; } catch { await new Promise(r => setTimeout(r, 200)); } } assert.ok(up, 'the host started');
   const send = async (path, body, method = 'POST') => (await fetch(base + path, { method, headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })).text();
   const saved = JSON.parse(await send('/api/model-providers', { kind: 'custom', name: 'S', baseUrl: `http://127.0.0.1:${modelPort}/v1`, protocol: 'openai-chat', apiKey: KEY, models: [{ id: 'm1', name: 'M', contextMax: 64000 }] }));

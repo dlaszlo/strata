@@ -346,6 +346,8 @@ test('Part 2: native-control benchmark() preserves last good result on Stop, ref
   // 2) Full nativeFixture lifecycle: load -> 4-stage benchmark -> busy refusal -> Stop preserves previous good result -> quick 200-token mode
   const f = nativeFixture();
   try {
+    // Keep the simulated CUDA engine independent of the host's default accelerator.
+    f.setHardware({ engine_vendor: 'nvidia', ram_gb: 128, gpus: [{ index: 0, name: 'NVIDIA RTX 4090', vram_gb: 24 }] });
     await f.control.refresh(true);
     const loadJob = await finishJob(f.control, f.control.operation('load', { model: 'iq2_xs', gpus: [0] }).id);
     assert.equal(loadJob.state, 'done', loadJob.error);

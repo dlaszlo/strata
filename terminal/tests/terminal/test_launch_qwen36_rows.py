@@ -16,7 +16,7 @@ class Qwen36Rows(unittest.TestCase):
 
     def test_qwen36_is_a_group_of_its_own_with_the_shared_tables_sizes(self):
         cat, rows = self.rows()
-        own = cat.strata.own_families()
+        own = cat.strata.own_families(cat.hardware())
         self.assertIn("qwen36", own)
         mine = [r for r in rows if r.family == "qwen36"]
         self.assertTrue(mine, "Qwen3.6 has rows")
@@ -27,7 +27,7 @@ class Qwen36Rows(unittest.TestCase):
 
     def test_the_flash_next_rows_are_unchanged(self):
         cat, rows = self.rows()
-        own = set(cat.strata.own_families())
+        own = set(cat.strata.own_families(cat.hardware()))
         flash = [(r.family, r.model) for r in rows if r.family not in own]
         want = [(f["family"], s["model"]) for f in cat.strata.model_table(cat.hardware()) if f["family"] not in own for s in f["sizes"]]
         self.assertEqual(flash, want)

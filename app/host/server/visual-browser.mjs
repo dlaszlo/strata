@@ -379,7 +379,13 @@ export function createVisualBrowserManager({
     const browserWsUrl = await new Promise((resolvePromise, rejectPromise) => {
       let stderr = '', settled = false;
       const finish = (fn, value) => { if (settled) return; settled = true; clearTimeout(timer); clearInterval(poll); proc.stderr.off('data', onData); fn(value); };
-      const timer = setTimeout(() => finish(rejectPromise, new Error(`${found.name} did not open its DevTools port in time.`)), 15_000);
+      // A cold Chrome start on Windows can outlast the first 15 seconds. The host can also have
+      // blocked on I/O while the port file appeared, so check it before declaring a timeout.
+      const timer = setTimeout(() => {
+        const url = readDevToolsPortFile(profileDir);
+        if (url) finish(resolvePromise, url);
+        else finish(rejectPromise, new Error(`${found.name} did not open its DevTools port in time.`));
+      }, process.platform === 'win32' ? 45_000 : 15_000);
       const onData = chunk => {
         stderr += chunk.toString('utf8');
         const m = stderr.match(/DevTools listening on (ws:\/\/127\.0\.0\.1:\d+\/[^\r\n]+)/i);
@@ -506,7 +512,11 @@ export function createVisualBrowserManager({
     touchIdle(sess);
     if (!sess.cdp || sess.cdp.closed) {
       if (!sess.starting) {
-        sess.starting = spawnCdpSession(sess).finally(() => { sess.starting = null; });
+        sess.starting = spawnCdpSession(sess).catch(async error => {
+          // A retry must not lose the old profile or leave its browser running.
+          if (sessions.get(id) === sess) await closeSession(id);
+          throw error;
+        }).finally(() => { sess.starting = null; });
       }
       await sess.starting;
     } else if (sess.navigated) {

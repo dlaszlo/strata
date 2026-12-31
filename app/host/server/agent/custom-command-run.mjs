@@ -79,7 +79,8 @@ export function runCommand({ command, input = '', cwd, callCwd, shell, timeoutSe
       if (head.length < OUT_HALF) head += text; else tail += text;
       if (tail.length > 2 * OUT_HALF) { cut += tail.length - OUT_HALF; tail = tail.slice(-OUT_HALF); }
     };
-    const decodeOem = plan.name === 'cmd.exe' || (process.platform === 'win32' && plan.file === 'powershell.exe');
+    // Even pwsh can pass through bytes from a native command. Keep UTF-8 first for both shells.
+    const decodeOem = plan.name === 'cmd.exe' || (process.platform === 'win32' && plan.name === 'PowerShell');
     for (const stream of [child.stdout, child.stderr]) if (decodeOem) readBytes(stream, take); else stream.setEncoding('utf8').on('data', take);
     // 'close' comes only when every program that holds the output has ended. A program the command left in the background holds it for good.
     let lateTimer = null, open = false, exitCode = null;

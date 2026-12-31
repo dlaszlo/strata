@@ -1,8 +1,8 @@
 /** Two windows on the same chats: real page modules (each window its own copy) over one real chat library, with a scripted host. */
 import assert from 'node:assert/strict';
 import { build } from 'esbuild';
-import { fileURLToPath } from 'node:url';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openChatStore } from '../../server/chat-library.mjs';
@@ -55,9 +55,14 @@ export async function profile(t, host = {}) {
     return r;
   };
   t.after(async () => { for (const w of windows) await w.flushSessions(); globalThis.fetch = before; fake.restore(); await store.close(); rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); });
+  // Node retains each module URL. Keep a short URL per window instead of retaining a base64 bundle in every key.
+  const modulePath = join(dir, 'page.mjs');
+  writeFileSync(modulePath, bundle);
+  const moduleUrl = pathToFileURL(modulePath).href;
+  let nextWindow = 0;
   return { store, down, windows, calls: fake.calls,
     async open() {
-      const w = await import('data:text/javascript;base64,' + Buffer.from(`${bundle}\n// ${Math.random()}`).toString('base64'));
+      const w = await import(`${moduleUrl}?window=${nextWindow++}`);
       const page = { ...w, chat: id => w.getState().sessions.find(s => s.id === id), rows: id => page.chat(id).messages.map(m => m.content), said: () => w.getState().toasts.map(x => x.title) };
       windows.push(page); await w.loadChatsFromHost(); return page;
     } };

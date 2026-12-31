@@ -68,6 +68,16 @@ if (process.argv[2] === 'child') {                                // stands for 
     const slow = filesFor('s', { port, limit: 60_000 }), a = slow.tell('end', 2), b = filesFor('t', { port }).tell('claim'); on.message({ type: 'strata/goal-ready', id: sent[2].id, value: 'b' }); assert.equal(await b, 'b'); on.disconnect(); await assert.rejects(a, { code: 'HOST' });
     port.send = (m, cb) => cb(new Error('closed')); await assert.rejects(slow.tell('end'), { code: 'HOST' }); assert.equal(port.strataGoals.size, 0, 'nothing is kept');
   });
+  test('only explicit key lists are reported, never Array.prototype.keys', async () => {
+    const seen = [], saves = { list: () => ['entry'], save: () => ({ keys: ['a.txt'] }) };
+    const link = serveFiles({ find: () => ({ saves, keys: names => seen.push([...names]) }) });
+    const got = [];
+    for (const call of ['list', 'save']) {
+      await link.onMessage({ type: 'strata/goal', id: call, sessionId: 's', call, args: [-2] }, answer => got.push(answer.value));
+    }
+    assert.deepEqual(got, [['entry'], { keys: ['a.txt'] }]);
+    assert.deepEqual(seen, [['a.txt']]);
+  });
   test('many files', { skip: !process.env.MANY }, async t => {
     const n = Number(process.env.MANY), x = await rig(t, root => { for (let i = 0; i < n; i++) { const d = join(root, `d${i % 200}`); if (i < 200) fs.mkdirSync(d); fs.writeFileSync(join(d, `f${i}.${i % 5 ? 'js' : 'test.js'}`), `export const x${i} = ${i};\n`.repeat(20)); } });
     let block = 0, last = performance.now(); const beat = setInterval(() => { const now = performance.now(); block = Math.max(block, now - last - 5); last = now; }, 5), show = {};

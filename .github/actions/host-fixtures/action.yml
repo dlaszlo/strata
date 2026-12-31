@@ -3,6 +3,17 @@ description: Build the release card renderer and the pinned Harness for provider
 runs:
   using: composite
   steps:
+    - name: Provide GNU timeout for the shell tests
+      if: runner.os == 'macOS'
+      shell: bash
+      run: |
+        set -euo pipefail
+        if ! command -v timeout >/dev/null; then
+          brew list --versions coreutils >/dev/null || brew install coreutils
+          bin="$(brew --prefix coreutils)/libexec/gnubin"
+          "$bin/timeout" 3 true
+          echo "$bin" >> "$GITHUB_PATH"
+        fi
     - shell: bash
       env:
         COREPACK_ENABLE_DOWNLOAD_PROMPT: '0'

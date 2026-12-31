@@ -193,13 +193,30 @@ class OnAMac(unittest.TestCase):
             self.assertTrue(small["notes"][0]["below"])                      # a smaller Mac is warned, never refused
 
     def test_the_mac_paths_of_setup_go_to_the_ling_installer(self):
-        text = (ROOT / "setup.py").read_text(encoding="utf-8")
-        self.assertIn("def mac_ling32_setup(a)", text)
-        self.assertIn("return install_ling32_air(a, a.family or ling32_family.FAMILY, gpu, False, False, None, False, a.port or 8080, ram, None)", text)
-        at = text.index("if sys.platform == \"darwin\":\n        if a.family in HY4_FAMILIES")
-        block = text[at:text.index("return mac_control_setup(a)", at) + len("return mac_control_setup(a)")]
-        self.assertLess(block.index("return mac_ling32_setup(a)"), block.index("return mac_control_setup(a)"), "Ling goes before the Qwen-only Control path")
-        self.assertIn("and not _ling_ask:", text, "`strata setup` on a Mac does not send Ling to metal/setup_mac.py")
+        import setup
+        from strata_control import mac_fit
+
+        info = {"ram_gb": 128.0, "chip": "Apple M5 Max", "macos": "27.2"}
+        for control in (False, True):
+            with (
+                self.subTest(control=control),
+                mock.patch.dict(os.environ),
+                mock.patch.object(sys, "platform", "darwin"),
+                mock.patch.object(sys, "argv", ["setup.py", "--family", "ling-3.2-air", "--yes"]),
+                mock.patch.object(setup, "CONTROL", control),
+                mock.patch.object(setup, "mac_setup") as generic,
+                mock.patch.object(setup, "mac_control_setup") as qwen,
+                mock.patch.object(mac_fit, "mac_info", return_value=info),
+                mock.patch.object(mac_fit, "mac_problems", return_value=[]),
+                mock.patch.object(setup, "data_folder_for", return_value=(ROOT, None)),
+                mock.patch.object(setup, "free_gb", return_value=500.0),
+                mock.patch.object(setup, "install_ling32_air", return_value=17) as install,
+            ):
+                self.assertEqual(setup.main(), 17)
+                generic.assert_not_called()
+                qwen.assert_not_called()
+                install.assert_called_once_with(mock.ANY, "ling-3.2-air", mock.ANY, False, False, None, False, 8080, 128.0, None)
+                self.assertEqual(install.call_args.args[2]["vendor"], "apple")
 
 
 class ContextOfTheInstalledModel(unittest.TestCase):

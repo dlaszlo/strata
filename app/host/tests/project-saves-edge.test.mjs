@@ -387,8 +387,29 @@ test('the list, a text and bringing it back through the worker of the app, also 
   s = await start(); const [r, ...rest] = await s.replaced(); assert.deepEqual([r.path, r.maybe, rest], ['notes.txt', true, []]); assert.equal(Buffer.from(await s.text(r.id)).toString(), HOUR, 'bytes'); assert.equal((await s.bring(r.id)).ok, true); assert.equal(x.get('notes.txt'), HOUR); await assert.rejects(s.text(99), { code: 'NO_TEXT' }); await s.close();
 });
 test('goals change thirty files at a time: the journal costs a look little', t => {
-  const x = place(t), s = x.saves(), words = i => Array.from({ length: 700 }, (_, k) => `const value${k} = compute(${i * k}, "${(i * k * 7919) % 104729}");`).join('\n').slice(0, 20_000); for (let i = 0; i < 30; i++) x.put(`f${i}.js`, words(i)); s.save(0); const time = seen => { s.maxRan = seen ? 1e8 : 0; let best = 1e9; for (let r = 0; r < 5; r++) { s.before('c'); for (let i = 0; i < 30; i++) x.put(`f${i}.js`, words(i + 31 * r + (seen ? 1000 : 5000))); const t = performance.now(); s.after('c'); best = Math.min(best, performance.now() - t); } return best; };
-  const without = time(false), withIt = time(true); t.diagnostic(`${without.toFixed(1)} ms without, ${withIt.toFixed(1)} ms with the journal`); assert.equal(lines(s).length, 150); assert.ok(withIt - without < 50, `${without} ${withIt}`);
+  const x = place(t), s = x.saves(), words = i => Array.from({ length: 700 }, (_, k) => `const value${k} = compute(${i * k}, "${(i * k * 7919) % 104729}");`).join('\n').slice(0, 20_000); for (let i = 0; i < 30; i++) x.put(`f${i}.js`, words(i)); s.save(0);
+  const time = seen => {
+    s.maxRan = seen ? 1e8 : 0;
+    let wall = Infinity, cpu = Infinity;
+    for (let r = 0; r < 5; r++) {
+      s.before('c');
+      for (let i = 0; i < 30; i++) x.put(`f${i}.js`, words(i + 31 * r + (seen ? 1000 : 5000)));
+      const start = performance.now(), before = process.cpuUsage();
+      s.after('c');
+      const used = process.cpuUsage(before);
+      wall = Math.min(wall, performance.now() - start);
+      cpu = Math.min(cpu, (used.user + used.system) / 1000);
+    }
+    return { wall, cpu };
+  };
+  const without = time(false), withIt = time(true), stats = JSON.stringify({ without, withIt });
+  t.diagnostic(stats);
+  assert.equal(lines(s).length, 150);
+  // NTFS flushes on shared runners can dominate elapsed time. Bound both processing and disk waits there.
+  if (process.platform === 'win32') {
+    assert.ok(withIt.cpu - without.cpu < 50, stats);
+    assert.ok(withIt.wall - without.wall < 30 * 5, stats);
+  } else assert.ok(withIt.wall - without.wall < 50, stats);
 });
 // ---- after the fourth attack ----
 const wait = () => new Promise(r => setTimeout(r, 40));

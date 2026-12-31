@@ -34,7 +34,7 @@ export function serveGoals({ find = () => null, tell = () => { throw Error('no r
           if (call === 'touch') { if (f.dir) a[0] = resolve(f.dir, a[0]); if (f.person) a[2] = 'person'; }      // a relative path begins in the folder of its chat
           if (['before', 'after'].includes(call)) { a[0] = key; if (f.person) a[1] = 'person'; }
           if (call === 'after') { await ids.get(key)?.job.catch(() => {}); ids.delete(key); }      // never before its own "before"
-          const job = f.saves[call](...a); if (call === 'before') ids.set(key, { job, f }); value = await job; if (value?.keys) f.keys?.(value.keys);
+          const job = f.saves[call](...a); if (call === 'before') ids.set(key, { job, f }); value = await job; if (Array.isArray(value?.keys)) f.keys?.(value.keys);
         }
         answer({ value: value ?? null });
       } catch (e) { log(`goal wire ${m.call}: ${e.code ?? ''} ${e.message}`); if (e.code) f?.fail?.(e); answer({ error: { message: String(e.message).slice(0, 300), code: e.code ?? 'ERROR' } }); }
