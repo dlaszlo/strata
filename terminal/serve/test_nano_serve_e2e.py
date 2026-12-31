@@ -14,7 +14,6 @@ with Nano's real chat template on a small Nano-shaped GGUF (serve/test_nano.py w
 """
 from __future__ import annotations
 
-import fcntl
 import json
 import os
 import subprocess
@@ -115,6 +114,7 @@ def chat(h, messages, **extra):
     return post_json(h.base + "/v1/chat/completions", {"model": "mistral-5-nano", "messages": messages, "max_tokens": 64, **extra})
 
 
+@unittest.skipUnless(os.name == "posix", "the Nano harness uses executable shell scripts and flock")
 class Serve(unittest.TestCase):
     def harness(self, scripts, **kw):
         d = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
@@ -140,6 +140,7 @@ class Serve(unittest.TestCase):
 
     def test_the_gen_line_and_the_lock_pair(self):
         """The real GEN line for explicit sampling (Nano's own keys, in the engine's order), and the pair the server took and keeps."""
+        import fcntl
         h = self.harness(["ok</s>"])
         chat(h, [{"role": "user", "content": "hi"}], temperature=0.7, top_p=0.9, min_p=0.05, top_k=40, seed=7)
         line = h.record_path.read_text(encoding="utf-8").splitlines()[0].split()
@@ -284,6 +285,7 @@ class Serve(unittest.TestCase):
         self.assertIn("--lazy is not supported", str(e.exception))
 
 
+@unittest.skipUnless(os.name == "posix", "the Nano harness uses executable shell scripts and flock")
 class Pictures(unittest.TestCase):
     """Run the HTTP server and both pipes without a GPU, torch, or weights."""
 

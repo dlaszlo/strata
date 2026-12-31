@@ -730,8 +730,8 @@ static void span_windows_owner() {
 // An edit far behind the reach of the rings, and everything after which a saved window must not be used any more.
 static void window_sessions(const std::string& dir) {
     const Text a = text(10 * CHUNK + 17, 9);
-    const int far = 4 * CHUNK + 50, near = 4 * CHUNK;  // where the edit is, and the window before it
-    const Text edit = branch(a, far, 9 * CHUNK);
+    const int edit_position = 4 * CHUNK + 50, window_start = 4 * CHUNK;  // where the edit is, and the window before it
+    const Text edit = branch(a, edit_position, 9 * CHUNK);
     auto session = [](int copies = 32, int span = 0) {
         auto s = std::make_unique<Session>();
         s->span = span;
@@ -751,7 +751,7 @@ static void window_sessions(const std::string& dir) {
         s->request(a, {.generate = 9});
         CHECK(s->windows.count() == 12);  // ten chunks, the prompt, the reply
         s->request(edit);
-        CHECK(s->start == near && s->from_window && s->ring_low <= s->fwd - W);
+        CHECK(s->start == window_start && s->from_window && s->ring_low <= s->fwd - W);
         s->request(branch(edit, 3 * CHUNK - 1, 6 * CHUNK));  // further back again
         CHECK(s->start == 2 * CHUNK && s->from_window);
         s->request(edit);  // that text is gone by now: only what it has in common with the last one counts
@@ -774,9 +774,9 @@ static void window_sessions(const std::string& dir) {
     {  // rewinds in a row: a restored window reaches back no further than itself
         auto s = session();
         s->request(a);
-        s->request(branch(a, far, far + 3));
-        CHECK(s->start == near);
-        s->request(branch(a, near - 1, near + 20));
+        s->request(branch(a, edit_position, edit_position + 3));
+        CHECK(s->start == window_start);
+        s->request(branch(a, window_start - 1, window_start + 20));
         CHECK(s->start == 3 * CHUNK && s->from_window);
         for (int at : {3 * CHUNK - 1, 2 * CHUNK + 1, 2 * CHUNK - 1, CHUNK, CHUNK - 1}) {
             s->request(branch(a, at, at + 5));
@@ -820,9 +820,9 @@ static void window_sessions(const std::string& dir) {
     for (int stop : {1, 2, 3}) {  // STOP between two chunks
         auto s = session();
         s->request(a);
-        CHECK(s->request(edit, {.stop_after = stop}) == End::stopped && s->start == near);
-        s->request(branch(edit, near + 1, 8 * CHUNK));
-        CHECK(s->start == near);
+        CHECK(s->request(edit, {.stop_after = stop}) == End::stopped && s->start == window_start);
+        s->request(branch(edit, window_start + 1, 8 * CHUNK));
+        CHECK(s->start == window_start);
         s->request(branch(a, 2 * CHUNK + 1, 6 * CHUNK));
         CHECK(s->start == 2 * CHUNK && s->from_window);
     }
@@ -854,7 +854,7 @@ static void window_sessions(const std::string& dir) {
             s.save_windows(8, copies * WindowCopies::Shape{{0, 1}, RING, W, sizeof(Row)}.copy_bytes());
             CHECK(s.windows.limit() == copies);
             CHECK(s.request(a) == End::finished && s.request(edit) == End::finished);
-            CHECK(s.start <= near && s.start % CHUNK == 0 && s.from_window == (copies == 3));
+            CHECK(s.start <= window_start && s.start % CHUNK == 0 && s.from_window == (copies == 3));
         }
     }
     for (bool breaks : {false, true}) {  // a parked state is loaded, whole or in part

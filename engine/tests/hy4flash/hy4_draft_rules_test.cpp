@@ -2,6 +2,7 @@
 // Sampled: every outcome of one step (which tokens are drafted, which tests succeed) is enumerated with its probability, with the adaptive cut on. The tokens
 // that come out must have exactly the target's probabilities, at every depth. The rules used before are kept here to show that this test tells them apart.
 // Greedy: the tree and the cut must be the same as before, bit for bit.
+#include <array>
 #include <cstdio>
 #include <cstring>
 #include <functional>

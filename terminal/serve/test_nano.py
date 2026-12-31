@@ -9,7 +9,6 @@ then takes the model lock (${XDG_RUNTIME_DIR:-/run/user/<uid>}/nano-model.lock) 
 """
 from __future__ import annotations
 
-import fcntl
 import json
 import os
 import sys
@@ -306,6 +305,7 @@ class ProjectionCache(Tmp):
         self.assertEqual(self.calls, [b"a"])
         self.assertFalse(list(self.tmp.glob("*.f32")))
 
+    @unittest.skipUnless(os.name == "posix", "private Nano folders require POSIX ownership and permissions")
     def test_session_needs_flag_and_private_park_folder(self):
         self.cfg["nano_park_dir"] = str(self.tmp)
         self.restart()
@@ -328,6 +328,7 @@ class ProjectionCache(Tmp):
         self.picture(b"a")
         self.assertFalse(list(elsewhere.iterdir()))
 
+    @unittest.skipUnless(os.name == "posix", "private Nano folders require POSIX ownership and permissions")
     def test_session_survives_restart_but_invalidates_on_config_weights_or_helper_changes(self):
         self.enable_session()
         image = b"a private screenshot"
@@ -352,6 +353,7 @@ class ProjectionCache(Tmp):
             self.picture(image)
         self.assertEqual(self.calls, [image] * 5)
 
+    @unittest.skipUnless(os.name == "posix", "private Nano folders require POSIX ownership and permissions")
     def test_projection_cache_misses_after_encoder_upgrade(self):
         self.enable_session()
         self.reader._versions = ["3.13", "2.10"]
@@ -362,6 +364,7 @@ class ProjectionCache(Tmp):
         self.picture(b"a")
         self.assertEqual(self.calls, [b"a", b"a"])
 
+    @unittest.skipUnless(os.name == "posix", "private Nano folders require POSIX ownership and permissions")
     def test_session_rejects_bad_keys_dimensions_sizes_checksums_and_unsafe_files(self):
         self.enable_session()
         self.picture(b"a")
@@ -387,6 +390,7 @@ class ProjectionCache(Tmp):
         self.assertTrue(entry.is_symlink())
         self.assertEqual((self.tmp / "target").read_bytes(), good)
 
+    @unittest.skipUnless(os.name == "posix", "private Nano folders require POSIX ownership and permissions")
     def test_session_limits_include_headers(self):
         self.enable_session()
         with patch.object(nano_pictures, "CACHE_ENTRIES", 2):
@@ -472,6 +476,7 @@ class EngineArgs(Tmp):
         args = nano_kind.with_conversation_key(cfg["args"], cfg, exe, {})
         self.assertEqual(args[-2:], ["--conversation-key", changed[-1]])
 
+    @unittest.skipUnless(os.name == "posix", "private Nano folders require POSIX ownership and permissions")
     def test_parking_is_scoped_to_private_folder_and_key(self):
         cfg = self.cfg(nano_park_dir=str(self.tmp))
         args = nano_kind.with_conversation_key(cfg["args"], cfg, cfg["exe"], {})
@@ -497,7 +502,9 @@ class EngineArgs(Tmp):
             nano_kind.inherited_fds(cfg["args"] + ["--model-lock-fd", "1000000", "--lock-fd", "1000001"])
         self.assertEqual(nano_kind.inherited_fds(cfg["args"]), ())
 
+    @unittest.skipUnless(sys.platform == "linux", "lock inheritance checks require /proc/self/fd")
     def test_held_lock_descriptors(self):
+        import fcntl
         cfg = self.cfg()
         with tempfile.TemporaryDirectory() as run:
             old = os.environ.get("XDG_RUNTIME_DIR")
@@ -563,7 +570,9 @@ class Assets(Tmp):
                 nano_kind.load_assets(write_nano_gguf(self.tmp / "x.gguf", **kw))
 
     @unittest.skipUnless(os.environ.get("STRATA_TEST_NANO_GGUF"), "STRATA_TEST_NANO_GGUF names the real model")
+    @unittest.skipUnless(os.name == "posix", "the model lock requires flock")
     def test_the_real_header(self):
+        import fcntl
         lock = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}") / "nano-model.lock"
         with open(lock, "ab") as fh:
             fcntl.flock(fh, fcntl.LOCK_EX)
