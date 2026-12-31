@@ -12,7 +12,7 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { call, end, rig, say, sleep, startJob, until } from './helpers/bridge-rig.mjs';
+import { build, call, end, gate, rig, say, sleep, startJob, until } from './helpers/bridge-rig.mjs';
 import { profile } from './helpers/two-windows-rig.mjs';
 import { narrower } from '../server/agent/profile.mjs';
 
@@ -53,7 +53,14 @@ async function world(t, names) {
   }), b = r.bridge;
 
   // What server/index.mjs does for a pick and for a message.
-  const takePick = async (c, { mode, n }, last) => { const has = await b.setMode(c.id, mode, n).catch(e => { c.note('refused, it has ' + e.pick.mode); throw e; }); c.note(`answer ${has.mode} to ${mode}`); if (c.last === last && has.mode === mode) c.taken = true; return has; };
+  const takePick = async (c, { mode, n }) => {
+    const has = await b.setMode(c.id, mode, n).catch(e => { c.note('refused, it has ' + e.pick.mode); throw e; });
+    c.note(`answer ${has.mode}#${has.n} to ${mode}#${n}`);
+    // A previous window may be retrying its old request. Only an answer for the actual
+    // latest pick establishes the bound on writes, including a duplicate delivery.
+    if (c.last && has.n === c.last.n && has.mode === c.last.mode) c.taken = true;
+    return has;
+  };
   const takeMessage = async (c, body, write, signal) => {
     if (chance(0.3)) await sleep(rnd() * 25);   // the model server is asked first what it can do
     let admission; try { admission = b.reserveRequest(c.id, body.requestId, signal); } catch (e) { return write({ type: 'error', message: e.message }); }
@@ -86,12 +93,13 @@ async function world(t, names) {
         const c = chats.get(body?.sessionId);
         if (path === '/api/chat/stop') { await net(); return b.stop(c.id, { requestId: body.requestId }).catch(() => ({})); }
         if (path !== '/api/chat/mode') return {};
-        const { last } = c; c.calls++; if (last && !(last.n >= body.n)) last.n = body.n;   // the number that the page gave the pick
+        c.calls++;
+        if (c.last?.window === w && c.last.mode === body.mode) c.last.n ??= body.n;
         try {
           await net(); if (w.closed) return never;
           if (chance(0.1)) throw new TypeError('Failed to fetch');
-          if (chance(0.1)) { c.calls++; void sleep(rnd() * 40).then(() => takePick(c, body, null)).catch(() => {}).finally(() => { c.calls--; }); }   // it arrives a second time
-          const has = await takePick(c, body, last).catch(e => { throw e.pick ? new ApiError(e.message, 409, { error: e.message, ...e.pick }) : e; }); await net(); if (chance(0.1)) throw new TypeError('Failed to fetch');
+          if (chance(0.1)) { c.calls++; void sleep(rnd() * 40).then(() => takePick(c, body)).catch(() => {}).finally(() => { c.calls--; }); }   // it arrives a second time
+          const has = await takePick(c, body).catch(e => { throw e.pick ? new ApiError(e.message, 409, { error: e.message, ...e.pick }) : e; }); await net(); if (chance(0.1)) throw new TypeError('Failed to fetch');
           return has;
         } finally { c.calls--; }
       },
@@ -129,7 +137,7 @@ async function order({ r, b, windows, work }, c) {
   };
   const send = (w, text) => { if (live(w)) return; c.note(`SEND ${text} in ${w.shows(c.id)}`); return w.page.sendMessage(text, { target: c.id }); };
   const pick = (w, mode) => {
-    const { last, taken } = c; c.last = { mode }; c.taken = false; c.note('PICK ' + mode + ' in window ' + windows.indexOf(w)); w.page.setChatPreferences(c.id, { mode });
+    const { last, taken } = c; c.last = { mode, window: w }; c.taken = false; c.note('PICK ' + mode + ' in window ' + windows.indexOf(w)); w.page.setChatPreferences(c.id, { mode });
     if (w.shows(c.id) !== mode) { Object.assign(c, { last, taken }); c.note('the page refuses it'); }   // Chat only while a reply runs: the pick before goes on, and its call may still be sent again
   };
   c.t0 = Date.now(); for (let i = 0; !b.sessionOf(c.id); i++) { if (i % 100 === 0) void send(await look(), 'JOB build it'); await sleep(10); }   // a window that is closed just then never sends it
@@ -171,3 +179,25 @@ test('modes in random orders: a pick that was answered holds, and every window s
   assert.equal(bad.length, 0, `${bad.length} of ${ORDERS} orders (seed ${process.env.STRATA_MODE_SEED ?? 1}, ${ops} events):\n${bad.slice(0, 6).join('\n')}`);
 });
 test.after(() => { setTimeout(() => process.exit(process.exitCode ?? 0), 500); });   // the page's own timers would keep the process open
+
+test('a superseded mode request cannot acknowledge a pending narrower mode', async t => {
+  const first = gate(), second = gate();
+  const r = rig(t, build, { 'commands/execute': async (_session, _request, { line }) => {
+    if (line === '/permission strata-manual') await first.wait();
+    if (line === '/permission strata-plan') await second.wait();
+  } });
+  await r.send('race', 'hello', { mode: 'bypass' });
+  const n = Date.now() + 10;
+  const older = r.bridge.setMode('race', 'manual', n).then(reply => ({ reply, actual: r.of('race').mode }));
+  await until(() => first.held, 'first mode change');
+  const retry = r.bridge.setMode('race', 'manual', n).then(reply => ({ reply, actual: r.of('race').mode }));
+  const latest = r.bridge.setMode('race', 'plan', n + 1);
+  first.free();
+  await until(() => second.held, 'second mode change');
+  second.free();
+  const [snapshot, duplicate] = await Promise.all([older, retry, latest]);
+  assert.equal(duplicate.reply.mode, 'plan');
+  assert.equal(duplicate.actual, 'strata-plan');
+  assert.equal(snapshot.reply.mode, 'plan');
+  assert.equal(snapshot.actual, 'strata-plan');
+});

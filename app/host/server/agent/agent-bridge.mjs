@@ -3244,9 +3244,15 @@ export function createAgentBridge({ dataDir, lifecycle = () => null, componentsD
   }
   /** The mode a chat has in the Harness (c.mode; undefined: a start that was cut may have changed it; null: a pick failed, nobody knows) is changed by one start or pick at a time. */
   async function changeMode(c, work) {
-    while (c.modeChanging) await c.modeChanging.promise;
+    // Publish the tail before waiting. A duplicate request must see queued
+    // picks too, including one that arrived while its predecessor was running.
+    const previous = c.modeChanging;
     const over = c.modeChanging = deferred();
-    try { return await work(); } finally { c.modeChanging = null; over.resolve(); }
+    if (previous) await previous.promise;
+    try { return await work(); } finally {
+      if (c.modeChanging === over) c.modeChanging = null;
+      over.resolve();
+    }
   }
   /** A plan was written, no reply began, or a start had no session yet: from now on the mode of the chat counts. */
   function usePick(c) {
@@ -3271,7 +3277,12 @@ export function createAgentBridge({ dataDir, lifecycle = () => null, componentsD
       if (before) takePick(c, { mode: before, n: n + 1, why: e.message });
       throw Object.assign(e, { pick: c.pick });
     }));
-    return has(starts(c) ? undefined : await set);   // a start sets it itself; the session gets it at once all the same: a command that ends now begins a turn there
+    if (starts(c)) return has();   // the message start applies the latest pick itself
+    const result = await set;
+    // A newer change may have queued while this one was in flight. Do not
+    // acknowledge its permissions before the Harness actually applies them.
+    while (c.modeChanging && !starts(c)) await c.modeChanging.promise;
+    return has(c.pick === pick ? result : undefined);
   }
   /** Apply a pick to the turn that runs, or to the idle session. A wider mode answers no question that waits: its card gets a new key, and
    * keeps the fingerprints of its file and arguments. */
