@@ -137,27 +137,32 @@ class GpuFitInTheModelList(unittest.TestCase):
         self.home = Home().__enter__()
         self.addCleanup(self.home.__exit__, None, None, None)
 
-    def sizes(self, hw):
+    def flash_next_options(self, hw):
         from tests.terminal.launch_support import catalog
         table = catalog(hw).strata.model_table(hw)
-        return {s["model"]: s for f in table for s in f["sizes"]}
+        # IQ3_XXS is also offered by Hy4, which has its own placement rules.
+        sizes = {(f["family"], s["model"]): s for f in table for s in f["sizes"]}
+        return {family: sizes[family, "IQ3_XXS"]["gpu_options"] for family in ("qwen", "swift")}
 
-    def test_two_cards_give_options_on_every_model(self):
+    def test_two_cards_give_options_on_flash_next(self):
         from tests.terminal.launch_support import HW_2X16
-        s = self.sizes(HW_2X16)["IQ3_XXS"]
-        res = s["gpu_options"]
-        self.assertEqual([o["key"] for o in res["options"]][:2], ["single", "split"])
-        self.assertEqual(res["recommended"], "single")
+        for family, res in self.flash_next_options(HW_2X16).items():
+            with self.subTest(family=family):
+                self.assertIsNotNone(res)
+                self.assertEqual([o["key"] for o in res["options"]][:2], ["single", "split"])
+                self.assertEqual(res["recommended"], "single")
 
     def test_one_card_has_no_choice_to_show(self):
         from tests.terminal.launch_support import HW_12
-        self.assertIsNone(self.sizes(HW_12)["IQ3_XXS"]["gpu_options"])
+        for family, res in self.flash_next_options(HW_12).items():
+            self.assertIsNone(res, family)
 
     def test_an_integrated_chip_beside_one_card_is_no_choice(self):
         from tests.terminal.launch_support import HW_2X16
         hw = dict(HW_2X16)
         hw["gpus"] = [dict(HW_2X16["gpus"][0]), {"index": 1, "name": "AMD Radeon Graphics", "vram_gb": 16.0, "usable": False, "uma": True, "problem": "integrated graphics"}]
-        self.assertIsNone(self.sizes(hw)["IQ3_XXS"]["gpu_options"])
+        for family, res in self.flash_next_options(hw).items():
+            self.assertIsNone(res, family)
 
 
 if __name__ == "__main__":
