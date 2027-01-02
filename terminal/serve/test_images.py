@@ -14,6 +14,7 @@ import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from serve import images as images_api
@@ -715,6 +716,8 @@ class PreloadBeforeOwnerGuard(unittest.TestCase):
         with mock.patch("builtins.__import__", side_effect=missing):
             images_api.preload_png_deps()
 
+    # Only the server should see the simulated OS. Changing os.name globally
+    # also switches ctypes and pathlib to Windows implementations on Linux.
     def test_managed_windows_with_images_preloads_before_owner_guard(self):
         from serve import server as server_mod
         with tempfile.TemporaryDirectory() as d:
@@ -726,8 +729,7 @@ class PreloadBeforeOwnerGuard(unittest.TestCase):
                 order.append("owner_guard")
                 raise RuntimeError("stop-before-engine")
 
-            with mock.patch.object(server_mod, "Path", type(Path())), \
-                    mock.patch.object(server_mod.os, "name", "nt"), \
+            with mock.patch.object(server_mod, "os", SimpleNamespace(**dict(vars(os), name="nt"))), \
                     mock.patch.object(server_mod.lifeline, "install_stop_handlers"), \
                     mock.patch.object(server_mod.images_api, "preload_png_deps", side_effect=lambda: order.append("preload")), \
                     mock.patch.object(server_mod.owner_guard, "start", side_effect=stop_after_guard):
@@ -750,8 +752,7 @@ class PreloadBeforeOwnerGuard(unittest.TestCase):
                         order.append("owner_guard")
                         raise RuntimeError("stop-before-engine")
 
-                    with mock.patch.object(server_mod, "Path", type(Path())), \
-                            mock.patch.object(server_mod.os, "name", os_name), \
+                    with mock.patch.object(server_mod, "os", SimpleNamespace(**dict(vars(os), name=os_name))), \
                             mock.patch.object(server_mod.lifeline, "install_stop_handlers"), \
                             mock.patch.object(server_mod.images_api, "preload_png_deps", side_effect=lambda: order.append("preload")), \
                             mock.patch.object(server_mod.owner_guard, "start", side_effect=stop_after_guard):
