@@ -61,8 +61,6 @@ test('an address that opens nothing says so, and the page from before stays the 
   assert.match(await call('browser_inspect_design'), /BOOM/, 'the design check still knows them'); assert.match(await call('browser_snapshot'), /BROKEN PAGE/);
   const none = createServer((q, r) => { r.writeHead(204); r.end(); }), port = await listen(none); t.after(() => shut(none));
   assert.equal(await call('browser_open', { url: `http://127.0.0.1:${port}/` }), 'ERROR Nothing was opened: the address gave an empty answer. The page from before is still open.');
-  // A page that loads itself again is no answer to the address that was asked for.
-  writeFileSync(join(ws, 'live.html'), '<title>Live</title><h1>LIVE</h1><script>setTimeout(()=>location.reload(),150)</script>'); await call('browser_open', { url: 'live.html' }); assert.match(await call('browser_open', { url: zip }), /^ERROR Nothing was opened/);
   writeFileSync(join(ws, 'link.html'), `<title>L</title><h1>LINKS</h1><a href="${zip}">get</a>`); const links = await call('browser_open', { url: 'link.html' }); assert.doesNotMatch(links, /to download/);
   const clicked = await call('browser_click', { ref: refOf(links, /"get"/) }); assert.ok(clicked.startsWith(GIVEN), clicked); assert.doesNotMatch(await call('browser_snapshot'), /to download/, 'said once');
   await new Promise(r => setTimeout(r, 1500)); assert.deepEqual(landed(), [],"nothing lands in the person's own Downloads folder");
@@ -70,6 +68,9 @@ test('an address that opens nothing says so, and the page from before stays the 
   assert.match(await call('browser_open', { url: 'empty' }), /^ERROR empty is a folder/);
   for (const other of ['two', 'three']) await call('browser_open', { html: '<h1>other</h1>' }, other);   // two pages at most: the first is closed
   assert.match(await call('browser_snapshot'), /^The page was closed because[^]*SITE/, 'the page that was really open comes back');
+  // Leave the reload loop until last so it cannot interrupt the link test.
+  // A page that loads itself again is no answer to the address that was asked for.
+  writeFileSync(join(ws, 'live.html'), '<title>Live</title><h1>LIVE</h1><script>setTimeout(()=>location.reload(),150)</script>'); await call('browser_open', { url: 'live.html' }); assert.match(await call('browser_open', { url: zip }), /^ERROR Nothing was opened/);
 });
 
 test('a page made with browser_update_html and the results of a search come back after they were closed', { skip, timeout: 120_000 }, async t => {

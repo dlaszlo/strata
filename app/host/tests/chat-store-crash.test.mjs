@@ -21,23 +21,30 @@ const put = (store, session, options) => store.save(session.id, JSON.stringify(s
 const read = async (store, id = 's_one') => JSON.parse(await store.read(id));
 
 function crash(dir, phase, session) {
+  // Also exercise startup with a stale index on filesystems with fine timestamps.
+  const index = join(dir, 'chats', 'index.json');
+  if (existsSync(index)) utimesSync(index, new Date(0), new Date(0));
   const script = `
     import { writeSync } from 'node:fs';
+    import { basename } from 'node:path';
     import { createChatStore, realIo } from '${new URL('../server/chat-store.mjs', import.meta.url).href}';
     const [dir, phase, body] = process.argv.slice(1);
     function stop() {
       writeSync(1, phase);
       process.kill(process.pid, 'SIGKILL');
     }
+    // When timestamps tie, opening the store can rewrite index.json before the
+    // requested save. Crash only on the transcript, even if an index write runs first.
     const io = { ...realIo,
       async writeFile(path, text, options) {
-        if (phase === 'partial') {
+        if (phase === 'partial' && basename(path).startsWith('s_one.json.tmp-')) {
           await realIo.writeFile(path, text.slice(0, text.length / 2));
           stop();
         }
         return realIo.writeFile(path, text, options);
       },
       async rename(from, to) {
+        if (basename(to) !== 's_one.json') return realIo.rename(from, to);
         if (phase === 'before-rename') stop();
         await realIo.rename(from, to);
         if (phase === 'after-rename') stop();

@@ -83,7 +83,11 @@ test('the real host and a page in its browser: the page reads no saved keys and 
   const model = createServer(async (q, r) => {
     let raw = ''; for await (const c of q) raw += c;
     if (q.method === 'GET') { r.writeHead(200, { 'content-type': 'application/json' }); return r.end('{"object":"list","data":[{"id":"m1","object":"model"}]}'); }
-    const done = JSON.parse(raw).messages.filter(m => m.role === 'tool'), next = VB[done.length]; if (!next && done.length) results.push(...done.map(m => m.content));
+    const done = JSON.parse(raw).messages.filter(m => m.role === 'tool');
+    // Keep the first tool error visible instead of retrying the same failed
+    // browser startup four times until the test runner kills the whole test.
+    const next = done.some(m => /^Error:/i.test(m.content)) ? null : VB[done.length];
+    if (!next && done.length) results.push(...done.map(m => m.content));
     r.writeHead(200, { 'content-type': 'text/event-stream' });
     const delta = next ? { tool_calls: [{ index: 0, id: 'c' + done.length, type: 'function', function: { name: next[0], arguments: JSON.stringify(next[1]) } }] } : { content: 'Done.' };
     r.end(`data: ${JSON.stringify({ choices: [{ index: 0, delta, finish_reason: next ? 'tool_calls' : 'stop' }] })}\n\ndata: [DONE]\n\n`);
@@ -95,6 +99,11 @@ test('the real host and a page in its browser: the page reads no saved keys and 
   // like the other browser fixtures, rather than from a nested hidden Windows console.
   // A worker's environment is case-sensitive even on Windows.
   if (process.platform === 'win32') {
+    // scripts/test.mjs already gives the process a disposable profile. Use
+    // the same one as the browser fixtures above, outside the served tree.
+    if (process.env.USERPROFILE && process.env.USERPROFILE === process.env.STRATA_HOME && process.env.USERPROFILE === process.env.HOME) {
+      env.HOME = env.USERPROFILE = process.env.USERPROFILE;
+    }
     for (const key of ['PROGRAMFILES', 'PROGRAMFILES(X86)', 'SYSTEMROOT', 'TEMP', 'TMP']) {
       if (process.env[key]) env[key] = process.env[key];
     }
@@ -119,6 +128,7 @@ test('the real host and a page in its browser: the page reads no saved keys and 
   VB.push(['browser_open', { html: `<!doctype html><title>T</title><h1>Text</h1><p id=o></p><script>${rights}app().then(x=>o.textContent=x)</script>` }], ['browser_snapshot', {}]);
   writeFileSync(join(home, 'index.html'), `<!doctype html><title>P</title><h1>Page</h1><p id=o></p><script>${rights}(async()=>{for(const u of ['plain.txt','private/notes.txt','${keys}']){const r=await fetch('/'+u),x=await r.text();o.textContent+=u+' '+r.status+(x.includes('${KEY}')?' KEY READ':'')+'; '}o.textContent+=await app()})()</script>`);
   const chat = await send('/api/chat/stream', { sessionId: 'p1', requestId: 'r1', message: 'Open the page in the browser', remoteModel: { connectionId: saved.connections[0].id, modelId: 'm1' }, workspaceId: null, history: [], mode: 'bypass' });
+  for (const result of results) assert.doesNotMatch(result, /^Error:/i);
   const pages = [results[1] ?? chat, results[3] ?? chat];
   assert.match(pages[0], /storage works, app closed, chat\/active closed, chat\/mode closed/, 'a file of the project'); assert.match(pages[1], /app closed, chat\/active closed, chat\/mode closed/, 'a page handed over as text');
   assert.match(pages[0], new RegExp(`plain\\.txt 200; private/notes\\.txt 404; ${keys.replaceAll('.', '\\.')} 404;`));

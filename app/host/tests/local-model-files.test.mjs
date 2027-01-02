@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, renameSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { inspectLocalFiles, reviewLocalFiles, verifyLocalFiles, rememberLocalFiles, relinkLocalFiles } from '../server/local-model-files.mjs';
@@ -64,7 +64,11 @@ test('consent expires on a same-size shard replacement or lost source and copy n
   const setup = {review:{key:'plan'}};
   const review = reviewLocalFiles(local,setup);
   const shard = join(dirname(source),names[1]);
-  writeFileSync(shard,'x'.repeat(statSync(shard).size));
+  // Replace the file as the test promises. An in-place write can keep both
+  // timestamps on Windows when it lands in the same clock tick.
+  const replacement = shard + '.new';
+  writeFileSync(replacement,'x'.repeat(statSync(shard).size));
+  renameSync(replacement,shard);
   const changed = await inspectLocalFiles(args,options);
   assert.notEqual(review.review.key,reviewLocalFiles(changed,setup).review.key);
   await assert.rejects(verifyLocalFiles(local,options),/changed/);
