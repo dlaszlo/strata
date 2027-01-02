@@ -19,9 +19,9 @@ RECORDER = b"\0STRATA_EXPERT_RECORD\0"
 PARSER = b"\0bad rid\0"
 RID = "A1_measured-request"
 PATHS = (
-    (0, 2, False, "GEN 2 temperature=0.5"),
-    (2, 2, False, "GEN 2 temperature=0.5"),
-    (2, 1, False, "BGEN 0 1 temperature=0.5 slot_read=1"),
+    (0, 2, False, "GEN 2 temperature=0.5 seed=42"),
+    (2, 2, False, "GEN 2 temperature=0.5 seed=42"),
+    (2, 1, False, "BGEN 0 1 temperature=0.5 seed=42 slot_read=1"),
     (0, 0, True, "GEN 0 prefill=1"),
 )
 
@@ -82,7 +82,7 @@ class InklingMeasurementRequestID(unittest.TestCase):
         if measurement is not None:
             cancel._strata_measurement = measurement.request("client-id")
             cancel._strata_measurement.generation([10, 20], max_new, rid)
-        self.assertEqual(list(engine.generate([10, 20], max_new, {"temperature": 0.5}, cancel,
+        self.assertEqual(list(engine.generate([10, 20], max_new, {"temperature": 0.5, "seed": 42}, cancel,
                                               prefill_only=prefill)), [30] if max_new else [])
         return stdin.getvalue()
 
@@ -123,7 +123,7 @@ class InklingMeasurementRequestID(unittest.TestCase):
         for markers in (None, b"", RECORDER, PARSER, b"STRATA_EXPERT_RECORD_MODE\0" + PARSER):
             with self.subTest(markers=markers):
                 engine = self.start_engine(0, measurement, markers)
-                head = "GEN 2 temperature=0.5"
+                head = "GEN 2 temperature=0.5 seed=42"
                 self.assertEqual(self.dispatch(engine, 2, False, head, measurement), f"{head} 10,20\n")
 
     def test_tagged_batch_line_cannot_reach_a_replacement_process(self):
@@ -135,7 +135,7 @@ class InklingMeasurementRequestID(unittest.TestCase):
                 engine.proc = SimpleNamespace(stdin=replacement_stdin)
                 send(line, **kwargs)
 
-            head = "BGEN 0 1 temperature=0.5 slot_read=1"
+            head = "BGEN 0 1 temperature=0.5 seed=42 slot_read=1"
             with mock.patch.object(engine, "_send", side_effect=replace_then_send):
                 line = self.dispatch(engine, 1, False, head, measurement)
             self.assertEqual(line, f"{head} rid={RID} 10,20\n")

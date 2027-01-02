@@ -595,8 +595,8 @@ class Credits(unittest.TestCase):
         self.assertIn("UD-Q4\\_K\\_XL (17.63 GB)", section)
         for gone in LEGACY:
             self.assertNotIn(gone.replace("_", "\\_"), section, gone)
-        self.assertLess(section.index("**Strata**"), section.index("**GSQ-RCO**"))
-        self.assertLess(section.index("**GSQ-RCO**"), section.index("**Unsloth**"))
+        self.assertLess(section.index("**Strata**"), section.index("**ISTA-DASLab · GSQ-RCO**"))
+        self.assertLess(section.index("**ISTA-DASLab · GSQ-RCO**"), section.index("**Unsloth**"))
         models = (ROOT.parent / "docs" / "MODELS.md").read_text(encoding="utf-8")
         self.assertIn("GSQ + RCO by IST Austria DASLab, Apache-2.0", models)
 

@@ -100,7 +100,10 @@ struct QsaIndexerLayers {
     int64_t pooled_pages[kMax] = {};
 };
 
-#if defined(STRATA_Q4_LITE) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+// The gfx906 host compiler does not define __HIPCC__, but its device compiler does.
+// Keep the declaration, kernel and callers on the same native CUDA path.
+#if defined(STRATA_Q4_LITE) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+#define STRATA_QSA_SPARE_RESTORE 1
 // A rejected suffix may have completed the prefix's first unfinished block.
 // Lengths count cells. The verifier uses relative positions with pos_base zero.
 // Return -1 for no repair, -2 for an invalid span.

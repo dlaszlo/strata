@@ -75,7 +75,8 @@ class DeviceIds(unittest.TestCase):
         self.assertEqual(intel_app.intel_arch_of("zz"), "intel-other")
 
     def test_the_adapters_of_a_pc(self):
-        self.assertEqual(intel_app.windows_intel_archs([adapter(0xe223), adapter(0x7d55)]), ["bmg-g31", "intel-other"])
+        self.assertEqual(intel_app.windows_intel_archs([adapter(0xe223), adapter(0x7d55)]), ["bmg-g31"])
+        self.assertEqual(intel_app.windows_intel_archs([adapter(0x7d55)]), ["intel-other"])
         self.assertEqual(intel_app.windows_intel_archs([{"vendor": "10de", "device": 0x2684}, adapter(0x56a0)]), ["acm-g10"])
         self.assertEqual(intel_app.windows_intel_archs([]), [])
 

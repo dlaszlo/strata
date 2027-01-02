@@ -5,6 +5,7 @@ from __future__ import annotations
 import subprocess
 import sys
 import unittest
+import unittest.mock
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -124,7 +125,8 @@ class KindTest(unittest.TestCase):
                    "mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf", "Ling-3.2-Air-SQ-96.strata", "Qwen4-35B-A3B-Compact.strata"):
             self.assertFalse(K.is_nemochonk_model_path(no), no)
 
-    def test_engine_args_keep_the_configs_and_translate_pool_workers(self):
+    @unittest.mock.patch.object(K, "_card_gib", return_value=None)
+    def test_engine_args_keep_the_configs_and_translate_pool_workers(self, _card_gib):
         cfg = {"args": ["--serve", "--model", "M.strata", "--ctx", "32768", "--promote", "3", "--mtp", "1", "--pool-workers", "8"]}
         self.assertEqual(K.engine_args(cfg), ["--model", "M.strata", "--ctx", "32768", "--promote", "3", "--mtp", "1", "--cpu-threads", "8"])
         cfg = {"args": ["--model", "M", "--cpu-threads", "4"], "user_args": ["--cpu-threads", "12", "--elastic", "1"], "args_written": ["--model", "M", "--cpu-threads", "4"]}
@@ -166,7 +168,8 @@ class KindTest(unittest.TestCase):
         # nemochonk_tier is never a flag
         self.assertEqual(K.engine_args({"args": list(base), "nemochonk_tier": "hybrid"}), base)
 
-    def test_server_routes_the_family(self):
+    @unittest.mock.patch.object(K, "_card_gib", return_value=None)
+    def test_server_routes_the_family(self, _card_gib):
         from serve import server
         got = server.engine_args({"arch": "nemochonk", "args": ["--model", "M.strata", "--ctx", "8192"], "drafting": "auto"}, None)
         self.assertEqual(got, ["--model", "M.strata", "--ctx", "8192"])
@@ -450,6 +453,27 @@ class DraftingDefaultNote(unittest.TestCase):
         got_m = K.engine_args(metal_cfg, announce=False)
         self.assertEqual(got_m[got_m.index("--vision") + 1], "C:/m/V.strata")
         self.assertNotIn("--vision-mode", got_m)
+        for dev in ("gpu", "cpu"):
+            got_md = K.engine_args({**metal_cfg, "nemochonk_vision_device": dev}, announce=False)
+            self.assertEqual(got_md[got_md.index("--vision-mode") + 1], dev)
+        # user_args --vision path override does not skip nemochonk_vision_device; explicit user_args --vision-mode still wins
+        for extra in ({"backend": "metal"}, {}):
+            got_path_ua, _ = self.args({"args": [*self.PACK_ARGS, "--vision", "C:/m/V.strata", "--vision-mode", "gpu"],
+                                        "nemochonk_vision_device": "cpu", "user_args": ["--vision", "C:/m/manual.strata"], **extra},
+                                       self.RTX5090, 31.4)
+            self.assertEqual(got_path_ua[got_path_ua.index("--vision") + 1], "C:/m/manual.strata")
+            self.assertEqual(got_path_ua[got_path_ua.index("--vision-mode") + 1], "cpu")
+            got_path_auto, _ = self.args({"args": [*self.PACK_ARGS, "--vision", "C:/m/V.strata", "--vision-mode", "gpu"],
+                                          "user_args": ["--vision", "C:/m/manual.strata"], **extra},
+                                         self.RTX5090, 31.4)
+            self.assertEqual(got_path_auto[got_path_auto.index("--vision") + 1], "C:/m/manual.strata")
+            self.assertNotIn("--vision-mode", got_path_auto)
+            got_both_ua, _ = self.args({"args": [*self.PACK_ARGS, "--vision", "C:/m/V.strata"],
+                                        "nemochonk_vision_device": "cpu",
+                                        "user_args": ["--vision", "C:/m/manual.strata", "--vision-mode", "gpu"], **extra},
+                                       self.RTX5090, 31.4)
+            self.assertEqual(got_both_ua[got_both_ua.index("--vision") + 1], "C:/m/manual.strata")
+            self.assertEqual(got_both_ua[got_both_ua.index("--vision-mode") + 1], "gpu")
         self.assertEqual(got_m[got_m.index("--kv-resident") + 1], "0")
         self.assertIn("--no-kv-grow", got_m)
         # Metal with no nemochonk_vision strips any stale --vision / --vision-mode cleanly

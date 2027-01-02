@@ -224,10 +224,10 @@ class TestF4F7F8F15F28ControlServe(unittest.TestCase):
 
 
 class TestF11F12F23F27SetupAndRunner(unittest.TestCase):
-    def test_f11_all_45_gguf_builds_plus_3_tiers_zero_keyerrors_in_fit_and_runner(self):
-        self.assertEqual(len(q4.GGUF_QUANTS), 45)
+    def test_f11_all_42_gguf_builds_plus_3_tiers_zero_keyerrors_in_fit_and_runner(self):
+        self.assertEqual(len(q4.GGUF_QUANTS), 42)
         self.assertEqual(set(fit.GGUF_QUANT_NAMES), set(q4.GGUF_QUANTS))
-        # Real non-mocked Runner(s, catalog=cat) across ALL 45 GGUF builds + 3 .strata tiers
+        # Real non-mocked Runner(s, catalog=cat) across ALL 42 verified GGUF builds + 3 .strata tiers
         hw = {
             "ram_gb": 64.0,
             "gpus": [{"index": 0, "name": "NVIDIA GeForce RTX 4090", "vram_gb": 24.0, "vendor": "nvidia", "arch": "sm_89"}],
@@ -245,19 +245,26 @@ class TestF11F12F23F27SetupAndRunner(unittest.TestCase):
             }
             with mock.patch.dict(os.environ, sandbox_env):
                 cat = cat_mod.Catalog(src=TERMINAL, root=root, hardware=hw)
-                cached_rows = cat.rows()
-                cat.rows = lambda: cached_rows
-                for build in (*q4.BUILDS, *q4.GGUF_QUANTS):
-                    with self.subTest(build=build):
-                        self.assertTrue(fit.contexts_for(build))
-                        fit.kv_step_down(build, 131072, 24.0, 64.0)
-                        fit.kv_fits(build, 131072, 24.0, 64.0, "int8")
-                        s = S.LaunchSettings(family=q4.FAMILY, model=build, data_dir=str(root / "data"))
-                        r = launch_runner.Runner(s, catalog=cat)
-                        self.assertIsNotNone(r.model_shape())
-                        self.assertIsNotNone(r.download_plan())
-                        self.assertTrue(r.setup_args())
-                        self.assertTrue(r.plan())
+                # Use the same synthetic 4090 for the drafting probes as for the
+                # catalog. A Windows runner otherwise probes its real adapters
+                # hundreds of times. The model list and settings never change.
+                gpu = hw["gpus"][0]
+                with (cat.one_look(),
+                      mock.patch.object(drafting, "detect_hardware", return_value=("cuda", [gpu["arch"]])),
+                      mock.patch.object(drafting, "card_vram_mib", return_value=gpu["vram_gb"] * 1024)):
+                    cached_rows = cat.rows()
+                    cat.rows = lambda: cached_rows
+                    for build in (*q4.BUILDS, *q4.GGUF_QUANTS):
+                        with self.subTest(build=build):
+                            self.assertTrue(fit.contexts_for(build))
+                            fit.kv_step_down(build, 131072, 24.0, 64.0)
+                            fit.kv_fits(build, 131072, 24.0, 64.0, "int8")
+                            s = S.LaunchSettings(family=q4.FAMILY, model=build, data_dir=str(root / "data"))
+                            r = launch_runner.Runner(s, catalog=cat)
+                            self.assertIsNotNone(r.model_shape())
+                            self.assertIsNotNone(r.download_plan())
+                            self.assertTrue(r.setup_args())
+                            self.assertTrue(r.plan())
 
     def test_f12_ple_reuse_requires_exact_target_size(self):
         iq4_sz = int(q4.GGUF_PLE_SHARDS["IQ4_NL"][1])

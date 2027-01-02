@@ -124,6 +124,15 @@ def _parse_tool_body(header_name: str, body: str, kind: str, *, closed: bool, cu
             obj = json.loads(raw)               # the whole body or nothing: an object found inside other text may be a quoted one
         except ValueError:
             obj = None
+            # A complete, closed call sometimes has an extra closing brace.
+            # Never extract a call embedded in prose or repair a cut response.
+            if closed and not cut and raw.startswith("{"):
+                try:
+                    first, end = json.JSONDecoder().raw_decode(raw)
+                    if not raw[end:].strip(" \t\r\n}]"):
+                        obj = first
+                except ValueError:
+                    pass
         call = _json_call(fallback_name, obj)
         if call:
             return "call", call
@@ -258,7 +267,9 @@ class InklingDialect:
             pending, self.buf = self.buf, ""
             self._emit_typed(pending, out)
         if is_special and piece in ALL_CHANNEL_TAGS:
-            if piece in self._tags_for():
+            # A real model header can open a new message after thinking even
+            # when its terminator is missing. A tool tag alone cannot.
+            if piece in self._tags_for() or (piece == MSG_MODEL and self.state == "think"):
                 self._handle_tag_typed(piece, out)
             elif piece == CONTENT_TOOL_JSON and self.state == "text" and self._message.strip() in self.names:
                 self.header_acc, self.tool_acc, self.state = self._message.strip(), "", "text_call"

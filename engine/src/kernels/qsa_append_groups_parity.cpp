@@ -36,7 +36,7 @@ static bool compare(const Slot& a, const Slot& b, size_t qn, size_t sn, bool mir
         same(a.idx.tail,b.idx.tail,3*128*4) && same(a.idx.dead,b.idx.dead,128*4) &&
         same(a.idx.pooled,b.idx.pooled,5*128*4) && same(a.idx.block_pos,b.idx.block_pos,4);
 }
-#if defined(STRATA_Q4_LITE) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+#if defined(STRATA_QSA_SPARE_RESTORE)
 // Compare the live rows of a speculative window with a fresh append of just
 // the accepted cells. The commit restores the tail snapshot before replay.
 static bool rewind_parity(k::QsaIndexerBuffers ref, k::QsaIndexerBuffers got, float* raw, float* gamma,
@@ -137,7 +137,7 @@ int main() {
                 std::fprintf(stderr, "mismatch scenario=%d round=%d slot=%d\n", scenario, round, i); return 1;
             }
         }
-#if defined(STRATA_Q4_LITE) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+#if defined(STRATA_QSA_SPARE_RESTORE)
         if (scenario == 0 && !rewind_parity(ref[0]->idx, got[0]->idx, raw, gamma, step, s, stream)) return 1;
 #endif
     }
