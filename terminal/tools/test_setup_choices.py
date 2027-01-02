@@ -229,15 +229,16 @@ class ReadOnlyModelFolderMark(unittest.TestCase):
     SHA-256 of the 110 GB Engram is not computed again on every launch."""
 
     def test_the_mark_is_kept_elsewhere_and_the_hash_is_not_repeated(self):
+        from strata_control import paths
         real_write = Path.write_text
 
         def write(self, *a, **k):
-            if self.name.endswith(".done") and "strata_marks" not in str(self):
+            if self.name.endswith(".done") and self.parent == share:
                 raise PermissionError(13, "read-only")
             return real_write(self, *a, **k)
 
         with tempfile.TemporaryDirectory() as tmp:
-            root, share = Path(tmp) / "strata_marks", Path(tmp) / "share"
+            state, share = Path(tmp) / "state", Path(tmp) / "share"
             share.mkdir()
             f = share / "engram.gguf"
             f.write_bytes(b"abc" * 10)
@@ -248,10 +249,14 @@ class ReadOnlyModelFolderMark(unittest.TestCase):
                 hashed.append(path)
                 return sha
 
-            with mock.patch.object(setup, "ROOT", root), mock.patch.object(Path, "write_text", write),                     mock.patch.object(setup, "_hash_file", fake_hash):
+            with (mock.patch.object(paths, "state_base", return_value=state),
+                  mock.patch.object(setup, "ROOT", Path(tmp) / "control"),
+                  mock.patch.object(Path, "write_text", write),
+                  mock.patch.object(setup, "_hash_file", fake_hash)):
                 setup.verify_sha256(f, 30, sha)
                 self.assertEqual(len(hashed), 1)
                 self.assertFalse((share / "engram.gguf.done").exists())
+                self.assertEqual(len(list((state / "marks").glob("*.done"))), 1)
                 self.assertTrue(setup.done(f))
                 setup.verify_sha256(f, 30, sha)                       # the second launch
                 self.assertEqual(len(hashed), 1, "the kept mark is found; nothing is hashed again")

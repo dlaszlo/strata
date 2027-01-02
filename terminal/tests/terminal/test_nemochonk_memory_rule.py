@@ -49,24 +49,24 @@ class Start:
         self.total, self.avail, self.cards = total, avail, list(cards)
 
     def args(self, c, mine=None, environ=None):
-        old = (K._ram_now, K._card_gib)
-        K._ram_now = lambda: (self.total, self.avail)
-        K._card_gib = lambda i, amd=False: self.cards[i] if i < len(self.cards) else None
-        try:
-            c = dict(c)
-            if mine:
-                c["user_args"] = list(mine)
-            import os
-            saved = dict(os.environ)
-            os.environ.pop(F.RAM_KEEP_ENV, None)
+        import os
+        c = dict(c)
+        if mine:
+            c["user_args"] = list(mine)
+
+        def card_gib(i, amd=False, *, hip_names=None):
+            return self.cards[i] if i < len(self.cards) else None
+
+        # The synthetic machine has no attached display or driver RAM limit
+        # unless a test supplies one. Do not mix in the host's session.
+        with (mock.patch.object(K, "_ram_now", return_value=(self.total, self.avail)),
+              mock.patch.object(K, "_card_gib", card_gib),
+              mock.patch.object(K, "_linux_ttm_gib", return_value=None),
+              mock.patch.dict(os.environ)):
+            for name in (F.RAM_KEEP_ENV, "DISPLAY", "WAYLAND_DISPLAY"):
+                os.environ.pop(name, None)
             os.environ.update(environ or {})
-            try:
-                return K.engine_args(c)
-            finally:
-                os.environ.clear()
-                os.environ.update(saved)
-        finally:
-            K._ram_now, K._card_gib = old
+            return K.engine_args(c)
 
 
 class Numbers(unittest.TestCase):

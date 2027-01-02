@@ -265,6 +265,7 @@ class ServeLayer(unittest.TestCase):
         base = ["--model", gsq_path, "--ctx", "131072"]
         cfg = {
             "arch": "nemochonk",
+            "headless": True,
             "args": list(base),
             "nemochonk_dmtp5": "C:/m/NemoChonk-Nano-95B-A7B-DMTP5.strata",
             "nemochonk_vision": "C:/m/NemoChonk-Nano-95B-A7B-Vision.strata",

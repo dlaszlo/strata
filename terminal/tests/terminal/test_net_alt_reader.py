@@ -21,6 +21,7 @@ from pathlib import Path
 from unittest import mock
 
 from strata_cli.launch import modelstate
+from strata_control import paths
 from tests.terminal.launch_support import HW_12, Home, catalog
 
 ALT = "mmproj-F16.gguf"
@@ -66,7 +67,7 @@ class Base(unittest.TestCase):
         return present, out.getvalue()
 
     def marks(self):
-        d = self.mod.ROOT / "marks"
+        d = paths.state_base() / "marks"
         return sorted(d.iterdir()) if d.is_dir() else []
 
     def hashes(self):
@@ -110,6 +111,17 @@ class Accepted(Base):
         self.assertEqual((kind, said), ("alt", ""))
         self.assertTrue(self.plan()[0])
         self.assertEqual(len(hashed), before, "no second hash")
+
+    def test_mark_survives_control_update_and_legacy_marks_still_work(self):
+        (self.own / ALT).write_bytes(GOOD)
+        self.assertEqual(self.start()[0], "alt")
+        mark, = self.marks()
+        with mock.patch.object(self.mod, "ROOT", self.base / "new-control"):
+            self.assertEqual(self.start(), ("alt", self.own / ALT, ""))
+        legacy = self.mod.ROOT / "marks"
+        legacy.mkdir(parents=True)
+        mark.rename(legacy / mark.name)
+        self.assertEqual(self.start(), ("alt", self.own / ALT, ""))
 
     def test_the_folder_above_and_its_models_folder_and_the_data_models_folder_count_too(self):
         for where in (self.own.parent, self.own.parent / "models", self.models):
